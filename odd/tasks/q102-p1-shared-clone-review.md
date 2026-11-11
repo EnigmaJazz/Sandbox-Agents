@@ -180,14 +180,43 @@ their tests when they unblock; those surfaces are not authorized for the P1a uni
 - One work-unit commit per task, about 400 authored lines at most, with tests and docs in the same
   unit.
 
+## Log
+
+- 2026-11-11: **Routing correction (coordinator, Tier 2).** `WORKFLOW.md:146` requires substantial ODD
+  units to be dispatched to `pm-odd` (`pm-odd` dispatches `odd-apply`, the Planner and the advisor
+  handoff); a direct `general` writer dispatch is only for tiny fixes. P1a had already been dispatched
+  to `general` before the correction arrived. Its result was therefore allowed to finish, was
+  installed and verified, and is kept as the P1a unit evidence; **P1b onward is routed through
+  `pm-odd`** and no further direct writer dispatch is permitted for this feature. The correction is
+  also recorded here because the P1a dispatch trail must not read as the sanctioned route.
+- 2026-11-11: P1a writer (`general`, superseded route) exported
+  `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0` at `b26c91a`: 4 paths, 324 authored
+  changed lines, 15814 authored patch bytes, no generated or binary paths. `host_sandbox_result_install`
+  restored all four paths into the worktree (no divergence refusal, no deletions).
+- 2026-11-11: independent `host_test_run runner=broker-unit` on the installed tree (`gitHead
+  69684eb`, dirty = the four paths, digest `sha256:a2a5e14d…ded66e`): **2052 pass, 9 skip, 2 fail**,
+  9465 expect calls, 2063 tests across 112 files, 92.8 s. Both failures are pre-existing profile
+  drift in `broker/tests/v2-launch.test.ts`, not this change: `:64` sees the V2 profile's extra
+  `$HOME/ai-workspace/worktrees/*/*/.git` write grant (a pre-existing source entry at
+  `nono/profile/opencode-v2-secure.json:82`), and `:94` sees the extra `platform.claude.com` host
+  (the known baseline failure recorded for this repository). The writer's own focused run was 53 pass
+  / 0 fail for the two touched test files, and `bun build --target=bun src/main.ts` from `broker/`
+  succeeded.
+- 2026-11-11: P1a's guard decision settled in code: `clone` joins `GIT_EXECUTION_SUBCOMMANDS`, so a
+  `--shared` clone now runs through `assertRepositoryLocalConfigSafe` like `checkout` does.
+- 2026-11-11: the D37 trial was assessed as **not executable from any agent surface** (no host exec
+  operation; sandbox workers do not mount the host per `broker/src/msb.ts:332-333`; host review tools
+  cannot be aimed at a clone). The trial is owner-executed with the runbook above; the source-level
+  determination is that the lens phase needs write inside the clone's git directory.
+
 ## Route and delegation evidence
 
 - **Route decision (this change):** `ROUTE: substantial feature | intent: authorized change | route:
   workflow-odd-secure | specialist: pm-odd (P1b onward) | basis: WORKFLOW.md:146`.
 - **P1a dispatch (superseded route):** `general` sandbox writer, dispatched 2026-11-11 before the
   coordinator's routing correction. Trigger: mutation rule plus the two-or-more-file rule (new
-  module, new test, guard edit). Result: exported `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0`
-  (`b26c91a`), installed into the worktree.
+  module, new test, guard edit). Result: exported
+  `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0` (`b26c91a`), installed.
 - **Reviewability receipt (P1a):** `authored_changed_lines` 324 (130 `review-clone.ts`, 175
   `review-clone.test.ts`, 17 guard test, 2 `gitguard.ts`), `authored_patch_bytes` 15814,
   `generated_or_binary_paths` none. Under the 400-line / 100 KiB per-commit cap.
@@ -203,3 +232,4 @@ above are installed and unstaged) and then runs the P1d trial.
 - r1 2026-11-10T17:11:57Z gentle-orchestrator: Q102 OPEN-1: record the decided review-before-apply design, the approved state directory and profile grant, and the P1 shared-clone review plan
 - r2 2026-11-11T22:11:32Z gentle-orchestrator: Record D37 trial feasibility evidence, split P1 into P1a-P1e, and start R1
 - r3 2026-11-11T22:37:45Z gentle-orchestrator: Record P1a install and suite evidence, the coordinator routing correction, and hand P1b to pm-odd
+- r4 2026-11-11T22:38:53Z gentle-orchestrator: Add the Log section recording the Tier 2 routing correction and P1a evidence
