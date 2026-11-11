@@ -2,12 +2,12 @@
 
 - **Feature:** `q102-p1-shared-clone-review`
 - **Project:** `sandbox-integration`
-- **Status:** **P1a (R1, clone materialisation) in progress.** OPEN-1 is decided (review before apply,
-  on a host-side shared clone). The profile 0.1.3 read grant is INSTALLED and live for the V2 process
-  (owner, 2026-11-10). The D37 trial is consented by the owner (2026-11-10, answer 3, "Yes approve
-  both") but remains **owner-executed**: this agent surface has no host execution (evidence in
-  "P1d — the D37 trial"), so the empirical run is replaced for now by the source-level determination
-  recorded there, and P1b/P1c stay gated on the grant decision it settles.
+- **Status:** **P1a (R1, clone materialisation) installed and verified; owner commit pending.** OPEN-1 is
+  decided (review before apply, on a host-side shared clone). The profile 0.1.3 read grant is INSTALLED
+  and live for the V2 process (owner, 2026-11-10). The D37 trial is consented by the owner (2026-11-10,
+  answer 3, "Yes approve both") but is **owner-executed**: no agent surface has host execution
+  (evidence in "P1d"). Routing was corrected by the coordinator on 2026-11-11 after P1a: substantial
+  ODD units go to `pm-odd`, never to a direct `general` dispatch (see "## Log").
 - **Created:** 2026-11-10
 - **Branch:** `feat/q102-p1-shared-clone-review` (off `master` 2f96020)
 - **Parent:** `odd/tasks/staging-chains.md` (Q102; T1 P0 spike), `docs/staging/plan.md`
@@ -68,7 +68,7 @@ not compared with the repository source. The owner's install statement is the au
    (`broker/src/sdd-runtime.ts:573-589`) requires the exact approved project root, and
    `host_review_assess` / `host_review_status` accept no path or cwd parameter. `buildReviewAssessArgv`
    and `buildReviewStatusArgv` (`broker/src/sdd-runtime.ts:312,368`) take `projectRoot` from that
-   resolver only.
+   resolver only. P1b is the unit that removes this restriction for a broker-derived clone path.
 5. **The in-process transport needs write, per documented evidence.** The V2 profile header
    (`nono/profile/opencode-v2-secure.json:5`) and `docs/upgrades/opencode-v2-install-checklist.md:23`
    record that the gentle-ai review transport writes a frozen-git temp dir inside `.git`, and that
@@ -84,7 +84,7 @@ freezes, which for this design is `<clone>/.git`. The trial must confirm the exa
 whether anything is written into the clone's worktree, then the owner decides whether the grant
 widens to read+write on `review-clones` (a Tier 2 decision this unit must not take itself).
 
-### Owner runbook (Fish, one paste, after R1 lands)
+### Owner runbook (Fish, one paste, after P1b lands)
 
 ```fish
 set CLONE /home/james/.local/state/opencode-sandbox/review-clones/sandbox-integration/trial/stage-1.0
@@ -124,8 +124,8 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 
 | ID | Unit | Status | Evidence / blocker |
 |---|---|---|---|
-| P1a | R1: `broker/src/review-clone.ts` — state-dir root, allowlisted component path, `buildSharedCloneArgv`, `buildDetachCheckoutArgv`, create-only 0700 root with no symlinked ancestor, plus the `clone` guard decision and its test | in progress | tracker commit before the first source edit |
-| P1b | R2: route a stage review at the clone (`projectRoot = clonePath`, `baseRef = stage.baseline`, `committedOnly = true`), refusing any caller-supplied path | blocked | gated on P1d: the clone is only a viable review root if the trial's grant decision lands |
+| P1a | R1: `broker/src/review-clone.ts` — state-dir root, allowlisted component path, `buildSharedCloneArgv`, `buildDetachCheckoutArgv`, create-only 0700 root with no symlinked ancestor, plus the `clone` guard decision and its test | **installed; owner commit pending** | result `b26c91a` installed into the worktree; `host_test_run runner=broker-unit` on `gitHead 69684eb` + the 4 dirty paths: 2052 pass, 9 skip, 2 fail (both known profile drift, see Log) |
+| P1b | R2: route a stage review at the clone (`projectRoot = clonePath`, `baseRef = stage.baseline`, `committedOnly = true`), refusing any caller-supplied path | dispatched to `pm-odd` | the clone path is broker-derived and never caller-supplied; `host_review_*` must not accept a caller `projectDir` on this path |
 | P1c | R3: `stageApprove` records the reviewed candidate identity and refuses when the clone HEAD no longer equals the stage commit; cleanup after acknowledge/apply/reject; newest-N retention; never remove an in-flight clone; threat-model update | blocked | gated on P1b |
 | P1d | R4: the D37 trial | blocked: owner-executed | evidence and runbook above; no agent-side host execution exists |
 | P1e | R5: `docs/staging/plan.md` OPEN-1 update and S79 unblock | blocked | gated on P1a-P1c landing |
@@ -140,35 +140,39 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 P1b/P1c add `broker/src/service.ts`, `broker/src/sdd-runtime.ts`, `broker/src/staging-chain.ts` and
 their tests when they unblock; those surfaces are not authorized for the P1a unit.
 
-## Acceptance criteria (P1a, this unit)
+## Acceptance criteria (P1a) — observed
 
-- `reviewCloneRoot(stateDir)` returns `<stateDir>/review-clones` and refuses a state directory that is
-  empty, relative, or not absolute.
-- `reviewClonePathFor(stateDir, projectID, chainID, stage, attempt)` composes
-  `<root>/<projectID>/<chainID>/stage-<n>.<attempt>` from allowlisted components only: `projectID`
-  segments of `[A-Za-z0-9._-]` plus `~` separators; `chainID` matching `^c[0-9a-f]{12}$`; positive
-  integers for `stage` and `attempt`. `..`, an absolute component, an empty component and a
-  control-character component are refused with a named error.
-- `buildSharedCloneArgv({source, target})` returns exactly
-  `["git","clone","--shared","--no-checkout","--",source,target]`; `--` is present so a source or
-  target beginning with `-` can never be read as an option.
-- `buildDetachCheckoutArgv(sha)` returns exactly `["git","checkout","--detach",sha]` and refuses
-  anything that is not a full 40-hex commit id.
-- A real-git test: clone a fixture repository, detach at a commit reachable from **no branch**, and
-  assert (a) `HEAD` equals the stage commit, (b) the baseline commit is resolvable in the clone,
-  (c) the source gained no branch and no worktree, (d) the clone's `objects/info/alternates` points
-  at the source object directory. A control that skips the checkout must fail the HEAD assertion.
-- The `clone` subcommand is guarded: either it joins `GIT_EXECUTION_SUBCOMMANDS`
-  (`broker/src/gitguard.ts:118-133`) or review-clone restricts itself to `--shared` local sources;
-  the unit must state which and pin it with a test.
-- `cd broker && bun test` is green apart from the known baseline failures, and
-  `bun build --target=bun src/main.ts` succeeds.
+- `reviewCloneRoot(stateDir)` accepts an absolute state directory and returns
+  `<stateDir>/review-clones`; refuses `""`, a relative path, a `..` segment and a control character.
+  Covered by `broker/tests/review-clone.test.ts`.
+- `reviewClonePathFor` composes `<root>/<projectID>/<chainID>/stage-<n>.<attempt>` for a plain and a
+  virtual (`a~b~c`) project id, and refuses 12 named invalid classes (`..` segment, `.` segment,
+  empty segment, leading/trailing `~`, `/` in the id, wrong chain length, non-hex chain id, zero,
+  negative and fractional stage, zero attempt).
+- `buildSharedCloneArgv({source,target})` returns exactly
+  `["git","clone","--shared","--no-checkout","--",source,target]`; the `--` separator position is
+  pinned by a test; a relative source and a control character are refused.
+- `buildDetachCheckoutArgv(sha)` returns exactly `["git","checkout","--detach",sha]` and refuses a
+  short, uppercase and 41-character id.
+- `ensureReviewCloneRoot` creates the root 0700, is create-only on a second call (reports
+  `created:false`), refuses a regular file at the path, and refuses a root inside a configured
+  project root.
+- Real-git test: a shared clone of a fixture detaches at a commit reachable from no branch; HEAD
+  equals the stage commit, the baseline resolves, the source gains no branch and no worktree, and
+  `objects/info/alternates` names the source object directory. Control: a clone without the checkout
+  has HEAD at `main`'s commit, so the same assertion fails.
+- The guard decision is settled: `"clone"` joins `GIT_EXECUTION_SUBCOMMANDS`
+  (`broker/src/gitguard.ts:118-133`) with a comment, pinned by three tests in
+  `broker/tests/host-git-guard-u2.test.ts` (refusal with `core.sshCommand` set, neutralized argv
+  against a clean repository, and `git rev-parse HEAD` still unguarded).
 
 ## Constraints
 
 - `nono/profile/**`, `scripts/**`, `systemd-user/**`, `opencode/plugins/**`,
   `opencode/config-fragments/**`, `tests/security/**`, `tests/acceptance/**` and
   `docs/threat-model.md` are S17: agents stage, the owner installs and commits.
+- `broker/src/**` is also S17: `sandbox_apply` refuses it, `host_sandbox_result_install` installs it,
+  and `host_git_commit` refuses to commit it. The owner commits those bytes.
 - Never edit or commit in the main checkout `~/agent-sandbox-integration`; the work is done in this
   worktree only.
 - No profile change beyond the installed read grant. A widening to read+write is a Tier 2 owner
@@ -178,18 +182,24 @@ their tests when they unblock; those surfaces are not authorized for the P1a uni
 
 ## Route and delegation evidence
 
-- **Route decision:** `ROUTE: substantial feature | intent: authorized change | route:
-  workflow-odd-secure + ODD R1 | specialist: general (sandbox writer) | basis: WORKFLOW.md`.
-- **Trigger:** mutation rule (any project mutation is delegated) and the two-or-more-file rule for
-  P1a (new module, new test, guard edit).
-- **Dispatch/result:** recorded per unit below once the writer returns.
+- **Route decision (this change):** `ROUTE: substantial feature | intent: authorized change | route:
+  workflow-odd-secure | specialist: pm-odd (P1b onward) | basis: WORKFLOW.md:146`.
+- **P1a dispatch (superseded route):** `general` sandbox writer, dispatched 2026-11-11 before the
+  coordinator's routing correction. Trigger: mutation rule plus the two-or-more-file rule (new
+  module, new test, guard edit). Result: exported `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0`
+  (`b26c91a`), installed into the worktree.
+- **Reviewability receipt (P1a):** `authored_changed_lines` 324 (130 `review-clone.ts`, 175
+  `review-clone.test.ts`, 17 guard test, 2 `gitguard.ts`), `authored_patch_bytes` 15814,
+  `generated_or_binary_paths` none. Under the 400-line / 100 KiB per-commit cap.
 
 ## Next step
 
-Land P1a (R1) with its tests, install the result, run `host_test_run runner=broker-unit` on the
-installed tree, and hand the P1d runbook to the owner.
+P1b runs through `pm-odd` on this installed base: route a stage review at a broker-derived clone
+path and refuse a caller-supplied one, tests first. The owner commits the P1a bytes (the four paths
+above are installed and unstaged) and then runs the P1d trial.
 
 
 ## Revisions
 - r1 2026-11-10T17:11:57Z gentle-orchestrator: Q102 OPEN-1: record the decided review-before-apply design, the approved state directory and profile grant, and the P1 shared-clone review plan
 - r2 2026-11-11T22:11:32Z gentle-orchestrator: Record D37 trial feasibility evidence, split P1 into P1a-P1e, and start R1
+- r3 2026-11-11T22:37:45Z gentle-orchestrator: Record P1a install and suite evidence, the coordinator routing correction, and hand P1b to pm-odd
