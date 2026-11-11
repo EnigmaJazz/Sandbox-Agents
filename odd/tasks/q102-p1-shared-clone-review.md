@@ -277,3 +277,4 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 
 ## Gates
 - P1b REFINE 2026-11-11T23:12:03Z planner ref=odd/mini/q102-p1-p1b.md@r1 :: Before a writer, ratify D1: broker projectDir is forwarded, while unknown path extras are rejected, not ignored; use honest layered proof. Resolve D2: choose a production stage trigger and repeat-call semantics, or explicitly accept helper-only P1b with hookup deferred to P1c. Resolve D3: sanction checkout cwd/argv composition and prove existing Git-guard compatibility. Apply r1's per-operation clone allowance, replacement-environment spawning and create-only postcondition tests. Preserve the six-file scope, P1a dirty changes and owner-only source commit.
+- P1a PASS 2026-11-11T23:44:51Z planner ref=Gate 2 recheck q102-p1-p1a-fix: installed files read; RAW security-post PASS; spec-post ses_e3300eb89ffeQUTZ1hDtgnTNI2 no blockers; relayed focused 39/0, full 2061/9/2 baseline failures, build OK.
