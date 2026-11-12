@@ -121,6 +121,8 @@ const GIT_EXECUTION_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "push",
   "restore",
   "checkout",
+  // clone runs upload-pack and checks out a tree, so it reads repository-local config like checkout.
+  "clone",
   "switch",
   "worktree",
   "diff",

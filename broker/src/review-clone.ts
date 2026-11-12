@@ -1,0 +1,130 @@
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+
+/** Directory name used for disposable shared review clones. */
+export const REVIEW_CLONE_DIR_NAME = "review-clones";
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const COMMIT_ID = /^[0-9a-f]{40}$/;
+const CHAIN_ID = /^c[0-9a-f]{12}$/;
+const PROJECT_ID = /^[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)*$/;
+
+function fail(message: string): never {
+  throw new Error(`review-clone: ${message}`);
+}
+
+function assertAbsolutePath(path: string, name: string, rejectParentSegments = false): void {
+  if (typeof path !== "string" || path.length === 0 || !isAbsolute(path) || CONTROL_CHARACTERS.test(path)) {
+    fail(`${name} must be a non-empty absolute path without control characters`);
+  }
+  if (rejectParentSegments && path.split(sep).includes("..")) {
+    fail(`${name} must not contain a '..' segment`);
+  }
+}
+
+/** Build the review-clone root below an existing broker state directory. */
+export function reviewCloneRoot(stateDir: string): string {
+  assertAbsolutePath(stateDir, "stateDir", true);
+  return join(stateDir, REVIEW_CLONE_DIR_NAME);
+}
+
+/** Build a contained path for one project, chain stage, and attempt. */
+export function reviewClonePathFor(
+  stateDir: string,
+  projectID: string,
+  chainID: string,
+  stage: number,
+  attempt: number,
+): string {
+  const root = reviewCloneRoot(stateDir);
+  if (!PROJECT_ID.test(projectID) || projectID.split("~").some((part) => part === "." || part === "..")) {
+    fail("projectID is invalid");
+  }
+  if (!CHAIN_ID.test(chainID)) fail("chainID is invalid");
+  if (!Number.isSafeInteger(stage) || stage <= 0) fail("stage must be a positive safe integer");
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) fail("attempt must be a positive safe integer");
+
+  const result = join(root, projectID, chainID, `stage-${stage}.${attempt}`);
+  const canonicalRoot = resolve(root);
+  const canonicalResult = resolve(result);
+  const relativePath = relative(canonicalRoot, canonicalResult);
+  if (relativePath === "" || relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
+    fail("composed path escapes review clone root");
+  }
+  return result;
+}
+
+/** Build argv for a shared clone without checking out its default branch. */
+export function buildSharedCloneArgv(input: { source: string; target: string }): string[] {
+  assertAbsolutePath(input.source, "source");
+  assertAbsolutePath(input.target, "target");
+  return ["git", "clone", "--shared", "--no-checkout", "--", input.source, input.target];
+}
+
+/** Build argv for checking out a full commit id in detached mode. */
+export function buildDetachCheckoutArgv(sha: string): string[] {
+  if (!isFullCommitId(sha)) fail("sha must be a 40-character lowercase commit id");
+  return ["git", "checkout", "--detach", sha];
+}
+
+/** Return whether a value is a full lowercase Git commit id. */
+export function isFullCommitId(value: unknown): value is string {
+  return typeof value === "string" && COMMIT_ID.test(value);
+}
+
+/** Create and verify the private clone root without modifying an existing directory. */
+export function ensureReviewCloneRoot(
+  stateDir: string,
+  options?: { projectRoots?: readonly string[] },
+): { root: string; created: boolean } {
+  const root = reviewCloneRoot(stateDir);
+  const expectedStateDir = resolve(stateDir);
+  const stateRealPath = realpathSync(stateDir);
+  if (stateRealPath !== expectedStateDir) fail("stateDir or one of its ancestors is a symbolic link");
+  assertNoSymlinkAncestors(stateDir);
+
+  const expectedRoot = join(expectedStateDir, REVIEW_CLONE_DIR_NAME);
+  if (options?.projectRoots !== undefined) {
+    for (const projectRoot of options.projectRoots) {
+      assertAbsolutePath(projectRoot, "project root");
+      const canonicalProjectRoot = realpathSync(projectRoot);
+      if (isWithin(canonicalProjectRoot, expectedRoot)) fail("review clone root is inside a configured project root");
+    }
+  }
+
+  let created = false;
+  try {
+    const existing = lstatSync(root);
+    if (!existing.isDirectory() || existing.isSymbolicLink()) fail("review clone root exists and is not a directory");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      mkdirSync(root, { mode: 0o700, recursive: false });
+      created = true;
+    } else {
+      throw error;
+    }
+  }
+
+  const actualRoot = realpathSync(root);
+  if (actualRoot !== expectedRoot) fail("review clone root does not resolve to its expected canonical path");
+  assertNoSymlinkAncestors(stateDir);
+  const rootInfo = lstatSync(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) fail("review clone root is not a directory");
+  return { root, created };
+}
+
+function assertNoSymlinkAncestors(path: string): void {
+  const absolutePath = resolve(path);
+  const parsedRoot = resolve(sep);
+  const segments = absolutePath.slice(parsedRoot.length).split(sep).filter(Boolean);
+  let current = parsedRoot;
+  for (const segment of segments) {
+    current = join(current, segment);
+    if (lstatSync(current).isSymbolicLink()) fail("stateDir or one of its ancestors is a symbolic link");
+  }
+}
+
+function isWithin(parent: string, candidate: string): boolean {
+  const pathFromParent = relative(parent, candidate);
+  return pathFromParent === "" || (pathFromParent !== ".." && !pathFromParent.startsWith(`..${sep}`) && !isAbsolute(pathFromParent));
+}

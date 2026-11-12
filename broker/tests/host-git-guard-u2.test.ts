@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { spawnArgv } from "../src/msb.ts";
 import {
   GitGuardError,
+  GIT_NEUTRALIZE_FLAGS,
   findUnsafeRemoteKey,
   hardenGitArgv,
   isExecutionBearingLocalKey,
@@ -330,5 +331,21 @@ describe("gitguard — pager neutralization is observable (O5 / R3-002)", () => 
     const hardened = await spawnArgv(["git", "config", "--get", "core.pager"], { cwd: dir });
     expect(hardened.status).toBe(0);
     expect(hardened.stdout.trim()).toBe("cat");
+  });
+});
+
+describe("gitguard — shared clone execution guard", () => {
+  test("refuses clone when repository-local core.sshCommand is execution-bearing", () => {
+    const fixture = makeRepo("u2-clone-dirty-");
+    runGit(fixture, ["config", "core.sshCommand", "/bin/evil"]);
+    const argv = ["git", "clone", "--shared", "--no-checkout", "--", fixture, join(tempDir("u2-clone-target-"), "clone")];
+    expect(() => hardenGitArgv(argv, { cwd: fixture })).toThrow(GitGuardError);
+  });
+
+  test("neutralizes clone against a clean repository and leaves rev-parse unguarded", () => {
+    const fixture = makeRepo("u2-clone-clean-");
+    const argv = ["git", "clone", "--shared", "--no-checkout", "--", fixture, join(tempDir("u2-clone-clean-target-"), "clone")];
+    expect(hardenGitArgv(argv, { cwd: fixture })).toEqual(["git", ...GIT_NEUTRALIZE_FLAGS, ...argv.slice(1)]);
+    expect(() => hardenGitArgv(["git", "rev-parse", "HEAD"], { cwd: fixture })).not.toThrow();
   });
 });
