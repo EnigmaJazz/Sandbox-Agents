@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -45,6 +45,20 @@ describe("review clone path builders", () => {
     );
   });
 
+  test.each(["\n", "\r"])("refuses a project ID ending in %j but accepts it without the terminator", (terminator) => {
+    expect(() => reviewClonePathFor("/state", `project${terminator}`, "c0123456789ab", 1, 1)).toThrow("projectID is invalid");
+    expect(reviewClonePathFor("/state", "project", "c0123456789ab", 1, 1)).toBe(
+      "/state/review-clones/project/c0123456789ab/stage-1.1",
+    );
+  });
+
+  test("refuses a chain ID ending in a newline but accepts it without the terminator", () => {
+    expect(() => reviewClonePathFor("/state", "project", "c0123456789ab\n", 1, 1)).toThrow("chainID is invalid");
+    expect(reviewClonePathFor("/state", "project", "c0123456789ab", 1, 1)).toBe(
+      "/state/review-clones/project/c0123456789ab/stage-1.1",
+    );
+  });
+
   test.each([
     ["dot-dot segment", "a~..~b", "c0123456789ab", 1, 1],
     ["dot segment", "a~.~b", "c0123456789ab", 1, 1],
@@ -82,6 +96,12 @@ describe("review clone path builders", () => {
     expect(buildDetachCheckoutArgv("a".repeat(40))).toEqual(["git", "checkout", "--detach", "a".repeat(40)]);
   });
 
+  test("refuses a full commit ID ending in a newline but accepts it without the terminator", () => {
+    const sha = "a".repeat(40);
+    expect(() => buildDetachCheckoutArgv(`${sha}\n`)).toThrow("sha must be a 40-character lowercase commit id");
+    expect(buildDetachCheckoutArgv(sha)).toEqual(["git", "checkout", "--detach", sha]);
+  });
+
   test.each(["abc", "A".repeat(40), "a".repeat(41)])("refuses invalid commit id %j", (sha) => {
     expect(() => buildDetachCheckoutArgv(sha)).toThrow(/review-clone: /);
   });
@@ -94,6 +114,46 @@ describe("ensureReviewCloneRoot", () => {
     expect(first).toEqual({ root: join(stateDir, REVIEW_CLONE_DIR_NAME), created: true });
     expect(statSync(first.root).mode & 0o777).toBe(0o700);
     expect(ensureReviewCloneRoot(stateDir)).toEqual({ root: first.root, created: false });
+  });
+
+  test.each([0o755, 0o777])("refuses an existing root with mode %j without changing it", (mode) => {
+    const stateDir = tempDir("review-clone-mode-");
+    const root = join(stateDir, REVIEW_CLONE_DIR_NAME);
+    mkdirSync(root);
+    chmodSync(root, mode);
+    const before = statSync(root).mode & 0o777;
+    expect(before).toBe(mode);
+    expect(() => ensureReviewCloneRoot(stateDir)).toThrow(`observed mode 0o${mode.toString(8)}`);
+    expect(statSync(root).mode & 0o777).toBe(before);
+  });
+
+  test("refuses a root whose created mode is masked by the process umask", () => {
+    const stateDir = tempDir("review-clone-umask-");
+    const root = join(stateDir, REVIEW_CLONE_DIR_NAME);
+    const previousUmask = process.umask(0o777);
+    try {
+      expect(() => ensureReviewCloneRoot(stateDir)).toThrow("observed mode 0o0");
+      expect(statSync(root).mode & 0o777).toBe(0o000);
+    } finally {
+      process.umask(previousUmask);
+      if ((statSync(root).mode & 0o777) !== 0o700) chmodSync(root, 0o700);
+    }
+  });
+
+  test("refuses a symbolic link at the root path", () => {
+    const stateDir = tempDir("review-clone-root-link-");
+    const target = tempDir("review-clone-target-");
+    symlinkSync(target, join(stateDir, REVIEW_CLONE_DIR_NAME));
+    expect(() => ensureReviewCloneRoot(stateDir)).toThrow("review clone root is a symbolic link");
+  });
+
+  test("refuses a symlinked ancestor under the state directory", () => {
+    const base = tempDir("review-clone-ancestor-link-");
+    const target = join(base, "target");
+    const alias = join(base, "alias");
+    mkdirSync(join(target, "state"), { recursive: true });
+    symlinkSync(target, alias);
+    expect(() => ensureReviewCloneRoot(join(alias, "state"))).toThrow("stateDir or one of its ancestors is a symbolic link");
   });
 
   test("refuses a regular file at the root path", () => {

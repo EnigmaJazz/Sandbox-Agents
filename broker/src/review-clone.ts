@@ -5,9 +5,9 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 export const REVIEW_CLONE_DIR_NAME = "review-clones";
 
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
-const COMMIT_ID = /^[0-9a-f]{40}$/;
-const CHAIN_ID = /^c[0-9a-f]{12}$/;
-const PROJECT_ID = /^[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)*$/;
+const COMMIT_ID = /^[0-9a-f]{40}(?![\s\S])/;
+const CHAIN_ID = /^c[0-9a-f]{12}(?![\s\S])/;
+const PROJECT_ID = /^[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)*(?![\s\S])/;
 
 function fail(message: string): never {
   throw new Error(`review-clone: ${message}`);
@@ -95,7 +95,11 @@ export function ensureReviewCloneRoot(
   let created = false;
   try {
     const existing = lstatSync(root);
-    if (!existing.isDirectory() || existing.isSymbolicLink()) fail("review clone root exists and is not a directory");
+    if (existing.isSymbolicLink()) fail("review clone root is a symbolic link");
+    if (!existing.isDirectory()) fail("review clone root exists and is not a directory");
+    if ((existing.mode & 0o777) !== 0o700) {
+      fail(`review clone root has unsafe mode: observed mode 0o${(existing.mode & 0o777).toString(8)}`);
+    }
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") {
       mkdirSync(root, { mode: 0o700, recursive: false });
@@ -109,7 +113,12 @@ export function ensureReviewCloneRoot(
   if (actualRoot !== expectedRoot) fail("review clone root does not resolve to its expected canonical path");
   assertNoSymlinkAncestors(stateDir);
   const rootInfo = lstatSync(root);
-  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) fail("review clone root is not a directory");
+  if (rootInfo.isSymbolicLink()) fail("review clone root is a symbolic link");
+  if (!rootInfo.isDirectory()) fail("review clone root is not a directory");
+  // Check the created directory itself; its ancestors are already covered by assertNoSymlinkAncestors.
+  if ((rootInfo.mode & 0o777) !== 0o700) {
+    fail(`review clone root has unsafe mode: observed mode 0o${(rootInfo.mode & 0o777).toString(8)}`);
+  }
   return { root, created };
 }
 
