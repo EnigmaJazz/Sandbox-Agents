@@ -2,34 +2,53 @@
 
 - **Feature:** `q102-p1-shared-clone-review`
 - **Project:** `sandbox-integration`
-- **Status:** **P1a (R1) fix round installed; Gate 2 PASS; awaiting Codex re-check and the owner commit.**
+- **Status:** **P1a committed by the owner (`7828c0a` round 1, `a3ba8c8` round 2) and assessed: both
+  candidates are `medium` / `under_budget`, not consumed, `review_due: false` — no review started.**
   OPEN-1 is decided (review before apply, on a host-side shared clone). The profile 0.1.3 read grant is
   INSTALLED and live for the V2 process (owner, 2026-11-10). The D37 trial is consented by the owner
-  (2026-11-10, answer 3, "Yes approve both") but is **owner-executed**: no agent surface has host
-  execution (evidence in "P1d"). P1b/P1c remain routed through `pm-odd` and stay blocked until the PM
-  writer roster is unhidden and deployed **and** P1a is committed.
+  (2026-11-10, answer 3, "Yes approve both") but is **owner-executed**. P1b/P1c remain routed through
+  `pm-odd` and stay blocked on **Q137** (the PM writer roster is `hidden:true` on the live V2 config).
 - **Created:** 2026-11-10
 - **Branch:** `feat/q102-p1-shared-clone-review` (off `master` 2f96020)
 - **Parent:** `odd/tasks/staging-chains.md` (Q102; T1 P0 spike), `docs/staging/plan.md`
 - **Source:** owner decision relayed in the 2026-11-10 Orca dispatch (OPEN-1); spike evidence in
   `workflow_optimisation` `odd/advice/b0-native-review-on-staged-refs.md`
 
+## Native review boundary (recorded 2026-11-12)
+
+**Last reviewed boundary before this record:** none. No P1 candidate had been assessed against a
+boundary, so the two ranges below use the bases Tier 2 named, and both matched the tracker's own
+commits.
+
+| # | Candidate | `--base-ref` | risk | changed paths / lines | `candidate.consumed` | `review_due` | `review_due_reason` |
+|---|---|---|---|---|---|---|---|
+| 1 | `7828c0a` (round 1: module + guard + tests) | `5dbf49d` (tracker r6) | `medium` | 4 paths, 393 lines | `false` | `false` | `under_budget` |
+| 2 | `a3ba8c8` (round 2: B1 fix) | `7828c0a` | `medium` | 2 paths, 81 lines | `false` | `false` | `under_budget` |
+
+- Both assessments ran read-only through the reviewed host integration with `committedOnly` and the
+  default `--agent opencode`. `reasons[0]` for candidate 1 is `executable_change` on
+  `broker/src/gitguard.ts`; for candidate 2 it is `executable_change` on `broker/src/review-clone.ts`.
+- **No `next_transition` exists in a `gentle-ai.review-assessment/v1` envelope** (observed: the key is
+  absent from both responses). Only `review status --next-transition` emits one, and that was out of
+  scope for this assess-only run. No START was run and no transition was executed.
+- **Disposition:** a `medium` candidate is `under_budget` regardless of size, so the slice stays
+  **pending** and the reviewed boundary is **not advanced**. Nothing is due; no consent request is
+  warranted for either candidate.
+- Because neither candidate is consumed and neither advanced the boundary, a later high-risk commit in
+  the same slice would make the accumulated range review-due; that is the next decision point.
+
 ## Sequencing gate (Tier 2, 2026-11-11 — BLOCKING)
 
 No P1b writer starts until **all** of these hold:
 
-1. **P1a has a Codex PASS on the fix round.** Codex returned CHANGES REQUESTED on the first candidate;
-   the fix round is installed and Gate 2 has passed, so only Codex's re-check is outstanding.
-2. **The owner has committed the four P1a paths** (staged `broker/src/review-clone.ts` and
-   `broker/tests/review-clone.test.ts` are already in the index; the installed fix bytes must be
-   re-staged before committing).
-3. **The PM writer roster is unhidden and deployed.** On the live V2 config `odd-apply`,
-   `gentle-ai-worker` and `gentle-ai-worker-local` are `hidden:true`, so they cannot be dispatched by
-   name; `pm-odd` can reach only the Planner, advisors, `explore` and the verifiers. Tier 2 owns the
-   config fix, the owner deploys and restarts; **a broker restart alone does not fix it**.
-
-Allowed while the gate is closed: the Planner and PM finish the P1b plan revision r2 against the
-ratified decisions.
+1. **P1a Codex re-check recorded.** Codex returned CHANGES REQUESTED on the first candidate; the fix
+   round is installed, Gate 2 passed, and the owner has committed both rounds. The re-check outcome
+   itself is not recorded in this tracker.
+2. **P1a committed.** Done by the owner: `7828c0a` (round 1) and `a3ba8c8` (round 2).
+3. **Q137 landed: the PM writer roster unhidden and deployed.** On the live V2 config `odd-apply`,
+   `gentle-ai-worker` and `gentle-ai-worker-local` are `hidden:true`, so `pm-odd` can reach only the
+   Planner, advisors, `explore` and the verifiers. Tier 2 owns the config fix, the owner deploys and
+   restarts; **a broker restart alone does not fix it**.
 
 ## Decision recorded (OPEN-1)
 
@@ -39,8 +58,7 @@ project with the stage commit checked out detached; `--base-ref` is the stage's 
 
 `review assess` and `review status` are base-to-HEAD only, so the stage commit must be HEAD of the
 repository the command runs in. A clone keeps review authority in its own git common directory, so
-nothing is written into the host repository; a linked worktree would share the host's `.git`. The
-clone is disposable and holds no worktree inside the project.
+nothing is written into the host repository; a linked worktree would share the host's `.git`.
 
 ## State directory
 
@@ -55,75 +73,66 @@ clone is disposable and holds no worktree inside the project.
 
 ## Profile grant — status
 
-Installed and live (owner, 2026-11-10). The source is pinned in this repository at version 0.1.3 with
-the read entry at `nono/profile/opencode-v2-secure.json:110`, and the V2-only divergence is pinned by
-`broker/tests/v2-launch.test.ts:96,105-109` (the path must stay in `filesystem.read` and must never
-appear in the writable list).
+Installed and live (owner, 2026-11-10). The source is pinned at version 0.1.3 with the read entry at
+`nono/profile/opencode-v2-secure.json:110`, and the V2-only divergence is pinned by
+`broker/tests/v2-launch.test.ts:96,105-109`.
 
 **Not verified here.** The installed copy at `~/.config/nono/profiles/opencode-v2-secure.json` is not
 readable from this session (observed: `Permission denied (os error 13)`), so the installed bytes were
-not compared with the repository source. The owner's install statement is the authority for liveness.
+not compared with the repository source. The owner's install statement is the authority.
 
 ## P1a — final state of the unit
 
-Two writers, two rounds. Round 1 (`b26c91a`, the original module, guard decision and tests) installed
-clean. Codex review then returned **CHANGES REQUESTED** with B1 and B2; round 2 (`18b856d`, the fix
-round) is installed and Gate 2 passed.
+Two writer rounds, both committed by the owner.
 
+- **Round 1 (`7828c0a`):** `broker/src/review-clone.ts` (new), `broker/src/gitguard.ts` (`clone` added
+  to `GIT_EXECUTION_SUBCOMMANDS`), `broker/tests/review-clone.test.ts` (new),
+  `broker/tests/host-git-guard-u2.test.ts`. 324 authored lines.
+- **Round 2 (`a3ba8c8`):** the B1 fix — `broker/src/review-clone.ts` +14/−5 and
+  `broker/tests/review-clone.test.ts` +61/−1. 81 authored lines.
 - **B1 (real defect, went RED):** an existing clone root at 0755/0777 was accepted with no mode check,
-  and `mkdirSync(root, { mode: 0o700 })` was never verified against the umask. Now an existing root
-  whose `(mode & 0o777) !== 0o700` is refused **without `chmod`**, and the created mode is verified to
-  be exactly `0o700` and refused otherwise. `lstatSync` keeps symlink refusal distinct. RED observed:
-  3 failures (0755 existing, 0777 existing, umask-0777-created).
-- **B2 (false finding, do not record as a fixed vulnerability):** JavaScript `$` without the `m` flag
-  matches only at end of input, so a `projectID`, `chainID` or 40-hex SHA with a trailing `\n`/`\r`
-  was already rejected. Two independent observations agree: the writer saw the new trailing-terminator
-  tests pass **before** the regex change, and Tier 2 reproduced it with node. The strict end-of-input
-  (`(?![\s\S])`) edit and its tests stay as clarity; no live defect was closed. One post-code advisor
-  asserted the opposite; that note is recorded as unsupported, because the empirical pre-change run is
-  decisive and neither Tier 2 nor the writer could reproduce it.
+  and the umask-masked creation mode was unverified. Now an existing root whose `(mode & 0o777) !==
+  0o700` is refused **without `chmod`**, and the created mode is verified to be exactly `0o700`.
+  `lstatSync` keeps symlink refusal distinct.
+- **B2 (false finding):** JavaScript `$` without the `m` flag matches only at end of input, so a
+  trailing `\n`/`\r` was already rejected. Two independent observations agree (the pre-change test run
+  and Tier 2's node check). The strict end-of-input edit stays as clarity; no live defect was closed.
 - **Codex confirmations kept:** `clone` in `GIT_EXECUTION_SUBCOMMANDS` narrows acceptance
-  (`broker/src/gitguard.ts:125` with `:207-209`), and no argv injection was found.
-- **Non-blocking nits from the post-code advisor** (not actioned in this unit): a redundant ancestor
-  re-walk at `review-clone.ts:114`, and umask-test cleanup fragility.
+  (`broker/src/gitguard.ts:125` with `:207-209`), no argv injection.
+- **Non-blocking nits (not actioned):** a redundant ancestor re-walk at `review-clone.ts:114`, and
+  umask-test cleanup fragility.
 
 ## P1b — ratified design (Tier 2, 2026-11-11)
 
-- **D1 (ratified as proposed, plus one test).** The requirement is: "the broker forwards a legitimate
-  projectDir; `cwd`, `clonePath` and `projectRoot` extras are rejected before any runtime call; only
-  the broker-derived clone identity reaches assess". It no longer says the field is *ignored*.
-  **Added test:** through the ordinary `host_review_assess` **and** `host_review_status` path (the
-  real service op and an unconfigured runtime, not an op-recorder mock), a forged `projectDir` naming
-  an existing materialised review-clone path is refused; positive control: the same clone is accepted
-  through the internal clone-aware helper.
-- **D2 (production trigger deferred to P1c).** P1b delivers a tested internal composition only: no
-  `buildGateVerdictAutoOp` edit, no gate-behaviour change, no claim that P1b wires a call site.
-  Conditions: an executed real-Git test drives the helper through the materialiser into the real
-  `reviewAssess`; P1c owns the trigger, the effect of an assessment failure, repeat-call behaviour
-  under create-only, cleanup and retention; the P1b row reads "composition and refusal proven;
-  production trigger in P1c".
-- **D3 (option B).** Clone with the clone's parent as cwd; run the checkout and the post-condition
-  checks with the clone as cwd, so the existing guard inspects the real repository. No `git -C`
-  wrapping. Prove it through the production replacement-mode spawn with real Git; a guard
-  incompatibility stops the unit; no `gitguard.ts` edits, no shell strings, no duplicate unchecked SHA
-  parsing.
+- **D1:** "the broker forwards a legitimate projectDir; `cwd`, `clonePath` and `projectRoot` extras are
+  rejected before any runtime call; only the broker-derived clone identity reaches assess". Added
+  test: through the ordinary `host_review_assess` **and** `host_review_status` path (the real service
+  op and an unconfigured runtime, not an op-recorder mock), a forged `projectDir` naming an existing
+  materialised review-clone path is refused; positive control: the same clone is accepted through the
+  internal clone-aware helper.
+- **D2:** production trigger deferred to P1c; P1b is a tested internal composition with no
+  `buildGateVerdictAutoOp` edit and no gate-behaviour change. An executed real-Git test must drive the
+  helper through the materialiser into the real `reviewAssess`.
+- **D3 (option B):** clone with the clone's parent as cwd; checkout and post-checks with the clone as
+  cwd, so the existing guard inspects the real repository. No `git -C` wrapping; prove it through the
+  production replacement-mode spawn with real Git; a guard incompatibility stops the unit; no
+  `gitguard.ts` edits, no shell strings, no duplicate unchecked SHA parsing.
 
 ## P1d — the D37 trial (consented; owner-executed)
 
 ### What is established without host execution (observed)
 
-1. **No host execution surface exists for an agent.** The broker's host-operation inventory
-   (`broker/src/role-policy.ts:165-188`) is entirely fixed-purpose tools; there is no exec/shell
-   operation, and `host_test_run` runs only a broker-configured runner against a working tree.
-2. **Sandbox workers cannot see the host.** `broker/src/msb.ts:332-333` states "FS: worker project
-   workdir only; host is NOT mounted (S11)"; `:347` states "No secrets, no OAuth, no host mounts".
+1. **No host execution surface exists for an agent.** The host-operation inventory
+   (`broker/src/role-policy.ts:165-188`) is entirely fixed-purpose tools; `host_test_run` runs only a
+   broker-configured runner against a working tree.
+2. **Sandbox workers cannot see the host.** `broker/src/msb.ts:332-333` "FS: worker project workdir
+   only; host is NOT mounted (S11)"; `:347` "No host mounts".
 3. **Direct reads of the state directory fail from this session.** `read` on `/home/james/.local` and
-   on `/home/james/.local/state/opencode-sandbox/review-clones` both returned
-   `Permission denied (os error 13)`. Inferred, not proved: this process's filesystem view does not
-   include the host `~/.local` tree; the probe is **not** evidence that the grant is absent.
+   on the granted `review-clones` subpath both returned `Permission denied (os error 13)`; this is
+   **not** evidence that the grant is absent.
 4. **The host review tools cannot be aimed at a clone.** `SddRuntimeExecutor.resolveProjectRoot`
-   requires the exact approved project root, and `host_review_assess` / `host_review_status` accept no
-   path or cwd parameter. P1b is the unit that removes this restriction for a broker-derived root.
+   requires the exact approved project root and `host_review_assess` / `host_review_status` accept no
+   path or cwd parameter. P1b removes this restriction for a broker-derived root.
 5. **The in-process transport needs write, per documented evidence.** The V2 profile header
    (`nono/profile/opencode-v2-secure.json:5`) and `docs/upgrades/opencode-v2-install-checklist.md:23`
    record that the gentle-ai review transport writes a frozen-git temp dir inside `.git`, and that
@@ -133,9 +142,7 @@ round) is installed and Gate 2 passed.
 
 Read-only is plausibly sufficient for `assess`, `status` and `start`, which run broker-side on the
 host and wrote nothing into the clone in the B0 spike. Read-only is **not** sufficient for the lens
-phase: the transport needs **write** inside the git directory of the repository whose candidate it
-freezes, which for this design is `<clone>/.git`. The trial must confirm the exact write path, then
-the owner decides whether the grant widens to read+write on `review-clones` (a Tier 2 decision).
+phase: the transport needs **write** inside the git directory it freezes, which is `<clone>/.git`.
 
 ### Owner runbook (Fish, one paste, after P1b lands)
 
@@ -173,15 +180,15 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 
 | ID | Unit | Status | Evidence / blocker |
 |---|---|---|---|
-| P1a | R1: `broker/src/review-clone.ts` — state-dir root, allowlisted component path, `buildSharedCloneArgv`, `buildDetachCheckoutArgv`, create-only 0700 root with no symlinked ancestor, the `clone` guard decision, and the B1/B2 fix round | **fix installed; Gate 2 PASS; awaiting Codex re-check + owner commit** | round 1 `b26c91a`, round 2 `18b856d`; `broker-unit` on the installed tree: 2061 pass, 9 skip, 2 fail (only the accepted baseline) |
-| P1b | R2: **composition and refusal proven; production trigger in P1c** | blocked | sequencing gate items 2 and 3 |
+| P1a | R1: clone materialisation, `clone` guard decision, B1/B2 fix round | **committed by the owner; assessed, not due** | `7828c0a` + `a3ba8c8`; broker-unit 2061 pass / 9 skip / 2 fail (accepted baseline only); Gate 2 PASS; assess `medium` / `under_budget` for both ranges |
+| P1b | R2: **composition and refusal proven; production trigger in P1c** | **blocked on Q137** | the writer roster must be unhidden and deployed before `pm-odd` can dispatch |
 | P1c | R3: **owns the production trigger**, the effect of an assessment failure on the gate, repeat-call behaviour under create-only (with cleanup and retention), the `stageApprove` reviewed-candidate binding, cleanup after acknowledge/apply/reject, newest-N retention, never removing an in-flight clone, and the threat-model update | blocked | gated on P1b |
 | P1d | R4: the D37 trial | blocked: owner-executed | runbook above; no agent-side host execution exists |
 | P1e | R5: `docs/staging/plan.md` OPEN-1 update and S79 unblock | blocked | gated on P1a-P1c landing |
 
 ## Allowed edit surfaces
 
-- **P1a:** `broker/src/review-clone.ts`, `broker/src/gitguard.ts`,
+- **P1a (done):** `broker/src/review-clone.ts`, `broker/src/gitguard.ts`,
   `broker/tests/review-clone.test.ts`, `broker/tests/host-git-guard-u2.test.ts`.
 - **P1b:** the four above plus `broker/src/sdd-runtime.ts`, `broker/src/service.ts`,
   `broker/tests/sdd-runtime.test.ts`, `broker/tests/service-host-tools.test.ts`, and — only if the r2
@@ -192,105 +199,92 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 
 ## Acceptance criteria (P1a) — observed
 
-- `reviewCloneRoot` accepts an absolute state directory and returns `<stateDir>/review-clones`; refuses
-  `""`, a relative path, a `..` segment and a control character.
-- `reviewClonePathFor` composes `<root>/<projectID>/<chainID>/stage-<n>.<attempt>` for a plain and a
-  virtual (`a~b~c`) project id, and refuses 12 named invalid classes.
-- `buildSharedCloneArgv({source,target})` returns exactly
-  `["git","clone","--shared","--no-checkout","--",source,target]`; the `--` separator position is
-  pinned by a test; a relative source and a control character are refused.
-- `buildDetachCheckoutArgv(sha)` returns exactly `["git","checkout","--detach",sha]` and refuses a
-  short, uppercase and 41-character id.
-- `ensureReviewCloneRoot` creates the root 0700, is create-only on a second call, refuses a regular
-  file at the path, refuses an existing root whose masked mode is not `0o700` (mode asserted unchanged
-  after the refusal), refuses a created root whose masked mode is not `0o700`, refuses a symlink root
-  and a symlinked ancestor, and refuses a root inside a configured project root. No `chmod` exists in
-  production code.
-- Real-git test: a shared clone of a fixture detaches at a commit reachable from no branch; HEAD
-  equals the stage commit, the baseline resolves, the source gains no branch and no worktree, and
-  `objects/info/alternates` names the source object directory. Control: a clone without the checkout
-  has HEAD at `main`'s commit, so the same assertion fails.
-- The guard decision is settled: `"clone"` joins `GIT_EXECUTION_SUBCOMMANDS` with a comment, pinned by
-  three tests in `broker/tests/host-git-guard-u2.test.ts`.
+- Path builders accept only absolute state directories and allowlisted components; `..`, `.`, empty
+  segments, leading/trailing `~`, `/`, wrong chain length, non-hex chain ids, and zero, negative or
+  fractional numbers are refused.
+- `buildSharedCloneArgv` returns exactly `["git","clone","--shared","--no-checkout","--",source,target]`
+  with the `--` separator position pinned; `buildDetachCheckoutArgv` returns exactly
+  `["git","checkout","--detach",sha]`.
+- `ensureReviewCloneRoot` creates the root 0700, is create-only, refuses a regular file, refuses an
+  existing root whose masked mode is not `0o700` (mode asserted unchanged), refuses a created root
+  whose masked mode is not `0o700`, refuses a symlink root and a symlinked ancestor, and refuses a root
+  inside a configured project root. No `chmod` exists in production code.
+- Real-git test: a shared clone detaches at a commit reachable from no branch; HEAD equals the stage
+  commit, the baseline resolves, the source gains no branch and no worktree, `objects/info/alternates`
+  names the source object directory; a control without the checkout fails the same assertion.
+- `"clone"` joins `GIT_EXECUTION_SUBCOMMANDS`, pinned by three guard tests.
 
 ## Constraints
 
 - `nono/profile/**`, `scripts/**`, `systemd-user/**`, `opencode/plugins/**`,
   `opencode/config-fragments/**`, `tests/security/**`, `tests/acceptance/**` and
-  `docs/threat-model.md` are S17: agents stage, the owner installs and commits.
-- `broker/src/**` is also S17: `sandbox_apply` refuses it, `host_sandbox_result_install` installs it,
-  and `host_git_commit` refuses to commit it. The owner commits those bytes.
+  `docs/threat-model.md` are S17: agents stage, the owner installs and commits. So is `broker/src/**`.
 - Never edit or commit in the main checkout `~/agent-sandbox-integration`.
 - No profile change beyond the installed read grant; a widening to read+write is a Tier 2 decision.
-- One work-unit commit per task, about 400 authored lines at most, tests and docs in the same unit.
+- One work-unit commit per task, about 400 authored lines at most.
 
 ## Log
 
-- 2026-11-11: **Routing correction (coordinator, Tier 2).** `WORKFLOW.md:146` requires substantial ODD
-  units to go to `pm-odd`; a direct `general` writer dispatch is only for tiny fixes. P1a's first
-  writer predates the correction and is kept as evidence; P1b onward is routed through `pm-odd`.
-- 2026-11-11: P1a round 1 (`general`, superseded route) exported
-  `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0` (`b26c91a`): 4 paths, 324 authored
-  lines, 15814 patch bytes. Installed clean.
-- 2026-11-11: independent `host_test_run runner=broker-unit` on that tree (`gitHead 69684eb`): 2052
-  pass, 9 skip, 2 fail. Both failures are the accepted baseline: `v2-launch.test.ts:64` (the V2
-  profile's pre-existing `worktrees/*/*/.git` write grant) and `:94` (`platform.claude.com`). Tier 2
-  confirmed both predate P1: `nono/` and that test are unchanged between `2f96020` and HEAD.
-- 2026-11-11: P1a's guard decision settled in code: `clone` joins `GIT_EXECUTION_SUBCOMMANDS`.
-- 2026-11-11: the D37 trial was assessed as **not executable from any agent surface**; owner-executed
-  with the runbook above; source-level determination: the lens phase needs write inside the clone's
-  git directory.
-- 2026-11-11: **P1b Gate 1 = REFINE** (plan `odd/mini/q102-p1-p1b.md` r1, gate record commit
-  `7830726`), three blocking decisions. No writer dispatched.
-- 2026-11-11: **Tier 2 ratified D1/D2/D3** (D1 with the forged-`projectDir` refusal test, D2 defers the
-  production trigger to P1c, D3 selects option B) and added the blocking sequencing gate.
-- 2026-11-11: **Codex P1a review = CHANGES REQUESTED** (`msg_5609281e0e9b`), two P2 findings B1 and
-  B2; Codex confirmed `clone` narrows acceptance and found no argv injection.
-- 2026-11-11: **Sanctioned exception (Tier 2).** `pm-odd` returned BLOCKED on the fix round because its
-  dispatch surface exposes no writer: `odd-apply`, `gentle-ai-worker` and `gentle-ai-worker-local` are
-  `hidden:true` on the live V2 config, so they cannot be dispatched by name (the Planner had the same
-  defect, fixed in Q105); `general` is policy-forbidden for PM dispatch. Tier 2 therefore authorized
-  **one** direct `general` writer dispatch for B1 and B2 only, on the same P1a paths. This is an
-  exception caused by the hidden PM writer roster, **not the default route**: P1b and P1c still go
-  through `pm-odd` with a real writer, and stay blocked until the roster is unhidden, deployed and the
-  broker restarted (a broker restart alone does not fix it).
+- 2026-11-11: **Routing correction (Tier 2).** Substantial ODD units go to `pm-odd`; a direct `general`
+  writer dispatch is only for tiny fixes. P1a round 1 predates the correction and is kept as evidence.
+- 2026-11-11: P1a round 1 exported `refs/opencode-sandbox/result/ses_e3353ee84ffe53rFytbZcWA3T0`
+  (`b26c91a`): 4 paths, 324 authored lines. Installed clean.
+- 2026-11-11: `host_test_run runner=broker-unit` on that tree (`gitHead 69684eb`): 2052 pass, 9 skip,
+  2 fail — `v2-launch.test.ts:64` and `:94`, both confirmed pre-existing by Tier 2 (`nono/` and that
+  test are unchanged between `2f96020` and HEAD).
+- 2026-11-11: the D37 trial assessed as **not executable from any agent surface**; owner-executed.
+- 2026-11-11: **P1b Gate 1 = REFINE** (plan `odd/mini/q102-p1-p1b.md` r1, gate record `7830726`).
+- 2026-11-11: **Tier 2 ratified D1/D2/D3** and added the blocking sequencing gate.
+- 2026-11-11: **Codex P1a review = CHANGES REQUESTED** (`msg_5609281e0e9b`), P2 findings B1 and B2.
+- 2026-11-11: **Sanctioned exception.** `pm-odd` had no writer because `odd-apply`,
+  `gentle-ai-worker` and `gentle-ai-worker-local` are `hidden:true` on the live V2 config (the Planner
+  had the same defect, fixed in Q105). Tier 2 authorized **one** direct `general` writer for B1/B2
+  only. Not the default route: P1b/P1c still go through `pm-odd`, now tracked as **Q137**.
 - 2026-11-11: P1a round 2 exported `refs/opencode-sandbox/result/ses_e3313cd93ffeL81oukj03prRbh`
-  (`18b856d`): `broker/src/review-clone.ts` +14/−5 and `broker/tests/review-clone.test.ts` +61/−1, 81
-  authored lines, no generated or binary paths. The install first refused with "working tree diverged
-  from baseline at" the two new files (they were untracked on the host); the owner staged the two
-  paths (staging only) and the same result then installed clean.
-- 2026-11-11: independent `host_test_run runner=broker-unit` on the fixed tree (`gitHead ac3d236`,
-  dirty = the four P1a paths, digest `sha256:3913b02811dbc123be67351ee8375f65178a7494bfd50dd42895f8c4df10bb78`):
-  **2061 pass, 9 skip, 2 fail**, 9483 expect calls, 2072 tests across 112 files, 92.6 s. The only
-  failures are `v2-launch.test.ts:64` and `:94`; the writer's sandbox full-suite run additionally saw
-  two `EACCES /nonexistent` failures that appear only in the sandbox and are not present on the host.
-  Focused run: 39 pass / 0 fail. Build clean.
-- 2026-11-11: **P1a fix Gate 2 = PASS** (Planner `ses_e3302167affe8DmI04QOxluQX0`, post-code advisor
-  `advisor-security-post` `ses_e3303f56effelFb6HU1dYeG64l` PASS with two non-blocking nits). Planner
-  remarks about a second advisor and a "metadata commit `8f3ba02`" are unsupported: this unit
-  dispatched one advisor, and `host_test_run` reported `gitHead ac3d236` with no intervening commit.
+  (`18b856d`): +14/−5 and +61/−1, 81 authored lines. The install first refused with "working tree
+  diverged from baseline at" the two new files; the owner staged them and the same result installed.
+- 2026-11-11: `host_test_run runner=broker-unit` on the fixed tree (`gitHead ac3d236`, digest
+  `sha256:3913b028…`): **2061 pass, 9 skip, 2 fail** (only `v2-launch.test.ts:64` and `:94`), 2072
+  tests / 112 files. Focused 39/0. Build clean.
+- 2026-11-11: **P1a fix Gate 2 = PASS** (Planner `ses_e3302167affe8DmI04QOxluQX0`; advisor-security-post
+  PASS, two non-blocking nits). Planner remarks about a second advisor and a "metadata commit
+  `8f3ba02`" are unsupported: one advisor was dispatched and `host_test_run` reported `gitHead
+  ac3d236` with no intervening commit.
+- 2026-11-12: **Owner commits landed:** `7828c0a` (round 1) and `a3ba8c8` (round 2, B1 fix).
+- 2026-11-12: **Read-only native assessment of both candidates** through the reviewed host
+  integration, `committedOnly`, default `--agent opencode`, no START and no transition executed:
+  - `7828c0a` with `--base-ref 5dbf49d`: `risk: medium`, `reasons: [{code: executable_change, path:
+    broker/src/gitguard.ts}]`, `changed_paths: 4`, `changed_lines: 393`, `candidate: {kind:
+    base-diff, base_ref: 5dbf49d, consumed: false}`, `review_due: false`,
+    `review_due_reason: under_budget`.
+  - `a3ba8c8` with `--base-ref 7828c0a`: `risk: medium`, `reasons: [{code: executable_change, path:
+    broker/src/review-clone.ts}]`, `changed_paths: 2`, `changed_lines: 81`, `candidate: {kind:
+    base-diff, base_ref: 7828c0a, consumed: false}`, `review_due: false`,
+    `review_due_reason: under_budget`.
+  - Neither envelope contains a `next_transition` key; that field belongs to `review status
+    --next-transition`, which was out of scope for this assess-only run.
 
 ## Route and delegation evidence
 
 - **Route decision:** `ROUTE: substantial feature | intent: authorized change | route:
   workflow-odd-secure | specialist: pm-odd | basis: WORKFLOW.md:146`.
-- **P1a round 1:** `general` (pre-correction). Result `b26c91a`, installed.
-- **P1a round 2:** `general` under the Tier 2 sanctioned exception. Result `18b856d`, installed.
+- **P1a round 1:** `general` (pre-correction), result installed, owner-committed `7828c0a`.
+- **P1a round 2:** `general` under the Tier 2 sanctioned exception, result installed, owner-committed
+  `a3ba8c8`.
 - **P1b planning:** `pm-odd` (session `ses_e333b15bbffelNgrwM6MnECmEH`): Planner reached, Gate 1
-  REFINE, zero writer dispatches, zero mutations.
+  REFINE, zero writer dispatches.
 - **P1a fix Gate 2:** `pm-odd` (session `ses_e3316e49affe9u6mtjEMx4bamm`): Planner + advisor, no
-  writer, no mutation, no tick.
-- **Reviewability receipts:** round 1 = 324 lines / 15814 bytes; round 2 = 81 lines. Cumulative
-  authored for P1a = 405 lines across two commits' worth of work, so round 1 and round 2 must land as
-  **two separate commits** to stay under the 400-line per-commit cap.
+  writer, no mutation.
+- **Reviewability receipts:** round 1 = 324 lines / 15814 bytes; round 2 = 81 lines. Kept as two
+  commits so each stays under the 400-line per-commit cap.
 
 ## Next step
 
-1. Codex re-checks the installed fix round (B1 real, B2 false).
-2. The owner re-stages and commits the four P1a paths as **two** commits (module+guard, then the fix
-   round) to respect the per-commit cap.
-3. Tier 2/owner unhide and deploy the PM writers so `pm-odd` can dispatch `odd-apply`.
-4. Then P1b through `pm-odd`, then the owner's D37 trial.
+1. Tier 2/owner: land **Q137** (unhide and deploy `odd-apply`/`gentle-ai-worker`), then P1b through
+   `pm-odd` with a real writer.
+2. P1b, then P1c, then the owner's D37 trial.
+3. Native review: both P1a candidates stay `under_budget` in a pending slice; the next high-risk
+   commit in this slice is the point where consent is requested.
 
 
 ## Revisions
@@ -300,6 +294,7 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 - r4 2026-11-11T22:38:53Z gentle-orchestrator: Add the Log section recording the Tier 2 routing correction and P1a evidence
 - r5 2026-11-11T23:19:17Z gentle-orchestrator: Record the Tier 2 D1/D2/D3 ratification, the blocking sequencing gate, and the ratified P1b/P1c scope split
 - r6 2026-11-11T23:46:25Z gentle-orchestrator: Record Codex B1/B2, the Tier 2 sanctioned exception for the hidden PM writer roster, the fixed candidate evidence and Gate 2 PASS
+- r7 2026-11-12T00:19:40Z gentle-orchestrator: Record both read-only assessments (medium/under_budget, not consumed, none due), the owner commits, and Q137 as P1b's blocker
 
 ## Gates
 - P1b REFINE 2026-11-11T23:12:03Z planner ref=odd/mini/q102-p1-p1b.md@r1 :: Before a writer, ratify D1: broker projectDir is forwarded, while unknown path extras are rejected, not ignored; use honest layered proof. Resolve D2: choose a production stage trigger and repeat-call semantics, or explicitly accept helper-only P1b with hookup deferred to P1c. Resolve D3: sanction checkout cwd/argv composition and prove existing Git-guard compatibility. Apply r1's per-operation clone allowance, replacement-environment spawning and create-only postcondition tests. Preserve the six-file scope, P1a dirty changes and owner-only source commit.
