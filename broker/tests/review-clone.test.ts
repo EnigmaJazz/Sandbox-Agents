@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { SpawnFn } from "../src/msb.ts";
 import { reviewStageAtClone, type OpContext } from "../src/service.ts";
+import { GitGuardError } from "../src/gitguard.ts";
 import { SddRuntimeError } from "../src/sdd-runtime.ts";
 import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import {
@@ -353,6 +354,72 @@ describe("materializeReviewClone", () => {
     expect((caught as Error).message).not.toContain(RESULT);
   });
 
+  test.each([
+    ["a clone timeout", 0, { timedOut: true }, "clone", "git timed out"],
+    ["truncated clone stdout", 0, { outputTruncated: true }, "clone", "git output exceeded its bound"],
+    ["truncated checkout stderr", 1, { stderrTruncated: true }, "checkout", "git output exceeded its bound"],
+    ["a null checkout exit", 1, { status: null }, "checkout", "git exited with status null"],
+    ["a non-zero HEAD exit", 2, { status: 128 }, "head", "git exited with status 128"],
+  ] as const)("names %s with its exact typed message", async (_label, index, replacement, phase, message) => {
+    const { stateDir, source } = materializeDirs();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const spawn = scriptedAdapter(calls, (_argv, i) => (i === index ? replacement : undefined));
+    const caught = await materializeReviewClone({ ...cloneInput(), stateDir }, { projects: [{ id: "project", path: source }], spawn }).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe(phase);
+    expect((caught as Error).message).toBe(`review-clone[${phase}]: ${message}`);
+    expect(calls).toHaveLength(index + 1);
+  });
+
+  test("a spawn that throws is a clone-phase spawn failure, and a GitGuardError is a distinct guard phase", async () => {
+    for (const [thrown, phase, message] of [
+      [new Error("ENOENT"), "clone", "git could not be spawned"],
+      [new GitGuardError("refused"), "guard", "git guard refused the repository-local configuration"],
+    ] as const) {
+      const { stateDir, source } = materializeDirs();
+      const spawn: ReviewCloneSpawn = async () => {
+        throw thrown;
+      };
+      const caught = await materializeReviewClone({ ...cloneInput(), stateDir }, { projects: [{ id: "project", path: source }], spawn }).catch((error) => error);
+      expect(caught).toBeInstanceOf(ReviewCloneError);
+      expect((caught as ReviewCloneError).phase).toBe(phase);
+      expect((caught as Error).message).toBe(`review-clone[${phase}]: ${message}`);
+    }
+  });
+
+  test("forwards timeoutMs to every Git leg, defaulting to 120000", async () => {
+    for (const [requested, expected] of [[undefined, 120000], [4321, 4321]] as const) {
+      const { stateDir, source } = materializeDirs();
+      const seen: number[] = [];
+      const calls: Array<{ argv: string[]; cwd: string }> = [];
+      const inner = scriptedAdapter(calls);
+      const spawn: ReviewCloneSpawn = async (argv, options) => {
+        seen.push(options.timeoutMs);
+        return inner(argv, options);
+      };
+      await materializeReviewClone(
+        { ...cloneInput(), stateDir },
+        { projects: [{ id: "project", path: source }], spawn, ...(requested === undefined ? {} : { timeoutMs: requested }) },
+      );
+      expect(seen).toEqual([expected, expected, expected, expected]);
+    }
+  });
+
+  test("a leaf that vanishes during clone is a typed postcondition refusal, not a raw filesystem error", async () => {
+    const { stateDir, source } = materializeDirs();
+    const leaf = reviewClonePathFor(stateDir, "project", CHAIN, 1, 1);
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const spawn = scriptedAdapter(calls, (argv) => {
+      if (argv[1] === "clone") rmSync(leaf, { recursive: true, force: true });
+      return undefined;
+    });
+    const caught = await materializeReviewClone({ ...cloneInput(), stateDir }, { projects: [{ id: "project", path: source }], spawn }).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("postcondition");
+    expect((caught as Error).message).toBe("review-clone[postcondition]: the reserved clone leaf cannot be inspected");
+    expect(calls).toHaveLength(1);
+  });
+
   test("refuses an existing leaf or an unsafe parent without spawning Git", async () => {
     const leafCases: Array<[(stateDir: string) => void, ReviewClonePhase]> = [
       [
@@ -509,8 +576,7 @@ describe("reviewStageAtClone refusals", () => {
     const { input } = helperInput(ctx, chainRecord(), stageRecord(), gitCalls, reviewCalls, flags);
     const caught = await reviewStageAtClone(ctx, input).catch((error) => error);
     expect(caught).toBeInstanceOf(SddRuntimeError);
-    expect((caught as Error).message).toContain("bound");
-    expect((caught as Error).message).not.toContain("non-JSON");
+    expect((caught as Error).message).toBe("review assess output exceeded its bound");
     expect(gitCalls).toHaveLength(4);
     expect(reviewCalls).toHaveLength(1);
     expect(existsSync(reviewCloneRoot(stateDir))).toBe(true);
@@ -648,7 +714,7 @@ describe("shared clone with real Git", () => {
     expect(sourceState()).toEqual(before);
   });
 
-  test("the production adapter accepts a clean source and refuses an inert core.editor through a distinct guard phase", async () => {
+  test("the production adapter accepts a clean source and refuses a repository-local core.editor exec key through a distinct guard phase", async () => {
     const guarded = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-guarded-")));
     const guardedState = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-guarded-state-")));
     const cleanState = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-clean-")));

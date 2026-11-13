@@ -993,8 +993,9 @@ export class SddRuntimeExecutor {
     // positions must receive verbatim, so it is returned exactly as emitted.
     // The spawn already enforces `maxOutputBytes` (512 KiB); only
     // stderr/diagnostics are redacted and capped here. Truncation is NOT
-    // rejected on this generic path: the clone stage-review seam in
-    // service.ts enforces its own bound (SPEC-POST-B2), and ordinary
+    // rejected on this generic path: `reviewStageAtClone` (service.ts) wraps
+    // its review spawn and refuses a truncated stream on the flag
+    // (SPEC-POST-B2, covered by its D1 and review-clone tests), and ordinary
     // assess/status callers keep their existing semantics.
     const stdout = result.stdout;
     const stderr = redactOutput ? capAndRedact(result.stderr) : result.stderr;

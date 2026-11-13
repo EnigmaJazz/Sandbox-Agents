@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
 import { PolicyError } from "../src/policy.ts";
 import { authorizeHostDispatch, reviewStageAtClone } from "../src/service.ts";
@@ -1607,13 +1607,21 @@ describe("host review lifecycle routing", () => {
 
 describe("shared-clone review authority (D1)", () => {
   const chainID = "c0123456789ab";
+  const fixtureBases: string[] = [];
+
+  afterEach(() => {
+    for (const base of fixtureBases.splice(0)) rmSync(base, { recursive: true, force: true });
+  });
 
   function gitRun(cwd: string, ...args: string[]): string {
+    // Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, ...) must not redirect the fixture.
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
     const result = Bun.spawnSync(["git", ...args], {
       cwd,
       env: {
-        ...process.env,
+        ...inherited,
         GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
         GIT_AUTHOR_NAME: "review-test",
         GIT_AUTHOR_EMAIL: "review-test@example.invalid",
         GIT_COMMITTER_NAME: "review-test",
@@ -1626,6 +1634,7 @@ describe("shared-clone review authority (D1)", () => {
 
   function stageFixture() {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-d1-")));
+    fixtureBases.push(base);
     const source = join(base, "source");
     const stateDir = join(base, "state");
     mkdirSync(source);
@@ -1674,6 +1683,8 @@ describe("shared-clone review authority (D1)", () => {
       acquire: async () => ({ chain, stage }),
     });
     expect(existsSync(out.clonePath)).toBe(true);
+    // An omitted attempt is attempt 1: the clone is the stage-1.1 leaf, asserted independently.
+    expect(basename(out.clonePath)).toBe("stage-1.1");
     expect(calls).toEqual([
       {
         argv: ["gentle-ai", "review", "assess", "--cwd", out.clonePath, "--base-ref", fixture.baseline, "--committed-only", "--json"],
@@ -1768,6 +1779,19 @@ describe("shared-clone review authority (D1)", () => {
     const spawn: SpawnFn = async () => ({ status: 3, stdout: JSON.stringify({ error: "refused" }), stderr: "", timedOut: false });
     const ctx = reviewCtx(fixture, spawn);
     await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {}))).rejects.toThrow(/review assess exited with status 3/);
+  });
+
+  test("a timed-out assess spawn is refused as a runtime timeout, never parsed", async () => {
+    const fixture = stageFixture();
+    let spawned = 0;
+    // Valid JSON on a timed-out run: only the timedOut flag can reveal it.
+    const spawn: SpawnFn = async () => {
+      spawned += 1;
+      return { status: 0, stdout: JSON.stringify({ risk: "low" }), stderr: "", timedOut: true };
+    };
+    const ctx = reviewCtx(fixture, spawn);
+    await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {}))).rejects.toThrow("SDD runtime command timed out");
+    expect(spawned).toBe(1);
   });
 
   test("an APPROVED stage at a rebuild attempt is reviewed at its attempt-specific clone", async () => {

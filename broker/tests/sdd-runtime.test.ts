@@ -1380,7 +1380,13 @@ describe("review-clone project roots", () => {
   });
 
   test.each([
-    ["a sibling of the clone root", (root: string) => `${root}2/repo/${chainID}/stage-1.1`],
+    // Created on disk so the refusal is the prefix decision, not a missing path:
+    // `review-clones2` shares the root's text prefix but is not inside it.
+    ["a sibling of the clone root", (root: string) => {
+      const sibling = `${root}2/repo/${chainID}/stage-1.1`;
+      mkdirSync(sibling, { recursive: true, mode: 0o700 });
+      return sibling;
+    }],
     ["the clone root itself", (root: string) => root],
     ["an intermediate project path", (root: string) => join(root, "repo")],
     ["a deeper path", (root: string, leaf: string) => join(leaf, "nested")],
@@ -1399,6 +1405,7 @@ describe("review-clone project roots", () => {
     const refusal = cloneExecutor(root, calls).reviewAssess({ projectDir: pathFor(root, leaf) });
     await expect(refusal).rejects.toThrow(ValidationError);
     const expectedMessage: Record<string, RegExp> = {
+      "a sibling of the clone root": /directory is not an approved project root/,
       "a deeper path": /must name project\/chain\/stage/,
       "a malformed stage number": /stage component is invalid/,
       "a malformed chain id": /identity is invalid/,
@@ -1562,7 +1569,20 @@ describe("review-clone project roots", () => {
     ];
     for (const attempt of attempts) {
       await expect(attempt()).rejects.toThrow(ValidationError);
+      await expect(attempt()).rejects.toThrow(/directory is not an approved project root/);
     }
+    expect(calls).toHaveLength(0);
+    // Control: the same executor still resolves the approved root for these methods.
+    await executor.reviewModeStatus({ projectDir: projectRoot });
+    expect(calls[0]?.cwd).toBe(projectRoot);
+  });
+
+  test("a configured clone root not named review-clones is refused for assess and status", async () => {
+    const calls: SpawnCall[] = [];
+    const { stateDir } = cloneFixture();
+    const executor = cloneExecutor(join(stateDir, "other-clones"), calls);
+    await expect(executor.reviewAssess({ projectDir: projectRoot })).rejects.toThrow("configured review clone root is invalid");
+    await expect(executor.reviewStatus({ projectDir: projectRoot })).rejects.toThrow("configured review clone root is invalid");
     expect(calls).toHaveLength(0);
   });
 });

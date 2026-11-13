@@ -370,14 +370,27 @@ function ensurePrivateDirectory(path: string, label: string): void {
 
 /** Re-lstat/realpath demand: directory, no symlink, exact 0700, canonical path. */
 function assertPrivateDirectory(path: string, phase: ReviewClonePhase, label: string): void {
-  const info = lstatSync(path);
+  // A vanished or unreadable path is a typed refusal in this phase, never a raw
+  // filesystem error escaping without a ReviewCloneError phase.
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(path);
+  } catch {
+    throw new ReviewCloneError(phase, `${label} cannot be inspected`);
+  }
   if (info.isSymbolicLink() || !info.isDirectory()) {
     throw new ReviewCloneError(phase, `${label} is not a directory`);
   }
   if ((info.mode & 0o777) !== 0o700) {
     throw new ReviewCloneError(phase, `${label} has unsafe mode`);
   }
-  if (realpathSync(path) !== path) {
+  let canonical: string;
+  try {
+    canonical = realpathSync(path);
+  } catch {
+    throw new ReviewCloneError(phase, `${label} cannot be inspected`);
+  }
+  if (canonical !== path) {
     throw new ReviewCloneError(phase, `${label} does not resolve to its canonical path`);
   }
 }
