@@ -6,8 +6,7 @@
   candidates are `medium` / `under_budget`, not consumed, `review_due: false` — no review started.**
   OPEN-1 is decided (review before apply, on a host-side shared clone). The profile 0.1.3 read grant is
   INSTALLED and live for the V2 process (owner, 2026-11-10). The D37 trial is consented by the owner
-  (2026-11-10, answer 3, "Yes approve both") but is **owner-executed**. P1b/P1c remain routed through
-  `pm-odd` and stay blocked on **Q137** (the PM writer roster is `hidden:true` on the live V2 config).
+  (2026-11-10, answer 3, "Yes approve both") but is **owner-executed**. Q137 is resolved: `odd-apply` and `gentle-ai-worker` are `hidden:false` on the live V2 config. P1b is implemented and Gate 2 PASS, installed uncommitted for Codex SECURITY review and the owner commit; P1c stays gated on that commit.
 - **Created:** 2026-11-10
 - **Branch:** `feat/q102-p1-shared-clone-review` (off `master` 2f96020)
 - **Parent:** `odd/tasks/staging-chains.md` (Q102; T1 P0 spike), `docs/staging/plan.md`
@@ -181,7 +180,7 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 | ID | Unit | Status | Evidence / blocker |
 |---|---|---|---|
 | P1a | R1: clone materialisation, `clone` guard decision, B1/B2 fix round | **committed by the owner; assessed, not due** | `7828c0a` + `a3ba8c8`; broker-unit 2061 pass / 9 skip / 2 fail (accepted baseline only); Gate 2 PASS; assess `medium` / `under_budget` for both ranges |
-| P1b | R2: **composition and refusal proven; production trigger in P1c** | **blocked on Q137** | the writer roster must be unhidden and deployed before `pm-odd` can dispatch |
+| P1b | R2: **composition and refusal proven; production trigger in P1c** | **implemented, Gate 2 PASS, installed UNCOMMITTED — awaiting owner commit** | r3 `f894a9c` Gate 1 PASS (gate `36e1b9e`); writer `6ab3bea2` + correction `97408ff` installed uncommitted; focused 219/0, full 2124/2/10 (only `v2-launch.test.ts:64` and `:94`), build clean; Gate 2 PASS (gate-log `a7b5023`); review-size-exception Single slice (`msg_fdf84391cfad`) |
 | P1c | R3: **owns the production trigger**, the effect of an assessment failure on the gate, repeat-call behaviour under create-only (with cleanup and retention), the `stageApprove` reviewed-candidate binding, cleanup after acknowledge/apply/reject, newest-N retention, never removing an in-flight clone, and the threat-model update | blocked | gated on P1b |
 | P1d | R4: the D37 trial | blocked: owner-executed | runbook above; no agent-side host execution exists |
 | P1e | R5: `docs/staging/plan.md` OPEN-1 update and S79 unblock | blocked | gated on P1a-P1c landing |
@@ -264,6 +263,10 @@ obtain its context. Record the evidence, do not retry, and return the decision t
   - Neither envelope contains a `next_transition` key; that field belongs to `review status
     --next-transition`, which was out of scope for this assess-only run.
 
+- 2026-11-13: **Tier 2 revised D3** (`docs/TODO.md` Q102 `2ead236`): clone cwd = the canonical approved source repository root so `assertRepositoryLocalConfigSafe` inspects the source repo; checkout and post-checks cwd = the clone; no `gitguard.ts` edit, no caller `-C`, no shell strings; D1/D2 and the six-file allowlist unchanged; plan r3 `f894a9c`, Gate 1 PASS gate `36e1b9e`.
+- 2026-11-13: **Owner review-size-exception "Single slice"** (`msg_fdf84391cfad`) for round `6ab3bea2` (861 authored lines / 44,862 bytes). Post-code advice and the independent verifier found SEC-POST-1 leaf-after-clone, INT-POST-1 null attempt, INT-POST-2 core.editor differential, SEC-POST-2 truncation and spec B1/B2/B3/N1; the single correction `97408ff` (382 lines, 5 paths) reached focused 219/0, full 2124/2/10, build clean.
+- 2026-11-13: **Gate 2 PASS** (planner `ses_e2bdb51e4ffeHosI8RUSlrvuuh`, gate-log `a7b5023`): installed files read; corrections resolve the post-code blockers; exception honoured; pre-commit assessment unassessable because the candidate is uncommitted S17 — a limitation, not clearance; no delivery or merge approval.
+
 ## Route and delegation evidence
 
 - **Route decision:** `ROUTE: substantial feature | intent: authorized change | route:
@@ -287,6 +290,8 @@ obtain its context. Record the evidence, do not retry, and return the decision t
    commit in this slice is the point where consent is requested.
 
 
+
+
 ## Revisions
 - r1 2026-11-10T17:11:57Z gentle-orchestrator: Q102 OPEN-1: record the decided review-before-apply design, the approved state directory and profile grant, and the P1 shared-clone review plan
 - r2 2026-11-11T22:11:32Z gentle-orchestrator: Record D37 trial feasibility evidence, split P1 into P1a-P1e, and start R1
@@ -295,6 +300,7 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 - r5 2026-11-11T23:19:17Z gentle-orchestrator: Record the Tier 2 D1/D2/D3 ratification, the blocking sequencing gate, and the ratified P1b/P1c scope split
 - r6 2026-11-11T23:46:25Z gentle-orchestrator: Record Codex B1/B2, the Tier 2 sanctioned exception for the hidden PM writer roster, the fixed candidate evidence and Gate 2 PASS
 - r7 2026-11-12T00:19:40Z gentle-orchestrator: Record both read-only assessments (medium/under_budget, not consumed, none due), the owner commits, and Q137 as P1b's blocker
+- r8 2026-11-13T09:47:54Z planner: P1b Gate 2 PASS; record review-size-exception, revised D3 and evidence
 
 ## Gates
 - P1b REFINE 2026-11-11T23:12:03Z planner ref=odd/mini/q102-p1-p1b.md@r1 :: Before a writer, ratify D1: broker projectDir is forwarded, while unknown path extras are rejected, not ignored; use honest layered proof. Resolve D2: choose a production stage trigger and repeat-call semantics, or explicitly accept helper-only P1b with hookup deferred to P1c. Resolve D3: sanction checkout cwd/argv composition and prove existing Git-guard compatibility. Apply r1's per-operation clone allowance, replacement-environment spawning and create-only postcondition tests. Preserve the six-file scope, P1a dirty changes and owner-only source commit.
