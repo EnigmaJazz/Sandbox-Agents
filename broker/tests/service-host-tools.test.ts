@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
 import { PolicyError } from "../src/policy.ts";
-import { authorizeHostDispatch } from "../src/service.ts";
+import { authorizeHostDispatch, reviewStageAtClone } from "../src/service.ts";
 import { buildGhIssueCreateOp, buildGitBranchOp, buildGitHeadOp, buildGitWorktreeOp, buildGitCommitOp, buildGitPushOp, buildRegisterProjectOp } from "../src/service.ts";
 import { MsbError } from "../src/msb.ts";
+import type { SpawnFn } from "../src/msb.ts";
+import { SddRuntimeExecutor } from "../src/sdd-runtime.ts";
+import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import { StateError } from "../src/state.ts";
 import { GitGuardError, gitSubcommand } from "../src/gitguard.ts";
 import {
@@ -18,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { buildPlanDocAppendOp, computePlanDocAppend } from "../src/service.ts";
 import {
   buildReviewAssessOp,
@@ -1599,6 +1602,182 @@ describe("host review lifecycle routing", () => {
         request("reviewRecover", { projectDir: "/repo", disposition: "scope_changed" }, "general"),
       ),
     ).rejects.toThrow(PolicyError);
+  });
+});
+
+describe("shared-clone review authority (D1)", () => {
+  const chainID = "c0123456789ab";
+
+  function gitRun(cwd: string, ...args: string[]): string {
+    const result = Bun.spawnSync(["git", ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "review-test",
+        GIT_AUTHOR_EMAIL: "review-test@example.invalid",
+        GIT_COMMITTER_NAME: "review-test",
+        GIT_COMMITTER_EMAIL: "review-test@example.invalid",
+      },
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString().trim();
+  }
+
+  function stageFixture() {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-d1-")));
+    const source = join(base, "source");
+    const stateDir = join(base, "state");
+    mkdirSync(source);
+    mkdirSync(stateDir, { mode: 0o700 });
+    gitRun(source, "init", "-q", "-b", "main");
+    writeFileSync(join(source, "file.txt"), "base\n");
+    gitRun(source, "add", "file.txt");
+    gitRun(source, "commit", "-q", "-m", "BASE");
+    const baseline = gitRun(source, "rev-parse", "HEAD");
+    gitRun(source, "switch", "-q", "-c", "temporary-stage");
+    writeFileSync(join(source, "file.txt"), "stage\n");
+    gitRun(source, "commit", "-q", "-am", "STAGE");
+    const result = gitRun(source, "rev-parse", "HEAD");
+    gitRun(source, "switch", "-q", "main");
+    gitRun(source, "branch", "-D", "temporary-stage");
+    return { source, stateDir, baseline, result };
+  }
+
+  function reviewSpawn(calls: Array<{ argv: string[]; cwd?: string }>): SpawnFn {
+    return async (argv, options) => {
+      calls.push({ argv, ...(options.cwd === undefined ? {} : { cwd: options.cwd }) });
+      return { status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false };
+    };
+  }
+
+  function reviewCtx(fixture: ReturnType<typeof stageFixture>, spawn: SpawnFn): SddOpContext {
+    const ctx = makeCtx();
+    ctx.config.projects = [{ id: "repo", path: fixture.source }];
+    ctx.config.stateDir = fixture.stateDir;
+    ctx.sddRuntime = new SddRuntimeExecutor({ binary: "gentle-ai", projects: ctx.config.projects, spawn });
+    return ctx;
+  }
+
+  test("the internal helper materialises a clone; a forged public projectDir at it is refused before the runtime", async () => {
+    const fixture = stageFixture();
+    const calls: Array<{ argv: string[]; cwd?: string }> = [];
+    const spawn = reviewSpawn(calls);
+    const ctx = reviewCtx(fixture, spawn);
+    const chain = { id: chainID, projectID: "repo", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z" };
+    const stage = { n: 1, sessionID: "session-1", state: "READY" as const, baseline: fixture.baseline, result: fixture.result };
+    const out = await reviewStageAtClone(ctx, {
+      chainID,
+      n: 1,
+      runtimeBinary: "gentle-ai",
+      spawn,
+      acquire: async () => ({ chain, stage }),
+    });
+    expect(existsSync(out.clonePath)).toBe(true);
+    expect(calls).toEqual([
+      {
+        argv: ["gentle-ai", "review", "assess", "--cwd", out.clonePath, "--base-ref", fixture.baseline, "--committed-only", "--json"],
+        cwd: out.clonePath,
+      },
+    ]);
+    // Real service op through the UNCONFIGURED executor: the same existing clone is not an approved root.
+    await expect(
+      buildReviewAssessOp(ctx)(request("reviewAssess", { projectDir: out.clonePath, baseRef: fixture.baseline, committedOnly: true })),
+    ).rejects.toThrow("directory is not an approved project root");
+    await expect(buildReviewStatusOp(ctx)(request("reviewStatus", { projectDir: out.clonePath }))).rejects.toThrow(
+      "directory is not an approved project root",
+    );
+    expect(calls).toHaveLength(1);
+  });
+
+  test("both tools forward a legitimate projectDir and reject each path extra before the runtime", async () => {
+    const fixture = stageFixture();
+    const calls: Array<{ argv: string[]; cwd?: string }> = [];
+    const ctx = reviewCtx(fixture, reviewSpawn(calls));
+    await buildReviewAssessOp(ctx)(request("reviewAssess", { projectDir: fixture.source, baseRef: fixture.baseline, committedOnly: true }));
+    await buildReviewStatusOp(ctx)(request("reviewStatus", { projectDir: fixture.source }));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.cwd).toBe(realpathSync(fixture.source));
+    expect(calls[1]?.cwd).toBe(realpathSync(fixture.source));
+    for (const extra of ["cwd", "clonePath", "projectRoot"] as const) {
+      await expect(
+        buildReviewAssessOp(ctx)(request("reviewAssess", { projectDir: fixture.source, [extra]: fixture.source })),
+      ).rejects.toThrow(`unexpected field '${extra}'`);
+      await expect(
+        buildReviewStatusOp(ctx)(request("reviewStatus", { projectDir: fixture.source, [extra]: fixture.source })),
+      ).rejects.toThrow(`unexpected field '${extra}'`);
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  function stageInput(fixture: ReturnType<typeof stageFixture>, spawn: SpawnFn, stage: Record<string, unknown>, chainOverride: Record<string, unknown> = {}) {
+    const chain = { id: chainID, projectID: "repo", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z", ...chainOverride };
+    const full = { n: 1, sessionID: "session-1", state: "READY", baseline: fixture.baseline, result: fixture.result, ...stage };
+    return {
+      chainID,
+      n: 1,
+      runtimeBinary: "gentle-ai",
+      spawn,
+      acquire: async () => ({ chain, stage: full }) as unknown as { chain: ChainRecord; stage: StageStatus },
+    };
+  }
+
+  test("an ineligible stage record is refused before any clone or runtime effect", async () => {
+    const zero = "0".repeat(40);
+    const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, RegExp]> = [
+      ["building stage", { state: "BUILDING" }, {}, /stage 1 is BUILDING, not READY or APPROVED/],
+      ["rejected stage", { state: "REJECTED" }, {}, /stage 1 is REJECTED, not READY or APPROVED/],
+      ["zero baseline", { baseline: zero }, {}, /stage baseline is not a full commit id/],
+      ["short baseline", { baseline: "abc1234" }, {}, /stage baseline is not a full commit id/],
+      ["missing result", { result: undefined }, {}, /stage has no full result commit/],
+      ["zero result", { result: zero }, {}, /stage has no full result commit/],
+      ["explicit null attempt", { attempt: null }, {}, /stage attempt is invalid/],
+      ["zero attempt", { attempt: 0 }, {}, /stage attempt is invalid/],
+      ["stage number mismatch", { n: 2 }, {}, /stage review stage does not match the request/],
+      ["chain id mismatch", {}, { id: "cffffffffffff" }, /stage review chain does not match the request/],
+      ["unapproved project", {}, { projectID: "other" }, /project other not in allowlist/],
+    ];
+    for (const [name, stage, chain, message] of cases) {
+      const fixture = stageFixture();
+      const calls: Array<{ argv: string[]; cwd?: string }> = [];
+      const spawn = reviewSpawn(calls);
+      const ctx = reviewCtx(fixture, spawn);
+      await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, stage, chain)), name).rejects.toThrow(message);
+      expect(calls, name).toHaveLength(0);
+      expect(existsSync(join(fixture.stateDir, "review-clones")), name).toBe(false);
+    }
+  });
+
+  test("a truncated review stream is refused on the flag, never parsed", async () => {
+    for (const flag of ["outputTruncated", "stderrTruncated"] as const) {
+      const fixture = stageFixture();
+      let spawned = 0;
+      // A truncated prefix that is still valid JSON: only the flag can reveal it.
+      const spawn: SpawnFn = async () => {
+        spawned += 1;
+        return { status: 0, stdout: JSON.stringify({ risk: "low" }), stderr: "", timedOut: false, [flag]: true };
+      };
+      const ctx = reviewCtx(fixture, spawn);
+      await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {})), flag).rejects.toThrow(/review assess output exceeded its bound/);
+      expect(spawned, flag).toBe(1);
+    }
+  });
+
+  test("a non-zero assess exit is surfaced as a runtime error", async () => {
+    const fixture = stageFixture();
+    const spawn: SpawnFn = async () => ({ status: 3, stdout: JSON.stringify({ error: "refused" }), stderr: "", timedOut: false });
+    const ctx = reviewCtx(fixture, spawn);
+    await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {}))).rejects.toThrow(/review assess exited with status 3/);
+  });
+
+  test("an APPROVED stage at a rebuild attempt is reviewed at its attempt-specific clone", async () => {
+    const fixture = stageFixture();
+    const calls: Array<{ argv: string[]; cwd?: string }> = [];
+    const spawn = reviewSpawn(calls);
+    const ctx = reviewCtx(fixture, spawn);
+    const out = await reviewStageAtClone(ctx, stageInput(fixture, spawn, { state: "APPROVED", attempt: 2 }));
+    expect(basename(out.clonePath)).toBe("stage-1.2");
+    expect(calls.map((call) => call.cwd)).toEqual([out.clonePath]);
   });
 });
 });
