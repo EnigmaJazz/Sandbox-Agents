@@ -12,6 +12,7 @@ import {
   buildDetachCheckoutArgv,
   buildSharedCloneArgv,
   ensureReviewCloneRoot,
+  materializeReviewClone,
   reviewCloneGitSpawn,
   reviewClonePathFor,
   reviewCloneRoot,
@@ -225,6 +226,200 @@ function cloneInput(projectID = "project"): MaterializeReviewCloneInput {
   return { stateDir: "", projectID, chainID: CHAIN, stage: 1, baseline: BASELINE, result: RESULT };
 }
 
+describe("materializeReviewClone", () => {
+  test("materialises attempt 1 for a virtual project id with source-root clone cwd", async () => {
+    const { stateDir, source } = materializeDirs();
+    const sourceReal = realpathSync(source);
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const out = await materializeReviewClone(
+      { ...cloneInput("root~proj~feat"), stateDir },
+      { projects: [{ id: "root~proj~feat", path: source }], spawn: scriptedAdapter(calls) },
+    );
+    const expected = reviewClonePathFor(stateDir, "root~proj~feat", CHAIN, 1, 1);
+    expect(out).toEqual({ path: expected, source: sourceReal, baseline: BASELINE, result: RESULT });
+    expect(calls.map((call) => call.cwd)).toEqual([sourceReal, expected, expected, expected]);
+    expect(calls[0]!.argv).toEqual(["git", "clone", "--shared", "--no-checkout", "--", sourceReal, expected]);
+    expect(calls[1]!.argv).toEqual(["git", "checkout", "--detach", RESULT]);
+    expect(calls[2]!.argv).toEqual(["git", "rev-parse", "--verify", "HEAD^{commit}"]);
+    expect(calls[3]!.argv).toEqual(["git", "rev-parse", "--verify", `${BASELINE}^{commit}`]);
+    expect(statSync(expected).mode & 0o777).toBe(0o700);
+  });
+
+  test.each([
+    ["an uppercase baseline", { baseline: BASELINE.toUpperCase() }],
+    ["a zero result", { result: "0".repeat(40) }],
+    ["a fractional attempt", { attempt: 1.5 }],
+    ["a zero attempt", { attempt: 0 }],
+  ] as const)("refuses %s before any effect", async (_label, patch) => {
+    const { stateDir } = materializeDirs();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    await expect(
+      materializeReviewClone({ ...cloneInput(), stateDir, ...patch }, { projects: [{ id: "project", path: stateDir }], spawn: scriptedAdapter(calls) }),
+    ).rejects.toBeInstanceOf(ReviewCloneError);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(reviewCloneRoot(stateDir))).toBe(false);
+  });
+
+  test("refuses an explicit null attempt instead of defaulting it to 1", async () => {
+    const { stateDir, source } = materializeDirs();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    await expect(
+      materializeReviewClone(
+        { ...cloneInput(), stateDir, attempt: null as unknown as number },
+        { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) },
+      ),
+    ).rejects.toBeInstanceOf(ReviewCloneError);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(reviewCloneRoot(stateDir))).toBe(false);
+  });
+
+  test.each([0, -1, 1.5, 600_001, 86_400_000, null] as const)(
+    "refuses timeoutMs %j before any filesystem or Git effect",
+    async (timeoutMs) => {
+      const { stateDir, source } = materializeDirs();
+      const calls: Array<{ argv: string[]; cwd: string }> = [];
+      const caught = await materializeReviewClone(
+        { ...cloneInput(), stateDir },
+        {
+          projects: [{ id: "project", path: source }],
+          spawn: scriptedAdapter(calls),
+          timeoutMs: timeoutMs as number,
+        },
+      ).catch((error) => error);
+      expect(caught).toBeInstanceOf(ReviewCloneError);
+      expect((caught as ReviewCloneError).phase).toBe("validation");
+      expect(calls).toHaveLength(0);
+      expect(existsSync(reviewCloneRoot(stateDir))).toBe(false);
+    },
+  );
+
+  test("revalidates the reserved leaf immediately after clone and before checkout", async () => {
+    const { stateDir, source } = materializeDirs();
+    const leaf = reviewClonePathFor(stateDir, "project", CHAIN, 1, 1);
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const spawn = scriptedAdapter(calls, (argv) => {
+      if (argv[1] === "clone") chmodSync(leaf, 0o755);
+      return undefined;
+    });
+    const caught = await materializeReviewClone(
+      { ...cloneInput(), stateDir },
+      { projects: [{ id: "project", path: source }], spawn },
+    ).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("postcondition");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a concurrent loser is refused at the reserved leaf without spawning Git", async () => {
+    const { stateDir, source } = materializeDirs();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const options = { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) };
+    const settled = await Promise.allSettled([
+      materializeReviewClone({ ...cloneInput(), stateDir }, options),
+      materializeReviewClone({ ...cloneInput(), stateDir }, options),
+    ]);
+    const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+    expect(settled.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toBeInstanceOf(ReviewCloneError);
+    expect((rejected[0]!.reason as ReviewCloneError).phase).toBe("leaf");
+    expect(calls).toHaveLength(4);
+  });
+
+  test("the pinned trusted Git executable passes its availability preflight", () => {
+    expect(() => assertReviewCloneGitAvailable()).not.toThrow();
+  });
+
+  test.each([
+    ["a clone status", 0, { status: 1 }, 1, "clone"],
+    ["a clone timeout", 0, { timedOut: true }, 1, "clone"],
+    ["truncated clone output", 0, { outputTruncated: true }, 1, "clone"],
+    ["a checkout status", 1, { status: 1 }, 2, "checkout"],
+    ["an uppercase HEAD", 2, { stdout: `${RESULT.toUpperCase()}\n` }, 3, "head"],
+    ["a HEAD mismatch", 2, { stdout: `${BASELINE}\n` }, 3, "head"],
+    ["extra HEAD output", 2, { stdout: `${RESULT}\n${RESULT}\n` }, 3, "head"],
+    ["a baseline mismatch", 3, { stdout: `${RESULT}\n` }, 4, "baseline"],
+  ] as const)("reports %s as a typed %s failure and keeps the reserved leaf", async (_label, index, replacement, expectedCalls, phase) => {
+    const { stateDir, source } = materializeDirs();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const spawn = scriptedAdapter(calls, (_argv, i) => (i === index ? replacement : undefined));
+    const caught = await materializeReviewClone({ ...cloneInput(), stateDir }, { projects: [{ id: "project", path: source }], spawn }).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe(phase);
+    expect(calls).toHaveLength(expectedCalls);
+    const leaf = reviewClonePathFor(stateDir, "project", CHAIN, 1, 1);
+    expect(existsSync(leaf)).toBe(true);
+    expect((caught as Error).message).not.toContain(RESULT);
+  });
+
+  test("refuses an existing leaf or an unsafe parent without spawning Git", async () => {
+    const leafCases: Array<[(stateDir: string) => void, ReviewClonePhase]> = [
+      [
+        (stateDir: string) => mkdirSync(reviewClonePathFor(stateDir, "project", CHAIN, 1, 1), { recursive: true, mode: 0o700 }),
+        "leaf",
+      ],
+      [
+        (stateDir: string) => {
+          const leaf = reviewClonePathFor(stateDir, "project", CHAIN, 1, 1);
+          mkdirSync(dirname(leaf), { recursive: true, mode: 0o700 });
+          writeFileSync(leaf, "occupied");
+        },
+        "leaf",
+      ],
+      [
+        (stateDir: string) => {
+          const leaf = reviewClonePathFor(stateDir, "project", CHAIN, 1, 1);
+          const target = join(stateDir, "leaf-target");
+          mkdirSync(dirname(leaf), { recursive: true, mode: 0o700 });
+          mkdirSync(target, { mode: 0o700 });
+          symlinkSync(target, leaf);
+        },
+        "leaf",
+      ],
+    ];
+    for (const [prepare, phase] of leafCases) {
+      const { stateDir, source } = materializeDirs();
+      prepare(stateDir);
+      const calls: Array<{ argv: string[]; cwd: string }> = [];
+      const caught = await materializeReviewClone(
+        { ...cloneInput(), stateDir },
+        { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) },
+      ).catch((error) => error);
+      expect(caught).toBeInstanceOf(ReviewCloneError);
+      expect((caught as ReviewCloneError).phase).toBe(phase);
+      expect(calls).toHaveLength(0);
+    }
+    const unsafeParent = materializeDirs();
+    const chainParent = join(reviewCloneRoot(unsafeParent.stateDir), "project", CHAIN);
+    mkdirSync(chainParent, { recursive: true, mode: 0o700 });
+    chmodSync(chainParent, 0o755);
+    const unsafeCalls: Array<{ argv: string[]; cwd: string }> = [];
+    const unsafeCaught = await materializeReviewClone(
+      { ...cloneInput(), stateDir: unsafeParent.stateDir },
+      { projects: [{ id: "project", path: unsafeParent.source }], spawn: scriptedAdapter(unsafeCalls) },
+    ).catch((error) => error);
+    expect(unsafeCaught).toBeInstanceOf(ReviewCloneError);
+    expect((unsafeCaught as ReviewCloneError).phase).toBe("parent");
+    expect(statSync(chainParent).mode & 0o777).toBe(0o755);
+    expect(unsafeCalls).toHaveLength(0);
+
+    const linkedParent = materializeDirs();
+    const linkTarget = join(linkedParent.stateDir, "project-link-target");
+    mkdirSync(linkTarget, { mode: 0o700 });
+    const linkedRoot = ensureReviewCloneRoot(linkedParent.stateDir).root;
+    symlinkSync(linkTarget, join(linkedRoot, "project"));
+    const linkedCalls: Array<{ argv: string[]; cwd: string }> = [];
+    const linkedCaught = await materializeReviewClone(
+      { ...cloneInput(), stateDir: linkedParent.stateDir },
+      { projects: [{ id: "project", path: linkedParent.source }], spawn: scriptedAdapter(linkedCalls) },
+    ).catch((error) => error);
+    expect(linkedCaught).toBeInstanceOf(ReviewCloneError);
+    expect((linkedCaught as ReviewCloneError).phase).toBe("parent");
+    expect(linkedCalls).toHaveLength(0);
+  });
+});
+
+
 describe("shared clone with real Git", () => {
   let base: string;
   let fixture: string;
@@ -287,6 +482,7 @@ describe("shared clone with real Git", () => {
     expect(git(noCheckoutPath, "rev-parse", "HEAD")).toBe(baseCommit);
     expect(git(noCheckoutPath, "rev-parse", "HEAD")).not.toBe(stageCommit);
   });
+
 });
 
 describe("production Git adapter", () => {

@@ -1,5 +1,6 @@
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { GitGuardError } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
 
 /** Directory name used for disposable shared review clones. */
@@ -9,6 +10,9 @@ const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const COMMIT_ID = /^[0-9a-f]{40}(?![\s\S])/;
 const CHAIN_ID = /^c[0-9a-f]{12}(?![\s\S])/;
 const PROJECT_ID = /^[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)*(?![\s\S])/;
+/** Default and hard upper bound for one Git leg's timeout (SPEC-POST-N1). */
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 600_000;
 
 function fail(message: string): never {
   throw new Error(`review-clone: ${message}`);
@@ -252,3 +256,168 @@ export const reviewCloneGitSpawn: ReviewCloneSpawn = async (argv, options) => {
     envMode: "replace",
   });
 };
+
+/** Materialise a shared clone for a pinned stage. Creates nothing before validation. */
+export async function materializeReviewClone(
+  input: MaterializeReviewCloneInput,
+  options: MaterializeReviewCloneOptions,
+): Promise<MaterializedReviewClone> {
+  const { stateDir, projectID, chainID, stage, baseline, result } = input;
+  // Only an OMITTED attempt means exactly 1 (SPEC-POST-B1): `?? 1` would also
+  // default an explicit null to 1, so the distinction is made before validation.
+  const attempt = input.attempt === undefined ? 1 : input.attempt;
+
+  // BEFORE effects: pinned identity and the approved source binding.
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) {
+    throw new ReviewCloneError("validation", "attempt must be a positive safe integer");
+  }
+  if (!isFullCommitId(baseline) || baseline === ZERO_COMMIT) {
+    throw new ReviewCloneError("validation", "baseline must be a full lowercase commit id");
+  }
+  if (!isFullCommitId(result) || result === ZERO_COMMIT) {
+    throw new ReviewCloneError("validation", "result must be a full lowercase commit id");
+  }
+  const project = options.projects.find((candidate) => candidate.id === projectID);
+  if (!project) throw new ReviewCloneError("validation", "project is not in the trusted allowlist");
+  let clonePath: string;
+  try {
+    clonePath = reviewClonePathFor(stateDir, projectID, chainID, stage, attempt);
+  } catch {
+    throw new ReviewCloneError("validation", "project, chain or stage identity is invalid");
+  }
+  let source: string;
+  try {
+    source = realpathSync(project.path);
+  } catch {
+    throw new ReviewCloneError("validation", "approved source repository does not resolve");
+  }
+  if (resolve(project.path) !== source || !isAbsolute(source)) {
+    throw new ReviewCloneError("validation", "approved source repository is not canonical");
+  }
+  // INT-POST-6 follow-up (P1c, no behaviour change here): a RELATIVE trusted
+  // project path would be made absolute by `realpathSync`/`resolve` above; the
+  // trusted config rejects relative paths, so only a malformed trusted config
+  // could reach this point, and that input boundary belongs to P1c.
+
+  const spawn = options.spawn ?? reviewCloneGitSpawn;
+  if (options.spawn === undefined) assertReviewCloneGitAvailable();
+  // BEFORE effects (SPEC-POST-N1): an explicit null must not be defaulted, and a
+  // fractional, non-positive or unbounded timeout is refused.
+  const timeoutMs = options.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : options.timeoutMs;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new ReviewCloneError(
+      "validation",
+      `timeoutMs must be a positive integer no greater than ${MAX_TIMEOUT_MS}`,
+    );
+  }
+
+  // Create-only lifecycle: every failure below keeps the reserved leaf for P1c
+  // cleanup/retention; nothing is deleted, reused or retried here. The clone
+  // shares the source object store (--shared), so those source objects must
+  // outlive it: retention and alternates lifetime are P1c's decision. Treating
+  // the broker-owned 0700 ancestry as trusted is an assumption; the repeated
+  // lstat/realpath checks are defence in depth, not race elimination.
+  let root: string;
+  try {
+    root = ensureReviewCloneRoot(stateDir, { projectRoots: options.projects.map((candidate) => candidate.path) }).root;
+  } catch (error) {
+    throw new ReviewCloneError("root", error instanceof Error ? error.message : "cannot create the review clone root");
+  }
+  ensurePrivateDirectory(join(root, projectID), "project");
+  ensurePrivateDirectory(join(root, projectID, chainID), "chain");
+  try {
+    mkdirSync(clonePath, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new ReviewCloneError("leaf", "the reserved clone path already exists");
+    }
+    throw new ReviewCloneError("leaf", "cannot reserve the clone path");
+  }
+  verifyReservedLeaf(clonePath);
+
+  await runGit("clone", buildSharedCloneArgv({ source, target: clonePath }), source, spawn, timeoutMs);
+  // Re-label check immediately after clone and BEFORE checkout (SPEC-POST-A1):
+  // the winning reservation must still be the canonical 0700 leaf the clone wrote.
+  verifyReservedLeaf(clonePath);
+  await runGit("checkout", buildDetachCheckoutArgv(result), clonePath, spawn, timeoutMs);
+  verifyReservedLeaf(clonePath);
+
+  const head = await runGit("head", ["git", "rev-parse", "--verify", "HEAD^{commit}"], clonePath, spawn, timeoutMs);
+  if (parseVerifiedCommit(head.stdout, "head") !== result) {
+    throw new ReviewCloneError("head", "HEAD is not the pinned stage result");
+  }
+  const resolved = await runGit("baseline", ["git", "rev-parse", "--verify", `${baseline}^{commit}`], clonePath, spawn, timeoutMs);
+  if (parseVerifiedCommit(resolved.stdout, "baseline") !== baseline) {
+    throw new ReviewCloneError("baseline", "the baseline commit does not resolve to the pinned baseline");
+  }
+  verifyReservedLeaf(clonePath);
+  return { path: clonePath, source, baseline, result };
+}
+
+const ZERO_COMMIT = "0".repeat(40);
+
+/** Create or revalidate one private ancestor without changing an existing mode. */
+function ensurePrivateDirectory(path: string, label: string): void {
+  try {
+    mkdirSync(path, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new ReviewCloneError("parent", `cannot create the ${label} directory`);
+    }
+  }
+  assertPrivateDirectory(path, "parent", `the ${label} directory`);
+}
+
+/** Re-lstat/realpath demand: directory, no symlink, exact 0700, canonical path. */
+function assertPrivateDirectory(path: string, phase: ReviewClonePhase, label: string): void {
+  const info = lstatSync(path);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new ReviewCloneError(phase, `${label} is not a directory`);
+  }
+  if ((info.mode & 0o777) !== 0o700) {
+    throw new ReviewCloneError(phase, `${label} has unsafe mode`);
+  }
+  if (realpathSync(path) !== path) {
+    throw new ReviewCloneError(phase, `${label} does not resolve to its canonical path`);
+  }
+}
+
+function verifyReservedLeaf(path: string): void {
+  assertPrivateDirectory(path, "postcondition", "the reserved clone leaf");
+}
+
+/** Run one hardened Git leg; no raw output ever reaches a caller-facing error. */
+async function runGit(
+  phase: ReviewClonePhase,
+  argv: string[],
+  cwd: string,
+  spawn: ReviewCloneSpawn,
+  timeoutMs: number,
+): Promise<ReviewCloneSpawnResult> {
+  let outcome: ReviewCloneSpawnResult;
+  try {
+    outcome = await spawn(argv, { cwd, timeoutMs });
+  } catch (error) {
+    // SPEC-POST-B3: a guard refusal is a distinct, typed outcome. The generic
+    // catch below must not relabel it as an unspawnable Git binary.
+    if (error instanceof GitGuardError) {
+      throw new ReviewCloneError("guard", "git guard refused the repository-local configuration");
+    }
+    throw new ReviewCloneError(phase, "git could not be spawned");
+  }
+  if (outcome.timedOut) throw new ReviewCloneError(phase, "git timed out");
+  if (outcome.outputTruncated === true || outcome.stderrTruncated === true) {
+    throw new ReviewCloneError(phase, "git output exceeded its bound");
+  }
+  if (outcome.status !== 0) {
+    throw new ReviewCloneError(phase, `git exited with status ${outcome.status === null ? "null" : String(outcome.status)}`);
+  }
+  return outcome;
+}
+
+/** One optional trailing LF, then a strict full lowercase commit id. */
+function parseVerifiedCommit(stdout: string, phase: ReviewClonePhase): string {
+  const value = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+  if (!isFullCommitId(value)) throw new ReviewCloneError(phase, "git returned a malformed commit id");
+  return value;
+}
