@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { SpawnFn } from "../src/msb.ts";
+import { reviewStageAtClone, type OpContext } from "../src/service.ts";
 import { SddRuntimeError } from "../src/sdd-runtime.ts";
 import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import {
@@ -419,6 +420,102 @@ describe("materializeReviewClone", () => {
   });
 });
 
+describe("reviewStageAtClone refusals", () => {
+  const chainRecord = (patch: Partial<ChainRecord> = {}): ChainRecord => ({
+    id: CHAIN,
+    projectID: "fixture",
+    lane: "feature",
+    maxStages: 5,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...patch,
+  });
+  const stageRecord = (patch: Partial<StageStatus> = {}): StageStatus => ({
+    n: 1,
+    sessionID: "session-1",
+    state: "READY",
+    baseline: BASELINE,
+    result: RESULT,
+    ...patch,
+  });
+
+  function helperSetup() {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-helper-")));
+    dirs.push(stateDir);
+    const source = join(stateDir, "source");
+    mkdirSync(source, { mode: 0o700 });
+    const ctx = { config: { stateDir, projects: [{ id: "fixture", path: source }] } } as unknown as OpContext;
+    return { stateDir, ctx };
+  }
+
+  function helperInput(
+    ctx: OpContext,
+    chain: ChainRecord,
+    stage: StageStatus,
+    gitCalls: Array<{ argv: string[]; cwd: string }>,
+    reviewCalls: string[][],
+    reviewFlags: { outputTruncated?: boolean; stderrTruncated?: boolean } = {},
+  ) {
+    return {
+      ctx,
+      input: {
+        chainID: CHAIN,
+        n: 1,
+        runtimeBinary: "gentle-ai",
+        spawn: (async (argv: string[]) => {
+          reviewCalls.push(argv);
+          return {
+            status: 0,
+            stdout: JSON.stringify({ risk: "low", review_due: false }),
+            stderr: "",
+            timedOut: false,
+            ...reviewFlags,
+          };
+        }) as SpawnFn,
+        acquire: async () => ({ chain, stage }),
+        gitSpawn: scriptedAdapter(gitCalls),
+      },
+    };
+  }
+
+  test.each([
+    ["a chain identity mismatch", { id: "c0123456789ac" }, {}, "stage review chain does not match the request"],
+    ["a stage identity mismatch", {}, { n: 2 }, "stage review stage does not match the request"],
+    ["a BUILDING stage", {}, { state: "BUILDING" as const }, "stage 1 is BUILDING, not READY or APPROVED"],
+    ["a zero baseline", {}, { baseline: "0".repeat(40) }, "stage baseline is not a full commit id"],
+    ["a missing result", {}, { result: undefined }, "stage has no full result commit"],
+    ["a zero result", {}, { result: "0".repeat(40) }, "stage has no full result commit"],
+    ["a zero attempt", {}, { attempt: 0 }, "stage attempt is invalid"],
+    ["an explicit null attempt", {}, { attempt: null as unknown as number }, "stage attempt is invalid"],
+    ["an unapproved project source", { projectID: "ghost" }, {}, "project ghost not in allowlist"],
+  ] as const)("the helper refuses %s before any clone or review effect", async (_label, chainPatch, stagePatch, message) => {
+    const { stateDir, ctx } = helperSetup();
+    const gitCalls: Array<{ argv: string[]; cwd: string }> = [];
+    const reviewCalls: string[][] = [];
+    const { input } = helperInput(ctx, chainRecord(chainPatch), stageRecord(stagePatch), gitCalls, reviewCalls);
+    // The specific message proves each row is refused by its own guard, not an earlier one.
+    await expect(reviewStageAtClone(ctx, input)).rejects.toThrow(message);
+    expect(gitCalls).toHaveLength(0);
+    expect(reviewCalls).toHaveLength(0);
+    expect(existsSync(reviewCloneRoot(stateDir))).toBe(false);
+  });
+
+  test.each([
+    ["truncated stdout", { outputTruncated: true }],
+    ["truncated stderr", { stderrTruncated: true }],
+  ] as const)("a valid JSON body with %s is refused at the helper review-spawn seam", async (_label, flags) => {
+    const { stateDir, ctx } = helperSetup();
+    const gitCalls: Array<{ argv: string[]; cwd: string }> = [];
+    const reviewCalls: string[][] = [];
+    const { input } = helperInput(ctx, chainRecord(), stageRecord(), gitCalls, reviewCalls, flags);
+    const caught = await reviewStageAtClone(ctx, input).catch((error) => error);
+    expect(caught).toBeInstanceOf(SddRuntimeError);
+    expect((caught as Error).message).toContain("bound");
+    expect((caught as Error).message).not.toContain("non-JSON");
+    expect(gitCalls).toHaveLength(4);
+    expect(reviewCalls).toHaveLength(1);
+    expect(existsSync(reviewCloneRoot(stateDir))).toBe(true);
+  });
+});
 
 describe("shared clone with real Git", () => {
   let base: string;
@@ -483,6 +580,163 @@ describe("shared clone with real Git", () => {
     expect(git(noCheckoutPath, "rev-parse", "HEAD")).not.toBe(stageCommit);
   });
 
+  test("helper -> materialiser -> real reviewAssess through the production Git adapter", async () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-composition-")));
+    dirs.push(stateDir);
+    const gitCalls: Array<{ argv: string[]; cwd: string }> = [];
+    const reviewCalls: Array<{ argv: string[]; cwd?: string }> = [];
+    const ctx = { config: { stateDir, projects: [{ id: "fixture", path: fixture }] } } as unknown as OpContext;
+    const stage = { n: 1, sessionID: "session-1", state: "READY" as const, baseline: baseCommit, result: stageCommit };
+    const acquire = async () => ({
+      chain: { id: CHAIN, projectID: "fixture", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z" },
+      stage,
+    });
+    // Snapshot the source BEFORE: every ref with its object id, the worktree
+    // list and the working-tree status, so any mutation (not just a new branch) shows.
+    const sourceState = () => ({
+      refs: git(fixture, "for-each-ref", "--format=%(refname) %(objectname)"),
+      head: git(fixture, "rev-parse", "HEAD"),
+      worktrees: git(fixture, "worktree", "list", "--porcelain"),
+      status: git(fixture, "status", "--porcelain=v1", "--untracked-files=all"),
+    });
+    const before = sourceState();
+    // Observed AT review time, not after: the clone must already be checked out
+    // at the stage commit with all four Git legs completed when assess starts.
+    const atReview: Array<{ head: string; gitLegs: number }> = [];
+    let completedGitLegs = 0;
+    const reviewSpawn: SpawnFn = async (argv, options) => {
+      reviewCalls.push({ argv, ...(options.cwd === undefined ? {} : { cwd: options.cwd }) });
+      atReview.push({ head: git(options.cwd!, "rev-parse", "--verify", "HEAD^{commit}"), gitLegs: completedGitLegs });
+      return { status: 0, stdout: JSON.stringify({ risk: "medium", review_due: false }), stderr: "", timedOut: false };
+    };
+    const out = await reviewStageAtClone(ctx, {
+      chainID: CHAIN,
+      n: 1,
+      runtimeBinary: "gentle-ai",
+      spawn: reviewSpawn,
+      acquire,
+      gitSpawn: async (argv, options) => {
+        gitCalls.push({ argv, cwd: options.cwd });
+        const result = await reviewCloneGitSpawn(argv, options);
+        // Counted only once the leg has RESOLVED, so the at-review count proves
+        // completion, not initiation; the last leg is delayed to widen any race.
+        if (gitCalls.length === 4) await new Promise((settle) => setTimeout(settle, 25));
+        completedGitLegs += 1;
+        return result;
+      },
+    });
+    expect(out.clonePath).toBe(reviewClonePathFor(stateDir, "fixture", CHAIN, 1, 1));
+    expect(out.json).toEqual({ risk: "medium", review_due: false });
+    expect(gitCalls).toHaveLength(4);
+    expect(gitCalls[0]!.cwd).toBe(realpathSync(fixture));
+    expect(gitCalls[0]!.argv.at(-1)).toBe(out.clonePath);
+    expect(gitCalls.slice(1).map((call) => call.cwd)).toEqual([out.clonePath, out.clonePath, out.clonePath]);
+    expect(reviewCalls).toEqual([
+      {
+        argv: ["gentle-ai", "review", "assess", "--cwd", out.clonePath, "--base-ref", baseCommit, "--committed-only", "--json"],
+        cwd: out.clonePath,
+      },
+    ]);
+    expect(git(out.clonePath, "rev-parse", "HEAD")).toBe(stageCommit);
+    expect(atReview).toEqual([{ head: stageCommit, gitLegs: 4 }]);
+    // `--verify <sha>^{commit}` fails for an absent object; a raw rev-parse would echo any SHA.
+    expect(git(out.clonePath, "rev-parse", "--verify", `${baseCommit}^{commit}`)).toBe(baseCommit);
+    expect(git(out.clonePath, "cat-file", "-t", baseCommit)).toBe("commit");
+    expect(statSync(out.clonePath).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(out.clonePath, ".git/objects/info/alternates"), "utf8").trim()).toBe(join(realpathSync(fixture), ".git/objects"));
+    expect(git(fixture, "branch", "--list").split("\n").filter(Boolean)).toEqual(["* main"]);
+    expect(sourceState()).toEqual(before);
+  });
+
+  test("the production adapter accepts a clean source and refuses an inert core.editor through a distinct guard phase", async () => {
+    const guarded = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-guarded-")));
+    const guardedState = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-guarded-state-")));
+    const cleanState = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-clean-")));
+    dirs.push(guarded, guardedState, cleanState);
+    git(guarded, "init", "-q", "-b", "main");
+    writeFileSync(join(guarded, "file.txt"), "guarded\n");
+    git(guarded, "add", "file.txt");
+    git(guarded, "commit", "-q", "-m", "GUARDED");
+    git(guarded, "config", "--local", "core.editor", "true");
+    const guardedCommit = git(guarded, "rev-parse", "HEAD");
+
+    // Clean-source success control through the same production adapter.
+    const clean = await materializeReviewClone(
+      { ...cloneInput("fixture"), stateDir: cleanState, baseline: baseCommit, result: stageCommit },
+      { projects: [{ id: "fixture", path: fixture }] },
+    );
+    expect(git(clean.path, "rev-parse", "HEAD")).toBe(stageCommit);
+
+    // Guard refusal: a repository-local exec key is refused before the clone child.
+    const reviewCalls: string[][] = [];
+    const ctx = { config: { stateDir: guardedState, projects: [{ id: "guarded", path: guarded }] } } as unknown as OpContext;
+    const caught = await reviewStageAtClone(ctx, {
+      chainID: CHAIN,
+      n: 1,
+      runtimeBinary: "gentle-ai",
+      spawn: (async (argv: string[]) => {
+        reviewCalls.push(argv);
+        return { status: 0, stdout: "{}", stderr: "", timedOut: false };
+      }) as SpawnFn,
+      acquire: async () => ({
+        chain: { id: CHAIN, projectID: "guarded", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z" },
+        stage: { n: 1, sessionID: "session-1", state: "READY" as const, baseline: guardedCommit, result: guardedCommit },
+      }),
+      gitSpawn: reviewCloneGitSpawn,
+    }).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("guard");
+    expect((caught as Error).message).toContain("guard refused");
+    expect((caught as Error).message).not.toContain("could not be spawned");
+    const leaf = reviewClonePathFor(guardedState, "guarded", CHAIN, 1, 1);
+    expect(existsSync(leaf)).toBe(true);
+    expect(readdirSync(leaf)).toEqual([]);
+    expect(existsSync(join(leaf, ".git"))).toBe(false);
+    expect(reviewCalls).toHaveLength(0);
+
+    // A generic spawn failure stays a distinct clone-phase error, never a guard claim.
+    const genericState = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-generic-")));
+    dirs.push(genericState);
+    const generic = await materializeReviewClone(
+      { ...cloneInput("fixture"), stateDir: genericState },
+      {
+        projects: [{ id: "fixture", path: fixture }],
+        spawn: async () => {
+          throw new Error("spawn failed");
+        },
+      },
+    ).catch((error) => error);
+    expect(generic).toBeInstanceOf(ReviewCloneError);
+    expect((generic as ReviewCloneError).phase).toBe("clone");
+    expect((generic as Error).message).toContain("could not be spawned");
+  });
+
+  test("a materialisation failure keeps the leaf and never calls reviewAssess", async () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-fail-")));
+    dirs.push(stateDir);
+    const reviewCalls: unknown[] = [];
+    const ctx = { config: { stateDir, projects: [{ id: "fixture", path: fixture }] } } as unknown as OpContext;
+    const acquire = async () => ({
+      chain: { id: CHAIN, projectID: "fixture", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z" },
+      stage: { n: 1, sessionID: "session-1", state: "READY" as const, baseline: baseCommit, result: stageCommit },
+    });
+    const reviewSpawn: SpawnFn = async () => {
+      reviewCalls.push(null);
+      return { status: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    const caught = await reviewStageAtClone(ctx, {
+      chainID: CHAIN,
+      n: 1,
+      runtimeBinary: "gentle-ai",
+      spawn: reviewSpawn,
+      acquire,
+      gitSpawn: async () => ({ status: 1, stdout: "", stderr: "", timedOut: false }),
+    }).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("clone");
+    expect(reviewCalls).toHaveLength(0);
+    expect(existsSync(reviewClonePathFor(stateDir, "fixture", CHAIN, 1, 1))).toBe(true);
+  });
 });
 
 describe("production Git adapter", () => {
