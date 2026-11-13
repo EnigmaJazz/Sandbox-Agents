@@ -1,14 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import type { SpawnFn } from "../src/msb.ts";
+import { SddRuntimeError } from "../src/sdd-runtime.ts";
+import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import {
   REVIEW_CLONE_DIR_NAME,
+  ReviewCloneError,
+  assertReviewCloneGitAvailable,
   buildDetachCheckoutArgv,
   buildSharedCloneArgv,
   ensureReviewCloneRoot,
+  reviewCloneGitSpawn,
   reviewClonePathFor,
   reviewCloneRoot,
+  type MaterializeReviewCloneInput,
+  type ReviewClonePhase,
+  type ReviewCloneSpawn,
 } from "../src/review-clone.ts";
 
 const dirs: string[] = [];
@@ -170,6 +179,52 @@ describe("ensureReviewCloneRoot", () => {
   });
 });
 
+const BASELINE = "a".repeat(40);
+const RESULT = "b".repeat(40);
+const CHAIN = "c0123456789ab";
+
+interface FakeResult {
+  status?: number | null;
+  stdout?: string;
+  stderr?: string;
+  timedOut?: boolean;
+  outputTruncated?: boolean;
+  stderrTruncated?: boolean;
+}
+
+function ok(stdout = "") {
+  return { status: 0 as number | null, stdout, stderr: "", timedOut: false };
+}
+
+/** Scripted Git seam: clone/checkout succeed, HEAD resolves RESULT, baseline resolves BASELINE. */
+function scriptedAdapter(
+  calls: Array<{ argv: string[]; cwd: string }>,
+  override?: (argv: string[], index: number) => FakeResult | undefined,
+): ReviewCloneSpawn {
+  return async (argv, options) => {
+    const index = calls.length;
+    calls.push({ argv, cwd: options.cwd });
+    const replacement = override?.(argv, index);
+    if (replacement) return { ...ok(), ...replacement };
+    if (argv[1] === "clone" || argv[1] === "checkout") return ok();
+    return ok(`${argv.includes("HEAD^{commit}") ? RESULT : BASELINE}\n`);
+  };
+}
+
+function materializeDirs() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-materialize-")));
+  dirs.push(base);
+  const stateDir = join(base, "state");
+  const source = join(base, "source");
+  mkdirSync(stateDir, { mode: 0o700 });
+  mkdirSync(source);
+  return { stateDir, source };
+}
+
+function cloneInput(projectID = "project"): MaterializeReviewCloneInput {
+  return { stateDir: "", projectID, chainID: CHAIN, stage: 1, baseline: BASELINE, result: RESULT };
+}
+
 describe("shared clone with real Git", () => {
   let base: string;
   let fixture: string;
@@ -231,5 +286,26 @@ describe("shared clone with real Git", () => {
     expect(noCheckout.exitCode).toBe(0);
     expect(git(noCheckoutPath, "rev-parse", "HEAD")).toBe(baseCommit);
     expect(git(noCheckoutPath, "rev-parse", "HEAD")).not.toBe(stageCommit);
+  });
+});
+
+describe("production Git adapter", () => {
+  test("pins its executable and replacement environment under a poisoned ambient env", () => {
+    const projectRoot = resolve(mkdtempSync(join(tmpdir(), "review-clone-adapter-")));
+    dirs.push(projectRoot);
+    const init = Bun.spawnSync(["/usr/bin/git", "init", "--quiet"], {
+      cwd: projectRoot,
+      env: { PATH: "/usr/bin", HOME: projectRoot, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+    });
+    expect(init.exitCode).toBe(0);
+    const modulePath = new URL("../src/review-clone.ts", import.meta.url).pathname;
+    const script = `import(${JSON.stringify(modulePath)}).then((m) => m.reviewCloneGitSpawn(["git", "rev-parse", "--git-dir"], { cwd: ${JSON.stringify(projectRoot)}, timeoutMs: 20000 })).then((r) => process.stdout.write(JSON.stringify({ status: r.status, stdout: r.stdout }))).catch((e) => { process.stderr.write(String(e)); process.exit(1); });`;
+    const child = Bun.spawnSync([process.execPath, "-e", script], {
+      env: { PATH: "/nonexistent", GIT_DIR: "/nonexistent", GIT_CONFIG_GLOBAL: "/nonexistent", GIT_CONFIG_SYSTEM: "/nonexistent", HOME: "/nonexistent" },
+    });
+    expect(child.exitCode).toBe(0);
+    const parsed = JSON.parse(child.stdout.toString()) as { status: number; stdout: string };
+    expect(parsed.status).toBe(0);
+    expect(parsed.stdout.trim()).toBe(".git");
   });
 });

@@ -1,5 +1,6 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { spawnExec } from "./msb.ts";
 
 /** Directory name used for disposable shared review clones. */
 export const REVIEW_CLONE_DIR_NAME = "review-clones";
@@ -137,3 +138,117 @@ function isWithin(parent: string, candidate: string): boolean {
   const pathFromParent = relative(parent, candidate);
   return pathFromParent === "" || (pathFromParent !== ".." && !pathFromParent.startsWith(`..${sep}`) && !isAbsolute(pathFromParent));
 }
+
+// ---------------------------------------------------------------------------
+// Materialisation (P1b): broker-derived shared clone, create-only.
+// ---------------------------------------------------------------------------
+
+/** The stage a shared review clone must be materialised for. */
+export interface MaterializeReviewCloneInput {
+  stateDir: string;
+  projectID: string;
+  chainID: string;
+  stage: number;
+  /** Omitted means exactly 1; any other absent/invalid value is refused. */
+  attempt?: number;
+  baseline: string;
+  result: string;
+}
+
+/** A materialised clone: absolute path derived only through reviewClonePathFor. */
+export interface MaterializedReviewClone {
+  path: string;
+  source: string;
+  baseline: string;
+  result: string;
+}
+
+export type ReviewClonePhase =
+  | "validation"
+  | "git-unavailable"
+  | "guard"
+  | "root"
+  | "parent"
+  | "leaf"
+  | "clone"
+  | "checkout"
+  | "head"
+  | "baseline"
+  | "postcondition";
+
+/** Typed, output-free failure for one materialisation phase. */
+export class ReviewCloneError extends Error {
+  readonly code = "review-clone" as const;
+  constructor(
+    readonly phase: ReviewClonePhase,
+    message: string,
+  ) {
+    super(`review-clone[${phase}]: ${message}`);
+    this.name = "ReviewCloneError";
+  }
+}
+
+export interface ReviewCloneSpawnResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  outputTruncated?: boolean;
+  stderrTruncated?: boolean;
+}
+
+export interface ReviewCloneSpawnOptions {
+  cwd: string;
+  timeoutMs: number;
+}
+
+/** The Git seam used by materialisation (never `ctx.git.spawn`). */
+export type ReviewCloneSpawn = (
+  argv: string[],
+  options: ReviewCloneSpawnOptions,
+) => Promise<ReviewCloneSpawnResult>;
+
+export interface MaterializeReviewCloneOptions {
+  projects: readonly { id: string; path: string }[];
+  spawn?: ReviewCloneSpawn;
+  timeoutMs?: number;
+}
+
+/** Pinned location of the trusted Git executable (never a caller override). */
+export const REVIEW_CLONE_GIT_BINARY = "/usr/bin/git";
+
+/** Replacement environment for every Git leg (no inheritance, no config).
+ *
+ * INT-POST-7 follow-up (P1c): the ambient launch environment that could still
+ * inject HOME/XDG/GIT_* into a future production trigger is P1c's boundary, so
+ * no behaviour is added here; this replacement env excludes them today.
+ */
+export const REVIEW_CLONE_GIT_ENV: Readonly<Record<string, string>> = {
+  PATH: "/usr/bin",
+  LC_ALL: "C",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_SYSTEM: "/dev/null",
+};
+
+/** Preflight: the pinned executable must exist and be executable. */
+export function assertReviewCloneGitAvailable(): void {
+  try {
+    accessSync(REVIEW_CLONE_GIT_BINARY, constants.X_OK);
+  } catch {
+    throw new ReviewCloneError("git-unavailable", `trusted git executable is unavailable at ${REVIEW_CLONE_GIT_BINARY}`);
+  }
+}
+
+/** Production adapter: fixed absolute executable, replacement environment. */
+export const reviewCloneGitSpawn: ReviewCloneSpawn = async (argv, options) => {
+  if (argv[0] !== "git") {
+    throw new ReviewCloneError("validation", "git argv must start with the trusted git executable");
+  }
+  return spawnExec([REVIEW_CLONE_GIT_BINARY, ...argv.slice(1)], {
+    cwd: options.cwd,
+    timeoutMs: options.timeoutMs,
+    env: { ...REVIEW_CLONE_GIT_ENV },
+    envMode: "replace",
+  });
+};
