@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { SpawnFn } from "../src/msb.ts";
+import { REVIEW_CLONE_DIR_NAME, reviewClonePathFor } from "../src/review-clone.ts";
 import { ValidationError } from "../src/validation.ts";
 import {
   SddRuntimeExecutor,
@@ -1301,5 +1302,267 @@ describe("closure guidance on review captures", () => {
     });
 
     expect(result.json).not.toHaveProperty("operator_guidance");
+  });
+});
+
+describe("review-clone project roots", () => {
+  const chainID = "c0123456789ab";
+  const baseline = "a".repeat(40);
+  const stateDirs: string[] = [];
+  afterAll(() => {
+    for (const dir of stateDirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  interface SpawnCall {
+    argv: string[];
+    cwd?: string;
+  }
+
+  function recordingSpawn(calls: SpawnCall[]): SpawnFn {
+    return async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: "", timedOut: false };
+    };
+  }
+
+  function cloneFixture() {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "sdd-review-clone-")));
+    stateDirs.push(stateDir);
+    const root = join(stateDir, REVIEW_CLONE_DIR_NAME);
+    const leaf = reviewClonePathFor(stateDir, "repo", chainID, 1, 1);
+    for (const path of [leaf, join(root, "repo", chainID, "stage-1.0"), join(root, "repo", "chain", "stage-1.1"), join(leaf, "nested")]) {
+      // Create the leaf itself: a missing directory would be refused by the
+      // realpath step and mask the identity check each case is meant to hit.
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+    }
+    return { stateDir, root, leaf };
+  }
+
+  function cloneExecutor(root: string, calls: SpawnCall[]): SddRuntimeExecutor {
+    return new SddRuntimeExecutor({
+      binary: "gentle-ai",
+      projects: [{ id: "repo", path: configuredProjectRoot }],
+      spawn: recordingSpawn(calls),
+      reviewCloneRoot: root,
+    });
+  }
+
+  test("assess and status accept a broker-derived clone path", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    const executor = cloneExecutor(root, calls);
+    await executor.reviewAssess({ projectDir: leaf, baseRef: baseline, committedOnly: true });
+    await executor.reviewStatus({ projectDir: leaf });
+    expect(calls).toEqual([
+      {
+        argv: ["gentle-ai", "review", "assess", "--cwd", leaf, "--base-ref", baseline, "--committed-only", "--json"],
+        cwd: leaf,
+      },
+      {
+        argv: ["gentle-ai", "review", "status", "--cwd", leaf, "--contract", "gentle-ai.review-integration/v2", "--agent", "opencode", "--next-transition"],
+        cwd: leaf,
+      },
+    ]);
+  });
+
+  test("an approved project root still uses ordinary resolution, and no clone root refuses the clone", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    await cloneExecutor(root, calls).reviewAssess({ projectDir: configuredProjectRoot });
+    expect(calls[0]?.cwd).toBe(projectRoot);
+    const unconfigured = new SddRuntimeExecutor({
+      binary: "gentle-ai",
+      projects: [{ id: "repo", path: configuredProjectRoot }],
+      spawn: recordingSpawn(calls),
+    });
+    await expect(unconfigured.reviewAssess({ projectDir: leaf })).rejects.toThrow(ValidationError);
+    expect(calls).toHaveLength(1);
+  });
+
+  test.each([
+    ["a sibling of the clone root", (root: string) => `${root}2/repo/${chainID}/stage-1.1`],
+    ["the clone root itself", (root: string) => root],
+    ["an intermediate project path", (root: string) => join(root, "repo")],
+    ["a deeper path", (root: string, leaf: string) => join(leaf, "nested")],
+    // Raw `..` text, NOT join(): join() normalises it away and would test a
+    // different (merely malformed) path instead of a traversal attempt.
+    ["a raw traversal", (root: string) => `${root}/repo/${chainID}/../stage-1.1`],
+    ["a malformed stage number", (root: string) => join(root, "repo", chainID, "stage-1.0")],
+    ["a malformed chain id", (root: string) => join(root, "repo", "chain", "stage-1.1")],
+    ["a symlink alias", (root: string, leaf: string) => {
+      symlinkSync(leaf, join(root, "alias"));
+      return join(root, "alias");
+    }],
+  ] as const)("refuses %s before spawning", async (label, pathFor) => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    const refusal = cloneExecutor(root, calls).reviewAssess({ projectDir: pathFor(root, leaf) });
+    await expect(refusal).rejects.toThrow(ValidationError);
+    const expectedMessage: Record<string, RegExp> = {
+      "a deeper path": /must name project\/chain\/stage/,
+      "a malformed stage number": /stage component is invalid/,
+      "a malformed chain id": /identity is invalid/,
+    };
+    if (expectedMessage[label]) await expect(refusal).rejects.toThrow(expectedMessage[label]);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("rejects clone-prefixed traversal to an approved root for assess and status", async () => {
+    const calls: SpawnCall[] = [];
+    const { root } = cloneFixture();
+    // Raw text: `<clone root>/../..` that lexically lands on the approved root.
+    const escape = `${root}/${relative(root, configuredProjectRoot)}`;
+    expect(escape.split("/")).toContain("..");
+    expect(resolve(escape)).toBe(resolve(configuredProjectRoot));
+    const executor = cloneExecutor(root, calls);
+    await expect(executor.reviewAssess({ projectDir: escape })).rejects.toThrow(/must not contain a '\.\.' segment/);
+    await expect(executor.reviewStatus({ projectDir: escape })).rejects.toThrow(/must not contain a '\.\.' segment/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("rejects dot-segment-disguised clone-prefixed traversal for assess and status", async () => {
+    const calls: SpawnCall[] = [];
+    const { root } = cloneFixture();
+    // `/a/./<root name>/../..`: the `.` segment hides the clone-root prefix from raw text checks.
+    const escape = `${dirname(root)}/./${basename(root)}/${relative(root, configuredProjectRoot)}`;
+    expect(escape.startsWith(`${root}/`)).toBe(false);
+    expect(escape.split("/")).toContain(".");
+    expect(resolve(escape)).toBe(resolve(configuredProjectRoot));
+    const executor = cloneExecutor(root, calls);
+    await expect(executor.reviewAssess({ projectDir: escape })).rejects.toThrow(/must not contain a '\.\.' segment/);
+    await expect(executor.reviewStatus({ projectDir: escape })).rejects.toThrow(/must not contain a '\.\.' segment/);
+    expect(calls).toHaveLength(0);
+  });
+
+  // Allow-list classification: every spelling or symlink route of "enter the
+  // clone root, then leave it" must be refused, and no alias of an approved
+  // root may reach ordinary resolution through assess or status.
+  function aliasOf(target: string): string {
+    // A sibling symlink at the SAME depth as the target, so lexical `..` counts
+    // from the alias land exactly where they would from the real path.
+    const alias = `${target}-alias`;
+    symlinkSync(target, alias);
+    stateDirs.push(alias);
+    return alias;
+  }
+
+  async function expectRefused(executor: SddRuntimeExecutor, projectDir: string, message: RegExp, calls: SpawnCall[]) {
+    await expect(executor.reviewAssess({ projectDir })).rejects.toThrow(message);
+    await expect(executor.reviewStatus({ projectDir })).rejects.toThrow(message);
+    expect(calls).toHaveLength(0);
+  }
+
+  test("rejects symlinked-prefix traversal to an approved root for assess and status", async () => {
+    const calls: SpawnCall[] = [];
+    const { stateDir, root } = cloneFixture();
+    const alias = aliasOf(stateDir);
+    const escape = `${alias}/${REVIEW_CLONE_DIR_NAME}/${relative(root, configuredProjectRoot)}`;
+    // The symlink route, not a lexical one: no raw or lexical clone-root prefix.
+    expect(escape.startsWith(`${root}/`)).toBe(false);
+    expect(resolve(escape)).toBe(resolve(configuredProjectRoot));
+    await expectRefused(cloneExecutor(root, calls), escape, /must not contain a '\.\.' segment/, calls);
+  });
+
+  test("rejects a symlink from an ordinary directory into the clone root followed by '..'", async () => {
+    const calls: SpawnCall[] = [];
+    const { stateDir, root } = cloneFixture();
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "sdd-review-outside-")));
+    stateDirs.push(outside);
+    symlinkSync(join(root, "repo"), join(outside, "into"));
+    const escape = `${outside}/into/../..`;
+    expect(resolve(escape)).toBe(dirname(outside));
+    expect(resolve(escape).startsWith(stateDir)).toBe(false);
+    await expectRefused(cloneExecutor(root, calls), escape, /must not contain a '\.\.' segment/, calls);
+  });
+
+  test("an aliased clone leaf with no '..' takes the clone branch and is refused as non-canonical", async () => {
+    const calls: SpawnCall[] = [];
+    const { stateDir, root, leaf } = cloneFixture();
+    const alias = aliasOf(stateDir);
+    const aliased = `${alias}/${relative(stateDir, leaf)}`;
+    expect(realpathSync(aliased)).toBe(leaf);
+    await expectRefused(cloneExecutor(root, calls), aliased, /must be a canonical path inside the review clone root/, calls);
+  });
+
+  test("a clone root configured through a symlink still commits real-root traversal to the clone branch", async () => {
+    const calls: SpawnCall[] = [];
+    const { stateDir, root } = cloneFixture();
+    const alias = aliasOf(stateDir);
+    const executor = cloneExecutor(join(alias, REVIEW_CLONE_DIR_NAME), calls);
+    const escape = `${root}/${relative(root, configuredProjectRoot)}`;
+    await expectRefused(executor, escape, /must not contain a '\.\.' segment/, calls);
+    // Control: the ordinary approved alias is untouched by the symlinked root.
+    await executor.reviewAssess({ projectDir: configuredProjectRoot });
+    expect(calls[0]?.cwd).toBe(projectRoot);
+  });
+
+  test("F3: a symlink inside a clone leaf pointing at the approved root is refused", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    symlinkSync(projectRoot, join(leaf, "out"));
+    const escape = `${leaf}/out`;
+    expect(escape.split("/")).not.toContain("..");
+    expect(realpathSync(escape)).toBe(projectRoot);
+    await expectRefused(cloneExecutor(root, calls), escape, /must be a canonical path inside the review clone root/, calls);
+  });
+
+  test("F4: an outside link to an in-leaf link (a hidden clone hop) is refused", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    symlinkSync(projectRoot, join(leaf, "out"));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "sdd-review-hop-")));
+    stateDirs.push(outside);
+    symlinkSync(join(leaf, "out"), join(outside, "hop"));
+    const escape = `${outside}/hop`;
+    expect(escape.startsWith(root)).toBe(false);
+    expect(realpathSync(escape)).toBe(projectRoot);
+    await expectRefused(cloneExecutor(root, calls), escape, /must be a canonical path inside the review clone root/, calls);
+  });
+
+  test("assess and status accept only the exact configured or canonical root; other methods keep aliases", async () => {
+    const calls: SpawnCall[] = [];
+    const { root } = cloneFixture();
+    const executor = cloneExecutor(root, calls);
+    for (const alias of [`${projectRoot}/`, `${projectRoot}/.`, `${projectRoot}//`]) {
+      await expect(executor.reviewAssess({ projectDir: alias })).rejects.toThrow(ValidationError);
+      await expect(executor.reviewStatus({ projectDir: alias })).rejects.toThrow(ValidationError);
+    }
+    expect(calls).toHaveLength(0);
+    // Narrowing applies to assess/status only: an ordinary method still accepts the alias.
+    await executor.reviewModeStatus({ projectDir: `${projectRoot}/` });
+    expect(calls.length).toBeGreaterThan(0);
+    // Controls: the configured string and the canonical root both resolve.
+    calls.length = 0;
+    await executor.reviewAssess({ projectDir: configuredProjectRoot });
+    await executor.reviewStatus({ projectDir: projectRoot });
+    expect(calls.map((call) => call.cwd)).toEqual([projectRoot, projectRoot]);
+  });
+
+  test("every other method on the same executor keeps ordinary root resolution", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    const executor = cloneExecutor(root, calls);
+    const attempts = [
+      () => executor.status(leaf),
+      () => executor.sddContinue({ projectDir: leaf }),
+      () => executor.archiveCompose({ projectDir: leaf, canonical: "canonical.md", delta: "delta.md", output: "out" }),
+      () => executor.taskResult({ projectDir: leaf, phase: "apply", input: "task.json" }),
+      () => executor.reviewModeStatus({ projectDir: leaf }),
+      () => executor.reviewStart({ projectDir: leaf }),
+      () => executor.reviewCaptureUnachievable({ projectDir: leaf }),
+      () => executor.reviewCaptureCorrectionPlan({ projectDir: leaf }),
+      () => executor.reviewCaptureRefuter({ projectDir: leaf }),
+      () => executor.reviewCaptureValidation({ projectDir: leaf }),
+      () => executor.reviewValidate({ projectDir: leaf }),
+      () => executor.reviewRecover({ projectDir: leaf }),
+      () => executor.reviewCaptureResult({ projectDir: leaf }),
+      () => executor.reviewAcknowledgeApproved({ projectDir: leaf }),
+      () => executor.reviewLensContext({ projectDir: leaf, repositoryContext: "R", lineage: "L", target: "T", expectedRevision: `sha256:${revision}`, lens: "review-risk" }),
+      () => executor.attemptGrant({ projectDir: leaf, change: "c", roots: [projectRoot], changeInstance: "i", requestId: "r", actor: "a", reason: "r" }),
+    ];
+    for (const attempt of attempts) {
+      await expect(attempt()).rejects.toThrow(ValidationError);
+    }
+    expect(calls).toHaveLength(0);
   });
 });
