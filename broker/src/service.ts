@@ -3401,6 +3401,378 @@ export function buildDestroyWorkerOp(ctx: OpContext): OpHandler {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Q145: owner-consented release of an exported but unprovable worker
+// ---------------------------------------------------------------------------
+//
+// A deliberate, owner-only exception to D3/F3 (owner decision 2026-11-14). A
+// nested clone in /work exports only as a gitlink, so the removal proof never
+// holds and the worker pins a pool slot forever. `inspectUnexported` reports,
+// from inside the VM, what releasing it would lose and binds that to a digest;
+// `forceReleaseUnexported` re-probes under the lifecycle claim and releases the
+// VM only when the digest still matches. The result ref, baseline ref, bundle
+// and session state are kept. Every probe error, timeout, truncation or cap
+// overflow refuses. Neither op is an agent tool; sandboxctl is the only caller.
+// `destroyWorker`, `discardResult` and `removeWorkerVerified` are unchanged.
+//
+// The digest binds the bytes that would be destroyed (a whole-/work content
+// fingerprint), not only the readable report. Before the final check the
+// release stops every guest process of the worker user (all worker commands run
+// as that user), proves none is left, then re-reads HEAD and the digest, so no
+// guest writer can change /work between the last check and the VM stop.
+
+const UNEXPORTED_PROBE_TIMEOUT_MS = 15_000;
+const UNEXPORTED_PROBE_MAX_BYTES = 64 * 1024;
+const UNEXPORTED_FINGERPRINT_TIMEOUT_MS = 300_000;
+const UNEXPORTED_MAX_NESTED = 10;
+
+/**
+ * Every guest script: an empty environment and no startup files, so nothing
+ * from the worker (BASH_ENV, exported functions, PATH) runs before the script.
+ */
+export const unexportedShell = (script: string) => [
+  "/usr/bin/env",
+  "-i",
+  "PATH=/usr/bin:/bin",
+  "/bin/bash",
+  "--noprofile",
+  "--norc",
+  "-c",
+  script,
+];
+
+/** Every git probe: never take optional locks or refresh the index, so inspection writes nothing. */
+const unexportedGit = (...args: string[]) => ["git", "--no-optional-locks", ...args];
+
+/**
+ * Whole-/work fingerprint, in the guest (Debian: bash, GNU find, coreutils).
+ * `meta` covers every entry's type, mode, size, link target and path; `content`
+ * covers every regular file's bytes, including `.git` internals, ignored files
+ * and nested repositories at any depth. Same excludes as the export
+ * (`.broker-tmp`, `*.bundle`), plus the outer `.git/index`, which every reaper
+ * re-export rewrites and which holds no work of its own. Any failure exits
+ * non-zero (pipefail), which refuses.
+ */
+export const UNEXPORTED_FINGERPRINT_SCRIPT = [
+  "set -euo pipefail",
+  "export PATH=/usr/bin:/bin LC_ALL=C",
+  "cd /work",
+  "list() { find . -xdev \\( -path ./.broker-tmp -o -path ./.git/index -o \\( -type f -name '*.bundle' \\) \\) -prune -o \"$@\"; }",
+  // One variable field per record (the path, last, NUL-terminated) so no two
+  // layouts encode alike; symlink targets go in their own stream of strict
+  // NUL-terminated (path, target) pairs in path order (Codex round 3 F6).
+  "entries=$(list -printf '%y %m %p\\0' | LC_ALL=C sort -z | sha256sum)",
+  "links=$(list -type l -print0 | LC_ALL=C sort -z | xargs -0r -I{} find {} -maxdepth 0 -printf '%p\\0%l\\0' | sha256sum)",
+  "meta=$(printf 'entries %s links %s' \"${entries%% *}\" \"${links%% *}\" | sha256sum)",
+  "content=$(list -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum -- | sha256sum)",
+  "files=$(list -type f -print0 | tr -cd '\\0' | wc -c)",
+  "printf 'meta %s\\ncontent %s\\nfiles %s\\n' \"${meta%% *}\" \"${content%% *}\" \"$files\"",
+].join("\n");
+
+/**
+ * Stop every guest process of the worker user. The exec may itself be killed,
+ * so its outcome is not trusted; `UNEXPORTED_REMAINING_SCRIPT` proves the result.
+ */
+const UNEXPORTED_QUIESCE_SCRIPT = "kill -KILL -1 2>/dev/null; exit 0";
+
+/**
+ * Count live (non-zombie) processes of this user other than this probe, its
+ * ancestors and its direct children. Uses shell builtins only while scanning.
+ */
+export const UNEXPORTED_REMAINING_SCRIPT = [
+  "set -u",
+  "export PATH=/usr/bin:/bin",
+  "uid=$(id -u)",
+  "declare -A skip=([1]=1)",
+  "p=$$",
+  "while [ \"$p\" -gt 1 ]; do skip[$p]=1; pp=''; while read -r k v _; do case $k in PPid:) pp=$v;; esac; done < /proc/$p/status || break; p=${pp:-1}; done",
+  "left=0",
+  "for d in /proc/[0-9]*; do",
+  "  pid=${d#/proc/}",
+  "  [ -n \"${skip[$pid]:-}\" ] && continue",
+  "  u=''; pp=''; st=''",
+  "  if ! { while read -r k v _; do case $k in Uid:) u=$v;; PPid:) pp=$v;; State:) st=$v;; esac; done < \"$d/status\"; } 2>/dev/null; then",
+  "    [ -e \"$d\" ] && left=$((left+1))",
+  "    continue",
+  "  fi",
+  "  [ \"$u\" = \"$uid\" ] || continue",
+  "  [ \"$pp\" = \"$$\" ] && continue",
+  "  [ \"$st\" = Z ] && continue",
+  "  left=$((left+1))",
+  "done",
+  "echo \"remaining $left\"",
+].join("\n");
+
+export interface UnexportedNestedRepo {
+  path: string;
+  status: string;
+  refs: string;
+  recentCommits: string;
+}
+
+export interface UnexportedFingerprint {
+  meta: string;
+  content: string;
+  files: number;
+}
+
+export interface UnexportedReport {
+  sessionID: string;
+  state: SessionRecord["state"];
+  workerName: string;
+  workerHead: string;
+  exportedCommit: string;
+  outerStatus: string[];
+  outerRefs: string;
+  gitlinks: Array<{ path: string; commit: string }>;
+  nestedRepos: UnexportedNestedRepo[];
+  fingerprint: UnexportedFingerprint;
+  lossDigest: string;
+}
+
+/** Run one read-only probe in the worker; anything but a complete, successful run refuses. */
+async function unexportedProbe(
+  ctx: OpContext,
+  workerName: string,
+  argv: string[],
+  cwd: string,
+  timeoutMs = UNEXPORTED_PROBE_TIMEOUT_MS,
+): Promise<string> {
+  let res: SpawnResult;
+  try {
+    res = await ctx.adapter.exec(workerName, argv, {
+      cwd,
+      timeoutMs,
+      maxOutputBytes: UNEXPORTED_PROBE_MAX_BYTES,
+      env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: cwd },
+    });
+  } catch {
+    throw new StateError(`unexported-state probe failed: ${argv.slice(0, 2).join(" ")} could not run`);
+  }
+  if (res.status !== 0 || res.timedOut || res.outputTruncated === true || res.stderrTruncated === true) {
+    throw new StateError(`unexported-state probe failed: ${argv.slice(0, 2).join(" ")} did not complete cleanly`);
+  }
+  return res.stdout;
+}
+
+/** A nested repository path relative to /work: no traversal, no option-like or empty segment. */
+function nestedRepoPath(gitDir: string): string {
+  const prefix = "/work/";
+  const suffix = "/.git";
+  if (!gitDir.startsWith(prefix) || !gitDir.endsWith(suffix)) {
+    throw new StateError("unsafe nested repository path reported by the worker");
+  }
+  const rel = gitDir.slice(prefix.length, gitDir.length - suffix.length);
+  const segments = rel.split("/");
+  if (rel.length === 0 || segments.some((s) => s === "" || s === "." || s === ".." || s.startsWith("-"))) {
+    throw new StateError("unsafe nested repository path reported by the worker");
+  }
+  return rel;
+}
+
+function parseUnexportedFingerprint(text: string): UnexportedFingerprint {
+  const match = /^meta ([0-9a-f]{64})\ncontent ([0-9a-f]{64})\nfiles ([0-9]{1,12})\n$/.exec(text);
+  if (!match) {
+    throw new StateError("unexported-state probe failed: the /work fingerprint was malformed");
+  }
+  return { meta: match[1] as string, content: match[2] as string, files: Number(match[3]) };
+}
+
+/**
+ * Stop every guest process of the worker user, then prove none is left. Called
+ * only by the release, after the owner's digest has matched once.
+ */
+async function quiesceUnexportedWorker(ctx: OpContext, workerName: string): Promise<void> {
+  // A killed process can linger briefly before it leaves /proc; retry a few times.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await ctx.adapter.exec(workerName, unexportedShell(UNEXPORTED_QUIESCE_SCRIPT), {
+        cwd: "/work",
+        timeoutMs: UNEXPORTED_PROBE_TIMEOUT_MS,
+        maxOutputBytes: UNEXPORTED_PROBE_MAX_BYTES,
+      });
+    } catch {
+      // The kill may take its own exec session with it; the count below decides.
+    }
+    if ((await countWorkerProcesses(ctx, workerName)) === 0) return;
+  }
+  throw new StateError("worker processes are still running after the stop; worker retained");
+}
+
+/** Live worker-user processes other than the probe itself (no git, no worker-controlled code). */
+async function countWorkerProcesses(ctx: OpContext, workerName: string): Promise<number> {
+  const remaining = /^remaining ([0-9]+)\n$/.exec(
+    await unexportedProbe(ctx, workerName, unexportedShell(UNEXPORTED_REMAINING_SCRIPT), "/work"),
+  );
+  if (!remaining) {
+    throw new StateError("unexported-state probe failed: the process count was malformed");
+  }
+  return Number(remaining[1]);
+}
+
+/** The whole-/work fingerprint; runs only bash and coreutils/findutils, never git. */
+async function unexportedFingerprint(ctx: OpContext, workerName: string): Promise<UnexportedFingerprint> {
+  return parseUnexportedFingerprint(
+    await unexportedProbe(ctx, workerName, unexportedShell(UNEXPORTED_FINGERPRINT_SCRIPT), "/work", UNEXPORTED_FINGERPRINT_TIMEOUT_MS),
+  );
+}
+
+/** Preconditions shared by both ops; returns the fresh record and the proven export. */
+async function unexportedPreconditions(
+  ctx: OpContext,
+  sessionID: string,
+): Promise<{ record: SessionRecord; workerName: string; exportedCommit: string }> {
+  const record = recordOr404(ctx.store, sessionID);
+  if (record.state !== "RESULT_READY" && record.state !== "RETAINED") {
+    throw new StateError(`force release requires RESULT_READY or RETAINED, not ${record.state}`);
+  }
+  const workerName = record.workerName;
+  if (!workerName || record.workerState === "DESTROYED" || record.workerState === "FAILED") {
+    throw new StateError("session has no live worker to release");
+  }
+  const exportedCommit = await resolveExportedCommit(ctx, record);
+  if (!exportedCommit) {
+    throw new StateError("no durable exported result to keep; refusing to release the worker");
+  }
+  // Same complete-result rule as every other probe: a truncated or timed-out
+  // read refuses even when it happens to show the exported SHA.
+  const head = (await unexportedProbe(ctx, workerName, unexportedGit("rev-parse", "--verify", "HEAD"), "/work")).trim();
+  if (!/^[0-9a-f]{40}$/.test(head) || head !== exportedCommit) {
+    throw new StateError("worker HEAD does not match the exported result; top-level commits would be lost");
+  }
+  return { record, workerName, exportedCommit };
+}
+
+/** The full read-only report of what a forced release would lose. */
+async function inspectUnexportedState(ctx: OpContext, sessionID: string): Promise<UnexportedReport> {
+  const { record, workerName, exportedCommit } = await unexportedPreconditions(ctx, sessionID);
+  const nul = (text: string) => text.split("\0").filter((entry) => entry.length > 0);
+  const outerStatus = nul(
+    await unexportedProbe(
+      ctx,
+      workerName,
+      unexportedGit("status", "--porcelain=v1", "-z", "-uall", "--", ".", ":(exclude).broker-tmp", ":(exclude)*.bundle"),
+      "/work",
+    ),
+  );
+  // Branches, tags and the stash: only HEAD's commit is exported.
+  const outerRefs = await unexportedProbe(ctx, workerName, unexportedGit("for-each-ref", "--format=%(refname) %(objectname)"), "/work");
+  const gitlinks = nul(await unexportedProbe(ctx, workerName, unexportedGit("ls-files", "--stage", "-z"), "/work"))
+    .filter((entry) => entry.startsWith("160000 "))
+    .map((entry) => {
+      // Split at the first tab only: a pathname may itself contain tabs.
+      const tab = entry.indexOf("\t");
+      const meta = tab < 0 ? entry : entry.slice(0, tab);
+      return { path: tab < 0 ? "" : entry.slice(tab + 1), commit: meta.split(" ")[1] ?? "" };
+    });
+  // No depth limit: a clone at any depth is destroyed, so it must be reported.
+  const found = nul(
+    await unexportedProbe(ctx, workerName, ["find", "/work", "-xdev", "-mindepth", "2", "-name", ".git", "-print0"], "/work"),
+  );
+  if (found.length > UNEXPORTED_MAX_NESTED) {
+    throw new StateError(`more than ${UNEXPORTED_MAX_NESTED} nested repositories; the report would be incomplete`);
+  }
+  const paths = [...new Set(found.map(nestedRepoPath))].sort();
+  const nestedRepos: UnexportedNestedRepo[] = [];
+  for (const path of paths) {
+    const cwd = `/work/${path}`;
+    const status = await unexportedProbe(ctx, workerName, unexportedGit("status", "--porcelain=v1", "--branch", "-uall"), cwd);
+    const refs = await unexportedProbe(ctx, workerName, unexportedGit("for-each-ref", "--format=%(refname) %(objectname)"), cwd);
+    const recentCommits =
+      refs.trim().length === 0 ? "" : await unexportedProbe(ctx, workerName, unexportedGit("log", "--oneline", "-n", "20", "--all"), cwd);
+    nestedRepos.push({ path, status, refs, recentCommits });
+  }
+  const fingerprint = await unexportedFingerprint(ctx, workerName);
+  const body = {
+    sessionID,
+    state: record.state,
+    workerName,
+    workerHead: exportedCommit,
+    exportedCommit,
+    outerStatus,
+    outerRefs,
+    gitlinks,
+    nestedRepos,
+    fingerprint,
+  };
+  const lossDigest = createHash("sha256").update(JSON.stringify(body)).digest("hex");
+  return { ...body, lossDigest };
+}
+
+export function buildInspectUnexportedOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    payloadOf(req);
+    if (isFinishing(ctx, req.sessionID)) {
+      throw new StateError("a result export is already in flight for this session; retry after it finishes");
+    }
+    return withLifecycleClaim(ctx, req.sessionID, "read", () => inspectUnexportedState(ctx, req.sessionID));
+  };
+}
+
+export function buildForceReleaseUnexportedOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    const payload = payloadOf(req) as { confirm?: unknown; lossDigest?: unknown };
+    if (payload.confirm !== "DESTROY_UNEXPORTED") {
+      throw new ValidationError('forceReleaseUnexported requires confirm: "DESTROY_UNEXPORTED"');
+    }
+    if (typeof payload.lossDigest !== "string" || !/^[0-9a-f]{64}$/.test(payload.lossDigest)) {
+      throw new ValidationError("forceReleaseUnexported requires the 64-hex lossDigest from inspectUnexported");
+    }
+    const expectedDigest = payload.lossDigest;
+    if (isFinishing(ctx, req.sessionID)) {
+      throw new StateError("a result export is already in flight for this session; retry after it finishes");
+    }
+    return withLifecycleClaim(ctx, req.sessionID, "release", async () => {
+      // Re-probe under the claim: the owner's consent covers exactly the reported
+      // state. A stale digest refuses here, before anything is stopped.
+      const before = await inspectUnexportedState(ctx, req.sessionID);
+      if (before.lossDigest !== expectedDigest) {
+        throw new StateError("unexported state changed since inspection; re-run the report before releasing");
+      }
+      // Quiescent boundary. After the stop, no git runs: git executes
+      // worker-controlled configuration (core.fsmonitor, filters) that could
+      // start a new writer. The fingerprint covers every byte of /work,
+      // including .git/HEAD, refs and objects, so it alone proves nothing moved
+      // since the digest matched; a second count proves nothing restarted.
+      await quiesceUnexportedWorker(ctx, before.workerName);
+      const settled = await unexportedFingerprint(ctx, before.workerName);
+      if (JSON.stringify(settled) !== JSON.stringify(before.fingerprint)) {
+        throw new StateError("unexported state changed while stopping the worker; worker retained, re-run the report");
+      }
+      if ((await countWorkerProcesses(ctx, before.workerName)) !== 0) {
+        throw new StateError("a worker process restarted after the stop; worker retained");
+      }
+      const report = before;
+      const record = recordOr404(ctx.store, req.sessionID);
+      const outcome = await releaseWorker(ctx, record);
+      if (!outcome.released) {
+        throw new StateError(`worker release failed (${outcome.error ?? outcome.reason}); worker retained`);
+      }
+      const after = ctx.store.touch(req.sessionID, { workerName: undefined, workerState: "DESTROYED" });
+      try {
+        ctx.logger?.log?.({
+          sessionID: req.sessionID,
+          operation: "forceReleaseUnexported",
+          action: "force_release_unexported",
+          result: "ok",
+          lossDigest: report.lossDigest,
+          exportedCommit: report.exportedCommit,
+          worker: report.workerName,
+        });
+      } catch {
+        // An audit sink failure must not misreport a completed release.
+      }
+      return {
+        released: true,
+        state: after.state,
+        resultRef: after.resultRef,
+        exportedCommit: report.exportedCommit,
+        lossDigest: report.lossDigest,
+      };
+    });
+  };
+}
+
 export function buildWorkerStatusOp(ctx: OpContext): OpHandler {
   return async (req) => {
     payloadOf(req);

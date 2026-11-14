@@ -10,6 +10,8 @@
  *   sandboxctl keep <session>
  *   sandboxctl discard <session>
  *   sandboxctl stop <session>
+ *   sandboxctl inspect-unexported <session>   (read-only report, Q145)
+ *   sandboxctl force-release <session>        (owner only: TTY + typed session ID, Q145)
  *   sandboxctl cleanup
  *   sandboxctl apply <session>     (requires deliberate interactive confirmation)
  *
@@ -29,6 +31,7 @@ import {
   withBroker,
   type BrokerClient,
 } from "../opencode/plugins/lib/broker-client.ts";
+import { escapeForTerminal, formatUnexportedReport, type UnexportedReportView } from "./unexported-report.ts";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -37,6 +40,20 @@ async function confirm(prompt: string): Promise<boolean> {
   try {
     const answer = await rl.question(`${prompt} [y/N] `);
     return answer.trim().toLowerCase() === "y";
+  } finally {
+    rl.close();
+  }
+}
+
+/** Q145: the typed answer must equal the session ID, and both ends must be a real terminal. */
+async function confirmTyped(prompt: string, expected: string): Promise<boolean> {
+  if (!stdin.isTTY || !stdout.isTTY) {
+    throw new Error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
+  }
+  const rl = createInterface({ input: stdin, output: stdout });
+  try {
+    const answer = await rl.question(`${prompt}\nType the session ID to confirm: `);
+    return answer.trim() === expected;
   } finally {
     rl.close();
   }
@@ -98,11 +115,21 @@ Commands:
   keep <session>         KEEP: destroy worker, retain result ref (§20)
   discard <session>      REJECT: destroy worker and result after confirmation
   stop <session>         Destroy the session's worker only
+  inspect-unexported <session>
+                         Read-only: what a forced release would lose
+  force-release <session>
+                         Owner only: release a worker whose export cannot be
+                         proven clean; the exported result is kept (TTY only)
   cleanup                Destroy all workers after confirmation
   apply <session>        APPLY: integrate the result after interactive confirmation`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
   }
 
+  // Q145: refuse a non-interactive force-release before any broker contact.
+  if (command === "force-release" && (!stdin.isTTY || !stdout.isTTY)) {
+    console.error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
+    process.exit(2);
+  }
   const client: BrokerClient = await createBrokerClient({ socketPath: brokerSocketPath() });
 
   switch (command) {
@@ -168,6 +195,33 @@ Commands:
     case "stop": {
       const session = requireSession(sessionArg);
       const result = await client.request("destroyWorker", session);
+      console.log(JSON.stringify(result));
+      break;
+    }
+
+    case "inspect-unexported": {
+      const session = requireSession(sessionArg);
+      const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
+      console.log(formatUnexportedReport(report).join("\n"));
+      break;
+    }
+
+    case "force-release": {
+      const session = requireSession(sessionArg);
+      if (!stdin.isTTY || !stdout.isTTY) {
+        throw new Error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
+      }
+      const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
+      console.log(formatUnexportedReport(report).join("\n"));
+      const prompt = `Releasing stops every process in worker ${escapeForTerminal(report.workerName)}, then destroys it and everything above that is not in the export. The exported result ${escapeForTerminal(report.exportedCommit)} is kept.`;
+      if (!(await confirmTyped(prompt, session))) {
+        console.log("aborted");
+        break;
+      }
+      const result = await client.request("forceReleaseUnexported", session, {
+        confirm: "DESTROY_UNEXPORTED",
+        lossDigest: report.lossDigest,
+      });
       console.log(JSON.stringify(result));
       break;
     }

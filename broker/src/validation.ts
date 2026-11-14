@@ -1130,6 +1130,8 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   applyResult: ["confirm"],
   discardResult: ["confirm"],
   destroyWorker: [],
+  inspectUnexported: [],
+  forceReleaseUnexported: ["confirm", "lossDigest"],
   listWorkers: [],
   metrics: [],
   prepareResult: [],

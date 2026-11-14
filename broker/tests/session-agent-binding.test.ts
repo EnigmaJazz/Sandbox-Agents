@@ -47,6 +47,8 @@ const EXPECTED_SANDBOX_OPERATIONS = [
   "listDir", "grep", "diff", "prepareResult", "applyResult", "discardResult",
   "keepResult", "destroyWorker", "listWorkers", "copyInInfo", "copyIn",
   "copyOutInfo", "copyOut",
+  // Q145: owner-only release ops still pass the orchestrator dispatch guard.
+  "inspectUnexported", "forceReleaseUnexported",
 ] as const;
 
 function freshStore(): { store: SessionStore; dir: string } {
