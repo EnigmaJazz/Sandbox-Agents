@@ -78,6 +78,8 @@ import {
   buildCopyOutInfoOp,
   buildCopyOutOp,
   buildDestroyWorkerOp,
+  buildForceReleaseUnexportedOp,
+  buildInspectUnexportedOp,
   buildDiffOp,
   buildDiscardResultOp,
   buildEnsureWorkerOp,
@@ -967,6 +969,10 @@ export class BrokerServer {
         return buildKeepResultOp(this.ctx)(req);
       case "destroyWorker":
         return buildDestroyWorkerOp(this.ctx)(req);
+      case "inspectUnexported":
+        return buildInspectUnexportedOp(this.ctx)(req);
+      case "forceReleaseUnexported":
+        return buildForceReleaseUnexportedOp(this.ctx)(req);
       case "listWorkers":
         return buildListWorkersOp(this.ctx)(req);
       case "hostSystemSummary":

@@ -48,6 +48,9 @@ export type Operation =
   | "discardResult"
   | "keepResult"
   | "destroyWorker"
+  // Q145: owner-only, through sandboxctl; never an agent tool.
+  | "inspectUnexported"
+  | "forceReleaseUnexported"
   | "listWorkers"
   | "metrics"
   // Host-side SDD runtime: fixed argv and trusted project roots only.
@@ -164,6 +167,8 @@ export const SANDBOX_GUARD_CLASS = {
   discardResult: "sandbox-dispatch-guard",
   keepResult: "sandbox-dispatch-guard",
   destroyWorker: "sandbox-dispatch-guard",
+  inspectUnexported: "sandbox-dispatch-guard",
+  forceReleaseUnexported: "sandbox-dispatch-guard",
   listWorkers: "sandbox-dispatch-guard",
   metrics: "exempt-from-sandbox-guard",
   sddStatus: "exempt-from-sandbox-guard",
@@ -262,6 +267,8 @@ export const OPERATIONS: readonly Operation[] = [
   "discardResult",
   "keepResult",
   "destroyWorker",
+  "inspectUnexported",
+  "forceReleaseUnexported",
   "listWorkers",
   "metrics",
   "sddStatus",
