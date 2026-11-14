@@ -1,107 +1,105 @@
-# u1-v2-launch-baseline T1 — restore V2 profile parity with documented deltas
+# u1-v2-launch-baseline-rev2 T1 — restore owner-ratified V2 deltas and pin the enforcement test
 
 ## Identity and disposition
 
-- Unit `u1-v2-launch-baseline`, task T1, class **bug investigation** (WORKFLOW.md signal: failing behavior with authorized fix). Route `workflow-odd-secure` → pm-odd; no ROUTE_DISPUTED.
-- Branch `fix/v2-launch-baseline`, HEAD `3ee473c6c3eb7dd473e136291f91644de435ee94`, clean tree (observed by PM; planner re-verified test/profile content by direct read, not by git commands — no execution surface here).
-- Gate 1 is a technical planning verdict only; it never approves delivery, deployment, merge, release, or user acceptance. Gate 2 runs after the writer output, verifier evidence and post-code advice, BEFORE any commit. The PM stops after Gate 2; the owner commits (the profile is a named security boundary — manual delivery preserved); Codex review follows outside this unit.
+- Unit `u1-v2-launch-baseline-rev2`, task T1, class **bug investigation** (WORKFLOW.md signal: failing behavior with an authorized fix — the two drift tests fail against stale expectations; the fix is restore + pin, not deletion). Route `workflow-odd-secure` → pm-odd; no ROUTE_DISPUTED.
+- Branch `fix/v2-launch-baseline`, HEAD `d22eb76583dba2dea7a9ae580da12e6ac10f2d7a` (observed: worktree gitdir `refs/heads/fix/v2-launch-baseline`). Linked worktree `/home/james/ai-workspace/worktrees/agent-sandbox-integration/v2-launch-baseline`, supported.
+- **Tree hygiene**: the current working tree carries the previous unit's UNCOMMITTED result — `nono/profile/opencode-v2-secure.json` (two deletions + comma fix) and `ROUTER-LOG.md` (appended row) are modified; `broker/tests/v2-launch.test.ts` is unmodified. The writer builds on this installed base: it restores to HEAD at the two profile regions and rewrites the row, so the net diff vs HEAD is description-text + test-expectations + one rewritten row line.
+- Gate 1 is a technical planning verdict only; it never approves delivery, deployment, merge, release, or user acceptance. Gate 2 runs after writer output + verifier evidence + post-code advice, BEFORE any commit. The PM stops after Gate 2; the owner commits (the profile is a named security boundary — manual delivery preserved); native review follows outside this unit.
+- This document is a wholesale rewrite for the rev2 unit. The prior r1–r4 content (unit `u1-v2-launch-baseline`, which concluded "fix = deletion") is preserved in git history; the owner ruling below REVERSES that determination. The gate log (host-managed, append-only) carries the prior unit's verdicts.
+
+## Owner ruling (observed, PM-relayed 2026-11-14 — supersedes r1–r4)
+
+1. `platform.claude.com` was added **on purpose** for the claude-agent provider — a ratified V2 delta, not drift.
+2. `$HOME/ai-workspace/worktrees/*/*/.git` **stays**: some directories under `~/ai-workspace/worktrees` are real clones with real `.git` directories (e.g. `workflow_optimisation/pm-only-clone`), so the wildcard grant is ratified, not over-broad.
 
 ## Specification (exact user strings)
 
-- "Make broker/tests/v2-launch.test.ts:64 and :94 pass by fixing the source defect, never editing the test."
-- Boundaries: "no-test-edit, no-broker/src, no-installed-profile, no-tracker, no-commit".
-- "Acceptance: AC1 focused run green with zero test edits; AC2 diff exactly those two paths, test byte-identical, profile still valid JSON, no other entry changed; AC3 RED already observed, writer records GREEN verbatim; AC4 no commit/stage/push/branch change."
-- Invariants: keep V2 documented deltas — `api.anthropic.com` allow_domain entry, review-clones read grant, `meta.version 0.1.3`, worktrees read grant, `.codegraph` wildcard allow, `$HOME/.claude`/`$HOME/.agents` denies.
+- Work A: "restore both entries in nono/profile/opencode-v2-secure.json byte-identical to HEAD d22eb76 at both places (filesystem.allow 61->62, allow_domain 16->17), document both in meta.description before final NOT INSTALLED sentence naming broker/tests/v2-launch.test.ts as pin location, no version bump (0.1.3), no other entry."
+- Work B: "broker/tests/v2-launch.test.ts expectations-only, exact set equality retained: add V2_ONLY_HOSTS + V2_ONLY_GIT_GRANTS constants with owner-ruling comment; :64 becomes exact equality V1 set + documented git grant; :94 becomes V2 minus exactly two documented hosts equals V1 list plus contains checks; nothing else relaxed, no equality->membership conversion."
+- Work C: "ROUTER-LOG.md existing 2026-11-14 row REWRITTEN in place (never duplicated) to final state, seven columns."
+- TDD: "A only -> RED (both :64 and :94 failing opposite direction), record verbatim; then B -> GREEN 0 fail, record full result line. Runner: bun test broker/tests/v2-launch.test.ts from repo root (or bun test tests/v2-launch.test.ts with cwd=broker); sandbox_bash argv-only."
+- Constraints: "NO COMMIT/STAGE/PUSH/BRANCH by PM or writer (planner fixed acts may still commit tracker); writer odd-apply cloud (three coherent files allowed), must call sandbox_finish not sandbox_apply; budget one pre-code advice phase (spec + security, profile is security/config surface) + one post-code check; independent verifier authorized if Gate 2 wants it; one initial writer + at most ONE correction."
 
-## Problem and root cause (observed evidence)
+## Problem and direction (observed evidence)
 
-`host_test_run broker-unit`: 2185 tests, 2174 pass, 9 skip, **2 fail** — exactly:
+- Current tree (observed read): `filesystem.allow` has 61 entries, ending `"$HOME/ai-workspace/worktrees/*/*/.codegraph"` as last element; `network.allow_domain` has 16 entries, ending `"api.anthropic.com"` (no trailing comma); `meta.description` documents neither entry; `meta.version` `"0.1.3"`.
+- HEAD layout of the two regions (committed prior-unit tracker + its result diff `+1/−3` + prior-session memory confirming `platform.claude.com` in the committed profile): `"$HOME/ai-workspace/worktrees/*/*/.git",` sat immediately before the `.codegraph` line (which was last, no trailing comma); `"api.anthropic.com",` was followed by `"platform.claude.com"` as last element.
+- The focused suite currently passes with the deletion in place; after the restore, `:64` and `:94` fail in the **opposite** direction (V2 now has MORE than the stale expectations allow) until Work B pins the ratified deltas.
 
-- `broker/tests/v2-launch.test.ts:64` `expect(gitGrants(v2)).toEqual(gitGrants(V1_PROFILE))` — V2's `filesystem.allow` contains one entry absent from V1: line 82 `"$HOME/ai-workspace/worktrees/*/*/.git",`. `gitGrants` filters `allow` by `/(^|\/)\.git$/`, so the adjacent line 83 `.codegraph` wildcard never participates in this assertion.
-- `broker/tests/v2-launch.test.ts:94` `expect(v2.network.allow_domain.filter((d) => d !== "api.anthropic.com")).toEqual(V1_PROFILE.network.allow_domain)` — V2 has one extra host: line 145 `"platform.claude.com"`.
+## Allowed implementation surfaces (exactly three files)
 
-Parity direction verified against `nono/profile/opencode-secure.json` (V1, read in full): V1 grants **no** worktrees `.git` write and **no** `platform.claude.com`; V1's documented worktrees access is the read-only grant `/home/james/ai-workspace/worktrees` and V2's documented delta is the `.codegraph` wildcard write (line 83, kept). The test comment (:93) records the only documented network delta as `api.anthropic.com` ("claude.ai is not needed"). Neither extra entry is part of any documented delta: the `.git` wildcard widens the writable surface to every worktree's git directory (hook-planting exposure the V1 parity comment at :60-61 accepts only for enumerated project roots), and `platform.claude.com` is an undocumented network allowance.
+1. **`nono/profile/opencode-v2-secure.json`** — Work A. Match by content, not stale line numbers; the writer reads the file as it is.
+   - Insert `    "$HOME/ai-workspace/worktrees/*/*/.git",` (4-space indent, trailing comma) immediately before the `"$HOME/ai-workspace/worktrees/*/*/.codegraph"` line → `filesystem.allow` 61→62. The `.codegraph` line stays last with no trailing comma — no comma surgery here.
+   - Change `    "api.anthropic.com"` to `    "api.anthropic.com",` and insert `    "platform.claude.com"` immediately after it as the new last element (no trailing comma) → `allow_domain` 16→17.
+   - `meta.description`: insert, immediately BEFORE the final `NOT INSTALLED - delivery is manual (S17).` sentence, exactly this text (one sentence):
+     `Owner ruling 2026-11-14: the network allowlist keeps platform.claude.com (added on purpose for the claude-agent provider) and the filesystem allowlist keeps $HOME/ai-workspace/worktrees/*/*/.git (some directories under ~/ai-workspace/worktrees are real clones with real .git directories); both V2-only deltas are pinned by broker/tests/v2-launch.test.ts.`
+   - `meta.version` stays `"0.1.3"` (test :106 pins it). No other entry, key or ordering changes anywhere.
+2. **`broker/tests/v2-launch.test.ts`** — Work B, expectations-only.
+   - Add at module scope, immediately after the `SECRET` constant (line 15), with exactly this owner-ruling comment:
+     ```ts
+     // Owner ruling 2026-11-14: the two V2-only deltas below are ratified — platform.claude.com serves the
+     // claude-agent provider, and $HOME/ai-workspace/worktrees/*/*/.git stays because some directories under
+     // ~/ai-workspace/worktrees are real clones with real .git directories. The exact-equality assertions
+     // below still reject any UNDOCUMENTED addition on top of these.
+     const V2_ONLY_GIT_GRANTS = ["$HOME/ai-workspace/worktrees/*/*/.git"];
+     const V2_ONLY_HOSTS = ["api.anthropic.com", "platform.claude.com"];
+     ```
+   - `:64` becomes: `expect(gitGrants(v2)).toEqual([...gitGrants(V1_PROFILE), ...V2_ONLY_GIT_GRANTS].sort());` — exact set equality retained (both `gitGrants` results are sorted by the helper at `:62`), so any undocumented git grant still fails.
+   - `:94` becomes: `expect(v2.network.allow_domain.filter((d: string) => !V2_ONLY_HOSTS.includes(d))).toEqual(V1_PROFILE.network.allow_domain);` and ADD one line after it: `expect(v2.network.allow_domain).toContain("platform.claude.com");` (the existing `:95` api.anthropic.com contains-check stays).
+   - Update the `:93` comment to record the owner ruling (platform.claude.com ratified 2026-11-14; keep the existing verified-2026-10-31 claude.ai note) and append one sentence to the `:59-61` git-grant comment noting the worktrees grant is owner-ratified because some worktree dirs are real clones.
+   - Nothing else relaxed; NO equality→membership conversion anywhere; no other test, helper or file touched.
+3. **`ROUTER-LOG.md`** — Work C. Rewrite the EXISTING 2026-11-14 row (currently line 35) in place; never append a duplicate. Seven columns, header at lines 5–6. Template (writer fills the verbatim counts):
+   `| 2026-11-14 | u1-v2-launch-baseline-rev2 (T1) — v2-launch-baseline profile parity + pinned V2-only deltas (:64,:94) | bug investigation | owner ruling 2026-11-14 reversed the same-day deletion determination; both entries ratified | pending owner commit; Codex review follows | no | Owner ruling restored filesystem.allow $HOME/ai-workspace/worktrees/*/*/.git (some dirs under ~/ai-workspace/worktrees are real clones with real .git; 61→62) and network.allow_domain platform.claude.com (claude-agent provider; 16→17); meta.description documents both, pin = broker/tests/v2-launch.test.ts (V2_ONLY_GIT_GRANTS/V2_ONLY_HOSTS, exact equality retained); RED (both drift tests failing opposite direction) then GREEN <verbatim result line>; profile byte-identical to HEAD at both restored regions; no commit by agents. |`
 
-Root cause: two over-broad V2 entries that were never ratified as deltas. Fix = deletion, not addition.
+Forbidden: any other profile entry, `broker/src/**`, `scripts/**`, `opencode/**`, installed profiles (`~/.config/nono/**`), tracker/doc edits beyond the three files, commits/stage/push/branch changes by PM or writer.
 
-## Allowed implementation surfaces (exactly two files)
+## TDD and writer protocol
 
-1. `nono/profile/opencode-v2-secure.json` — two entry deletions, nothing else. **Match by content, not line number** (advisor-spec-pre finding 6): the writer edits the exact strings below, wherever they sit in the file as it reads it.
-   - **Delete the `filesystem.allow` entry** `"$HOME/ai-workspace/worktrees/*/*/.git"` (whole line including its trailing comma). The following element `"$HOME/ai-workspace/worktrees/*/*/.codegraph"` is already the last array element without a trailing comma, so no comma surgery is needed there.
-   - **Delete the `network.allow_domain` entry** `"platform.claude.com"` together with the trailing comma on the preceding `"api.anthropic.com",` line (`"api.anthropic.com",` → `"api.anthropic.com"`), because `]` follows — deleting the entry line alone would leave a dangling comma and invalid JSON.
-2. `ROUTER-LOG.md` — append exactly one row to the existing table, exact column format `| Date | Task | Class | Reclassification | Review outcome | Probe | Evidence |` (as observed at ROUTER-LOG.md:5-6). No other row edited.
+- Writer: `odd-apply` cloud writer, three coherent files allowed. **MUST call `sandbox_finish`; MUST NOT call `sandbox_apply`** (S17 profile path — apply refusal expected); the orchestrator lands the frozen result via `host_sandbox_result_install`; the USER commits by hand.
+- NO COMMIT/STAGE/PUSH/BRANCH by PM or writer (planner fixed acts may still commit the tracker).
+- One initial writer; at most ONE correction (deviation-only, fresh session).
+- Step 1 (Work A only): edit the profile, run the focused suite → **RED**: both `:64` and `:94` fail in the opposite direction (V2 has extra entries the stale expectations don't include). Record the full result line verbatim.
+- Step 2 (Work B + C): apply the test changes and the row rewrite, run `bun test broker/tests/v2-launch.test.ts` from the repo root (or `bun test tests/v2-launch.test.ts` with cwd=`broker/`; `sandbox_bash` argv-only, no pipes/redirects) → **GREEN 0 fail**; record the FULL result line verbatim (not just "GREEN").
 
-Forbidden: `broker/tests/**` (byte-identical), `broker/src/**`, `scripts/**`, `opencode/**`, installed profiles (`~/.config/nono/**`), any tracker/doc edit, any other profile entry, commits/stage/push/branch changes.
+### Writer verification checklist (records, does not assume)
 
-## Writer protocol
-
-- Writer: `odd-apply` cloud writer, two coherent files allowed. **MUST NOT `sandbox_apply`** (profile path is a security-component class; apply-time refusal is expected) — the writer completes both edits and calls `sandbox_finish`; the orchestrator lands the frozen result via `host_sandbox_result_install` bound to the previewed result commit; the USER commits the exact paths by hand.
-- TDD: RED is the already-observed failing pair (:64, :94). GREEN command: `bun test broker/tests/v2-launch.test.ts` from the repo root (or `bun test tests/v2-launch.test.ts` when cwd = `broker/`). The writer reports the exact command and the FULL result line, not just "GREEN".
-- One initial writer; at most ONE correction. `host_task_mark` is denied to the Planner; the PM closes the unit after Gate 2.
-
-### Writer verification checklist (from advisor-spec-pre, findings 1–5, 8)
-
-The writer verifies, and records in its result — it does not assume:
-
-1. JSON validity of the edited profile after both deletions (e.g. `bun -e` parse or the test run itself, which parses the file).
-2. Test byte-identity: confirm `broker/tests/v2-launch.test.ts` shows zero diff after the edits.
-3. `git status --short` shows only the two expected modified paths (profile + ROUTER-LOG.md), nothing staged.
-4. Entry counts after edit: `filesystem.allow` 62→61 elements, `network.allow_domain` 17→16 elements — **REV 3 CORRECTION: rev 2 said "23→22", which was planner miscounting; the writer's readback (62→61, delta exactly −1) is the correct figure.** `api.anthropic.com`, the `.codegraph` wildcard, the worktrees read grant, review-clones read grant and `meta.version "0.1.3"` all still present.
-5. ROUTER-LOG row uses the exact seven-column format above.
+1. JSON validity after the edit (the suite's `JSON.parse` at :32 executes it; or `bun -e` parse).
+2. Byte-identity at the two restored regions: `git show HEAD:nono/profile/opencode-v2-secure.json` (argv-only) compared against the edited file — the two regions must match HEAD exactly; the only profile delta vs HEAD must be the `meta.description` sentence.
+3. `git status --short` shows exactly the three paths, nothing staged.
+4. Counts after edit: `filesystem.allow` 62 elements, `network.allow_domain` 17 elements; `api.anthropic.com`, the `.codegraph` wildcard, the worktrees read grant, the review-clones read grant and `meta.version "0.1.3"` all still present.
+5. Test diff contains ONLY: the constants block, the `:64` line, the `:94` line, the new `platform.claude.com` contains-check, the two comment updates.
+6. ROUTER-LOG: exactly one 2026-11-14 row (rewritten, never duplicated), seven columns.
 
 ## Acceptance criteria (Gate 2 evidence)
 
-- AC1: focused run green with zero test-file edits; counts recorded verbatim.
-- AC2: `sandbox_diff` / `git diff --stat` shows exactly `nono/profile/opencode-v2-secure.json` (+ `ROUTER-LOG.md` row); test file byte-identical; profile still valid JSON; no other entry changed (verify per checklist item 4).
-- AC3: RED already observed (2 fail); GREEN recorded verbatim by the writer.
-- AC4: no commit/stage/push/branch change by any agent (writer `git status` evidence confirms).
+- **AC1**: RED verbatim recorded (both drift tests failing opposite direction), then GREEN 0 fail verbatim.
+- **AC2**: exact set equality RETAINED at `:64` and `:94` — the pinned expectations still reject any UNDOCUMENTED addition (equality, not membership); constants documented with the owner-ruling comment.
+- **AC3**: both restored entries byte-identical to HEAD (verified via `git show`), counts 61→62 and 16→17, version `0.1.3` unchanged, no other entry; `meta.description` documents both before the NOT INSTALLED sentence naming the pin.
+- **AC4**: the 2026-11-14 ROUTER-LOG row rewritten in place exactly once (no duplicate), seven columns.
+- **AC5**: no commit/stage/push/branch by any agent (writer `git status` evidence confirms).
 
 ## Budget and check plan
 
-- Pre-code phase (this plan): one investigation pass + compulsory `advisor-spec-pre` + single surface advisor `advisor-security-pre`. Selection rationale: the change surface is a confinement profile — filesystem write grants and network domain allowlist — i.e. the security/config surface; one security advisor is the minimum sufficient. Design/UX, integration, testing and maintainability advisors are skipped: no UI, no cross-service wiring, no new tests (test edits forbidden), no structural change. `planner-evidence` not dispatched: every fact was established by direct planner reads (both profiles, the test file).
-- Post-code phase: compulsory `advisor-spec-post` on the actual diff + surface advisor `advisor-security-post` on the confinement delta + the required GREEN run + static diagnostics (`aft_inspect` scoped to `nono/profile/opencode-v2-secure.json`) + JSON-validity check (executed by the suite's JSON.parse). Independent verifier `gentle-ai-verify` authorized; Gate 2 decision recorded with evidence.
-- Search contract: AFT = navigation, CodeGraph = relationships/impact, AST-grep = structure, `sandbox_grep` = bounded literal fallback; no shell-search bypass; evidence outside the repo → `EXTERNAL_CONTEXT_REQUIRED`.
+- **Pre-code phase (this plan)**: compulsory `advisor-spec-pre` + single surface advisor `advisor-security-pre`. Rationale: the change surface is a confinement profile (filesystem write grants + network domain allowlist) plus its enforcement test — the security/config surface; one security advisor is the minimum sufficient. Skipped: design/UX (no UI), integration (no cross-service wiring), testing advisor (the test change is prescribed verbatim and is itself the verification), maintainability (no structural change). `planner-evidence` not dispatched: every fact was established by direct planner reads (tracker, profile, test file, ledger, worktree gitdir ref) plus prior-session memory.
+- **Post-code phase**: compulsory `advisor-spec-post` + surface advisor `advisor-security-post` on the actual diff + the RED/GREEN evidence + JSON validity executed by the suite. Independent verifier authorized if Gate 2 wants it.
+- **Search contract (all briefs)**: AFT = navigation; CodeGraph = relationships/impact; AST-grep = structure; `sandbox_grep` = bounded literal fallback; native grep unavailable; no shell-search bypass. Evidence outside the repo → `EXTERNAL_CONTEXT_REQUIRED` with Purpose / Expected location / Required evidence.
 
-## Gate 2 candidate evidence (observed, initial writer, no correction used)
+## Risks and security residuals (carried and updated)
 
-- Writer `odd-apply`, sandbox session `ses_e24055192ffe67e2duPFxuyNJD`, exported via `sandbox_finish` (ref `refs/opencode-sandbox/result/ses_e24055192ffe67e2duPFxuyNJD`); `sandbox_apply` NOT called, as required.
-- Result commit `4a8a1a34daf7b7dc57b55b51351a3e9685f8490f`; changedPaths exactly `[ROUTER-LOG.md +1/-0, nono/profile/opencode-v2-secure.json +1/-3]`; patch shows exactly the two deletions (worktrees `*/*/.git` removed, `.codegraph` sibling kept; `platform.claude.com` removed, `api.anthropic.com` kept comma-clean); authoredChangedLines 5; patchBytes 3653, not truncated. Test file absent from changedPaths (byte-identical). No broker/src, tracker or host paths.
-- Focused GREEN verbatim: `bun test broker/tests/v2-launch.test.ts` from repo root → **35 pass, 1 skip, 0 fail, 219 expect() calls**; both drift tests pass (:64, :94); the single skip is the pre-existing `nono`-CLI positive-control test, unrelated. Suite JSON.parses the profile at line 32 (validity executed).
-- Counts observed by writer: allow_domain 17→16; filesystem.allow 62→61 (rev-2 brief figure 23→22 was planner miscounting; delta still exactly −1).
-- `aft_inspect` scoped to the profile → PARTIAL, no LSP producer registered for JSON (observed, not a failure); validity executed by the suite.
-
-## Post-code advice (raw verdicts, sessions)
-
-- **advisor-spec-post** (`ses_e24010fadffeJ8C3mSe4CE5hKF`): **SPEC-OK** on relayed evidence. SP-1–SP-7: every spec string and AC met; the `api.anthropic.com` comma fix changes line bytes but not the entry value (sanctioned JSON handling, not an "other entry changed" violation). SP-8: the appended ROUTER-LOG row's text is unverified (+1/−0 known); records-only, non-security, owner sees exact bytes at commit — acceptable for Gate 2, must not be silently dropped. SP-9: the focused run satisfies AC1 but is not a global no-regression proof; owner should run the full non-gated `bun test` from the repo root before committing (gated suites stay out of scope per AGENTS.md). SP-12: **no correction round needed; the one allowed round is held in reserve** for exactly a failed owner full-suite run or a malformed row.
-- **advisor-security-post** (`ses_e24010faeffe0GimwIWinw0c3y`): **SECURITY-OK**. SEC-1: +1/−3 decomposes exactly as two deletions plus the comma fix. SEC-2: pure narrowing, no unintended third entry. SEC-4: zero new risk introduced by the change. SEC-5: pre-code residuals sufficient as the risk record. SEC-6: independent re-verification not warranted (patch quoted exactly, tests executed, parity tests validate semantics). SEC-7: delivery mechanism correct for S17 profile paths.
-- **gentle-ai-verify**: dispatch attempt returned `permission.rejected` (observed) — the seat is not available to the planner role. Combined with SEC-6 (re-verification unwarranted on this evidence set), the verifier decision is: attempted, denied, and not required. Recorded per plan authorization, not silently skipped.
-
-## Gate 2 outcome and owner checklist
-
-Gate 2: **PASS** (technical only; recorded in the append-only gate log). Non-blocking follow-ups, owner-side, before/with the manual commit:
-
-1. Land the frozen result via `host_sandbox_result_install` bound to result commit `4a8a1a34daf7b7dc57b55b51351a3e9685f8490f`, then commit the exact paths by hand (profile + ROUTER-LOG.md).
-2. Run the full non-gated `bun test` from the repo root before committing (SP-9): expect the RED pair gone, 0 fail; if any newly failing test is caused by the deletions, that triggers the reserved correction round (one fresh session, deviation-only).
-3. Eyeball the appended ROUTER-LOG row against the seven-column format (SP-8): `| Date | Task | Class | Reclassification | Review outcome | Probe | Evidence |`.
-4. Gated suites (`SANDBOX_GATED_TESTS=...`) remain out of scope unless the environment supports them.
-
-## Risks and security residuals (advisor-security-pre, all non-blocking)
-
-- JSON comma handling at the `allow_domain` tail (handled explicitly above; AC2 validates).
-- Over-deletion: the `.codegraph` wildcard and the `/home/james/ai-workspace/worktrees` read grant must survive — both asserted by remaining tests and by documented deltas.
-- S17 apply refusal is expected, not a failure mode: completion = `sandbox_finish`, landing = `host_sandbox_result_install`, commit = owner.
-- **Accepted exposure remains for enumerated roots**: both profiles keep `.git` write for the enumerated project roots (hook/config planting by an injected server); the sanctioned remediation per the profile meta is running the review transport on the host through the broker, not re-widening the sandbox.
-- **Worktrees READ grant breadth**: the confined server can read all current and future worktree contents including `.git` gitdir pointers/config. Confidentiality surface only; mitigated by the narrowed egress allowlist.
-- **Adjacent `.codegraph` wildcard kept**: broad write over future worktrees' index directories; documented and out of scope for T1; low-but-nonzero index-poisoning integrity risk — flag for a future unit, never expand this one to cover it.
-- **Re-widening guard**: if a lens ever binds to a worktree checkout and binding_mismatch resurfaces, the answer is the host-side transport path above, never restoring the wildcard.
-- **Version-keyed caching (unverified, low)**: content changes while `meta.version` stays `0.1.3`; no evidence of version-keyed profile caching exists; confirm none before relying on cached installs.
-
+- **Restored exposures are now owner-ratified**, not undocumented: the worktrees `*/*/.git` write grant reopens hook/config planting for real-clone worktrees (ratified rationale: real clones live there) and `platform.claude.com` widens egress (ratified for the claude-agent provider). Both are documented in `meta.description` and pinned by exact-equality tests, which remain the drift alarm.
+- Adjacent `.codegraph` wildcard stays (documented, out of scope; low-but-nonzero index-poisoning integrity risk — future unit, never expand this one).
+- JSON comma handling at both insertion points (spec'd explicitly; AC3 + suite validate).
+- Enumerated project-root `.git` writes remain in both profiles (accepted per profile meta; sanctioned remediation is the host-side transport path, never re-widening).
+- `meta.version` stays `0.1.3` while content changes; no evidence of version-keyed profile caching; confirm none before relying on cached installs.
+- Tree hygiene: the writer edits the CURRENT file content (which holds the previous unit's uncommitted deletions); matching stale line numbers from history is the main error mode — the checklist pins content-matching and `git show` byte-identity.
 
 ## Revisions
 - r1 2026-11-14T21:30:00Z planner: Gate 1 plan for u1-v2-launch-baseline T1: two-entry profile parity fix; bug investigation; spec-pre + security-pre advisors.
 - r2 2026-11-14T21:32:45Z planner: Gate 1 revision: added writer verification checklist (advisor-spec-pre findings) and security residuals (advisor-security-pre).
 - r3 2026-11-14T21:37:17Z planner: Gate 2 rev: corrected allow-count arithmetic (62→61 per writer readback), recorded Gate 2 candidate evidence.
 - r4 2026-11-14T21:39:50Z planner: Gate 2 rev: post-code raw verdicts (SPEC-OK/SECURITY-OK), verifier denial recorded, owner checklist with reserved correction round.
+- r5 2026-11-14T22:43:17Z planner: rev2 unit: wholesale rewrite; owner ruling reverses r1-r4 deletion determination; prior content and gate log preserved
 
 ## Gates
 - u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
