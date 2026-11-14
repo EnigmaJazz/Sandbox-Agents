@@ -77,3 +77,6 @@ The writer verifies, and records in its result — it does not assume:
 ## Revisions
 - r1 2026-11-14T21:30:00Z planner: Gate 1 plan for u1-v2-launch-baseline T1: two-entry profile parity fix; bug investigation; spec-pre + security-pre advisors.
 - r2 2026-11-14T21:32:45Z planner: Gate 1 revision: added writer verification checklist (advisor-spec-pre findings) and security residuals (advisor-security-pre).
+
+## Gates
+- u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
