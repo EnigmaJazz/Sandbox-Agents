@@ -9,8 +9,10 @@
  *
  * Sweep semantics (per record, per sweep):
  * - RESULT_READY -> release worker + allocation immediately (no age gate)
- *   through the SAME export-before-release policy as finishOrReleaseActive:
- *   a clean worktree is released, a dirty one is re-exported first, and an
+ *   through the SAME export-before-release policy as finishOrReleaseActive,
+ *   except that a worker whose HEAD already equals the durable exported commit
+ *   is never re-exported: a clean one is released, a dirty one is kept without
+ *   another export. A worker with a new tip is re-exported first, and an
  *   unreadable status is never exported blind; the worker is kept. A failed
  *   export also keeps the worker. State stays
  *   RESULT_READY and resultRef is kept: the result is already on the host side
@@ -58,7 +60,7 @@ import {
   type ArtifactRemoval,
 } from "./artifacts.ts";
 import type { LogEntry } from "./logging.ts";
-import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, withFinishGuard, type OpContext, type PoolOccupancySnapshot } from "./service.ts";
+import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot } from "./service.ts";
 import { isTerminalState, StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
 
@@ -437,14 +439,17 @@ export async function sweepIdle(
         // The result lives on the host (ref + bundle) as soon as the export
         // finished, so there is no idle period to wait out. A live worker is
         // still released through the SAME export-before-release policy as
-        // finishOrReleaseActive: clean -> release, dirty -> re-export then
-        // release, unreadable or failed export -> keep the worker. This is the
-        // safety net for a finish path that did not release its own worker.
+        // finishOrReleaseActive, except that a worker already at the exported
+        // tip is not re-exported: clean -> release, at-HEAD dirty -> keep,
+        // new tip -> re-export then release, unreadable or failed export ->
+        // keep the worker. This is the safety net for a finish path that did
+        // not release its own worker.
         const entry = await releaseResultReadyWorker(
           ctx,
           record,
           "result already host-side",
           prepare,
+          true,
         );
         safeLog(onLog, entry, onDrop);
         if (entry.action !== "reaped_result_ready" && entry.action !== "auto_finished") continue;
@@ -619,15 +624,18 @@ function releaseFailedCleanupWorker(
  * claim (D3/F3): a write that completes between a pre-claim probe and the claim
  * can no longer be released on a stale `clean` answer, and a client finish that
  * is exporting right now owns the claim, so this pass loses the race and skips.
+ * With `releaseProofOnly` (the idle sweep), a worker whose HEAD already equals
+ * the exported commit is not re-exported on every sweep.
  */
 function releaseResultReadyWorker(
   ctx: OpContext,
   record: SessionRecord,
   cleanDetail: string,
   prepare: PrepareResult,
+  releaseProofOnly = false,
 ): Promise<ReaperLogEntry> {
   return guardedRelease(ctx, record.sessionID, () =>
-    finishOrReleaseGuarded(ctx, record, cleanDetail, prepare, "RESULT_READY"),
+    finishOrReleaseGuarded(ctx, record, cleanDetail, prepare, "RESULT_READY", releaseProofOnly),
   );
 }
 
@@ -654,6 +662,9 @@ function finishOrReleaseActive(
  * lifecycle claim. `fromState` only selects the reported action: the transition
  * to RESULT_READY (and the refreshed resultRef) is performed by
  * removeWorkerVerified when it exports. A result is never discarded on a guess.
+ * With `releaseProofOnly` (the idle sweep), a worker whose HEAD already equals
+ * the durable exported commit is not re-exported: a clean one is released and a
+ * dirty one is kept, because the result it would publish is already host-side.
  */
 async function finishOrReleaseGuarded(
   ctx: OpContext,
@@ -661,6 +672,7 @@ async function finishOrReleaseGuarded(
   cleanDetail: string,
   prepare: PrepareResult,
   fromState: ReleaseFromState,
+  releaseProofOnly = false,
 ): Promise<ReaperLogEntry> {
   const sessionID = record.sessionID;
   // Re-check AFTER the claim: the record may have moved while an await elapsed.
@@ -668,11 +680,28 @@ async function finishOrReleaseGuarded(
   if (!fresh) {
     return skippedBusy(sessionID, "another operation owns this session");
   }
+  // Idle-sweep re-export churn guard: when the worker HEAD already equals the
+  // durable exported commit, the result is already published - skip the full
+  // export. (a) SAFE: a wrong "already exported" can only KEEP the worker, never
+  // release it, because removeWorkerVerified still requires a clean tree AND
+  // HEAD === exportedCommit before any release. (b) COST: one extra
+  // verifyWorkerExport probe pair (worker status + rev-parse + host ref
+  // resolve) per held RESULT_READY per sweep - far cheaper than the full
+  // git add/commit/bundle/import export it replaces.
+  let exportFirst = true;
+  if (releaseProofOnly && fromState === "RESULT_READY") {
+    const proof = await verifyWorkerExport(ctx, fresh);
+    if (!!proof.exportedCommit && proof.workerHead === proof.exportedCommit) {
+      exportFirst = false;
+    }
+  }
   // Proof first: a worker whose HEAD already equals the durable exported tip and
   // whose tree is clean is released without touching it. Anything else from a
   // live ACTIVE/RESULT_READY session is exported once and re-proven; if the
   // export or the re-proof fails, the worker is KEPT (edits and allocation).
-  const removal = await removeWorkerVerified(ctx, fresh, { exportFirst: true, prepare });
+  // The sweep-only guard above opts an already-exported (even dirty) worker out
+  // of that export.
+  const removal = await removeWorkerVerified(ctx, fresh, { exportFirst, prepare });
   if (removal.released) {
     ctx.store.touch(sessionID, {
       workerName: undefined,

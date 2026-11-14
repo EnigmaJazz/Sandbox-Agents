@@ -335,14 +335,16 @@ describe("idle reaper sweep", () => {
     expect(h.records.get("approving")!.workerName).toBe("worker-approving");
   });
 
-  test("a dirty live RESULT_READY is re-exported before release; a clean one is released without an export", async () => {
+  test("a dirty RESULT_READY whose HEAD already equals the exported tip is retained without an export; a clean one is released without an export", async () => {
     const h = makeHarness([
       record({ sessionID: "dirty-ready", resultRef: "refs/opencode-sandbox/result/dirty-ready-old" }),
       record({ sessionID: "clean-ready", resultRef: "refs/opencode-sandbox/result/clean-ready" }),
     ]);
-    let dirtyCleared = false;
+    // Harness default: the worker HEAD equals the exported commit. The dirty
+    // worker has no new tip, so the idle sweep must not re-export it: the
+    // removal proof retains it (unproven-clean) and its published result stays.
     h.ctx.adapter.exec = h.execStatus((worker) =>
-      worker === "worker-dirty-ready" && !dirtyCleared ? dirtyStatus() : cleanStatus(),
+      worker === "worker-dirty-ready" ? dirtyStatus() : cleanStatus(),
     );
     const prepared: string[] = [];
 
@@ -353,28 +355,95 @@ describe("idle reaper sweep", () => {
       undefined,
       async (_ctx, id) => {
         prepared.push(id);
-        // The export commits the worker tree: it is clean AFTER the export,
-        // which is what makes the re-proof (HEAD == exported tip) pass.
-        dirtyCleared = true;
         return `refs/opencode-sandbox/result/${id}-new`;
       },
     );
 
-    expect(reaped).toBe(2);
-    // Only the dirty worker needed an export: the clean direction is the
-    // positive control that a clean RESULT_READY is released WITHOUT one.
-    expect(prepared).toEqual(["dirty-ready"]);
-    expect([...h.removed].sort()).toEqual(["worker-clean-ready", "worker-dirty-ready"]);
+    expect(reaped).toBe(1);
+    // The clean direction is the positive control that a clean RESULT_READY is
+    // released WITHOUT an export; the dirty-at-HEAD worker contributes no reap.
+    // Supersession: dirty-RESULT_READY export coverage remains in the untouched
+    // pressure test ("a dirty RESULT_READY is re-exported before a pressure
+    // release") and in the SANDBOX_ACTIVE dirty tests; a sweep-path RESULT_READY
+    // with a new tip still takes the export branch (next-but-one test).
+    expect(prepared).toEqual([]);
+    expect(h.removed).toEqual(["worker-clean-ready"]);
     const dirty = h.records.get("dirty-ready")!;
     expect(dirty.state).toBe("RESULT_READY"); // apply/preview/retain still work
-    expect(dirty.resultRef).toBe("refs/opencode-sandbox/result/dirty-ready-new");
-    expect(dirty.resultRef).not.toBe("refs/opencode-sandbox/result/dirty-ready-old");
-    expect(dirty.workerName).toBeUndefined();
-    expect(dirty.workerState).toBe("DESTROYED");
+    expect(dirty.resultRef).toBe("refs/opencode-sandbox/result/dirty-ready-old");
+    expect(dirty.workerName).toBe("worker-dirty-ready");
+    expect(dirty.workerState).toBe("ACTIVE");
+    expect(h.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["dirty-ready"]);
+    expect(h.logs.find((e) => e.action === "release_skipped_dirty")).toMatchObject({
+      sessionID: "dirty-ready",
+    });
     const clean = h.records.get("clean-ready")!;
     expect(clean.resultRef).toBe("refs/opencode-sandbox/result/clean-ready");
     expect(clean.workerName).toBeUndefined();
-    expect(h.logs.map((e) => e.action).sort()).toEqual(["auto_finished", "reaped_result_ready"]);
+    expect(h.logs.map((e) => e.action).sort()).toEqual([
+      "reaped_result_ready",
+      "release_skipped_dirty",
+    ]);
+  });
+
+  test("a held RESULT_READY already exported at HEAD is not re-exported on later sweeps", async () => {
+    const h = makeHarness([record({ sessionID: "held-ready" })]);
+    // Permanent dirty tree whose HEAD already equals the exported commit: the
+    // sweep must never re-run the export for it, on this or any later sweep.
+    h.ctx.adapter.exec = h.execStatus(() => dirtyStatus());
+    const prepared: string[] = [];
+    const prepareStub = async (_ctx: OpContext, id: string) => {
+      prepared.push(id);
+      return `refs/opencode-sandbox/result/${id}-new`;
+    };
+
+    const first = await sweepIdle(h.ctx, 3_600_000, (e) => h.logs.push(e), undefined, prepareStub);
+    const second = await sweepIdle(h.ctx, 3_600_000, (e) => h.logs.push(e), undefined, prepareStub);
+
+    expect(first.reaped).toBe(0);
+    expect(second.reaped).toBe(0);
+    expect(prepared).toEqual([]);
+    const rec = h.records.get("held-ready")!;
+    expect(rec.workerName).toBe("worker-held-ready");
+    expect(rec.workerState).toBe("ACTIVE");
+    expect(h.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["held-ready"]);
+    expect(rec.resultRef).toBe("refs/opencode-sandbox/result/held-ready");
+    expect(h.stopped).toEqual([]);
+    expect(h.removed).toEqual([]);
+    expect(h.logs.map((e) => e.action)).toEqual([
+      "release_skipped_dirty",
+      "release_skipped_dirty",
+    ]);
+    expect(h.logs.some((e) => e.action === "auto_finished_retained")).toBe(false);
+  });
+
+  test("a new worker tip on a RESULT_READY is still exported before release", async () => {
+    const h = makeHarness([record({ sessionID: "new-tip" })]);
+    // A genuinely new commit: the worker HEAD no longer matches the exported
+    // tip, so the sweep must still export it before giving the worker back.
+    h.heads.set("new-tip", "f".repeat(40));
+    const prepared: string[] = [];
+
+    const { reaped } = await sweepIdle(
+      h.ctx,
+      3_600_000,
+      (e) => h.logs.push(e),
+      undefined,
+      async (_ctx, id) => {
+        prepared.push(id);
+        // The export commits the worker tree: its HEAD now equals what the
+        // host-side ref resolves to, which makes the re-proof pass.
+        h.heads.set(id, h.exported.get(id)!);
+        return `refs/opencode-sandbox/result/${id}`;
+      },
+    );
+
+    expect(reaped).toBe(1);
+    expect(prepared).toEqual(["new-tip"]);
+    expect(h.removed).toEqual(["worker-new-tip"]);
+    expect(h.records.get("new-tip")!.workerName).toBeUndefined();
+    expect(h.records.get("new-tip")!.resultRef).toBe("refs/opencode-sandbox/result/new-tip");
+    expect(h.logs.map((e) => e.action)).toEqual(["auto_finished"]);
   });
 
   test("an unreadable git status on a live RESULT_READY keeps the worker and logs release_skipped_dirty", async () => {
@@ -424,13 +493,23 @@ describe("idle reaper sweep", () => {
     const h = makeHarness([record({ sessionID: "racy" })]);
     // F3/D4: the status probe runs INSIDE the lifecycle claim, so only the
     // claim owner probes the worker; the losing path skips without touching it.
+    // The claim owner issues one status probe for the removal proof, plus one
+    // more for the sweep's export-churn guard; only the FIRST is gated, so this
+    // test stays green against a reaper with or without that guard.
     const probes: Array<() => void> = [];
     const baseExec = h.execStatus(() => cleanStatus());
+    let statusCalls = 0;
     h.ctx.adapter.exec = async (worker: string, argv: string[] = []) => {
       if (argv[0] === "git" && argv[1] === "rev-parse") return baseExec(worker, argv);
-      return new Promise<ExecResult>((resolve) => {
-        probes.push(() => resolve(cleanStatus()));
-      });
+      statusCalls++;
+      if (statusCalls === 1) {
+        return new Promise<ExecResult>((resolve) => {
+          probes.push(() => resolve(cleanStatus()));
+        });
+      }
+      // Every probe after the first is released immediately: the guarded sweep
+      // issues two (guard + removal proof), an unguarded one a single probe.
+      return cleanStatus();
     };
     let unblockRemove!: () => void;
     const removeGate = new Promise<void>((resolve) => {
@@ -448,6 +527,7 @@ describe("idle reaper sweep", () => {
     const pressure = await releaseUnderPressure(h.ctx, "waiting");
     expect(pressure.released).toBe(0);
     expect(probes).toHaveLength(1); // still just the owner's probe
+    expect(statusCalls).toBe(1); // the pressure pass added none
 
     probes[0]!();
     await tick(); // the sweep is now inside releaseWorker (remove blocked)
@@ -457,6 +537,10 @@ describe("idle reaper sweep", () => {
     const sweepResult = await sweep;
 
     expect(sweepResult.reaped).toBe(1);
+    // The owner's probes all settled without hanging (one without the sweep
+    // guard, two with it: churn guard + removal proof), and none came from the
+    // losing pressure pass.
+    expect(statusCalls === 1 || statusCalls === 2).toBe(true);
     expect(h.stopped).toEqual(["worker-racy"]); // stop exactly once
     expect(h.removed).toEqual(["worker-racy"]); // remove exactly once
     expect(h.pressureLogs.find((e) => e.action === "pressure_skipped")).toMatchObject({
