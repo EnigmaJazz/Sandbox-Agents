@@ -46,7 +46,7 @@ The writer verifies, and records in its result — it does not assume:
 1. JSON validity of the edited profile after both deletions (e.g. `bun -e` parse or the test run itself, which parses the file).
 2. Test byte-identity: confirm `broker/tests/v2-launch.test.ts` shows zero diff after the edits.
 3. `git status --short` shows only the two expected modified paths (profile + ROUTER-LOG.md), nothing staged.
-4. Entry counts after edit: `filesystem.allow` 23→22 elements, `network.allow_domain` 17→16 elements; `api.anthropic.com`, the `.codegraph` wildcard, the worktrees read grant, review-clones read grant and `meta.version "0.1.3"` all still present.
+4. Entry counts after edit: `filesystem.allow` 62→61 elements, `network.allow_domain` 17→16 elements — **REV 3 CORRECTION: rev 2 said "23→22", which was planner miscounting; the writer's readback (62→61, delta exactly −1) is the correct figure.** `api.anthropic.com`, the `.codegraph` wildcard, the worktrees read grant, review-clones read grant and `meta.version "0.1.3"` all still present.
 5. ROUTER-LOG row uses the exact seven-column format above.
 
 ## Acceptance criteria (Gate 2 evidence)
@@ -59,8 +59,16 @@ The writer verifies, and records in its result — it does not assume:
 ## Budget and check plan
 
 - Pre-code phase (this plan): one investigation pass + compulsory `advisor-spec-pre` + single surface advisor `advisor-security-pre`. Selection rationale: the change surface is a confinement profile — filesystem write grants and network domain allowlist — i.e. the security/config surface; one security advisor is the minimum sufficient. Design/UX, integration, testing and maintainability advisors are skipped: no UI, no cross-service wiring, no new tests (test edits forbidden), no structural change. `planner-evidence` not dispatched: every fact was established by direct planner reads (both profiles, the test file).
-- Post-code phase: compulsory `advisor-spec-post` on the actual diff + the required GREEN run + static diagnostics (`aft_inspect` scoped to `nono/profile/opencode-v2-secure.json`) + JSON-validity check. Independent verifier `gentle-ai-verify` is authorized and will be judged at Gate 2 — the profile IS a named security boundary, so default expectation is yes unless the diff is trivially minimal in evidence.
+- Post-code phase: compulsory `advisor-spec-post` on the actual diff + surface advisor `advisor-security-post` on the confinement delta + the required GREEN run + static diagnostics (`aft_inspect` scoped to `nono/profile/opencode-v2-secure.json`) + JSON-validity check (executed by the suite's JSON.parse). Independent verifier `gentle-ai-verify` authorized; Gate 2 decision recorded with evidence.
 - Search contract: AFT = navigation, CodeGraph = relationships/impact, AST-grep = structure, `sandbox_grep` = bounded literal fallback; no shell-search bypass; evidence outside the repo → `EXTERNAL_CONTEXT_REQUIRED`.
+
+## Gate 2 candidate evidence (observed, initial writer, no correction used)
+
+- Writer `odd-apply`, sandbox session `ses_e24055192ffe67e2duPFxuyNJD`, exported via `sandbox_finish` (ref `refs/opencode-sandbox/result/ses_e24055192ffe67e2duPFxuyNJD`); `sandbox_apply` NOT called, as required.
+- Result commit `4a8a1a34daf7b7dc57b55b51351a3e9685f8490f`; changedPaths exactly `[ROUTER-LOG.md +1/-0, nono/profile/opencode-v2-secure.json +1/-3]`; patch shows exactly the two deletions (worktrees `*/*/.git` removed, `.codegraph` sibling kept; `platform.claude.com` removed, `api.anthropic.com` kept comma-clean); authoredChangedLines 5; patchBytes 3653, not truncated. Test file absent from changedPaths (byte-identical). No broker/src, tracker or host paths.
+- Focused GREEN verbatim: `bun test broker/tests/v2-launch.test.ts` from repo root → **35 pass, 1 skip, 0 fail, 219 expect() calls**; both drift tests pass (:64, :94); the single skip is the pre-existing `nono`-CLI positive-control test, unrelated. Suite JSON.parses the profile at line 32 (validity executed).
+- Counts observed by writer: allow_domain 17→16; filesystem.allow 62→61 (rev-2 brief figure 23→22 was planner miscounting; delta still exactly −1).
+- `aft_inspect` scoped to the profile → PARTIAL, no LSP producer registered for JSON (observed, not a failure); validity executed by the suite.
 
 ## Risks and security residuals (advisor-security-pre, all non-blocking)
 
@@ -77,6 +85,7 @@ The writer verifies, and records in its result — it does not assume:
 ## Revisions
 - r1 2026-11-14T21:30:00Z planner: Gate 1 plan for u1-v2-launch-baseline T1: two-entry profile parity fix; bug investigation; spec-pre + security-pre advisors.
 - r2 2026-11-14T21:32:45Z planner: Gate 1 revision: added writer verification checklist (advisor-spec-pre findings) and security residuals (advisor-security-pre).
+- r3 2026-11-14T21:37:17Z planner: Gate 2 rev: corrected allow-count arithmetic (62→61 per writer readback), recorded Gate 2 candidate evidence.
 
 ## Gates
 - u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
