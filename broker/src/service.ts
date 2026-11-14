@@ -28,7 +28,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { collectStageTestEvidence, registerChainStage, stageShow } from "./staging-chain.ts";
+import { collectStageTestEvidence, registerChainStage, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
@@ -38,6 +38,8 @@ import type { HostReadExecutor } from "./hostread.ts";
 import type { Logger, LogEntry } from "./logging.ts";
 import type { Budget, HostResources, WorkerPool } from "./policy.ts";
 import type { SpawnFn, SpawnResult } from "./msb.ts";
+import { isFullCommitId, materializeReviewClone, reviewCloneRoot, type ReviewCloneSpawn } from "./review-clone.ts";
+import { SddRuntimeExecutor, SddRuntimeError } from "./sdd-runtime.ts";
 import {
   assertArgv,
   assertContent,
@@ -7529,5 +7531,99 @@ export function buildTaskMarkOp(ctx: OpContext): OpHandler {
 export const registerProjectOperationMap = {
   registerProject: buildRegisterProjectOp,
 };
+
+// ---------------------------------------------------------------------------
+// Internal shared-clone stage review composition (P1b).
+//
+// NO handler, public tool or production trigger exists here: P1c owns the
+// trigger, gate-failure semantics, cleanup/retention and candidate binding.
+// The clone identity is derived from a typed stage record and the trusted
+// broker config, never from a request payload.
+// ---------------------------------------------------------------------------
+
+export interface StageReviewCloneInput {
+  chainID: string;
+  n: number;
+  /** Trusted broker runtime executable (never a request field). */
+  runtimeBinary: string;
+  /** Review-binary spawn seam (the existing runtime SpawnFn/env semantics). */
+  spawn: SpawnFn;
+  /** Test/composition seam; production uses the typed `stageShow` read. */
+  acquire?: (chainID: string, n: number) => Promise<{ chain: ChainRecord; stage: StageStatus }>;
+  /** Test seam for the Git legs; production uses the replacement adapter. */
+  gitSpawn?: ReviewCloneSpawn;
+}
+
+export interface StageReviewCloneResult {
+  status: number | null;
+  json: unknown;
+  clonePath: string;
+}
+
+/** Materialise a broker-derived clone for one READY/APPROVED stage and assess it there. */
+export async function reviewStageAtClone(
+  ctx: OpContext,
+  input: StageReviewCloneInput,
+): Promise<StageReviewCloneResult> {
+  const acquire = input.acquire ?? ((chainID: string, n: number) => stageShow(ctx, chainID, n));
+  const { chain, stage } = await acquire(input.chainID, input.n);
+  if (chain.id !== input.chainID) throw new ValidationError("stage review chain does not match the request");
+  if (stage.n !== input.n) throw new ValidationError("stage review stage does not match the request");
+  if (stage.state !== "READY" && stage.state !== "APPROVED") {
+    throw new ValidationError(`stage ${stage.n} is ${stage.state}, not READY or APPROVED`);
+  }
+  const zeroCommit = "0".repeat(40);
+  if (!isFullCommitId(stage.baseline) || stage.baseline === zeroCommit) {
+    throw new ValidationError("stage baseline is not a full commit id");
+  }
+  if (stage.result === undefined || !isFullCommitId(stage.result) || stage.result === zeroCommit) {
+    throw new ValidationError("stage has no full result commit");
+  }
+  // Only an OMITTED attempt means exactly 1 (SPEC-POST-B1): `?? 1` would also
+  // accept an explicit null and materialise an unintended attempt.
+  const attempt = stage.attempt === undefined ? 1 : stage.attempt;
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) throw new ValidationError("stage attempt is invalid");
+  // Approved-source allowlist check BEFORE any clone or Git effect.
+  projectDirFor(ctx, chain.projectID);
+
+  const clone = await materializeReviewClone(
+    {
+      stateDir: ctx.config.stateDir,
+      projectID: chain.projectID,
+      chainID: chain.id,
+      stage: stage.n,
+      ...(stage.attempt === undefined ? {} : { attempt }),
+      baseline: stage.baseline,
+      result: stage.result,
+    },
+    {
+      projects: ctx.config.projects,
+      ...(input.gitSpawn === undefined ? {} : { spawn: input.gitSpawn }),
+    },
+  );
+  // SPEC-POST-B2/SEC-POST-2: the generic runtime `run` keeps its behaviour, so
+  // this helper's review-spawn seam refuses a truncated stream itself and never
+  // hands a byte-capped prefix to the JSON parse (a truncated body can still be
+  // valid JSON, so truncation must be rejected on the flag, not on parse).
+  const reviewSpawn: SpawnFn = async (argv, options) => {
+    const result = await input.spawn(argv, options);
+    if (result.outputTruncated === true || result.stderrTruncated === true) {
+      throw new SddRuntimeError("review assess output exceeded its bound");
+    }
+    return result;
+  };
+  const executor = new SddRuntimeExecutor({
+    binary: input.runtimeBinary,
+    projects: ctx.config.projects,
+    spawn: reviewSpawn,
+    reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
+  });
+  // The clone identity here is broker-derived; no request value reaches it.
+  const assessed = await executor.reviewAssess({ projectDir: clone.path, baseRef: stage.baseline, committedOnly: true });
+  if (assessed.status !== 0) {
+    throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
+  }
+  return { status: assessed.status, json: assessed.json, clonePath: clone.path };
+}
 
 export { formatBytes };

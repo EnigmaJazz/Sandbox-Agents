@@ -12,8 +12,9 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, basename, dirname, relative, resolve, sep } from "node:path";
 import type { ProjectConfig } from "./config.ts";
+import { REVIEW_CLONE_DIR_NAME, reviewClonePathFor } from "./review-clone.ts";
 import { addClosureGuidance, addOperatorGuidance } from "./review-guidance.ts";
 import type { SpawnFn } from "./msb.ts";
 import type { ReviewLens } from "./types.ts";
@@ -163,6 +164,13 @@ export interface SddRuntimeExecutorOptions {
   spawn: SpawnFn;
   outputMaxBytes?: number;
   reviewInputDir?: string;
+  /**
+   * Trusted broker review-clone root (never a request/config field). Only a
+   * dedicated internal executor sets it; `reviewAssess`/`reviewStatus` then
+   * accept a broker-derived clone path inside it, while every other method and
+   * every non-clone path keep ordinary approved-root resolution.
+   */
+  reviewCloneRoot?: string;
 }
 
 export class SddRuntimeError extends Error {
@@ -588,6 +596,80 @@ export class SddRuntimeExecutor {
     return canonicalRoot;
   }
 
+  /**
+   * Private clone-aware resolver for `reviewAssess`/`reviewStatus` only.
+   *
+   * A path outside the trusted review-clone root keeps ordinary approved-root
+   * resolution. A path inside it is prefix-committed: it is reconstructed
+   * through `reviewClonePathFor` (project/chain/stage-N.M) and must be canonical,
+   * so a malformed identity can never fall back to an ordinary root.
+   */
+  private resolveReviewProjectRoot(projectDir: unknown): string {
+    const cloneRoot = this.options.reviewCloneRoot;
+    if (cloneRoot === undefined) return this.resolveProjectRoot(projectDir);
+    assertProjectRootInput(projectDir);
+    const requested = projectDir as string;
+    const root = resolve(cloneRoot);
+    if (basename(root) !== REVIEW_CLONE_DIR_NAME) {
+      throw new ValidationError("configured review clone root is invalid");
+    }
+    // Allow-list by construction (owner decision 2026-11-13: assess/status
+    // accept only the exact configured or canonical project form). Ordinary
+    // resolution is reached ONLY by a string equal to a configured project path,
+    // or by a canonical path (realpath === input: no symlink, `.`, `..`, `//` or
+    // trailing slash) outside the clone root. Every other input goes to the
+    // clone branch, which demands a canonical derived clone identity, so no
+    // spelling or symlink route can reach an approved root from the clone side.
+    // Assumptions this guard cannot enforce: broker-owned ancestors that no
+    // agent can swap between this check and the spawn, no bind-mount aliases,
+    // and a case-sensitive filesystem namespace.
+    let rootReal = root;
+    try {
+      rootReal = realpathSync(root);
+    } catch {
+      // A missing root has no physical alias; the lexical form stands.
+    }
+    const configured = this.options.projects.some((project) => project.path === requested);
+    let canonicalOutside = false;
+    if (!configured) {
+      try {
+        const real = realpathSync(requested);
+        canonicalOutside = real === requested && !isWithin(root, real) && !isWithin(rootReal, real);
+      } catch {
+        canonicalOutside = false;
+      }
+    }
+    if (configured || canonicalOutside) return this.resolveProjectRoot(requested);
+    // Clone branch: raw traversal is refused before normalisation.
+    if (requested.split(sep).includes("..")) {
+      throw new ValidationError("review clone path must not contain a '..' segment");
+    }
+
+    let canonical: string;
+    try {
+      canonical = realpathSync(requested);
+    } catch {
+      throw new ValidationError("review clone path does not resolve on the host");
+    }
+    if (canonical !== requested || !isWithin(root, canonical)) {
+      throw new ValidationError("review clone path must be a canonical path inside the review clone root");
+    }
+    const parts = relative(root, canonical).split(sep);
+    if (parts.length !== 3) {
+      throw new ValidationError("review clone path must name project/chain/stage");
+    }
+    const stage = /^stage-([1-9][0-9]*)\.([1-9][0-9]*)$/.exec(parts[2]!);
+    if (!stage) throw new ValidationError("review clone stage component is invalid");
+    let expected: string;
+    try {
+      expected = reviewClonePathFor(dirname(root), parts[0]!, parts[1]!, Number(stage[1]), Number(stage[2]));
+    } catch {
+      throw new ValidationError("review clone identity is invalid");
+    }
+    if (expected !== canonical) throw new ValidationError("review clone path is not a derived clone identity");
+    return canonical;
+  }
+
   async status(
     projectDir: unknown,
     options: { change?: unknown; contract?: unknown } = {},
@@ -660,7 +742,7 @@ export class SddRuntimeExecutor {
     expectedUntrackedInventory?: unknown;
     intendedUntracked?: unknown;
   }): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+    const projectRoot = this.resolveReviewProjectRoot(payload.projectDir);
     return this.run(
       buildReviewAssessArgv({
         binary: this.options.binary,
@@ -711,7 +793,7 @@ export class SddRuntimeExecutor {
     lenses?: unknown;
     lensesReason?: unknown;
   }): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+    const projectRoot = this.resolveReviewProjectRoot(payload.projectDir);
     const result = await this.run(
       buildReviewStatusArgv({
         binary: this.options.binary,
@@ -910,7 +992,11 @@ export class SddRuntimeExecutor {
     // stdout carries provider-issued lifecycle tokens that later argv
     // positions must receive verbatim, so it is returned exactly as emitted.
     // The spawn already enforces `maxOutputBytes` (512 KiB); only
-    // stderr/diagnostics are redacted and capped here.
+    // stderr/diagnostics are redacted and capped here. Truncation is NOT
+    // rejected on this generic path: `reviewStageAtClone` (service.ts) wraps
+    // its review spawn and refuses a truncated stream on the flag
+    // (SPEC-POST-B2, covered by its D1 and review-clone tests), and ordinary
+    // assess/status callers keep their existing semantics.
     const stdout = result.stdout;
     const stderr = redactOutput ? capAndRedact(result.stderr) : result.stderr;
     if (stdout.trim().length === 0) {
