@@ -132,139 +132,144 @@ Commands:
   }
   const client: BrokerClient = await createBrokerClient({ socketPath: brokerSocketPath() });
 
-  switch (command) {
-    case "doctor":
-      await client.close();
-      await doctor();
-      break;
+  // The client is connected eagerly above, so a refused command throws with the
+  // socket still open and keeps the event loop alive. Close it on every path.
+  try {
+    switch (command) {
+      case "doctor":
+        await client.close();
+        await doctor();
+        break;
 
-    case "list": {
-      const { workers } = (await client.request("listWorkers", "sandboxctl")) as {
-        workers: { workerName: string; sessionID: string; projectID: string; state: string }[];
-      };
-      for (const w of workers) {
-        console.log(`${w.workerName}\t${w.sessionID}\t${w.projectID}\t${w.state}`);
-      }
-      if (workers.length === 0) console.log("(no workers)");
-      break;
-    }
-
-    case "status": {
-      const session = requireSession(sessionArg);
-      const status = (await client.request("workerStatus", session)) as Record<string, unknown>;
-      console.log(JSON.stringify(status, null, 2));
-      break;
-    }
-
-    case "metrics": {
-      const metrics = (await client.request("metrics", "sandboxctl")) as Record<string, unknown>;
-      console.log(JSON.stringify(metrics, null, 2));
-      break;
-    }
-
-    case "diff": {
-      const session = requireSession(sessionArg);
-      const { stat, diff } = (await client.request("diff", session)) as { stat: string; diff: string };
-      console.log(stat);
-      if (diff.trim().length > 0) console.log(diff);
-      break;
-    }
-
-    case "keep": {
-      const session = requireSession(sessionArg);
-      if (!(await confirm(`Keep result for session ${session} (destroy worker, retain result ref)?`))) {
-        console.log("aborted");
+      case "list": {
+        const { workers } = (await client.request("listWorkers", "sandboxctl")) as {
+          workers: { workerName: string; sessionID: string; projectID: string; state: string }[];
+        };
+        for (const w of workers) {
+          console.log(`${w.workerName}\t${w.sessionID}\t${w.projectID}\t${w.state}`);
+        }
+        if (workers.length === 0) console.log("(no workers)");
         break;
       }
-      const result = await client.request("keepResult", session, { confirm: "KEEP" });
-      console.log(JSON.stringify(result));
-      break;
-    }
 
-    case "discard": {
-      const session = requireSession(sessionArg);
-      if (!(await confirm(`Discard result and destroy worker for session ${session}?`))) {
-        console.log("aborted");
+      case "status": {
+        const session = requireSession(sessionArg);
+        const status = (await client.request("workerStatus", session)) as Record<string, unknown>;
+        console.log(JSON.stringify(status, null, 2));
         break;
       }
-      const result = await client.request("discardResult", session, { confirm: "REJECT" });
-      console.log(JSON.stringify(result));
-      break;
-    }
 
-    case "stop": {
-      const session = requireSession(sessionArg);
-      const result = await client.request("destroyWorker", session);
-      console.log(JSON.stringify(result));
-      break;
-    }
-
-    case "inspect-unexported": {
-      const session = requireSession(sessionArg);
-      const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
-      console.log(formatUnexportedReport(report).join("\n"));
-      break;
-    }
-
-    case "force-release": {
-      const session = requireSession(sessionArg);
-      if (!stdin.isTTY || !stdout.isTTY) {
-        throw new Error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
-      }
-      const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
-      console.log(formatUnexportedReport(report).join("\n"));
-      const prompt = `Releasing stops every process in worker ${escapeForTerminal(report.workerName)}, then destroys it and everything above that is not in the export. The exported result ${escapeForTerminal(report.exportedCommit)} is kept.`;
-      if (!(await confirmTyped(prompt, session))) {
-        console.log("aborted");
+      case "metrics": {
+        const metrics = (await client.request("metrics", "sandboxctl")) as Record<string, unknown>;
+        console.log(JSON.stringify(metrics, null, 2));
         break;
       }
-      const result = await client.request("forceReleaseUnexported", session, {
-        confirm: "DESTROY_UNEXPORTED",
-        lossDigest: report.lossDigest,
-      });
-      console.log(JSON.stringify(result));
-      break;
-    }
 
-    case "cleanup": {
-      const { workers } = (await client.request("listWorkers", "sandboxctl")) as {
-        workers: { sessionID: string }[];
-      };
-      if (workers.length === 0) {
-        console.log("no workers to clean up");
+      case "diff": {
+        const session = requireSession(sessionArg);
+        const { stat, diff } = (await client.request("diff", session)) as { stat: string; diff: string };
+        console.log(stat);
+        if (diff.trim().length > 0) console.log(diff);
         break;
       }
-      if (!(await confirm(`Destroy ${workers.length} worker(s)? (results, if any, are retained)`))) {
-        console.log("aborted");
+
+      case "keep": {
+        const session = requireSession(sessionArg);
+        if (!(await confirm(`Keep result for session ${session} (destroy worker, retain result ref)?`))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("keepResult", session, { confirm: "KEEP" });
+        console.log(JSON.stringify(result));
         break;
       }
-      for (const w of workers) {
-        await client.request("destroyWorker", w.sessionID).catch((err) => {
-          console.error(`  ${w.sessionID}: ${err instanceof Error ? err.message : err}`);
+
+      case "discard": {
+        const session = requireSession(sessionArg);
+        if (!(await confirm(`Discard result and destroy worker for session ${session}?`))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("discardResult", session, { confirm: "REJECT" });
+        console.log(JSON.stringify(result));
+        break;
+      }
+
+      case "stop": {
+        const session = requireSession(sessionArg);
+        const result = await client.request("destroyWorker", session);
+        console.log(JSON.stringify(result));
+        break;
+      }
+
+      case "inspect-unexported": {
+        const session = requireSession(sessionArg);
+        const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
+        console.log(formatUnexportedReport(report).join("\n"));
+        break;
+      }
+
+      case "force-release": {
+        const session = requireSession(sessionArg);
+        if (!stdin.isTTY || !stdout.isTTY) {
+          throw new Error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
+        }
+        const report = (await client.request("inspectUnexported", session)) as UnexportedReportView;
+        console.log(formatUnexportedReport(report).join("\n"));
+        const prompt = `Releasing stops every process in worker ${escapeForTerminal(report.workerName)}, then destroys it and everything above that is not in the export. The exported result ${escapeForTerminal(report.exportedCommit)} is kept.`;
+        if (!(await confirmTyped(prompt, session))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("forceReleaseUnexported", session, {
+          confirm: "DESTROY_UNEXPORTED",
+          lossDigest: report.lossDigest,
         });
-      }
-      console.log("cleanup done");
-      break;
-    }
-
-    case "apply": {
-      const session = requireSession(sessionArg);
-      const { stat } = (await client.request("diff", session)) as { stat: string };
-      console.log(`Proposed B->C delta for ${session}:\n${stat}`);
-      if (!(await confirm("Apply this result to the host project? (S15: explicit approval)"))) {
-        console.log("aborted");
+        console.log(JSON.stringify(result));
         break;
       }
-      const result = await client.request("applyResult", session, { confirm: "APPLY" });
-      console.log(JSON.stringify(result));
-      break;
-    }
 
-    default:
-      console.error(`unknown command: ${command}`);
-      process.exitCode = 2;
+      case "cleanup": {
+        const { workers } = (await client.request("listWorkers", "sandboxctl")) as {
+          workers: { sessionID: string }[];
+        };
+        if (workers.length === 0) {
+          console.log("no workers to clean up");
+          break;
+        }
+        if (!(await confirm(`Destroy ${workers.length} worker(s)? (results, if any, are retained)`))) {
+          console.log("aborted");
+          break;
+        }
+        for (const w of workers) {
+          await client.request("destroyWorker", w.sessionID).catch((err) => {
+            console.error(`  ${w.sessionID}: ${err instanceof Error ? err.message : err}`);
+          });
+        }
+        console.log("cleanup done");
+        break;
+      }
+
+      case "apply": {
+        const session = requireSession(sessionArg);
+        const { stat } = (await client.request("diff", session)) as { stat: string };
+        console.log(`Proposed B->C delta for ${session}:\n${stat}`);
+        if (!(await confirm("Apply this result to the host project? (S15: explicit approval)"))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("applyResult", session, { confirm: "APPLY" });
+        console.log(JSON.stringify(result));
+        break;
+      }
+
+      default:
+        console.error(`unknown command: ${command}`);
+        process.exitCode = 2;
+    }
+  } finally {
+    await client.close();
   }
-  await client.close();
 }
 
 await main().catch((err) => {
