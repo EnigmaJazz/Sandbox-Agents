@@ -84,3 +84,6 @@ Allowed edit surfaces: broker/src/reaper.ts, broker/tests/reaper.test.ts ONLY. N
 
 ## Revisions
 - r1 2026-11-14T21:48:18Z planner: Planner-finalised plan v2 for Gate 1. Gate log required an existing plan document; no draft existed per brief — first authoritative write.
+
+## Gates
+- q145-reaper-reexport-churn-u1 PASS 2026-11-14T21:48:45Z planner ref=odd/tasks/q145-reaper-reexport-churn-u1.md rev1 commit b9226d66cd75eac6b691aca093e252cd8cdcbc4e; advisors ses_e2401ed2affeWXirjPYo0ZAMTb (spec-pre), ses_e2401ed29ffeOlnceCJSoWCR71 (integration-pre)
