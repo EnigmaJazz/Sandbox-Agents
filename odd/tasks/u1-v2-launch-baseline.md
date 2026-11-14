@@ -117,3 +117,4 @@ Forbidden: any other profile entry, `broker/src/**`, `scripts/**`, `opencode/**`
 - u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
 - u1-v2-launch-baseline PASS 2026-11-14T21:39:54Z planner ref=plan rev4 771dbfd; result 4a8a1a3; spec-post ses_e24010fadffeJ8C3mSe4CE5hKF; security-post ses_e24010faeffe0GimwIWinw0c3y; verify denied; no correction used
 - T1 PASS 2026-11-14T23:03:24Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev6 11c118e286a0b10b77dc8b3be9512babdab5b643; spec-pre ses_e23c4a17cffeNtJI5Y0QmMLJAt; security-pre ses_e23c4a17dffeSLIr8m7KPWkTSh
+- T1 PASS 2026-11-14T23:18:31Z planner ref=plan rev6 11c118e; result 56d0f0b7; spec-post ses_e23a7ead3ffeOC9yr5BkgntMEt SPEC-OK; security-post ses_e23a7ead3ffd5j1WLLFN91VxeG SECURITY-OK; verifier assessed not owed
