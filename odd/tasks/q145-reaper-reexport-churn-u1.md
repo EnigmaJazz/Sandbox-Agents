@@ -87,3 +87,4 @@ Allowed edit surfaces: broker/src/reaper.ts, broker/tests/reaper.test.ts ONLY. N
 
 ## Gates
 - q145-reaper-reexport-churn-u1 PASS 2026-11-14T21:48:45Z planner ref=odd/tasks/q145-reaper-reexport-churn-u1.md rev1 commit b9226d66cd75eac6b691aca093e252cd8cdcbc4e; advisors ses_e2401ed2affeWXirjPYo0ZAMTb (spec-pre), ses_e2401ed29ffeOlnceCJSoWCR71 (integration-pre)
+- q145-reaper-reexport-churn-u1 PASS 2026-11-14T22:26:11Z planner ref=frozen 10792060c373d3f59d34e5b4aedf70e449966d36 S17-unapplied; spec-post ses_e23d7bab5ffepb3cr6HoyyCreZ; plan rev1 b9226d66cd75eac6b691aca093e252cd8cdcbc4e
