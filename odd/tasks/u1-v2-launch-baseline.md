@@ -70,6 +70,21 @@ The writer verifies, and records in its result — it does not assume:
 - Counts observed by writer: allow_domain 17→16; filesystem.allow 62→61 (rev-2 brief figure 23→22 was planner miscounting; delta still exactly −1).
 - `aft_inspect` scoped to the profile → PARTIAL, no LSP producer registered for JSON (observed, not a failure); validity executed by the suite.
 
+## Post-code advice (raw verdicts, sessions)
+
+- **advisor-spec-post** (`ses_e24010fadffeJ8C3mSe4CE5hKF`): **SPEC-OK** on relayed evidence. SP-1–SP-7: every spec string and AC met; the `api.anthropic.com` comma fix changes line bytes but not the entry value (sanctioned JSON handling, not an "other entry changed" violation). SP-8: the appended ROUTER-LOG row's text is unverified (+1/−0 known); records-only, non-security, owner sees exact bytes at commit — acceptable for Gate 2, must not be silently dropped. SP-9: the focused run satisfies AC1 but is not a global no-regression proof; owner should run the full non-gated `bun test` from the repo root before committing (gated suites stay out of scope per AGENTS.md). SP-12: **no correction round needed; the one allowed round is held in reserve** for exactly a failed owner full-suite run or a malformed row.
+- **advisor-security-post** (`ses_e24010faeffe0GimwIWinw0c3y`): **SECURITY-OK**. SEC-1: +1/−3 decomposes exactly as two deletions plus the comma fix. SEC-2: pure narrowing, no unintended third entry. SEC-4: zero new risk introduced by the change. SEC-5: pre-code residuals sufficient as the risk record. SEC-6: independent re-verification not warranted (patch quoted exactly, tests executed, parity tests validate semantics). SEC-7: delivery mechanism correct for S17 profile paths.
+- **gentle-ai-verify**: dispatch attempt returned `permission.rejected` (observed) — the seat is not available to the planner role. Combined with SEC-6 (re-verification unwarranted on this evidence set), the verifier decision is: attempted, denied, and not required. Recorded per plan authorization, not silently skipped.
+
+## Gate 2 outcome and owner checklist
+
+Gate 2: **PASS** (technical only; recorded in the append-only gate log). Non-blocking follow-ups, owner-side, before/with the manual commit:
+
+1. Land the frozen result via `host_sandbox_result_install` bound to result commit `4a8a1a34daf7b7dc57b55b51351a3e9685f8490f`, then commit the exact paths by hand (profile + ROUTER-LOG.md).
+2. Run the full non-gated `bun test` from the repo root before committing (SP-9): expect the RED pair gone, 0 fail; if any newly failing test is caused by the deletions, that triggers the reserved correction round (one fresh session, deviation-only).
+3. Eyeball the appended ROUTER-LOG row against the seven-column format (SP-8): `| Date | Task | Class | Reclassification | Review outcome | Probe | Evidence |`.
+4. Gated suites (`SANDBOX_GATED_TESTS=...`) remain out of scope unless the environment supports them.
+
 ## Risks and security residuals (advisor-security-pre, all non-blocking)
 
 - JSON comma handling at the `allow_domain` tail (handled explicitly above; AC2 validates).
@@ -86,6 +101,7 @@ The writer verifies, and records in its result — it does not assume:
 - r1 2026-11-14T21:30:00Z planner: Gate 1 plan for u1-v2-launch-baseline T1: two-entry profile parity fix; bug investigation; spec-pre + security-pre advisors.
 - r2 2026-11-14T21:32:45Z planner: Gate 1 revision: added writer verification checklist (advisor-spec-pre findings) and security residuals (advisor-security-pre).
 - r3 2026-11-14T21:37:17Z planner: Gate 2 rev: corrected allow-count arithmetic (62→61 per writer readback), recorded Gate 2 candidate evidence.
+- r4 2026-11-14T21:39:50Z planner: Gate 2 rev: post-code raw verdicts (SPEC-OK/SECURITY-OK), verifier denial recorded, owner checklist with reserved correction round.
 
 ## Gates
 - u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
