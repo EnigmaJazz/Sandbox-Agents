@@ -84,6 +84,11 @@ function env(): Env {
     resources: { cpuCount: 16, totalMemBytes: 64 * GiB },
   });
   ctx.store.touch("orch", { agent: ORCH });
+  // P1c-A: a real assessor would materialise a clone and spawn the review runtime; this suite proves rework/reconcile semantics with a passive broker-derived seam.
+  (ctx as unknown as { stageReviewAssess?: (chainID: string, n: number) => Promise<unknown> }).stageReviewAssess = async (chainID: string, n: number) => {
+    const stage = (await chainStatus(ctx, chainID)).stages.find((candidate) => candidate.n === n);
+    return { status: 0, json: { review_due: false }, clonePath: "", result: stage?.result };
+  };
   ctx.store.touch("rev", { agent: REVIEWER });
   ctx.store.touch("plain", {});
   ctx.store.touch("wrk", { agent: "worker" });

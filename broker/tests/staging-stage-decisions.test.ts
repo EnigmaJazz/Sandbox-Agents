@@ -18,8 +18,8 @@ import { spawnArgv } from "../src/msb.ts";
 import { PolicyError } from "../src/policy.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { authorizeHostDispatch, buildToolAdmissionOp, type OpContext } from "../src/service.ts";
-import { chainCreate } from "../src/staging-chain.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, type OpContext } from "../src/service.ts";
+import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
 
@@ -86,6 +86,11 @@ function fixture(): Env {
   const internals = server as unknown as { ctx: Env["ctx"]; dispatch(req: BrokerRequestEnvelope): Promise<unknown> };
   (internals.ctx as { git: unknown }).git = { runnerMode: "real", spawn: spawnArgv };
   const ctx = internals.ctx;
+  // P1c-A assessor seam: production materialises a clone and spawns; these fixtures prove the gate (review-clone.test.ts proves clone composition).
+  (ctx as unknown as { stageReviewAssess?: (chainID: string, n: number) => Promise<unknown> }).stageReviewAssess = async (chainID: string, n: number) => {
+    const { stage } = await stageShow(ctx, chainID, n);
+    return { status: 0, json: { review_due: false }, clonePath: "", result: stage.result };
+  };
   ctx.store.touch("orch", { agent: ORCH });
   ctx.store.touch("rev", { agent: REVIEWER });
   ctx.store.touch("plain", {});
@@ -464,6 +469,88 @@ describe("protected (S17) stages: approvable per stage, never applied through th
     const e = fixture();
     await e.decide("stageApprove", 1);
     expect((await history(e, 1))[0].protectedConfirmed).toBeUndefined();
+  });
+});
+
+describe("P1c-A: the approval gate records a native-review assessment", () => {
+  const assess = (e: Env, value: (chainID: string, n: number) => Promise<unknown>) => { (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = value; };
+
+  test("assessmentTier pins the envelope map: explicit tier wins, review_due:false is passive, anything else fails closed to high", () => {
+    const cases: Array<[unknown, string]> = [
+      [{ status: 0, json: { tier: "high" } }, "high"],
+      [{ status: 0, json: { assessment: { tier: "medium" } } }, "medium"],
+      [{ status: 0, json: { tier: "passive" } }, "passive"],
+      [{ status: 0, json: { review_due: false } }, "passive"],
+      [{ status: 0, json: { review_due: true } }, "high"],
+      [{ status: 0, json: { tier: "urgent" } }, "high"],
+      [{ status: 0, json: { tier: "urgent", review_due: false } }, "high"],
+      [{ status: 1, json: { tier: "passive" } }, "high"],
+      [{ status: 0, json: "not-json" }, "high"],
+      [undefined, "high"],
+    ];
+    for (const [input, tier] of cases) expect(assessmentTier(input)).toBe(tier);
+  });
+
+  test.each([
+    ["an assessor that refuses to spawn", (_e: Env) => { throw new Error("spawn refused"); }],
+    ["a non-zero assessor exit", (e: Env) => ({ status: 1, json: { review_due: false }, clonePath: "", result: e.s1 })],
+    ["unparseable assessor output", (e: Env) => ({ status: 0, json: "not-json", clonePath: "", result: e.s1 })],
+    ["a tier outside high/medium/passive", (e: Env) => ({ status: 0, json: { tier: "urgent" }, clonePath: "", result: e.s1 })],
+  ] as const)("%s refuses approval with the one shared error, leaves READY and records nothing", async (_label, make) => {
+    const e = fixture();
+    assess(e, async () => make(e));
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /stage review assessment failed/);
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+    expect(await history(e, 1)).toEqual([]);
+  });
+
+  test("a passive assessment approves and records tier + reviewedCandidate, exposed by stageShow and stageList", async () => {
+    const e = fixture();
+    const out = await e.decide("stageApprove", 1);
+    expect(out).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    const { stage } = await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 });
+    expect(stage).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    expect(stage.history[0]).toMatchObject({ event: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    const listed = (await e.dispatch("stageList", "rev", { chainID: e.chain })).stages.find((candidate: any) => candidate.n === 1);
+    expect(Object.keys(listed).sort()).toEqual(["baseline", "changedPaths", "history", "n", "result", "reviewedCandidate", "sessionID", "state", "tier", "touchesProtected"]);
+  });
+
+  test.each(["medium", "high"] as const)("an explicit %s tier approves only the candidate the broker assessed", async (tier) => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json: { tier, review_due: false }, clonePath: "", result: e.s1 }));
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ tier, reviewedCandidate: e.s1 });
+  });
+
+  test.each([
+    ["an absent candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "" }), /reviewed candidate/],
+    ["a different candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "", result: e.s2 }), /reviewed candidate/],
+    ["review_due:true with a passive tier", (e: Env) => ({ status: 0, json: { tier: "passive", review_due: true }, clonePath: "", result: e.s1 }), /review_due/],
+  ] as const)("%s is refused, leaving READY and recording nothing", async (_label, make, pattern) => {
+    const e = fixture();
+    assess(e, async () => make(e));
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), pattern);
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+    expect(await history(e, 1)).toEqual([]);
+  });
+
+  test("an assessor that never settles is bounded and refused, never approved", async () => {
+    const e = fixture();
+    assess(e, () => new Promise(() => {}));
+    (e.ctx as unknown as { stageReviewAssessTimeoutMs?: number }).stageReviewAssessTimeoutMs = 25;
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(/stage review assessment failed/);
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+    expect(await history(e, 1)).toEqual([]);
+  });
+
+  test("stageApply refuses a legacy APPROVED event with no reviewed candidate and never touches the host", async () => {
+    const e = fixture();
+    const file = join(e.stateDir, "chains", `${e.chain}.decisions.json`);
+    writeFileSync(file, JSON.stringify({
+      events: [{ n: 1, event: "APPROVED", result: e.s1, at: new Date().toISOString(), by: { sessionID: "rev", agent: REVIEWER } }],
+    }));
+    await refusedLeavesHost(e, () => e.decide("stageApply", 1), /reviewed candidate/);
+    expect((await history(e, 1)).map((event) => event.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
   });
 });
 

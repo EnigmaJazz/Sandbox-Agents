@@ -1678,10 +1678,8 @@ describe("shared-clone review authority (D1)", () => {
     const out = await reviewStageAtClone(ctx, {
       chainID,
       n: 1,
-      runtimeBinary: "gentle-ai",
-      spawn,
       acquire: async () => ({ chain, stage }),
-    });
+    }, { reviewSpawn: spawn });
     expect(existsSync(out.clonePath)).toBe(true);
     // An omitted attempt is attempt 1: the clone is the stage-1.1 leaf, asserted independently.
     expect(basename(out.clonePath)).toBe("stage-1.1");
@@ -1725,11 +1723,12 @@ describe("shared-clone review authority (D1)", () => {
     const chain = { id: chainID, projectID: "repo", lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z", ...chainOverride };
     const full = { n: 1, sessionID: "session-1", state: "READY", baseline: fixture.baseline, result: fixture.result, ...stage };
     return {
-      chainID,
-      n: 1,
-      runtimeBinary: "gentle-ai",
-      spawn,
-      acquire: async () => ({ chain, stage: full }) as unknown as { chain: ChainRecord; stage: StageStatus },
+      input: {
+        chainID,
+        n: 1,
+        acquire: async () => ({ chain, stage: full }) as unknown as { chain: ChainRecord; stage: StageStatus },
+      },
+      seams: { reviewSpawn: spawn },
     };
   }
 
@@ -1753,7 +1752,8 @@ describe("shared-clone review authority (D1)", () => {
       const calls: Array<{ argv: string[]; cwd?: string }> = [];
       const spawn = reviewSpawn(calls);
       const ctx = reviewCtx(fixture, spawn);
-      await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, stage, chain)), name).rejects.toThrow(message);
+      const { input, seams } = stageInput(fixture, spawn, stage, chain);
+      await expect(reviewStageAtClone(ctx, input, seams), name).rejects.toThrow(message);
       expect(calls, name).toHaveLength(0);
       expect(existsSync(join(fixture.stateDir, "review-clones")), name).toBe(false);
     }
@@ -1769,7 +1769,8 @@ describe("shared-clone review authority (D1)", () => {
         return { status: 0, stdout: JSON.stringify({ risk: "low" }), stderr: "", timedOut: false, [flag]: true };
       };
       const ctx = reviewCtx(fixture, spawn);
-      await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {})), flag).rejects.toThrow(/review assess output exceeded its bound/);
+      const { input, seams } = stageInput(fixture, spawn, {});
+      await expect(reviewStageAtClone(ctx, input, seams), flag).rejects.toThrow(/review assess output exceeded its bound/);
       expect(spawned, flag).toBe(1);
     }
   });
@@ -1778,7 +1779,8 @@ describe("shared-clone review authority (D1)", () => {
     const fixture = stageFixture();
     const spawn: SpawnFn = async () => ({ status: 3, stdout: JSON.stringify({ error: "refused" }), stderr: "", timedOut: false });
     const ctx = reviewCtx(fixture, spawn);
-    await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {}))).rejects.toThrow(/review assess exited with status 3/);
+    const { input, seams } = stageInput(fixture, spawn, {});
+    await expect(reviewStageAtClone(ctx, input, seams)).rejects.toThrow(/review assess exited with status 3/);
   });
 
   test("a timed-out assess spawn is refused as a runtime timeout, never parsed", async () => {
@@ -1790,7 +1792,8 @@ describe("shared-clone review authority (D1)", () => {
       return { status: 0, stdout: JSON.stringify({ risk: "low" }), stderr: "", timedOut: true };
     };
     const ctx = reviewCtx(fixture, spawn);
-    await expect(reviewStageAtClone(ctx, stageInput(fixture, spawn, {}))).rejects.toThrow("SDD runtime command timed out");
+    const { input, seams } = stageInput(fixture, spawn, {});
+    await expect(reviewStageAtClone(ctx, input, seams)).rejects.toThrow("SDD runtime command timed out");
     expect(spawned).toBe(1);
   });
 
@@ -1799,7 +1802,8 @@ describe("shared-clone review authority (D1)", () => {
     const calls: Array<{ argv: string[]; cwd?: string }> = [];
     const spawn = reviewSpawn(calls);
     const ctx = reviewCtx(fixture, spawn);
-    const out = await reviewStageAtClone(ctx, stageInput(fixture, spawn, { state: "APPROVED", attempt: 2 }));
+    const { input, seams } = stageInput(fixture, spawn, { state: "APPROVED", attempt: 2 });
+    const out = await reviewStageAtClone(ctx, input, seams);
     expect(basename(out.clonePath)).toBe("stage-1.2");
     expect(calls.map((call) => call.cwd)).toEqual([out.clonePath]);
   });

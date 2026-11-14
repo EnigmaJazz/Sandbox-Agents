@@ -34,6 +34,7 @@ import { buildChangedPathsArgv, buildCheckArgv, checkProtectedPaths, parseNulDel
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
 import {
+  assessmentTier,
   authorizeHostDispatch,
   buildApplyPreview,
   ensureCompleteApplyPreview,
@@ -42,11 +43,14 @@ import {
   projectDirFor,
   rawChangesBetween,
   resolveCanonicalProjectRoot,
+  reviewStageAtClone,
   writeFileAtomic,
   pruneTestRunLogs,
   writeTestRunLog,
   type OpContext,
   type OpHandler,
+  type ReviewTier,
+  type StageReviewCloneResult,
 } from "./service.ts";
 import { StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
@@ -79,6 +83,10 @@ export interface StageEvent {
   protectedConfirmed?: true;
   /** APPLIED by `stageReconcile`: the host content was verified, not applied by the broker. */
   reconciled?: true;
+  /** P1c-A: the native-review assessment tier recorded with an APPROVED event. */
+  tier?: ReviewTier;
+  /** P1c-A: the pinned stage result commit the assessment actually reviewed. */
+  reviewedCandidate?: string;
 }
 
 export interface StageStatus {
@@ -96,6 +104,10 @@ export interface StageStatus {
   history?: StageEvent[];
   /** Ids of the broker's stage-bound testRun logs (D30), present only when evidence was recorded. A pointer, never trusted: gateVerdictAuto re-validates the log. */
   testRunRefs?: string[];
+  /** P1c-A: from the newest APPROVED event — the assessment tier. */
+  tier?: ReviewTier;
+  /** P1c-A: from the newest APPROVED event — the reviewed candidate commit. */
+  reviewedCandidate?: string;
 }
 
 export interface ChainStatus {
@@ -230,7 +242,9 @@ function loadEvents(ctx: OpContext, id: string): StageEvent[] {
   const valid = (e: Partial<StageEvent>): boolean =>
     Number.isInteger(e.n) && (e.n as number) >= 1 && EVENT_NAMES.includes(e.event as StageEvent["event"]) && typeof e.result === "string" && SHA_RE.test(e.result) &&
     typeof e.at === "string" && typeof e.by?.sessionID === "string" && typeof e.by.agent === "string" &&
-    (e.attempt === undefined || (Number.isInteger(e.attempt) && e.attempt >= 2));
+    (e.attempt === undefined || (Number.isInteger(e.attempt) && e.attempt >= 2)) &&
+    (e.tier === undefined || e.tier === "high" || e.tier === "medium" || e.tier === "passive") &&
+    (e.reviewedCandidate === undefined || (typeof e.reviewedCandidate === "string" && SHA_RE.test(e.reviewedCandidate)));
   if (!Array.isArray(parsed.events) || !parsed.events.every((e) => typeof e === "object" && e !== null && valid(e))) {
     throw new StateError(`corrupt decision record ${id}: shape validation failed`);
   }
@@ -277,6 +291,10 @@ async function chainStages(ctx: OpContext, id: string): Promise<{ chain: ChainRe
     const stage: StageStatus = { n, sessionID: s.sessionID, state, ...attemptField(s.chain), baseline };
     const own = events.filter((e) => e.n === n); // every attempt: a rebuild keeps its predecessors' history
     if (own.length > 0) stage.history = own;
+    // P1c-A: the reviewer sees the assessment recorded with the newest APPROVED event of this attempt.
+    const approved = own.filter((e) => attemptOf(e) === attempt && e.event === "APPROVED").pop();
+    if (approved?.tier !== undefined) stage.tier = approved.tier;
+    if (approved?.reviewedCandidate !== undefined) stage.reviewedCandidate = approved.reviewedCandidate;
     if (result) {
       const diff = await git(buildChangedPathsArgv(baseline, result));
       const parsed = parseNulDelimitedPaths(diff.stdout);
@@ -603,15 +621,52 @@ function protectedConfirmed(p: Record<string, unknown>, stage: StageStatus): boo
   return stage.touchesProtected === true;
 }
 
+/** P1c-A: the ONE refusal for an assessment that could not be obtained or read. */
+const STAGE_ASSESS_FAILED = "stage review assessment failed: the stage stays READY and no APPROVED event was recorded";
+const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): the broker cannot approve it until the review-record binding lands (NEEDS_INPUT)";
+const STAGE_CANDIDATE_MISMATCH = "stage review assessment did not cover the reviewed candidate (the pinned result commit): no APPROVED event was recorded";
+const STAGE_ASSESS_TIMEOUT_MS = 120_000;
+const REVIEW_TIERS: readonly ReviewTier[] = ["high", "medium", "passive"];
+
+async function assessStageForApproval(ctx: OpContext, chainID: string, n: number, result: string): Promise<{ tier: ReviewTier; reviewedCandidate: string }> {
+  const assess = ctx.stageReviewAssess ?? ((id: string, stage: number) => reviewStageAtClone(ctx, { chainID: id, n: stage }));
+  const timeoutMs = Number.isSafeInteger(ctx.stageReviewAssessTimeoutMs) && (ctx.stageReviewAssessTimeoutMs as number) > 0 ? (ctx.stageReviewAssessTimeoutMs as number) : STAGE_ASSESS_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let envelope: StageReviewCloneResult;
+  try {
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("stage review assessor timed out")), timeoutMs); });
+    envelope = await Promise.race([assess(chainID, n), timeout]);
+  } catch {
+    throw new StateError(STAGE_ASSESS_FAILED);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (typeof envelope !== "object" || envelope === null || envelope.status !== 0) throw new StateError(STAGE_ASSESS_FAILED);
+  const json = envelope.json;
+  if (typeof json !== "object" || json === null) throw new StateError(STAGE_ASSESS_FAILED);
+  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; review_due?: unknown };
+  const declared = record.tier ?? record.assessment?.tier;
+  if (declared !== undefined && !REVIEW_TIERS.includes(declared as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  // NO positive second-approve path in P1c-A: a candidate due for review is never approved here.
+  if (record.review_due === true) throw new StateError(STAGE_REVIEW_DUE);
+  // The assessment is clone-bound to a broker-derived commit; it must be the pinned result.
+  if (envelope.result !== result) throw new StateError(STAGE_CANDIDATE_MISMATCH);
+  return { tier: assessmentTier(envelope), reviewedCandidate: result };
+}
+
 export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string, unknown>) {
   const { id, n, result, stage } = await decisionTarget(ctx, by, p);
   assertViewComplete(stage);
   const confirmed = protectedConfirmed(p, stage);
-  recordEvent(ctx, id, { n, event: "APPROVED", result, by, ...attemptField(stage), ...(confirmed ? { protectedConfirmed: true as const } : {}) }, (events) => {
+  // Refuse a decided stage BEFORE any clone or assessment effect (identity = chain id + stage number only).
+  const current = decidedState(loadEvents(ctx, id), n, attemptOf(stage));
+  if (current) throw new StateError(`stage ${n} is already ${current}; only a READY stage can be approved`);
+  const { tier, reviewedCandidate } = await assessStageForApproval(ctx, id, n, result);
+  recordEvent(ctx, id, { n, event: "APPROVED", result, by, tier, reviewedCandidate, ...attemptField(stage), ...(confirmed ? { protectedConfirmed: true as const } : {}) }, (events) => {
     const state = decidedState(events, n, attemptOf(stage));
     if (state) throw new StateError(`stage ${n} is already ${state}; only a READY stage can be approved`);
   });
-  return { chainID: id, n, state: "APPROVED", result };
+  return { chainID: id, n, state: "APPROVED", result, tier, reviewedCandidate };
 }
 
 /**
@@ -684,6 +739,8 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
     // The approval is of one commit: the APPROVED event, the payload and the pinned stage ref must all name it (a host-side ref rewrite after approval is refused).
     const approved = loadEvents(ctx, id).filter((e) => e.n === n && attemptOf(e) === attempt && e.event === "APPROVED").pop();
     if (!approved || approved.result !== result) throw new StateError(`stage ${n}: stage ref moved since approval; the approved result commit is not the one to apply`);
+    // P1c-A defence in depth: an APPROVED event without a matching reviewed candidate (a legacy or fixture record) is never applied.
+    if (approved.reviewedCandidate !== result) throw new StateError(`stage ${n}: the APPROVED event carries no reviewed candidate for the applied result; re-approve the stage`);
     // S17 / AGENTS.md: protected paths are never applied from an agent session, whatever was confirmed at approval (applyResult's rule).
     if (stage.touchesProtected) throw new StateError(`stage ${n} touches protected paths (S7/S17); the owner applies it by hand`);
     const diverged = await hostDivergence(ctx, key, chain.projectID, stage.baseline);
