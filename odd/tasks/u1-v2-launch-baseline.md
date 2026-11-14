@@ -105,3 +105,4 @@ Gate 2: **PASS** (technical only; recorded in the append-only gate log). Non-blo
 
 ## Gates
 - u1-v2-launch-baseline PASS 2026-11-14T21:32:56Z planner ref=odd/tasks/u1-v2-launch-baseline.md rev2 (commit c6febb4); spec-pre ses_e2407c21fffez6pZ54RnrB87Wk; security-pre ses_e2407c21effe0etIJJMk8FD4H4
+- u1-v2-launch-baseline PASS 2026-11-14T21:39:54Z planner ref=plan rev4 771dbfd; result 4a8a1a3; spec-post ses_e24010fadffeJ8C3mSe4CE5hKF; security-post ses_e24010faeffe0GimwIWinw0c3y; verify denied; no correction used
