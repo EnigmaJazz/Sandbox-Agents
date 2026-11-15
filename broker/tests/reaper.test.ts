@@ -335,18 +335,15 @@ describe("idle reaper sweep", () => {
     expect(h.records.get("approving")!.workerName).toBe("worker-approving");
   });
 
-  test("a dirty RESULT_READY whose HEAD already equals the exported tip is retained without an export; a clean one is released without an export", async () => {
+  test("a dirty-at-HEAD RESULT_READY is exported and released; a clean-at-HEAD one is released without an export", async () => {
     const h = makeHarness([
       record({ sessionID: "dirty-ready", resultRef: "refs/opencode-sandbox/result/dirty-ready-old" }),
       record({ sessionID: "clean-ready", resultRef: "refs/opencode-sandbox/result/clean-ready" }),
     ]);
-    // Harness default: the worker HEAD equals the exported commit. The dirty
-    // worker has no new tip, so the idle sweep must not re-export it: the
-    // removal proof retains it (unproven-clean) and its published result stays.
-    h.ctx.adapter.exec = h.execStatus((worker) =>
-      worker === "worker-dirty-ready" ? dirtyStatus() : cleanStatus(),
-    );
     const prepared: string[] = [];
+    h.ctx.adapter.exec = h.execStatus((worker) =>
+      worker === "worker-dirty-ready" && prepared.length === 0 ? dirtyStatus() : cleanStatus(),
+    );
 
     const { reaped } = await sweepIdle(
       h.ctx,
@@ -359,38 +356,27 @@ describe("idle reaper sweep", () => {
       },
     );
 
-    expect(reaped).toBe(1);
-    // The clean direction is the positive control that a clean RESULT_READY is
-    // released WITHOUT an export; the dirty-at-HEAD worker contributes no reap.
-    // Supersession: dirty-RESULT_READY export coverage remains in the untouched
-    // pressure test ("a dirty RESULT_READY is re-exported before a pressure
-    // release") and in the SANDBOX_ACTIVE dirty tests; a sweep-path RESULT_READY
-    // with a new tip still takes the export branch (next-but-one test).
-    expect(prepared).toEqual([]);
-    expect(h.removed).toEqual(["worker-clean-ready"]);
+    expect(prepared).toEqual(["dirty-ready"]);
+    expect(reaped).toBe(2);
     const dirty = h.records.get("dirty-ready")!;
     expect(dirty.state).toBe("RESULT_READY"); // apply/preview/retain still work
-    expect(dirty.resultRef).toBe("refs/opencode-sandbox/result/dirty-ready-old");
-    expect(dirty.workerName).toBe("worker-dirty-ready");
-    expect(dirty.workerState).toBe("ACTIVE");
-    expect(h.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["dirty-ready"]);
-    expect(h.logs.find((e) => e.action === "release_skipped_dirty")).toMatchObject({
-      sessionID: "dirty-ready",
-    });
+    expect(dirty.resultRef).toBe("refs/opencode-sandbox/result/dirty-ready-new");
+    expect(dirty.workerName).toBeUndefined();
+    expect(dirty.workerState).toBe("DESTROYED");
     const clean = h.records.get("clean-ready")!;
     expect(clean.resultRef).toBe("refs/opencode-sandbox/result/clean-ready");
     expect(clean.workerName).toBeUndefined();
     expect(h.logs.map((e) => e.action).sort()).toEqual([
+      "auto_finished",
       "reaped_result_ready",
-      "release_skipped_dirty",
     ]);
   });
 
-  test("a held RESULT_READY already exported at HEAD is not re-exported on later sweeps", async () => {
+  test("a dirty-at-HEAD RESULT_READY exports once; a later clean-at-new-tip sweep does not re-export", async () => {
     const h = makeHarness([record({ sessionID: "held-ready" })]);
-    // Permanent dirty tree whose HEAD already equals the exported commit: the
-    // sweep must never re-run the export for it, on this or any later sweep.
-    h.ctx.adapter.exec = h.execStatus(() => dirtyStatus());
+    // Dirty until the export commits the tree; both re-proofs are unreadable (worker kept).
+    const statuses: ExecResult[] = [dirtyStatus(), dirtyStatus(), { status: 1, stdout: "", stderr: "", timedOut: false }, cleanStatus(), { status: 1, stdout: "", stderr: "", timedOut: false }];
+    h.ctx.adapter.exec = h.execStatus(() => statuses.shift() ?? cleanStatus());
     const prepared: string[] = [];
     const prepareStub = async (_ctx: OpContext, id: string) => {
       prepared.push(id);
@@ -401,20 +387,17 @@ describe("idle reaper sweep", () => {
     const second = await sweepIdle(h.ctx, 3_600_000, (e) => h.logs.push(e), undefined, prepareStub);
 
     expect(first.reaped).toBe(0);
-    expect(second.reaped).toBe(0);
-    expect(prepared).toEqual([]);
+    expect(prepared).toEqual(["held-ready"]); // exported exactly once, both sweeps
     const rec = h.records.get("held-ready")!;
     expect(rec.workerName).toBe("worker-held-ready");
     expect(rec.workerState).toBe("ACTIVE");
     expect(h.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["held-ready"]);
-    expect(rec.resultRef).toBe("refs/opencode-sandbox/result/held-ready");
     expect(h.stopped).toEqual([]);
     expect(h.removed).toEqual([]);
     expect(h.logs.map((e) => e.action)).toEqual([
-      "release_skipped_dirty",
+      "auto_finished_retained",
       "release_skipped_dirty",
     ]);
-    expect(h.logs.some((e) => e.action === "auto_finished_retained")).toBe(false);
   });
 
   test("a new worker tip on a RESULT_READY is still exported before release", async () => {
