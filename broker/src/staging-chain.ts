@@ -264,6 +264,21 @@ function latestState(events: readonly StageEvent[], n: number): Decided | undefi
   return decidedState(events, n, Math.max(1, ...events.filter((e) => e.n === n).map(attemptOf)));
 }
 
+/**
+ * R3-001: the ONE pure predicate behind the re-approval remedy: this exact `(n, attempt)` is
+ * decided APPROVED by an EXISTING newest APPROVED event that carries no `reviewedCandidate`
+ * (a legacy approval, recorded before the P1c-A apply guard). `stageApply` still refuses such
+ * an event; `stageApprove` re-assesses and appends a NEW one. Deny by default: an
+ * APPLY_REFUSED-only history has no APPROVED event to refresh, so it mints nothing, and every
+ * other decided state (REJECTED, STALE, APPLIED, APPLYING, or a candidate-carrying APPROVED)
+ * is false. The precheck and the append-time guard share this so they cannot drift.
+ */
+function legacyApproval(events: readonly StageEvent[], n: number, attempt: number): boolean {
+  if (decidedState(events, n, attempt) !== "APPROVED") return false;
+  const approved = events.filter((e) => e.n === n && attemptOf(e) === attempt && e.event === "APPROVED").pop();
+  return approved !== undefined && approved.reviewedCandidate === undefined;
+}
+
 /** Append event(s) after `guard` accepted the current events, in one atomic write. Synchronous on purpose (no interleaving). */
 function recordEvent(ctx: OpContext, id: string, event: Omit<StageEvent, "at"> | Omit<StageEvent, "at">[], guard?: (events: readonly StageEvent[]) => void): void {
   const events = loadEvents(ctx, id);
@@ -659,12 +674,18 @@ export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string
   assertViewComplete(stage);
   const confirmed = protectedConfirmed(p, stage);
   // Refuse a decided stage BEFORE any clone or assessment effect (identity = chain id + stage number only).
-  const current = decidedState(loadEvents(ctx, id), n, attemptOf(stage));
-  if (current) throw new StateError(`stage ${n} is already ${current}; only a READY stage can be approved`);
+  // R3-001: the ONE exception is a legacy approval (no reviewed candidate): it is re-assessed and
+  // re-recorded below, which is the remedy `stageApply`'s refusal names.
+  const attempt = attemptOf(stage);
+  const events = loadEvents(ctx, id);
+  const current = decidedState(events, n, attempt);
+  if (current && !legacyApproval(events, n, attempt)) throw new StateError(`stage ${n} is already ${current}; only a READY stage can be approved`);
   const { tier, reviewedCandidate } = await assessStageForApproval(ctx, id, n, result);
   recordEvent(ctx, id, { n, event: "APPROVED", result, by, tier, reviewedCandidate, ...attemptField(stage), ...(confirmed ? { protectedConfirmed: true as const } : {}) }, (events) => {
-    const state = decidedState(events, n, attemptOf(stage));
-    if (state) throw new StateError(`stage ${n} is already ${state}; only a READY stage can be approved`);
+    // Deny by default on the append-time read: only an untouched stage or the SAME legacy approval
+    // observed above may append; any decision that landed during the assessment is refused.
+    const state = decidedState(events, n, attempt);
+    if (state && !legacyApproval(events, n, attempt)) throw new StateError(`stage ${n} is already ${state}; only a READY stage can be approved`);
   });
   return { chainID: id, n, state: "APPROVED", result, tier, reviewedCandidate };
 }

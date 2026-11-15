@@ -593,3 +593,96 @@ describe("tools and permission fragments", () => {
     }
   });
 });
+
+describe("R3-001: a legacy approval is re-approved, never silently applied", () => {
+  const decisionsFile = (e: Env) => join(e.stateDir, "chains", `${e.chain}.decisions.json`);
+  /** Seed history exactly as an older broker left it: a legacy APPROVED carries no `reviewedCandidate` (never backfilled). */
+  const seed = (e: Env, events: Array<Record<string, unknown>>) =>
+    writeFileSync(decisionsFile(e), JSON.stringify({ events: events.map((event) => ({ at: new Date().toISOString(), by: { sessionID: "rev", agent: REVIEWER }, ...event })) }));
+  const state = async (e: Env, n: number) => (await e.dispatch("stageShow", "rev", { chainID: e.chain, n })).stage.state;
+
+  test("a legacy APPROVED is refused by apply, re-approved with a NEW assessed event, and then applies", async () => {
+    const e = fixture();
+    seed(e, [{ n: 1, event: "APPROVED", result: e.s1 }]);
+    await refusedLeavesHost(e, () => e.decide("stageApply", 1), /reviewed candidate/);
+    // the clean refusal is recorded and APPLY_REFUSED still decides as APPROVED
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(await state(e, 1)).toBe("APPROVED");
+    const out = await e.decide("stageApprove", 1);
+    expect(out).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    const events = await history(e, 1);
+    expect(events.map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED", "APPROVED"]);
+    expect(events[0].reviewedCandidate).toBeUndefined(); // the legacy event is kept, never rewritten
+    // the new event's byte-shape is a fresh approval's: exactly tier + reviewedCandidate added
+    expect(Object.keys(events[3]).sort()).toEqual(["at", "by", "event", "n", "result", "reviewedCandidate", "tier"]);
+    expect(events[3]).toMatchObject({ n: 1, result: e.s1, tier: "passive", reviewedCandidate: e.s1 });
+    // the remedy is real: the same apply now proceeds
+    expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+  });
+
+  test.each([
+    ["a candidate-carrying APPROVED", (e: Env) => [{ n: 1, event: "APPROVED", result: e.s1, tier: "passive", reviewedCandidate: e.s1 }], /stage 1 is already APPROVED; only a READY stage can be approved/],
+    ["a defined-but-different reviewedCandidate", (e: Env) => [{ n: 1, event: "APPROVED", result: e.s1, reviewedCandidate: e.s2 }], /stage 1 is already APPROVED/],
+    ["an APPLY_REFUSED-only history (mints nothing)", (e: Env) => [{ n: 1, event: "APPLY_REFUSED", result: e.s1, reason: "refused" }], /stage 1 is already APPROVED/],
+    ["REJECTED", (e: Env) => [{ n: 1, event: "REJECTED", result: e.s1, note: "split" }], /stage 1 is already REJECTED/],
+    ["STALE", (e: Env) => [{ n: 1, event: "STALE", result: e.s1, reason: "later stage was rejected" }], /stage 1 is already STALE/],
+    ["APPLIED", (e: Env) => [{ n: 1, event: "APPROVED", result: e.s1 }, { n: 1, event: "APPLIED", result: e.s1 }], /stage 1 is already APPLIED/],
+    ["APPLYING", (e: Env) => [{ n: 1, event: "APPLYING", result: e.s1 }], /stage 1 is already APPLYING/],
+  ] as const)("%s is refused with the unchanged error and appends nothing", async (_label, events, pattern) => {
+    const e = fixture();
+    seed(e, events(e));
+    const before = readFileSync(decisionsFile(e));
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), pattern);
+    expect(readFileSync(decisionsFile(e)).equals(before)).toBe(true);
+  });
+
+  test("a second approve after a fresh approval is refused: the newest APPROVED already bears the candidate", async () => {
+    const e = fixture();
+    expect((await e.decide("stageApprove", 1)).reviewedCandidate).toBe(e.s1);
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /stage 1 is already APPROVED/);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED"]);
+  });
+
+  test("the scan is (n, attempt)-scoped: attempt 1's legacy approval neither blocks nor re-opens attempt 2", async () => {
+    const e = fixture();
+    git(e.repo, "checkout", "-q", "-b", "again", e.base);
+    writeFileSync(join(e.repo, "b2.txt"), "b2\n");
+    git(e.repo, "add", "-A");
+    git(e.repo, "commit", "-q", "-m", "stage 1 attempt 2");
+    const s1b = git(e.repo, "rev-parse", "HEAD");
+    git(e.repo, "checkout", "-q", "main");
+    git(e.repo, "update-ref", `${REF(e.chain)}/stage/1.2`, s1b);
+    e.ctx.store.touch("w1b", { projectID: "repo", state: "RESULT_READY", chain: { id: e.chain, n: 1, baseline: e.base, attempt: 2 } });
+    seed(e, [{ n: 1, event: "APPROVED", result: e.s1 }]);
+    // attempt 2 is READY: attempt 1's legacy approval does not block a fresh approval
+    expect(await e.decide("stageApprove", 1, { result: s1b })).toMatchObject({ state: "APPROVED", reviewedCandidate: s1b });
+    const events = await history(e, 1);
+    expect(events.map((x) => x.event)).toEqual(["APPROVED", "APPROVED"]);
+    expect(events[1]).toMatchObject({ attempt: 2, result: s1b, reviewedCandidate: s1b });
+    // ...and attempt 1's legacy approval does not re-open attempt 2's candidate-carrying APPROVED
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1, { result: s1b }), /stage 1 is already APPROVED/);
+  });
+
+  test("the append-time guard refuses a decision that landed during the assessment", async () => {
+    const e = fixture();
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = async (_chainID: string, n: number) => {
+      seed(e, [{ n, event: "REJECTED", result: e.s1, note: "raced the approve" }]);
+      return { status: 0, json: { review_due: false }, clonePath: "", result: e.s1 };
+    };
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(/stage 1 is already REJECTED; only a READY stage can be approved/);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["REJECTED"]);
+  });
+
+  test("a failed assessment during re-approval writes nothing: history stays byte-identical and APPROVED", async () => {
+    const e = fixture();
+    seed(e, [{ n: 1, event: "APPROVED", result: e.s1 }]);
+    const before = readFileSync(decisionsFile(e));
+    const host = hostFingerprint(e.repo);
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = () => { throw new Error("assessor refused"); };
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(/stage review assessment failed/);
+    expect(readFileSync(decisionsFile(e)).equals(before)).toBe(true);
+    expect(hostFingerprint(e.repo)).toBe(host);
+    expect(await state(e, 1)).toBe("APPROVED");
+  });
+});
