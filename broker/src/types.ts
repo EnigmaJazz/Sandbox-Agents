@@ -846,6 +846,14 @@ export interface SessionRecord {
   workerLifecycleEntered?: boolean;
   agent?: string;
   baselineRef?: string;
+  /**
+   * Export-time baseline commit written in the same store write as a fresh
+   * `resultRef` (q152 T2). It pins the B->C pair the export actually produced,
+   * so a later reactivation that repoints the mutable baseline ref cannot
+   * change what a read/install/commit diffs. Full lowercase 40- or 64-hex; a
+   * present malformed value is a hard refusal, never a silent fallback.
+   */
+  resultBaseline?: string;
   resultRef?: string;
   /** Staging-chain membership (staging-chain.ts); `baseline` is broker-derived, never worker-supplied. `testRunRefs`: ids of the broker's stage-bound testRun logs (D30), a pointer only. */
   chain?: { id: string; n: number; baseline: string; attempt?: number; testRunRefs?: string[] };
