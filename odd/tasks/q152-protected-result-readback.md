@@ -16,7 +16,7 @@
 - **T2** — correction unit on top of T1 (Codex verdict `msg_f3322e9b2ca5`: FLAWS_FOUND, one MEDIUM, no security flaw): preserve the ORIGINAL baseline/result pair at export; read/install/commit always diff that pair. **PASSED.**
 - **PC1/PC2/NC1/NC2/NC3/NC4** — named regression controls.
 - **T3** — correction unit on top of T2 (Codex F1 MEDIUM, parent-guess YAGNI): remove the legacy parent-guess derivation; keep the pre-T2 read behaviour for records without `resultBaseline`; NO new refusal. **PASSED.**
-- **T4** — correction unit on top of T3 (Codex F2 MEDIUM, unpinned fresh export): `exportBaselineCommit` always resolves the record's baseline ref and REFUSES an unpinned fresh export; legacy read fallback unchanged.
+- **T4** — correction unit on top of T3 (Codex F2 MEDIUM, unpinned fresh export): `exportBaselineCommit` always resolves the record's baseline ref and REFUSES an unpinned fresh export; legacy read fallback unchanged. **Initial writer result delivered; Gate 2 REFINE (r8) — see T4 correction scope below.**
 - **ADV-PRE-T4** (`advisor-spec-pre` only), **W1** (writer, one initial + at most ONE correction), **ADV-POST** (`advisor-spec-post`), **G1/G2** (planner gates).
 
 ## Problem
@@ -164,6 +164,21 @@ ONE regression, RED FIRST, using the existing real-tmp-git harness:
 
 Codex F2 MEDIUM (unpinned fresh export on the legacy rehydrate path, PM-reported); no security boundary touched; no Task Size items 1-6 named → if Gate 2 owes a verifier, default routine tier.
 
+## T4 correction scope (r8, Gate 2 REFINE — binding for the ONE permitted correction)
+
+Gate 2 finding (F3): the initial T4 writer result (worker `ses_e1ff01b00ffeYiOH7BQiA77FfI`, result commit `69c66ee59b09f3b3032750936bde247828652cdd`, base `7c590e5`) is behaviourally correct against approaches 1–3, but AC1 is affirmatively unmet: 11 NEW failures in `broker/tests/reaper.test.ts` export-before-release cases (2200 tests / 14 failures = 3 pre-existing EACCES `/nonexistent` + 11 new). Failure log (writer-reported verbatim): `export before release failed: refusing to publish an unpinned result: the baseline ref refs/opencode-sandbox/baseline/<id> did not resolve to a commit (status 1); worker retained`. Root cause (planner read of the current reaper harness): `ctx.git.spawn` answers `rev-parse --verify` only for `refs/opencode-sandbox/result/*`; a record's `refs/opencode-sandbox/baseline/<id>^{commit}` gets no answer, so the intended refusal fires and the worker is retained. This is test-stub under-modeling, NOT a production regression (writer scratch differential: stub answer added → reaper 43/43 with assertions untouched). Repo rule (`cd broker && bun test` green before commit) + binding AC1 (zero new failures) make this a true blocker for landing the unit. `advisor-spec-post` (`ses_e1fc10746ffeMo7X6OtJeTjw6I`, raw read) confirms: Q1 not fulfilled as written, Q2 true blocker → REFINE, Q3 records non-blocking observations.
+
+Single consolidated correction scope (ONE correction ceiling; a fresh `odd-apply` writer session re-dispatched by the orchestrator, on top of the initial result, `sandbox_finish` ONLY):
+
+1. **Allowed-path widening (owned here):** `broker/tests/reaper.test.ts` is added to the allowed surface for THIS correction ONLY, alongside the original three T4 paths (`broker/src/service.ts`, `broker/tests/service-sandbox-result-lifecycle.test.ts`, `ROUTER-LOG.md`).
+2. **Test-stub fix only in reaper.test.ts:** extend the harness `ctx.git.spawn` stub so `refs/opencode-sandbox/baseline/<id>^{commit}` resolves to the deterministic identity the harness already models (e.g. answer baseline refs with the same `shaFor(id)` the exported/heads maps carry). NO assertion edits, NO scenario edits, NO weakening: the ~11 export-before-release scenarios must pass with assertions byte-untouched (scratch differential de-risks this to a stub-only change).
+3. **Re-run and record:** full `bun test` from `broker/` — expected 2200 tests with ONLY the 3 pre-existing EACCES `/nonexistent` failures (identical names) and zero new failures; the focused five-suite list green; `bun build --target=bun src/main.ts` exit 0.
+4. **Re-evidence in the correction return** (advisor-spec-post unevidenced items): (a) AC2 — confirm the refusal-control test exists in the SAME lifecycle test (StateError, pinned substring, no new `resultRef`, record unchanged); (b) AC3 — restate the three-site pinned-or-refused read; (c) approach 4 — confirm byte-identity of `resultBaselineRevision`, the malformed-value refusal, the legacy READ fallback, and the accepted-limitation comment, plus the updated sourcing-order doc comment above `exportBaselineCommit`; (d) ROUTER-LOG — quote the T4 row verbatim against the pinned wording.
+5. **NOT in this correction (recorded observations, non-blocking):** refusal modes other than non-zero exit (missing record, undefined `projectID`, malformed output, timeout, any throw) are covered by the unit's logic and the build gate but are not individually behaviourally evidenced; 64-hex (SHA-256) export path unexercised; prepare-site refusal has no dedicated test; reaper pressure release in production against a missing/GC'd baseline ref retains the worker by design (fail-closed, accepted). These do not block Gate 2 on the corrected candidate and are NOT new test requirements.
+6. **Separate flag for the orchestrator (outside the correction writer's scope):** the initial result also deleted tracked scratch files `broker/junit-scan.ts` and `broker/junit-baseline.xml` (landed in `eab4053`). Handle as a separate orchestrator act; do not fold into the correction diff.
+
+Gate 2 will be re-run after the correction: on the second Gate 2, PASS unless a true blocker remains; non-blocking observations stay recorded above as later work.
+
 
 ## Revisions
 - r1 2026-11-15T11:04:22Z planner: Initial plan for q152-protected-result-readback (T1): read-policy-scoped durable-ref fallback + stop clearing resultRef on reactivation. Cause verified against source at HEAD 18d07a5e.
@@ -173,6 +188,7 @@ Codex F2 MEDIUM (unpinned fresh export on the legacy rehydrate path, PM-reported
 - r5 2026-11-15T15:46:55Z planner: r5: folded advisor-spec-pre (ses_e201e020effegCrgxoXjn7ZPlQ, FULFILS) — exact call-list assertion, call-site limitation documentation, PC2/T2-R6 green confirmation.
 - r6 2026-11-15T16:30:29Z planner: T4 correction plan r6: exportBaselineCommit always resolves + refuses unpinned fresh exports (Codex F2); advisor-spec-pre pending.
 - r7 2026-11-15T16:34:07Z planner: T4 plan r7: folded advisor-spec-pre (ses_e1ff358cfffeEyXO2yn3n7RIhQ, FULFILS) — AC1 extended, export entry pinned, prepare-site refusal owned; Gate 1 next.
+- r8 2026-11-15T17:37:46Z planner: r8: fold T4 Gate 2 REFINE correction scope — reaper.test.ts stub widening, one correction ceiling
 
 ## Gates
 - T1 PASS 2026-11-15T11:09:00Z planner ref=odd/tasks/q152-protected-result-readback.md r2 commit 5de5ed0837a8139b67e1015fe90230b8f5d01bbc; advisor-spec-pre ses_e211dfac8ffenjaB0TXjTFp7bl; advisor-security-pre ses_e211dfac9ffe29DyZ0S0f1kWGZ
