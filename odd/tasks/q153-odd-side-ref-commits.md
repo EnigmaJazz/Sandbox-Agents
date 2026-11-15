@@ -98,3 +98,4 @@ T3 stays within the default review budget (forecast ≈25-45 authored lines); no
 - T1 PASS 2026-11-15T13:27:09Z planner ref=plan r2 (odd/tasks/q153-odd-side-ref-commits.md rev1, commit 3cb517be); RAW advisor-spec-pre ses_e20a8f18effewUpEt15tpjbyRv + advisor-integration-pre ses_e20a8f18fffeUctx1X5VGhvm02; findings adopted
 - T2 PASS 2026-11-15T17:55:26Z planner ref=plan r3 10ca795893af18310375751251347299361dd347; RAW spec-pre ses_e1fbc0f7dffedtpPyszyQ4FVcX + integration-pre ses_e1fbc0f7cffeBkGrN5X9zM8wP1
 - T2 PASS 2026-11-15T19:27:51Z planner ref=T2 candidate c55a522e RAW-verified hunk-by-hunk; spec-post RAW re-read ses_e1f60c3e5ffe; plan r3 10ca795; GREEN/FULL/BUILD in PM brief
+- q153-odd-side-ref-commits.T3 PASS 2026-11-15T20:28:15Z planner ref=sha256 commit 8a0d54bb93c72bf578542e87c124588fc9c6593d (plan r4); RAW advisor-spec-pre ses_e1f24d5dcffeT8Qv7PV4eHgr94 + advisor-integration-pre ses_e1f24d5dbffeSWhJEd1OwQWL7C
