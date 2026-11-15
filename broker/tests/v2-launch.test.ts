@@ -31,6 +31,10 @@ const grants = (profile: any): string[] => [
 describe("V2 nono profile", () => {
   const v2 = JSON.parse(readFileSync(V2_PROFILE_PATH, "utf8"));
 
+  // Owner ruling 2026-11-14: the only expected V2 deltas, documented in the profile header.
+  const V2_ONLY_HOSTS = ["api.anthropic.com", "platform.claude.com"];
+  const V2_ONLY_GIT_GRANTS = ["$HOME/ai-workspace/worktrees/*/*/.git"];
+
   test("has its own name and does not reuse the V1 profile name", () => {
     expect(v2.meta.name).toBe("opencode-v2-secure");
     expect(v2.meta.name).not.toBe(V1_PROFILE.meta.name);
@@ -56,12 +60,15 @@ describe("V2 nono profile", () => {
     expect(v2.filesystem.read).toContain(configRoot);
   });
 
-  test("grants write access to the same project .git directories as V1 (the review transport writes a frozen-git temp dir there)", () => {
+  test("grants write access to V1's project .git directories plus the documented worktrees grant (the review transport writes a frozen-git temp dir there)", () => {
     // Found 2026-10-30: with .git read-only the provider could not verify the repository context and refused every lens
     // with binding_mismatch. The grant reopens hook planting by the sandboxed server, accepted for V1 parity.
+    // Owner ruling 2026-11-14: the extra worktrees wildcard is ratified because some directories under
+    // ~/ai-workspace/worktrees are real clones with their own real .git directories (e.g. workflow_optimisation/pm-only-clone);
+    // linked worktrees resolve through their own project grant. Exact equality still rejects any OTHER addition.
     const gitGrants = (profile: any) => [...profile.filesystem.allow].filter((p: string) => /(^|\/)\.git$/.test(p)).sort();
     expect(gitGrants(V1_PROFILE).length).toBeGreaterThan(0); // positive control: this check can fail
-    expect(gitGrants(v2)).toEqual(gitGrants(V1_PROFILE));
+    expect(gitGrants(v2)).toEqual([...gitGrants(V1_PROFILE), ...V2_ONLY_GIT_GRANTS].sort());
     expect(gitGrants(v2)).toContain("$HOME/ai-workspace/workflow_optimisation/.git");
     expect(v2.filesystem.read).toContain("$HOME/agent-sandbox-integration");
   });
@@ -91,8 +98,9 @@ describe("V2 nono profile", () => {
 
   test("reaches the same hosts and project roots as V1, with the same isolation", () => {
     // V2 adds api.anthropic.com for the Claude Agent provider (verified 2026-10-31: claude.ai is not needed) and read access to the Claude binary tree. V2 also reads the broker's shared review clones (Q102 OPEN-1, read-only).
-    expect(v2.network.allow_domain.filter((d: string) => d !== "api.anthropic.com")).toEqual(V1_PROFILE.network.allow_domain);
-    expect(v2.network.allow_domain).toContain("api.anthropic.com");
+    // Owner ruling 2026-11-14: platform.claude.com is a deliberate V2 host (the claude-agent provider needs its console host when required; api.anthropic.com remains the API host). Subtracting exactly these two documented hosts must still equal V1, so any OTHER addition fails.
+    expect(v2.network.allow_domain.filter((d: string) => !V2_ONLY_HOSTS.includes(d))).toEqual(V1_PROFILE.network.allow_domain);
+    for (const host of V2_ONLY_HOSTS) expect(v2.network.allow_domain).toContain(host);
     const v2Only = ["$HOME/.local/share/opencode-v2/prefix", "$HOME/.local/share/opencode-v2/config", "$HOME/.local/share/claude", "$HOME/.local/state/opencode-sandbox/review-clones"];
     expect(v2.filesystem.read.filter((p: string) => !v2Only.includes(p)).sort()).toEqual(
       V1_PROFILE.filesystem.read.filter((p: string) => p !== "$HOME/.agents/skills").sort(),
