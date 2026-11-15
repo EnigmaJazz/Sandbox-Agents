@@ -32,3 +32,5 @@ broker/.sandbox-state/
 .env.local
 .env.*
 !.env.example
+/odd/tasks/
+/odd/mini/
