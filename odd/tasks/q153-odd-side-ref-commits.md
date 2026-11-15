@@ -1,122 +1,98 @@
-# q153-odd-side-ref-commits — T2: Codex correction on installed bytes
+# q153-odd-side-ref-commits — T3: sticky ambiguous record outcome across CAS attempts
 
-**Unit:** q153-odd-side-ref-commits · **Task:** T2 · **Branch:** `feat/odd-side-ref-commits` @ `fa68d0d66262fccd76147e9613c9cc99933d3aed` (verified) · **RDD:** on · **Plan rev:** r3 (finalised after pre-code advisor review; r1 draft carried to both advisors RAW)
+**Unit:** q153-odd-side-ref-commits · **Task:** T3 · **Branch:** `feat/odd-side-ref-commits` @ `2ad60ec882f4bd1998c48d8603cf027ed5e7a8f5` (PM-verified anchor) · **RDD:** on · **Plan rev:** r4
 
-**T1 record (on file):** side-ref recorder installed; owner granted the 857-line review-size exception; suite baseline on installed bytes **2230 pass / 9 skip / 0 fail** (orchestrator `host_test_run` at c2d5ac49). T1 Gate PASS 2026-11-15T13:27:09Z. This T2 plan supersedes the T1 plan body; the six dirty installed paths are edited in place by the writer. Codex review of the installed bytes found three defects; T2 corrects them, correction-only.
+**T2 record (on file):** F1/F2/F3 correction landed on the installed bytes; T2 candidate c55a522e; suite baseline 2233 pass / 9 skip / 0 fail (PM brief — writer re-verifies). T2 Gate PASS 2026-11-15T19:27:51Z. This T3 plan supersedes the T2 plan body; correction-only: one defect + one regression test.
 
 ## 1. Objective (orchestrator intent — authoritative)
 
-Fix on the installed bytes: (F1) symbolic-ref safety for the side ref, (F2) uncertain record-outcome classification with archive non-reversal, (F3) full removal of `ensurePlanIgnoreEntries`. No scope creep. Writer edits installed files in place (~60-120 authored lines), never rewrites the recorder; nothing committed/staged/pushed by the writer; single lifecycle.
+`recordPlanDocSideRef` keeps ONE `failure` variable reassigned per CAS retry. An update-ref throw/timeout is recorded `not-recorded`; a later clean CAS loss advances tip; the exhaustion return hands back the last failure `not-recorded`, forgetting an earlier ambiguous attempt that may have landed. `buildPlanArchiveOp` sees `committed:false` without `uncertain` and reverses the move while the record may exist — destruction, not conservatism, is the failure mode. Fix with a sticky `ambiguous` flag (exact fixes A–D below) plus ONE regression test. No wider refactor. Writer edits installed files in place, single lifecycle; nothing committed/staged/pushed by the writer.
 
-## 2. Verified facts (observed — direct reads at fa68d0d this session; advisor-observed items labelled)
+## 2. Verified facts (observed — direct on-disk reads this session unless labelled)
 
 | Fact | Evidence |
 |---|---|
-| `recordPlanDocSideRef` core :6566-6675; update-ref argv :6643 `["git","update-ref","-m",message,ref,newCommit,tip ?? PLAN_DOC_ZERO_COMMIT]` — **no `--no-deref`, no symbolic-target check** | observed |
-| `readPlanDocSideRefTip` :6512-6521 throws `PLAN_DOC_SIDE_REF_UNREADABLE`; `rev-parse --verify` **follows** symbolic refs | observed |
-| `planDocSideRef` :6496-6509 checks only HEAD (`symbolic-ref -q HEAD`), never the target ref | observed |
-| Outer catch :6663-6669 flattens EVERY error to `{committed:false, commitError}` — post-write unreadable reconciliation indistinguishable from a proven pre-write refusal | observed |
-| `PlanDocCommitResult` :6420-6428 `{committed, commit?, ref?, commitError?}`; 4 callers spread `...commit` into op results (gate verdict :6655, gate auto :6879, planDocWrite :6973, taskMark :7604; advisor observed spread sites drifted to :6827/:7051/:7145/:7631 — writer re-verifies) | observed + advisor-observed |
-| Archive tail :7304-7332: catch `if (!moved) throw; rollbackPlanArchiveMove(...); throw` — **rolls back on every post-move throw** (:7325-7329); `committed:false` → rollback + `PLAN_ARCHIVE_COMMIT_FAILED` with `cause=recorded` (:7316-7320) | observed |
-| `ensurePlanIgnoreEntries` :6523-6557; single call :6579; constants `PLAN_DOC_IGNORE_MARKER/BLOCK` :6417-6418; no other doc/comment sentence in the edit surface promises the exclude block | observed |
-| Tests: no-op exact equality `expect(second).toEqual({ committed: false })` :343; status-identity control `beforeStatus` :207 asserted identical at :216 — **depends on the exclude block hiding the untracked new doc**; CAS tests build a decoy ref from `update-ref` `argv[4]` (:411-416, :435-439) | observed |
-| plan-archive tests: rollback-on-failure :212-232 (update-ref status 1, readable reconciliation); never-undo positive control :234-251 (update-ref runs real then throws EBUSY → `{committed:true}`, ref === commit) | observed |
-| Manifest doc :341-351 archive paragraph; :349 "A record failure restores the source" — falsified by F2 for the uncertain outcome; no exclude claim anywhere in docs | observed |
-| `symbolic-ref -q` on a nonexistent ref exits 1 with empty output (first-record safe); exit 0 = symbolic; other exit/timeout = unreadable | advisor-observed (exit codes executed in sandbox) |
+| Recorder :6552-6674; single `let failure` :6600 reassigned in the update-ref throw catch :6638-6642 and the nonzero/timeout branch :6648-6653; :6657 and :6660 return the last `failure` | observed |
+| Ambiguity: a throw leaves `updated === undefined` (:6634-6643); a timeout sets `updated.timedOut` (:6652); neither proves non-publication, yet both record `outcome:"not-recorded"`. A nonzero exit WITHOUT timeout (stale-info CAS loss) IS provable via the readable reconciliation :6655 | observed |
+| Attempt loop :6601; `PLAN_DOC_SIDE_REF_ATTEMPTS = 3` :6416; success returns :6645 (status 0 && !timedOut) and :6656 (observed === newCommit); tip advance :6658 | observed |
+| Outer catch :6661-6668: uncertain iff `writeAttempted && commitError.startsWith("PLAN_DOC_SIDE_REF_UNREADABLE")`; `planArchiveFailure` :7177-7181 emits `${code}: ${detail}` | observed |
+| Archive tail :7303-7337: `committed===false && outcome==="uncertain"` → `PLAN_ARCHIVE_COMMIT_UNCERTAIN` + cause=recorded, `uncertain` guard bypasses rollback (:7333-7337); plain `committed===false` → `PLAN_ARCHIVE_COMMIT_FAILED` + `rollbackPlanArchiveMove` | observed |
+| Recorder callers: `commitPlanDocRevision` :6482 and the archive core :7312 (codegraph blast radius). Commit-result spread consumers: planDocWrite :7144, gateVerdict :6826, gateVerdictAuto :7049-7050, taskMark :7639 — none branch on `outcome`; only the recorder and the archive tail do | observed (codegraph) + advisor-observed (spread lines) |
+| Tests: rollback-on-status-1 :212-232; unreadable-uncertain :234-261 (cause pinned); landed-under-throw :263-280 (real update then EBUSY → `committed:true` via the :6656 short-circuit); mechanical model for the new test: plan-doc-commit.test.ts :496-517 advances a distinct decoy on EVERY update-ref then status 1 | observed |
+| No-op exact equality plan-doc-commit.test.ts :347 `toEqual({committed:false})` — no-op path stays outcome-less, untouched | advisor-observed |
 
 ## 3. Design contract (implement exactly; wording refinements allowed, semantics not)
 
-### 3.1 F1 HIGH — symbolic-ref safety on the target side ref
+### 3.1 Fix A — sticky ambiguous flag
+`let ambiguous = false;` beside `writeAttempted` (:6559). Set `ambiguous = true` ONLY in:
+1. the update-ref throw catch (:6637-6643), alongside the existing failure assignment (`updated` stays undefined);
+2. the :6647 branch, when `updated.timedOut === true`.
+A nonzero exit WITHOUT timeout must NEVER set it — the readable reconciliation at :6655 proves non-publication. Monotonic set-once (never resets).
 
-Hazard: if `refs/odd/<branch>` is itself a symbolic ref, `rev-parse --verify` follows it and a bare `update-ref <ref> <new> <old>` writes THROUGH it — the referent (potentially a user branch or HEAD) moves. Today nothing prevents this.
+### 3.2 Fix B — fail() helper at BOTH miss returns
+Declare immediately after the `failure` declaration (:6600), before the attempt loop — the only placement visible to both the in-loop return :6657 and the post-loop return :6660 (integration advisor: a const at :6657 is invisible at :6660; one after the loop is TDZ at :6657):
+`const fail = (): PlanDocCommitResult => ambiguous ? { committed: false, outcome: "uncertain" as const, commitError: failure.commitError } : failure;`
+Call it at the :6657 return (`observed === undefined || observed === tip`) and the :6660 exhaustion return. Required rationale comment: `observed === tip` proves THIS attempt did not move the ref, but a PREVIOUS ambiguous attempt may have landed; the sticky flag must survive later clean failures.
 
-1. New internal check (e.g. `assertPlanDocSideRefNotSymbolic(step, ref)`): `["git","symbolic-ref","-q",ref]`:
-   - exit 0 → `StateError("PLAN_DOC_SIDE_REF_SYMBOLIC: <ref> is a symbolic ref")`; never follow, never overwrite; caught by the recorder's never-throw wrapper → `{committed:false, commitError}` bounded ≤200.
-   - exit 1 (includes nonexistent ref) → return; the existing tip read (`readPlanDocSideRefTip`) already requires 40-hex or absent.
-   - any other exit / timeout / spawn throw → `planArchiveFailure("PLAN_DOC_SIDE_REF_UNREADABLE", result)` (F2 classification applies).
-2. Placement: **before every write attempt including CAS retries** — once before the attempt loop (with the initial tip read), and again inside the loop immediately before each `update-ref` call.
-3. Write argv: `["git","update-ref","--no-deref","-m",message,ref,newCommit,tip ?? PLAN_DOC_ZERO_COMMIT]` (use the existing constant). Rationale comment: even under the check/write TOCTOU race `--no-deref` means a referent branch tip can never move; worst case the symbolic entry itself is replaced. On a non-symbolic ref `--no-deref` is a no-op (CAS old-value and 40-zeros create path unaffected).
-4. A symbolic refusal on a retry is always a PLAIN `{committed:false}` (no uncertain): it happens before that attempt's own update-ref, and a retry only runs after a readable reconciliation proved our previous move lost the CAS.
+### 3.3 Fix C — outer catch condition
+:6667 becomes: `if (ambiguous || (writeAttempted && commitError.includes("PLAN_DOC_SIDE_REF_UNREADABLE"))) result.outcome = "uncertain";`
+- `ambiguous` alone suffices: any error after an ambiguous attempt leaves that attempt's publication unproven (later attempt's read-tree failure, or a retry symbolic-check UNREADABLE — this intentionally supersedes the T2 "retry symbolic refusal is always plain" narrow rule when an earlier attempt was ambiguous).
+- `includes()`, not `startsWith()` (PM choice; safe widening — planArchiveFailure emits `CODE: detail`).
+- Update the catch comment (:6662-6664) and the recorder docstring line (:6468-6470) to the broadened rule — minimal rewording (integration advisor finding 4).
 
-### 3.2 F2 HIGH — uncertain outcome classification
+### 3.4 Fix D — no ancestry detection (explicitly skipped, reason on record)
+`uncertain` already prevents destructive rollback at :7316-7323/:7334. Detecting whether an ambiguous write landed via ancestry would add a second read inside the race window for no added safety.
 
-1. `PlanDocCommitResult` gains `outcome?: "recorded" | "not-recorded" | "uncertain"`; committed/commit/commitError/ref meanings unchanged. `"recorded"` is a reserved type member (success paths keep returning `{committed:true, commit, ref}` without it) — one interface comment noting this.
-2. Recorder classification:
-   - No-op path (`unchanged` → `{committed:false}`) and ALL pre-write failures (before the first update-ref attempt) stay PLAIN `{committed:false}` — no `outcome` field. This includes an initial symbolic-ref "other exit" and the very first tip read failing.
-   - An update-ref throw/timeout/failure whose reconciliation read is UNREADABLE → `{committed:false, outcome:"uncertain", commitError}`.
-   - An update-ref failure whose reconciliation read succeeds (`observed === tip` or absent) → proven non-publication → in-loop `failure` assignments gain `outcome:"not-recorded"` (:6645, :6650-6656, exhaustion return :6662).
-   - Boundary flag: set immediately before the `step(update-ref)` call inside the loop (NOT at loop top — after the F1 symbolic check and after read-tree/update-index/write-tree/commit-tree; the initial tip read at :6583 stays before the flag). Monotonic set-once.
-   - Outer catch (:6663-6669): uncertain ⟺ flag set AND the caught error is the `PLAN_DOC_SIDE_REF_UNREADABLE` failure (match the code prefix, not the flag alone — a retry-loop read-tree failure stays plain, which is safe because the readable reconciliation already proved our move did not land). Everything else → plain `{committed:false, commitError}`.
-3. Archive (`buildPlanArchiveOp`):
-   - Reverse the move ONLY when non-publication is proven: `recorded.committed === false && recorded.outcome !== "uncertain"` → rollback + `StateError("PLAN_ARCHIVE_COMMIT_FAILED: …")` with `cause = recorded` (unchanged shape).
-   - On uncertain: leave the move in place; throw typed `StateError("PLAN_ARCHIVE_COMMIT_UNCERTAIN: <commitError>")` with the recorded result attached as cause. Rationale comment required (PM): never undo a move whose record may have landed; the side ref is the proof, not the absence of an error.
-   - **The generic catch must not defeat this:** restructure the tail so the uncertain throw bypasses `rollbackPlanArchiveMove` — e.g. a local `let uncertain = false` set immediately before throwing `PLAN_ARCHIVE_COMMIT_UNCERTAIN`; catch becomes `if (!moved) throw error; if (!uncertain) rollbackPlanArchiveMove(...); throw error;`. (Advisor blocking finding — the installed catch at :7325-7329 rolls back every post-move throw.)
-4. Doc: `docs/config-manifest-host-tools.md` :349 "A record failure restores the source" → add the uncertain qualifier (proven record failure restores the source; an uncertain record outcome leaves the move in place and reports `PLAN_ARCHIVE_COMMIT_UNCERTAIN`). Word-count-minimal.
-
-### 3.3 F3 MEDIUM — remove ensurePlanIgnoreEntries entirely
-
-Delete: the function (:6523-6557), its call (:6579), `PLAN_DOC_IGNORE_MARKER`/`PLAN_DOC_IGNORE_BLOCK` (:6417-6418), and the covering test "writes the managed exclude block once and preserves prior bytes" (:380-404; the spec's :380-393 range was a typo — the test body ends at :404). Justification on record: linked worktrees share the common-dir `info/exclude`, so the block mutates a shared user-owned file; the guard silently no-ops on any failure; recording hashes worktree bytes directly and is unaffected by tracked state, so the block is not load-bearing for correctness. Do NOT add `.gitignore` entries, do NOT untrack (`git rm -r --cached` forbidden). Adjust only text falsified by removal:
-- `plan-doc-commit.test.ts` :207/:216 status-identity control (advisor-observed, planner-verified): after removal the status gains `?? odd/tasks/<doc>` for the untracked new plan doc — replace the byte-identical status assertion with a scoped control (nothing staged beyond pre-existing; no tracked-file status entries; HEAD unchanged; doc present and untracked expected).
-- Complete-removal verification (PM): after edits, zero remaining references to `PLAN_DOC_IGNORE`, `ensurePlanIgnoreEntries`, or the marker literal `# opencode-sandbox broker plan documents (managed)` (grep). `opencode/plugins/lib/tool-specs-host-ops.ts` staleness remains S17 report-only.
+### 3.5 Accepted conservative edge (decision on record)
+After an ambiguous attempt, a later readable reconciliation strictly proves only the LAST attempt missed; the sticky flag still reports `uncertain` even where deeper analysis could prove non-publication. Safe direction (move never undone; no false "proven failure"). Consequence: a retry after an uncertain archive outcome hits `PLAN_ARCHIVE_DESTINATION_EXISTS` — recovery stays manual, which is the T2-installed uncertain posture. Minimal-diff choice per PM.
 
 ## 4. Test plan (TDD: RED before GREEN)
 
-### 4.1 RED phase (before any src edit)
-Add the F1/F2 tests below and delete the exclude test (:380-404); run the targeted suite against the installed body. The new tests MUST fail with observed RED (no `PLAN_DOC_SIDE_REF_SYMBOLIC` handling today; no `outcome` field today). Capture failing test names + ≥1 failure line each into evidence. GREEN only after RED is recorded. CAS-test argv fixes (below) may land with RED so the suite is mechanically consistent before the src edit.
+### 4.1 RED phase
+Add the test below FIRST and run the targeted suite against the installed bytes; it MUST fail today with `PLAN_ARCHIVE_COMMIT_FAILED` + rollback (the last failure is `not-recorded`). Capture the failing test name + ≥1 failure line into evidence. GREEN only after RED is recorded.
 
-### 4.2 New tests
-1. **F1 regression fixture** (plan-doc-commit.test.ts): create `refs/odd/<branch>` as a symbolic ref (`git symbolic-ref refs/odd/<branch> refs/heads/<branch>`); plan write → `{committed:false}` with `commitError` containing `PLAN_DOC_SIDE_REF_SYMBOLIC`; HEAD unchanged; the symbolic ref still resolves to the same target and the target tip unchanged; the doc bytes still durably written. **Positive control**: identical flow without the symbolic ref → `{committed:true}` (side ref created, HEAD unchanged). Key any stub on the side-ref argv (`refs/odd/…`), not bare `symbolic-ref`.
-2. **F2 boundary test** (plan-doc-commit.test.ts), one test, three scenarios: (a) pre-write failure (hash step fails) → `{committed:false}` with NO `outcome`; (b) update-ref spawn throws AND the follow-up tip read is unreadable → `{committed:false, outcome:"uncertain", commitError}` (stub must make ONLY the post-write `rev-parse --verify --quiet <ref>` unreadable — :6583 and :6657 share argv, so count calls); (c) initial symbolic-ref "other exit" (e.g. status 2) → plain `{committed:false}`, no `outcome`.
-3. **F2 archive uncertain test** (plan-archive.test.ts): update-ref spawn throws AND the reconciliation ref read is unreadable → rejects with `PLAN_ARCHIVE_COMMIT_UNCERTAIN`; move NOT reversed (archive file exists, source gone); result never `committed:true`; HEAD unchanged. Pin the cause contract: assert `err.cause.outcome === "uncertain"` and `err.cause.committed === false`.
-4. **Never-undo positive control**: the installed test :234-251 already proves ref-proves-new ⇒ `{committed:true}`, move stays — keep unchanged.
-5. **No-op exact equality stays** :343 `toEqual({committed:false})` — the no-op path must remain outcome-less (verified above).
-6. **CAS test argv fix** (mechanical, advisor-observed): :411-416 and :435-439 build the decoy ref from `argv[4]`; `--no-deref` shifts it — locate the ref via `argv.find((a) => a.startsWith("refs/odd/"))` (or index after `-m`).
-7. Existing "rolls the move back when the side-ref record fails" :212-232 keeps passing (status-1 failure with readable reconciliation → `outcome:"not-recorded"` → proven rollback). Optionally assert the typed cause there if cheap.
+### 4.2 New regression test (broker/tests/plan-archive.test.ts, modelled on :234-261 with the mechanics of plan-doc-commit.test.ts :496-517)
+- `seed(root, "odd/tasks/alpha.md", ...)`; record `headOf(root)`.
+- Stub `update-ref` on the archive message (same argv filter as :218/:241: `argv[1] === "update-ref" && message includes "archive tasks/alpha"`):
+  - call 1: advance `refs/odd/<branch>` with a DISTINCT decoy (real `commit-tree` of `HEAD^{tree}` + `update-ref` — the concurrent-writer advance), THEN throw (spawn EIO style). The advance on the THROWING call is REQUIRED (integration advisor BLOCKING finding 1): without it the attempt-1 reconciliation reads `undefined` and the recorder returns at :6657 after one attempt — exhaustion never runs.
+  - calls 2 and 3: advance a NEW distinct decoy each, then return `{ status: 1, stdout: "", stderr: "stale info\n", timedOut: false }`.
+  - all `rev-parse` reads stay real (readable reconciliation throughout; the ambiguity comes only from attempt 1's throw).
+- Assert: rejects with /PLAN_ARCHIVE_COMMIT_UNCERTAIN/ and NOT /PLAN_ARCHIVE_COMMIT_FAILED/; `cause.committed === false`; `cause.outcome === "uncertain"`; destination EXISTS with the archived bytes; source GONE (move NOT reversed); HEAD unchanged.
+- This flow returns at :6660 (exhaustion). Accepted coverage gap (decision on record): the :6657 ambiguous arm (`observed === tip` after an ambiguous attempt) is the same one-expression helper and stays untested; the PM's one-test shape is kept — do NOT add a second scenario.
+- Existing tests pass UNCHANGED: :212-232 (no throw/timeout → plain not-recorded → FAILED + rollback), :234-261 (throw + unreadable → uncertain; both arms of fix C fire), :263-280 (real update landed → :6656 `committed:true` before fail()), :184-210. plan-doc-commit.test.ts CAS/boundary/no-op tests unchanged (six-file GREEN gate covers).
 
-### 4.3 Pre-scan (PM enforcement)
-Before adding the `outcome` field, scan the targeted test files for exact-equality assertions on commit results (`toEqual` on a `PlanDocCommitResult`): :343 is the only exact site found; `toMatchObject` sites survive. The FULL suite is the regression gate for any missed site; adjust only falsified assertions.
+### 4.3 GREEN + verification (writer + verifier evidence)
+1. GREEN targeted: `bun --cwd broker test tests/plan-doc-commit.test.ts tests/plan-archive.test.ts tests/plan-doc-write.test.ts tests/plan-gate-verdict.test.ts tests/task-mark.test.ts tests/plan-root-protection.test.ts --reporter=dot` (the last four run UNCHANGED — inert coverage).
+2. FULL: `bun --cwd broker test --reporter=dot` — baseline 2233 pass / 9 skip / 0 fail (PM-reported; writer records actual). Any failure is a regression.
+3. BUILD: `bun build --target=bun broker/src/main.ts`.
+4. Proof: `git diff --stat` + `git diff --check`; correction-only authored-line count vs §6; the new test's RED and GREEN output quoted in evidence.
 
-## 5. Decisions on record (PM-required)
-1. Symbolic check runs before EVERY update-ref attempt including CAS retries (PM suggestion 2); typed refusal flows through the never-throw wrapper (bounded, non-fatal); `--no-deref` is defence-in-depth for the residual TOCTOU (spec-accepted).
-2. Uncertain boundary is exactly: post-first-attempt `PLAN_DOC_SIDE_REF_UNREADABLE` → uncertain; every pre-write error and every other post-write error → plain `{committed:false}` (narrow classification, advisor finding 7 adopted). Proven-readable reconciliation → `not-recorded`. Archive non-reversal rationale comment required (PM suggestion 3).
-3. F3 full removal with justification (common-dir exclude, silent no-op, recording unaffected by tracked state); zero-reference grep verification; doc claims adjusted (PM suggestion 4).
-4. `outcome:"recorded"` reserved (unused member) — interface comment.
+## 5. Edit surface
+1. `broker/src/service.ts` — recorder region only: :6559 (flag), :6600 (helper), :6637-6643 + :6647 (flag sets), :6657 + :6660 (fail() calls), :6667 (catch condition), comments :6468-6470 and :6662-6664. Line numbers re-verified against on-disk bytes this session; the codegraph index is frozen — re-verify each hunk before editing.
+2. `broker/tests/plan-archive.test.ts` — one new test.
+Nothing else. `docs/config-manifest-host-tools.md` and `opencode/plugins/lib/tool-specs-host-ops.ts` are OUT of scope (report-only): the T3 broadening does not falsify their installed wording ("proven record failure restores the source; an uncertain record outcome leaves the move in place" remains true for proven failures) — recorded as report-only notes, no edit.
 
-## 6. Edit surface & budget (correction-only authored lines)
-1. `broker/src/service.ts`: recorder region (~:6385-6675 — F1 check fn + call sites + `--no-deref` + flag/classification + outcome assignments + comment updates; constants :6417-6418 deleted) and archive tail (:7304-7332 — uncertain branch + catch restructure).
-2. `broker/tests/plan-doc-commit.test.ts` (F1 fixture + control, F2 boundary test, exclude test deleted, status control adjusted, CAS argv fix) and `broker/tests/plan-archive.test.ts` (uncertain test).
-3. `docs/config-manifest-host-tools.md` (:349 uncertain qualifier only).
-Budget forecast ≈ 100-120 added / ≈ 70 removed. If the writer's live count nears 150: trim comment rewrites to the minimum stating the contract; NEVER delete a control or shrink correct code to fit; if still over, STOP BLOCKED and report. `git diff --stat`/`--check` reported.
+## 6. Budget
+Target ~25-45 authored lines incl test (flag ~1; flag-set ~2; helper + comment ~5; two return swaps ~0-2; catch condition ~1; comment updates ~4; test ~25-30). If the live count nears 80: STOP and report — never trim correct code or delete a control to fit.
 
 ## 7. Off-limits (writer brief)
-Non-goals verbatim from the orchestrator: no releaseUnderPressure/staging/review/Q152/C3 change; no ref naming/temp-index/no-op/attempt-bound/caller-shape change beyond the optional `outcome`; no new op/record/validation/role change; S17 paths report-only except sanctioned broker/src+tests+doc edits; no worktree/clone/broker-restart/host-config/git-rm-cached. Q152 regions `service.ts` :683 and :4011-4434; C3 region :7738. NOTHING committed, staged, or pushed by the writer; single-lifecycle worker.
+Non-goals verbatim from the orchestrator: no ref name/temp-index/no-op/attempt-bound/ancestry/F1/F3/caller-shape changes; no Q152 (`service.ts` :683 and :4011-4434) or C3 (:7738); no new op/record/validation/role change; S17 paths beyond `broker/src/service.ts` + `broker/tests/plan-archive.test.ts` report-only; no commit/stage/push/worktree/restart/host-config/gitignore/doc/plugin changes. Writer: odd-apply single-lifecycle, English artifacts, AGENTS.md absolute constraints; complete edits → targeted GREEN → `sandbox_finish` → `sandbox_apply`. On S17 refusal do NOT retry or bypass — `sandbox_finish` and report the result ref (orchestrator lands the frozen result via `host_sandbox_result_install`; owner commits the exact paths by hand).
 
-## 8. Writer execution notes
-- Line numbers may drift: re-verify each hunk location before editing (the codegraph index is frozen; read files directly).
-- Sandbox flow: complete edits → targeted GREEN → `sandbox_finish` → attempt `sandbox_apply`. `broker/src/**` is an S17 path: on S17 refusal do NOT retry or bypass — `sandbox_finish` and report the result ref; the orchestrator lands the frozen result via `host_sandbox_result_install` and the owner commits the exact paths by hand. If accepted, stop at the presented diff for owner approval.
-- English artifacts; AGENTS.md absolute constraints apply.
-
-## 9. Verification (writer + verifier evidence)
-1. RED: targeted suite fails on the installed body; observed RED text captured.
-2. GREEN targeted: `bun --cwd broker test tests/plan-doc-commit.test.ts tests/plan-archive.test.ts tests/plan-doc-write.test.ts tests/plan-gate-verdict.test.ts tests/task-mark.test.ts tests/plan-root-protection.test.ts --reporter=dot` (plan-doc-write/plan-gate-verdict run UNCHANGED — inert non-fatal path coverage; their stubs make the recorder fail before any F1 target check or outcome assignment).
-3. FULL: `bun --cwd broker test --reporter=dot` — baseline 2230 pass / 9 skip / 0 fail; any failure is a regression.
-4. BUILD: `bun build --target=bun broker/src/main.ts`.
-5. Proof: correction-only authored-line count vs forecast; `git diff --stat --check`; F1 fixture + F2 uncertain test output quoted in evidence; F3 zero-reference grep output quoted.
-
-## 10. Advisor selection (recorded) and pre-code findings adopted
-- `advisor-spec-pre` (compulsory, OpenCode Go seat, ses_e1fbc0f7dffedtpPyszyQ4FVcX) — RAW read. Verdict: plan specification-faithful, no contradiction. Adopted: exclude-test range corrected to :380-404; `"recorded"` reserved-member comment; use `PLAN_DOC_ZERO_COMMIT` constant (no literal); F2 boundary scenario (c) initial symbolic "other exit" → plain; pin `err.cause` shape (`outcome === "uncertain"`, `committed === false`) in the archive uncertain test; pre-scan for exact-equality assertions before adding the field.
-- `advisor-integration-pre` (the single surface advisor; git-state integration — recorder flow, CAS, archive guarantees, call sites, test environments; ses_e1fbc0f7cffeBkGrN5X9zM8wP1) — RAW read. Adopted blocking findings: (1) archive generic catch defeats the uncertain branch → catch restructure with `uncertain` guard (§3.2.3); (2) F3 falsifies the :207/:216 status-identity control → scoped control (§3.3); (3) `--no-deref` shifts `argv[4]` in CAS tests → argv-locator fix (§4.2.6); (4) no-op exact equality :343 → no-op stays outcome-less; (5) uncertain classification must require unreadable reconciliation, not any update-ref failure → narrow rule confirmed (§3.2.2). Adopted should-fix: flag set immediately before `step(update-ref)`, not at loop top; outer catch matches the UNREADABLE code, not the flag alone. Notes adopted: `symbolic-ref -q` nonexistent-ref exit-1 safety; `--no-deref` no-op on non-symbolic refs (empirically exercised by the positive control); outcome blast radius low (call sites spread; server/client stringify; no success-shape exact-equality test); F3 stale-text list (manifest :349 uncertain qualifier adopted; plugin ask-text S17 report-only).
-- Skipped, with reasons: `advisor-design-pre` (no UX surface), `advisor-security-pre` (no permission/policy/auth surface; S17 constraints carried verbatim), `advisor-maintainability-pre` (correction-only localised change following installed patterns), `advisor-testing-pre` (the test contract is fully specified in §4 by the unit + PM; no second independent surface materially affected).
+## 8. Advisor selection (recorded) and pre-code findings adopted
+- `advisor-spec-pre` (compulsory; ses_e1f24d5dcffeT8Qv7PV4eHgr94) — RAW read. Verdict: spec-faithful 1:1, no missed edge cases (12-item edge table: ambiguous+later-throw, ambiguous+later-success, all-throw, conservative edge, pre-write boundary, all four existing archive tests, stub exhaustion trace, consumer routing, helper closure, budget).
+- `advisor-integration-pre` (single surface advisor; git-state record contract → archive reversal, same surface as T2; ses_e1f24d5dbffeSWhJEd1OwQWL7C) — RAW read. Adopted: BLOCKING 1 — the throwing call must ALSO advance the ref or the loop never exhausts (§4.2); SHOULD-FIX — helper declared before the loop next to `failure` (§3.2); SHOULD-FIX — gateVerdictAuto :7049-7050 is a fourth spread consumer, recorded in §2 (no branch on `outcome`); SHOULD-FIX — stale comments :6468-6470/:6662-6664 updated to the broadened rule (§3.3). Notes adopted: spread-only consumers, no destructive action possible; conservative-edge consequence recorded (§3.5); doc/plugin texts remain true for proven failures, report-only (§5); T2 tracker §3.1.4 wording drift is historical tracker text only; `includes()` retained per PM.
+- Skipped with reasons: `advisor-design-pre` (no UX surface), `advisor-security-pre` (no permission/policy/auth surface; S17 constraints carried verbatim), `advisor-maintainability-pre` (correction-only localised change following installed patterns), `advisor-testing-pre` (test contract fully specified by unit + PM; no second independent surface materially affected).
 - `advisor-spec-post` runs after the writer's output + verifier evidence, before Gate 2 (compulsory).
 
-## 11. Review-size exception
-T1's owner-granted exception covered the T1 candidate only. T2 stays within the default review budget (forecast ≈100-120 added lines); no exception requested.
+## 9. Review-size exception
+T3 stays within the default review budget (forecast ≈25-45 authored lines); no exception requested.
 
 
 ## Revisions
 - r1 2026-11-15T13:27:01Z planner: T1 plan r2: side-ref recorder via plumbing, CAS rebuild fix, archive conversion; advisor findings adopted
 - r2 2026-11-15T17:14:09Z gentle-orchestrator: T1: owner granted the 857-line review-size exception (option a); record 857 authored lines and the host suite result
 - r3 2026-11-15T17:55:16Z planner: T2 plan r3: Codex correction F1/F2/F3 finalised; both pre-code advisors RAW read, findings adopted
+- r4 2026-11-15T20:28:09Z planner: T3 plan r4: sticky ambiguous record outcome; spec-pre + integration-pre RAW read, findings adopted
 
 ## Gates
 - T1 PASS 2026-11-15T13:27:09Z planner ref=plan r2 (odd/tasks/q153-odd-side-ref-commits.md rev1, commit 3cb517be); RAW advisor-spec-pre ses_e20a8f18effewUpEt15tpjbyRv + advisor-integration-pre ses_e20a8f18fffeUctx1X5VGhvm02; findings adopted
