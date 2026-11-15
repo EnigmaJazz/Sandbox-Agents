@@ -96,3 +96,4 @@ No role-policy or tool-classification change; no `staging-chain.ts`, `review-clo
 
 ## Gates
 - T1 PASS 2026-11-15T11:09:00Z planner ref=odd/tasks/q152-protected-result-readback.md r2 commit 5de5ed0837a8139b67e1015fe90230b8f5d01bbc; advisor-spec-pre ses_e211dfac8ffenjaB0TXjTFp7bl; advisor-security-pre ses_e211dfac9ffe29DyZ0S0f1kWGZ
+- T2 PASS 2026-11-15T12:32:30Z planner ref=odd/tasks/q152-protected-result-readback.md r3 commit 253a2e56879cb121d4db474ed0c02f60107c909b
