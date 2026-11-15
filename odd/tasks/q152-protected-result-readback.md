@@ -8,14 +8,16 @@
 - **Review-size exception:** OWNER GRANTED for this unit (see AC5-T3) — reason: `broker/src/**` is S17, so results land through the approval-gated host install and the owner commits by hand; T2's baseline is already 787 authored lines.
 - **Trigger (T1/T2):** live journal 2026-11-15: `05:43:14 applyResult refused S7/S17 broker/src/reaper.ts`; `05:43:43 bindSessionAgent refused odd-apply ×2`; `05:43:45 ensureWorker ok exec ok`; `05:45:13 sandboxResult failed` — "cannot read result: sandbox session <ses> has no B→C result" after a protected-path refusal. PM/Planner cannot read back a durable protected-path result without an apply.
 - **Trigger (T3):** Codex review of T2 reported flaw F1 MEDIUM — the legacy parent-guess (`git rev-list --parents` derivation) is unnecessary inference (PM-reported; no security flaw per the T2 brief).
+- **Trigger (T4):** Codex review of T3 reported flaw F2 MEDIUM — unpinned fresh export on the legacy rehydrate path (PM-reported).
 
 ## Task IDs
 
 - **T1** — implementation + tests (single writer unit). **PASSED.**
 - **T2** — correction unit on top of T1 (Codex verdict `msg_f3322e9b2ca5`: FLAWS_FOUND, one MEDIUM, no security flaw): preserve the ORIGINAL baseline/result pair at export; read/install/commit always diff that pair. **PASSED.**
 - **PC1/PC2/NC1/NC2/NC3/NC4** — named regression controls.
-- **T3** — correction unit on top of T2 (Codex F1 MEDIUM, parent-guess YAGNI): remove the legacy parent-guess derivation; keep the pre-T2 read behaviour for records without `resultBaseline`; NO new refusal.
-- **ADV-PRE-T3** (`advisor-spec-pre` only), **W1** (writer, one initial + at most ONE correction), **ADV-POST** (`advisor-spec-post`), **G1/G2** (planner gates).
+- **T3** — correction unit on top of T2 (Codex F1 MEDIUM, parent-guess YAGNI): remove the legacy parent-guess derivation; keep the pre-T2 read behaviour for records without `resultBaseline`; NO new refusal. **PASSED.**
+- **T4** — correction unit on top of T3 (Codex F2 MEDIUM, unpinned fresh export): `exportBaselineCommit` always resolves the record's baseline ref and REFUSES an unpinned fresh export; legacy read fallback unchanged.
+- **ADV-PRE-T4** (`advisor-spec-pre` only), **W1** (writer, one initial + at most ONE correction), **ADV-POST** (`advisor-spec-post`), **G1/G2** (planner gates).
 
 ## Problem
 
@@ -67,7 +69,7 @@ Home: `broker/tests/service-sandbox-result.test.ts` by default; the REAL-lifecyc
 - **T2-R6 (BC5c):** rehydrate→rollback cycle (`811`→`919`) preserves the pair — with the field, the read is still B→C; a legacy record in the same cycle keeps previous behaviour.
 - Keep PC1/PC2/NC1-NC4 and every existing assertion green; update ONLY assertions that encoded mutable-baseline pairing.
 
-## T3 correction plan (r5, binding)
+## T3 correction plan (r5, historical)
 
 ### Approach — `broker/src/service.ts` only
 
@@ -106,37 +108,59 @@ Determine whether the T2 row (observed line 36, "pending owner commit") has land
 
 No new refusal message; no golden matrix change; no schema/persistence change; no gating widening; `buildResultDiffOp` untouched; no `resultBaseline` field-semantics change; no history archaeology; no `resultBaseline === snapshotIdentity` cross-check.
 
-## Constraints (writer contract)
+## T4 correction plan (r6, binding)
 
-- COMMIT/STAGE/PUSH NOT AUTHORIZED (coordinator). Planner fixed acts may commit metadata — report HEAD moves with evidence, do not block.
-- Writer PM dispatches `odd-apply` as a single unit; allowed paths: `broker/src/service.ts`, `broker/tests/service-sandbox-result.test.ts`, `ROUTER-LOG.md` ONLY; writer calls `sandbox_finish` only — never `sandbox_apply`; orchestrator installs via `host_sandbox_result_install`. Writer reports its sandbox session id + worker-side result commit for Tier2 recovery.
-- No `odd/tasks` edit by the writer; no clone/worktree inside the sandbox worktree; work ON TOP of T2, no revert; HEAD stays `e827d483673153a740ed7eea58bdffe53407786a` unless Planner metadata acts move it (planner metadata commits since T3 start: `6cf97ff5e86b6536f2a360cd8354fbec00df9385` and this revision).
+### Confirmed flaw (Codex F2 MEDIUM; observed against source on disk at HEAD `4dad50a585795b6aa8f88909196beb36e03e51b2`)
+
+- `exportBaselineCommit` (`broker/src/service.ts:4098-4126`): line 4109 returns `undefined` when `snapshotIdentity.commit` is absent AND `resolveBaselineRef` is false.
+- Exactly THREE call sites (observed via literal search): prepare site `:2698` (`true`), `keepResultOp` `:3291` (`false`), `removeWorkerVerified` `:5526` (`false`).
+- A legacy `RESULT_READY` record (pre-T2 export, or a post-T2 export whose sourcing yielded no commit) carries no `snapshotIdentity`; `rehydrateReleasedWorker` preserves it only when present (`:758`, `:819`, `:865`), so the rehydrated worker never re-snapshots and `snapshotIdentity` stays absent. When that worker's result is later exported via keep or verified removal, `exportBaselineCommit` yields `undefined` at `:4109`, so the FRESH `resultRef` publishes with NO `resultBaseline` — unpinned export; reads then diff the mutable baseline ref (B′→C) and the T3-documented limitation never drains.
+- Tier 2 has ruled on the design (the FIX below is the orchestrator's binding draft). If any part is unsound, the planner returns an objection as a QUESTION to the coordinator BEFORE any writer; the planner never PASSes a plan that contradicts the Tier-2 ruling (route escape).
+
+### Approach — `broker/src/service.ts` only
+
+1. `exportBaselineCommit` MUST NEVER return `undefined` on the fresh-export path. Drop the `resolveBaselineRef` boolean parameter entirely (internal-only signature change; the three call sites observed above are its complete caller set). When `snapshotIdentity.commit` is absent, ALWAYS attempt the read-only resolve of the record's baseline ref — the existing capped `runHostStep` `git rev-parse --verify <fresh.baselineRef ?? baselineRef(sessionID)>^{commit}`, project-bound via `projectDirFor` — regardless of export site, so `keepResult` and `removeWorkerVerified` get the same sourcing as the prepare site. KEEP diff minimal exact: no redesign of sourcing, messages, or the legacy read fallback.
+2. REFUSE instead of unpinned: if the resolve cannot produce a lowercase 40/64-hex commit (missing record, `projectID` undefined, non-zero exit, malformed output, timeout, or any throw), throw a typed `StateError` whose message contains `refusing to publish an unpinned result` plus the concrete reason. No best-effort `undefined` survives on the fresh-export path.
+   - Failure handling at each site is already fail-closed (observed): `keepResultOp` — the throw propagates, the keep fails, NO transition occurs, record/worker unchanged; `removeWorkerVerified` — the existing catch at `:5537-5540` returns `released: false`, so the worker is kept and the edits survive; the refusal blocks release instead of publishing unpinned.
+3. Nothing else changes: `resultBaselineRevision`, the malformed-value refusal, the legacy READ fallback (mutable baseline ref, T3 sentence), and the accepted-limitation comment at the `resolveReadResultRefs` call site stay byte-identical; `types.ts` untouched; lifecycle gating, install/commit gating and S7/S17 refusals untouched. The sourcing-order doc comment above `exportBaselineCommit` (`:4090-4096`) MUST be updated to describe the new always-resolve + refuse behaviour (comment-only, same file).
+4. `ROUTER-LOG.md`: determine whether the T2 row is still "pending owner commit"; if landed, append a T4 row in the existing row format; never falsify a landed row. Factual wording (pinned): "T4: exportBaselineCommit always resolves the record's baseline ref and refuses an unpinned fresh export (F2); every fresh export is pinned or refused; legacy read fallback unchanged."
+
+### Tests — `broker/tests/service-sandbox-result-lifecycle.test.ts` (existing real-git harness)
+
+ONE regression, RED FIRST, using the existing real-tmp-git harness:
+- Scenario: LEGACY `RESULT_READY` with released/DESTROYED worker + bundle present, deliberately WITHOUT `snapshotIdentity`; rehydrated via the `ensureWorker` → `rehydrateReleasedWorker` path (no re-snapshot, so `snapshotIdentity` stays absent); edit in the worker; export.
+- Assert: the export publishes `resultBaseline` that is a 40-hex commit equal to the resolved baseline-ref commit, and a subsequent read diffs that pinned pair (B→C, non-empty).
+- RED against the current tree: `resultBaseline` is `undefined` — record the failure verbatim before fixing. Then GREEN.
+- Refusal control in the SAME test if cheap (recommended): a session whose baseline ref does not resolve refuses the export (`StateError`, message contains the pinned substring), publishes no new `resultRef`, and leaves the record unchanged.
+- Every existing lifecycle scenario (T2-R1/R2/R4 and the T3 state) stays green untouched; edit only what this regression requires.
+
+### Acceptance criteria (T4, binding)
+
+1. **AC1 GREEN BASELINE FIRST:** run the FULL broker suite before any edit and record it; pre-existing failures must reproduce identically pre-edit. Focused: `bun test tests/service-sandbox-result.test.ts tests/service-sandbox-result-lifecycle.test.ts tests/service-apply.test.ts` from `broker/` green; full suite zero new failures (pre-existing EACCES `/nonexistent` failures excepted, identical names); `bun build --target=bun src/main.ts` exit 0.
+2. **AC2:** the RED run observed verbatim (`resultBaseline` undefined) before GREEN.
+3. **AC3 by reading:** no fresh-export path can return an unpinned result — read the three call sites (`:2698`, `:3291`, `:5526`) and state in the unit return that each is pinned or refused.
+4. **AC4:** diffstat confined to `broker/src/service.ts`, `broker/tests/service-sandbox-result-lifecycle.test.ts`, `ROUTER-LOG.md`; no commit/stage/push/branch change by the writer.
+
+### Constraints (writer contract, T4)
+
+- Writer dispatched as `odd-apply`, single unit; `sandbox_finish` ONLY — never `sandbox_apply`; report the sandbox session id + worker-side result commit for Tier2 recovery.
+- Allowed paths: `broker/src/service.ts`, `broker/tests/service-sandbox-result-lifecycle.test.ts`, `ROUTER-LOG.md` ONLY. No `odd/tasks` edit by the writer.
+- T2+T3 are RESTORED UNCOMMITTED in the working tree (host suite 2199 pass / 0 fail reported); work ON TOP, no revert. HEAD stays `4dad50a585795b6aa8f88909196beb36e03e51b2` on `fix/protected-result-readback` (verified observed) unless Planner metadata acts move it.
+- Tracker verified at unit start: 152 lines, last line `- T3 PASS 2026-11-15T15:47:00Z planner ref=odd/tasks/q152-protected-result-readback.md r5 commit 16f90a61d36e4d0d535b0a212cf439aebb64341d` (MATCH observed).
 - Search contract: AFT = navigation; CodeGraph = relationships/impact; AST-grep = structure; `sandbox_grep` = bounded literal fallback; no shell-search bypass. Outside evidence → `EXTERNAL_CONTEXT_REQUIRED` (Purpose / Expected location / Required evidence).
-- Budget: one pre-advice phase (`advisor-spec-pre`), one post-code check (`advisor-spec-post` after writer + verifier evidence), verifier only if Gate 2 requires (default routine tier — no Task Size items 1-6 named); one initial writer + at most ONE correction.
+- Budget: one pre-advice phase (`advisor-spec-pre` compulsory; `advisor-security-pre` judged NOT material — skipped, rationale below), one post-code check (`advisor-spec-post` after writer + verifier evidence, before Gate 2); one initial writer + at most ONE correction.
 
-## Advisor selection (T2, historical)
+### Advisor selection (T4)
 
-- **`advisor-spec-pre`** (compulsory for every code unit) — session `ses_e20e21616ffe35Yt59BTWeODqE`. Findings folded: T2-R1 pre/post-read equality + non-empty pinned as an explicit sequence; "real lifecycle" interpretation pinned; 40- vs 64-hex deviation documented; legacy-derivation scope deviation documented with rationale; test home pinned.
-- **`advisor-security-pre`** — session `ses_e20e21615ffeU3PC036ys1c6bX`. Blocking conditions folded: BC2 (all three export sites), BC4 (write+read validation, hard refuse malformed, `""` guard), BC6 (strict rev-list parser, in-memory only), BC8 (golden-message matrix + green baseline first). BC1 resolved by planner reasoning. BC3 resolved by sourcing order. BC7 resolved by direct read: the plugin install ask consumes broker-supplied `changedPaths` (`opencode/plugins/lib/host-tool-approval.ts:712-760`), never re-derives — no plugin change needed.
-- **Design/UX, integration, maintainability, testing advisors skipped:** no UI, no cross-system integration, small contained diff, named test controls T2-R1..R6 + PC1-NC4 pin verification. Same rationale as T1.
-- **`planner-evidence` not dispatched:** every fact was established by direct planner reads; the security advisor's gatherer claims that mattered were re-verified in source by the planner.
-- `advisor-spec-post` runs after code + verifier evidence, before Gate 2.
+- **`advisor-spec-pre`** (compulsory) — dispatched after r6, before Gate 1; RAW verdict read and folded below.
+- **`advisor-security-pre` SKIPPED:** the change is fail-closed refuse-more on the export path. The only new execution surface is the existing capped, read-only, project-bound `rev-parse` already reviewed in T2 at the prepare site, now reused byte-identically at two more sites; no new permission, no install/commit widening, no gating change; the refusal throws an existing typed error class and blocks release rather than widening any surface; T2 had no security flaw (PM-reported). Rationale recorded per the PM's instruction.
+- **Design/UX, integration, maintainability, testing advisors skipped:** no UI, no cross-system integration, small contained diff, named regression controls pin verification. Same rationale as T1/T2/T3.
+- **`planner-evidence` not dispatched:** every fact established by direct planner reads (regions observed: `:4090-4126`, `:3291-3295`, `:5515-5540`, `:746-871`, `:2698-2704`; caller set observed via literal search).
+- **`advisor-spec-post`** runs after code + verifier evidence, before Gate 2.
 
-## Advisor selection (T3 rationale)
+### Risk (T4)
 
-- **`advisor-spec-pre`** (compulsory) — session `ses_e201e020effegCrgxoXjn7ZPlQ`, RAW verdict **FULFILS** (with the deviation from the draft spec strings). Raw findings folded into r5: (1) refusal-design blast radius confirmed unachievable within allowed paths and budget; (2) the regression must ALSO assert the exact full spawn-call list, not only zero rev-list; (3) the call-site comment must document the mutable-fallback limitation for field-absent records including post-T2 option-3 exports; (4) PC2 and T2-R6 field=false confirmed green without edits; (5) malformed-field handling in the SANDBOX_ACTIVE fallback confirmed byte-identical and correct under the deviation; (6) EOF blank-line removal confirmed safe; (7) ROUTER-LOG wording pinned; (8) all AC measurable.
-- **`advisor-security-pre` SKIPPED:** no new refusal surface — the change deletes one spawn and one inference branch and strictly narrows behaviour; T2 had no security flaw (PM-reported) and the PM's default (spec-only) applies. No bypass surface found in planner reads (the fallback still fails closed on state/binding/namespace and rethrows the original error on any probe failure).
-- **Design/UX, integration, maintainability, testing advisors skipped:** no UI, no cross-system integration, small contained diff, named regression controls pin verification. Same rationale as T1/T2.
-- **`planner-evidence` not dispatched:** every fact was established by direct planner reads (line ranges observed on disk; caller relationship observed via the code graph).
-- `advisor-spec-post` runs after code + verifier evidence, before Gate 2.
-
-## Risk (T3)
-
-Codex F1 MEDIUM (parent-guess YAGNI, PM-reported); no security boundary touched; no Task Size items 1-6 named → if Gate 2 owes a verifier, default routine tier.
-
-## Gate 1 verdict
-
-(appended below by the planner gate log)
+Codex F2 MEDIUM (unpinned fresh export on the legacy rehydrate path, PM-reported); no security boundary touched; no Task Size items 1-6 named → if Gate 2 owes a verifier, default routine tier.
 
 
 ## Revisions
@@ -145,6 +169,7 @@ Codex F1 MEDIUM (parent-guess YAGNI, PM-reported); no security boundary touched;
 - r3 2026-11-15T12:32:23Z planner: T2 correction unit plan r3: pair preservation folded with advisor-spec-pre and advisor-security-pre blocking conditions
 - r4 2026-11-15T15:43:59Z planner: T3 correction plan r4: derivation-only removal (Codex F1), planner-owned deviation rejects the draft's absent-field refusal on observed test blast radius; no new refusal.
 - r5 2026-11-15T15:46:55Z planner: r5: folded advisor-spec-pre (ses_e201e020effegCrgxoXjn7ZPlQ, FULFILS) — exact call-list assertion, call-site limitation documentation, PC2/T2-R6 green confirmation.
+- r6 2026-11-15T16:30:29Z planner: T4 correction plan r6: exportBaselineCommit always resolves + refuses unpinned fresh exports (Codex F2); advisor-spec-pre pending.
 
 ## Gates
 - T1 PASS 2026-11-15T11:09:00Z planner ref=odd/tasks/q152-protected-result-readback.md r2 commit 5de5ed0837a8139b67e1015fe90230b8f5d01bbc; advisor-spec-pre ses_e211dfac8ffenjaB0TXjTFp7bl; advisor-security-pre ses_e211dfac9ffe29DyZ0S0f1kWGZ
