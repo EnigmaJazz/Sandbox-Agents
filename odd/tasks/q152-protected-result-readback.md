@@ -67,12 +67,12 @@ Home: `broker/tests/service-sandbox-result.test.ts` by default; the REAL-lifecyc
 - **T2-R6 (BC5c):** rehydrate→rollback cycle (`811`→`919`) preserves the pair — with the field, the read is still B→C; a legacy record in the same cycle keeps previous behaviour.
 - Keep PC1/PC2/NC1-NC4 and every existing assertion green; update ONLY assertions that encoded mutable-baseline pairing.
 
-## T3 correction plan (r4, binding)
+## T3 correction plan (r5, binding)
 
 ### Approach — `broker/src/service.ts` only
 
 1. DELETE `deriveLegacyReadBaseline` and its doc comment (service.ts:4448-4490, observed). It is the ONLY `git rev-list` in broker/src (observed) and has exactly ONE caller (observed via call graph: the `resolveReadResultRefs` fallback at :4553-4561).
-2. At that sole call site: the field-absent branch becomes `record.baselineRef ?? baselineRef(sessionID)` — the pre-T2 read behaviour, with the limitation still documented in the comment and visible via the payload's baseline identity fields. Update the surrounding comment (remove the derivation wording).
+2. At that sole call site: the field-absent branch becomes `record.baselineRef ?? baselineRef(sessionID)` — the pre-T2 read behaviour. The surrounding comment MUST document the limitation (advisor-pinned): a field-absent record — pre-T2 export, or a post-T2 export whose sourcing yielded no commit (option 3) — diffs against the mutable baseline ref, so a repointed ref yields B′→C; the limitation stays visible via the payload's baseline identity fields. Remove the derivation wording.
 3. `resultBaselineRevision` (service.ts:4064-4085) stays BYTE-IDENTICAL: absent field → `record.baselineRef ?? baselineRef(...)` (pre-T2 documented behaviour for legacy records, NOT T2 inference); present-but-malformed → the existing hard refusal, message unchanged.
 4. `buildResultDiffOp` (:4369-4430) and every gating/message/refusal stay untouched.
 
@@ -84,15 +84,15 @@ Home: `broker/tests/service-sandbox-result.test.ts` by default; the REAL-lifecyc
 ### Approach — tests (`broker/tests/service-sandbox-result.test.ts` only)
 
 1. DELETE the two T2-R3 derivation tests (observed :797-822 and :824-855), the now-unused `revListRule` helper (:788-793), and the now-unused constants `PARENT_COMMIT`, `RESULT_COMMIT`, `OTHER_COMMIT` (:774-776) — verify unused by reading before removal.
-2. ADD ONE regression (RED-first) in their place: a legacy record (no `resultBaseline`), `SANDBOX_ACTIVE`, durable ref resolving through the read-only probe → the read SUCCEEDS with baseline = `record.baselineRef ?? baselineRef(...)`, and the spawn log contains ZERO `rev-list` argv (assert by scanning the recorded calls for `argv[1] === "rev-list"`). RED: against the current tree the fallback spawns the (unstubbed) rev-list derivation, so the zero-spawn assertion fails verbatim; record the RED before fixing.
-3. PC2 (field-absent variant, :582-617) and T2-R6 field=false (:905-957) are expected GREEN UNCHANGED under the fallback (observed: PC2's variant reaches the mutable fallback via the unstubbed rev-list returning empty; T2-R6's field=false record is RESULT_READY → sync read → mutable baseline). Do NOT edit either; if the writer finds an edit necessary, STOP and report so the plan is revised first.
+2. ADD ONE regression (RED-first) in their place: a legacy record (no `resultBaseline`), `SANDBOX_ACTIVE`, durable ref resolving through the read-only probe → the read SUCCEEDS with baseline = `record.baselineRef ?? baselineRef(...)`. Assertions (advisor-pinned): (a) scan the recorded spawn calls for `argv[1] === "rev-list"` and expect ZERO; (b) additionally assert the EXACT full spawn-call list (the probe argv plus the read argv, exact lengths and order) so the fallback provably produces the baseline by no other means. RED: against the current tree the fallback spawns the (unstubbed) rev-list derivation, so the zero-rev-list assertion fails verbatim; record the RED before fixing.
+3. PC2 (field-absent variant, :582-617) and T2-R6 field=false (:905-957) are expected GREEN UNCHANGED under the fallback (advisor-verified walk: PC2's field-absent variant → fallback → `record.baselineRef` → BASELINE_7; T2-R6's field=false record is RESULT_READY → sync read → mutable baseline). Do NOT edit either; if the writer finds an edit necessary, STOP and report so the plan is revised first.
 4. T2-R4 (:963-1005), T2-R5 (:857-898) and the entire lifecycle suite stay untouched and green.
 5. Update the section comment (:767-771) and the describe title if they still name the derivation.
 6. Delete the extra blank line at EOF (line 1007 observed; the file ends `});` at :1005-:1006).
 
 ### `ROUTER-LOG.md`
 
-Determine whether the T2 row (observed line 36, "pending owner commit") has landed. If pending: amend that row's description to the final behaviour (derivation removed; legacy read falls back to the baseline ref). If landed: append a new T3 row in the existing row format. Never falsify a landed row. State the determination with evidence in the unit return.
+Determine whether the T2 row (observed line 36, "pending owner commit") has landed. If pending: amend that row's description to the final behaviour. If landed: append a new T3 row in the existing row format. Never falsify a landed row. State the determination with evidence in the unit return. Recommended factual wording (advisor-pinned): "T3: remove deriveLegacyReadBaseline (parent-guess YAGNI, F1); retain the mutable-baseline fallback for absent-field records (pre-T2 behaviour); no new refusals."
 
 ## Acceptance criteria (T3, binding)
 
@@ -110,7 +110,7 @@ No new refusal message; no golden matrix change; no schema/persistence change; n
 
 - COMMIT/STAGE/PUSH NOT AUTHORIZED (coordinator). Planner fixed acts may commit metadata — report HEAD moves with evidence, do not block.
 - Writer PM dispatches `odd-apply` as a single unit; allowed paths: `broker/src/service.ts`, `broker/tests/service-sandbox-result.test.ts`, `ROUTER-LOG.md` ONLY; writer calls `sandbox_finish` only — never `sandbox_apply`; orchestrator installs via `host_sandbox_result_install`. Writer reports its sandbox session id + worker-side result commit for Tier2 recovery.
-- No `odd/tasks` edit by the writer; no clone/worktree inside the sandbox worktree; work ON TOP of T2, no revert; HEAD stays `e827d483673153a740ed7eea58bdffe53407786a` unless Planner metadata acts move it.
+- No `odd/tasks` edit by the writer; no clone/worktree inside the sandbox worktree; work ON TOP of T2, no revert; HEAD stays `e827d483673153a740ed7eea58bdffe53407786a` unless Planner metadata acts move it (planner metadata commits since T3 start: `6cf97ff5e86b6536f2a360cd8354fbec00df9385` and this revision).
 - Search contract: AFT = navigation; CodeGraph = relationships/impact; AST-grep = structure; `sandbox_grep` = bounded literal fallback; no shell-search bypass. Outside evidence → `EXTERNAL_CONTEXT_REQUIRED` (Purpose / Expected location / Required evidence).
 - Budget: one pre-advice phase (`advisor-spec-pre`), one post-code check (`advisor-spec-post` after writer + verifier evidence), verifier only if Gate 2 requires (default routine tier — no Task Size items 1-6 named); one initial writer + at most ONE correction.
 
@@ -124,7 +124,7 @@ No new refusal message; no golden matrix change; no schema/persistence change; n
 
 ## Advisor selection (T3 rationale)
 
-- **`advisor-spec-pre`** (compulsory for every code unit) — dispatched on the finalised r4 plan; asked to pin: the correctness of the derivation-only deviation against the spec strings, the zero-rev-list assertion method, which PC2/T2-R6 branches stay green, the EOF blank-line removal, and the ROUTER-LOG wording.
+- **`advisor-spec-pre`** (compulsory) — session `ses_e201e020effegCrgxoXjn7ZPlQ`, RAW verdict **FULFILS** (with the deviation from the draft spec strings). Raw findings folded into r5: (1) refusal-design blast radius confirmed unachievable within allowed paths and budget; (2) the regression must ALSO assert the exact full spawn-call list, not only zero rev-list; (3) the call-site comment must document the mutable-fallback limitation for field-absent records including post-T2 option-3 exports; (4) PC2 and T2-R6 field=false confirmed green without edits; (5) malformed-field handling in the SANDBOX_ACTIVE fallback confirmed byte-identical and correct under the deviation; (6) EOF blank-line removal confirmed safe; (7) ROUTER-LOG wording pinned; (8) all AC measurable.
 - **`advisor-security-pre` SKIPPED:** no new refusal surface — the change deletes one spawn and one inference branch and strictly narrows behaviour; T2 had no security flaw (PM-reported) and the PM's default (spec-only) applies. No bypass surface found in planner reads (the fallback still fails closed on state/binding/namespace and rethrows the original error on any probe failure).
 - **Design/UX, integration, maintainability, testing advisors skipped:** no UI, no cross-system integration, small contained diff, named regression controls pin verification. Same rationale as T1/T2.
 - **`planner-evidence` not dispatched:** every fact was established by direct planner reads (line ranges observed on disk; caller relationship observed via the code graph).
@@ -144,6 +144,7 @@ Codex F1 MEDIUM (parent-guess YAGNI, PM-reported); no security boundary touched;
 - r2 2026-11-15T11:08:55Z planner: Revision 2: folded advisor-spec-pre and advisor-security-pre findings into binding plan amendments (state bound, ref-equality, per-site binding, ordering invariant, NC3/NC4, B-check enumeration).
 - r3 2026-11-15T12:32:23Z planner: T2 correction unit plan r3: pair preservation folded with advisor-spec-pre and advisor-security-pre blocking conditions
 - r4 2026-11-15T15:43:59Z planner: T3 correction plan r4: derivation-only removal (Codex F1), planner-owned deviation rejects the draft's absent-field refusal on observed test blast radius; no new refusal.
+- r5 2026-11-15T15:46:55Z planner: r5: folded advisor-spec-pre (ses_e201e020effegCrgxoXjn7ZPlQ, FULFILS) — exact call-list assertion, call-site limitation documentation, PC2/T2-R6 green confirmation.
 
 ## Gates
 - T1 PASS 2026-11-15T11:09:00Z planner ref=odd/tasks/q152-protected-result-readback.md r2 commit 5de5ed0837a8139b67e1015fe90230b8f5d01bbc; advisor-spec-pre ses_e211dfac8ffenjaB0TXjTFp7bl; advisor-security-pre ses_e211dfac9ffe29DyZ0S0f1kWGZ
