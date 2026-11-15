@@ -19,7 +19,7 @@ import { PolicyError } from "../src/policy.ts";
 import { reviewClonePathFor } from "../src/review-clone.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, reviewStageAtClone, type OpContext } from "../src/service.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, reviewStageAtClone, STAGE_ASSESS_FAILED, type OpContext } from "../src/service.ts";
 import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
@@ -692,6 +692,64 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", reviewedCandidate: e.s1 });
     expect(calls).toBe(2);
     expect(existsSync(leaf)).toBe(true);
+  });
+
+  test("F2/corr-R3-002: an invalid envelope from a timed-out gate's abandoned helper discards its leaf, and the retry approves", async () => {
+    const e = fixture();
+    const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+    type ReviewResult = { status: number; stdout: string; stderr: string; timedOut: boolean };
+    let release: (value: ReviewResult) => void = () => {};
+    const hung = new Promise<ReviewResult>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const spawn: SpawnFn = async () => {
+      calls += 1;
+      if (calls === 1) return hung;
+      return { status: 0, stdout: JSON.stringify({ review_due: false }), stderr: "", timedOut: false };
+    };
+    let kept: Promise<unknown> | undefined;
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) => {
+      kept = reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: spawn });
+      return kept;
+    };
+    (e.ctx as unknown as { stageReviewAssessTimeoutMs?: number }).stageReviewAssessTimeoutMs = 25;
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(/stage review assessment failed/);
+    // The gate abandoned the helper as the race loser: it is still running and the gate
+    // will never observe its envelope, so the gate's own discard never runs.
+    release({ status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false });
+    // Settle the abandoned race loser DETERMINISTICALLY through the test-owned kept promise.
+    await kept!.catch(() => {});
+    const leafAfterSettling = existsSync(leaf);
+    // The retry wins the SAME create-only leaf: a leftover surfaces as the EEXIST leaf
+    // refusal, mapped by the gate to the one shared error.
+    const retry = await e.decide("stageApprove", 1).then((out) => out as unknown, (error) => error as unknown);
+    if ((retry as { state?: string }).state === undefined) {
+      // RED: the abandoned call kept its leaf (the cause), and the retry is refused.
+      expect(leafAfterSettling).toBe(true);
+      expect((retry as Error).message).toBe(STAGE_ASSESS_FAILED);
+    }
+    expect(retry).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    // corr-R3-002: the abandoned helper discarded the leaf for the gate that never observes it.
+    expect(leafAfterSettling).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  test("F2/corr-R3-002: a gate refusal cannot remove a new reservation after the helper discarded its clone", async () => {
+    const e = fixture();
+    const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+    const spawn: SpawnFn = async () => ({ status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false });
+    let helperCloneCreated: boolean | undefined;
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = async (chainID: string, n: number) => {
+      const envelope = await reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: spawn });
+      helperCloneCreated = envelope.cloneCreated;
+      mkdirSync(leaf, { recursive: false, mode: 0o700 });
+      return envelope;
+    };
+
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(STAGE_ASSESS_FAILED);
+    expect(existsSync(leaf)).toBe(true);
+    expect(helperCloneCreated).not.toBe(true);
   });
 
   test("an assessor that never settles is bounded and refused, never approved", async () => {

@@ -1656,7 +1656,10 @@ describe("shared-clone review authority (D1)", () => {
   function reviewSpawn(calls: Array<{ argv: string[]; cwd?: string }>): SpawnFn {
     return async (argv, options) => {
       calls.push({ argv, ...(options.cwd === undefined ? {} : { cwd: options.cwd }) });
-      return { status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false };
+      // A VALID envelope: this fixture relies on the helper keeping the clone it created
+      // (it is reused as a forged public projectDir below). An invalid one would now be
+      // discarded by the helper itself, which is a different scenario (corr-R3-002).
+      return { status: 0, stdout: JSON.stringify({ risk: "medium", review_due: false }), stderr: "", timedOut: false };
     };
   }
 

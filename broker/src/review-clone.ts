@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { GitGuardError } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
@@ -84,9 +84,19 @@ export function ensureReviewCloneRoot(
 ): { root: string; created: boolean } {
   const root = reviewCloneRoot(stateDir);
   const expectedStateDir = resolve(stateDir);
-  const stateRealPath = realpathSync(stateDir);
-  if (stateRealPath !== expectedStateDir) fail("stateDir or one of its ancestors is a symbolic link");
+  // C3 owner ruling: a symlinked broker state folder is UNSUPPORTED (kept as a
+  // refusal, never silently followed). The ancestry walk runs FIRST so the refusal
+  // always names the offending path; a missing stateDir therefore keeps its raw
+  // ENOENT class, because the walk's lstat fails before any synthetic message.
+  // Refuse-before-create is an invariant: no ancestry check may move after a mkdir.
   assertNoSymlinkAncestors(stateDir);
+  const stateRealPath = realpathSync(stateDir);
+  if (stateRealPath !== expectedStateDir) {
+    // The walk above already ruled out a symlinked ancestor, so this branch is a
+    // canonical-path mismatch (alias/bind mount). It still names the path and keeps
+    // the "symbolic link" phrase so existing matchers stay valid.
+    fail(`a symlinked broker state folder is unsupported: ${stateDir} does not resolve to its own canonical path (symbolic link)`);
+  }
 
   const expectedRoot = join(expectedStateDir, REVIEW_CLONE_DIR_NAME);
   if (options?.projectRoots !== undefined) {
@@ -114,15 +124,25 @@ export function ensureReviewCloneRoot(
     }
   }
 
-  const actualRoot = realpathSync(root);
-  if (actualRoot !== expectedRoot) fail("review clone root does not resolve to its expected canonical path");
-  assertNoSymlinkAncestors(stateDir);
-  const rootInfo = lstatSync(root);
-  if (rootInfo.isSymbolicLink()) fail("review clone root is a symbolic link");
-  if (!rootInfo.isDirectory()) fail("review clone root is not a directory");
-  // Check the created directory itself; its ancestors are already covered by assertNoSymlinkAncestors.
-  if ((rootInfo.mode & 0o777) !== 0o700) {
-    fail(`review clone root has unsafe mode: observed mode 0o${(rootInfo.mode & 0o777).toString(8)}`);
+  // The whole post-mkdir window is guarded: this is the only place inside one call
+  // where a refusal can fire AFTER a creation (C3 leak path). The `created` flag is
+  // therefore not discarded: a root THIS call created is removed best-effort before
+  // the original refusal is rethrown, while a pre-existing root is never touched and
+  // a cleanup failure never masks the refusal (P2).
+  try {
+    const actualRoot = realpathSync(root);
+    if (actualRoot !== expectedRoot) fail("review clone root does not resolve to its expected canonical path");
+    assertNoSymlinkAncestors(stateDir);
+    const rootInfo = lstatSync(root);
+    if (rootInfo.isSymbolicLink()) fail("review clone root is a symbolic link");
+    if (!rootInfo.isDirectory()) fail("review clone root is not a directory");
+    // Check the created directory itself; its ancestors are already covered by assertNoSymlinkAncestors.
+    if ((rootInfo.mode & 0o777) !== 0o700) {
+      fail(`review clone root has unsafe mode: observed mode 0o${(rootInfo.mode & 0o777).toString(8)}`);
+    }
+  } catch (error) {
+    if (created) removeCreatedReviewCloneRoot(stateDir, root);
+    throw error;
   }
   return { root, created };
 }
@@ -134,7 +154,36 @@ function assertNoSymlinkAncestors(path: string): void {
   let current = parsedRoot;
   for (const segment of segments) {
     current = join(current, segment);
-    if (lstatSync(current).isSymbolicLink()) fail("stateDir or one of its ancestors is a symbolic link");
+    if (lstatSync(current).isSymbolicLink()) {
+      // C3 owner ruling: a symlinked broker state folder is unsupported, and the
+      // offending path is always named (never a path-less refusal).
+      fail(`a symlinked broker state folder is unsupported: ${current} is a symbolic link`);
+    }
+  }
+}
+
+/**
+ * C3: best-effort removal of a review clone ROOT this call created before a
+ * post-creation refusal. NON-RECURSIVE by construction (`rmdirSync`, never
+ * `rmSync(recursive: true)`): the root is shared infrastructure, so recursive
+ * removal could destroy a concurrent same-user attempt's reserved leaf. The
+ * checks mirror `removeCreatedReviewClone` (recomputed containment against the
+ * state-derived root, directory-not-symlink, exact 0700, canonical realpath);
+ * any failure — including ENOTEMPTY — retains the root, and the original
+ * refusal still wins because the caller swallows cleanup errors.
+ */
+function removeCreatedReviewCloneRoot(stateDir: string, root: string): void {
+  try {
+    const target = resolve(root);
+    const expected = join(resolve(stateDir), REVIEW_CLONE_DIR_NAME);
+    if (target !== expected) return;
+    const info = lstatSync(target);
+    if (info.isSymbolicLink() || !info.isDirectory()) return;
+    if ((info.mode & 0o777) !== 0o700) return;
+    if (realpathSync(target) !== target) return;
+    rmdirSync(target);
+  } catch {
+    // Retain on any failure: this is best-effort cleanup behind a refusal.
   }
 }
 
@@ -320,6 +369,10 @@ export async function materializeReviewClone(
   // lstat/realpath checks are defence in depth, not race elimination.
   let root: string;
   try {
+    // A symlink refusal here is closed at the source: `ensureReviewCloneRoot` removes
+    // only a root THAT call created (non-recursively) before rethrowing, and every
+    // ancestry check runs before the leaf mkdir, so no reserved leaf of this call can
+    // exist yet. Only the shared root is in that window.
     root = ensureReviewCloneRoot(stateDir, { projectRoots: options.projects.map((candidate) => candidate.path) }).root;
   } catch (error) {
     throw new ReviewCloneError("root", error instanceof Error ? error.message : "cannot create the review clone root");

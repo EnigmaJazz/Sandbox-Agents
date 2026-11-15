@@ -7354,9 +7354,10 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * P1c-A/SP-3 (F1): the ONE pure, side-effect-free envelope validator. The
- * approval gate and `reviewStageAtClone` both call it, so their rules cannot
- * drift: a seam envelope the gate refuses is refused by the helper too, with the
- * same reason-mapped `StateError`.
+ * approval gate is its production refusal owner; `reviewStageAtClone` also calls
+ * it, but ONLY to decide whether to discard the clone that call reserved. The
+ * helper returns the envelope as produced and never throws this refusal, so the
+ * gate's reason-mapped `StateError` stays the single caller-facing refusal.
  *
  * Refusal order is frozen (error-code precedence), so each guard owns its code:
  * array/status -> tier validity -> risk validity -> `review_due` boolean ->
@@ -7709,7 +7710,9 @@ export async function reviewStageAtClone(
   // The clone identity here is broker-derived; a transport/runtime assessment failure
   // removes the clone this call created (a materialisation failure keeps its leaf, P1b).
   // Semantic refusals are NOT decided here: the envelope is returned as produced and the
-  // approval gate owns that refusal and the discard of the clone it reserved.
+  // approval gate owns that refusal and the discard of the clone it reserved. The helper
+  // ALSO discards when the shared validator declines the envelope (corr-R3-002), because a
+  // timed-out gate abandons this call and never observes it.
   const discardOnFailure = () => {
     try {
       removeCreatedReviewClone(ctx.config.stateDir, clone);
@@ -7729,9 +7732,25 @@ export async function reviewStageAtClone(
     if (assessed.status !== 0) {
       throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
     }
-    // The envelope is returned AS PRODUCED: the approval gate owns the semantic refusal
-    // (`assertAssessmentEnvelope` + candidate binding) and discards the clone it reserved.
-    return { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result, cloneCreated: clone.created };
+    // Constructed ONCE and returned AS PRODUCED: the approval gate owns the semantic
+    // refusal (`assertAssessmentEnvelope` + candidate binding) and the discard of the
+    // clone it reserved, so this helper decides no refusal.
+    const envelope: StageReviewCloneResult = { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result, cloneCreated: clone.created };
+    // corr-R3-002: a gate that TIMED OUT abandoned this call as the race loser and
+    // will never observe this envelope, so the helper also discards an invalid envelope
+    // best-effort. Once this helper owns that cleanup, clear cloneCreated in the returned
+    // envelope so the gate cannot remove a later reservation of the same create-only leaf.
+    // Retention honesty (P11): this closes the INVALID-envelope late outcome ONLY. A
+    // VALID late envelope that loses the race, a hung helper, the EEXIST leaf and
+    // post-leaf materialisation failures all stay retained by design (create-only
+    // discipline, P1c).
+    try {
+      assertAssessmentEnvelope(envelope);
+    } catch {
+      discardOnFailure();
+      return { ...envelope, cloneCreated: false };
+    }
+    return envelope;
   } catch (error) {
     discardOnFailure();
     throw error;
