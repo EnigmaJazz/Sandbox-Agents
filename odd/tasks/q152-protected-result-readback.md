@@ -178,3 +178,4 @@ Codex F2 MEDIUM (unpinned fresh export on the legacy rehydrate path, PM-reported
 - T1 PASS 2026-11-15T11:09:00Z planner ref=odd/tasks/q152-protected-result-readback.md r2 commit 5de5ed0837a8139b67e1015fe90230b8f5d01bbc; advisor-spec-pre ses_e211dfac8ffenjaB0TXjTFp7bl; advisor-security-pre ses_e211dfac9ffe29DyZ0S0f1kWGZ
 - T2 PASS 2026-11-15T12:32:30Z planner ref=odd/tasks/q152-protected-result-readback.md r3 commit 253a2e56879cb121d4db474ed0c02f60107c909b
 - T3 PASS 2026-11-15T15:47:00Z planner ref=odd/tasks/q152-protected-result-readback.md r5 commit 16f90a61d36e4d0d535b0a212cf439aebb64341d
+- T4 PASS 2026-11-15T16:34:29Z planner ref=odd/tasks/q152-protected-result-readback.md r7 commit f2c4eeebc7e5ead1c24bea771fbc49ced82a4da3; advisor-spec-pre ses_e1ff358cfffeEyXO2yn3n7RIhQ FULFILS (raw read, findings folded r7)
