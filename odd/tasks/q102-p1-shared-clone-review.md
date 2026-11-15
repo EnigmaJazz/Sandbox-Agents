@@ -319,3 +319,4 @@ obtain its context. Record the evidence, do not retry, and return the decision t
 - P1c-A-fix PASS 2026-11-14T19:09:38Z planner ref=Gate2 r2 abcd09f1; RAW spec-post ses_e249dab7cffemwxFPHL0MhacTQ; SP-POST-1 adjudicated non-blocker; aft_inspect 5/5 FRESH; 252/3->256/0, 2210 delta0; buildOK; 188/31; precommit unassessable
 - R3-001 PASS 2026-11-14T21:47:09Z planner ref=odd/mini/q102-p1-c3001-correction.md@r2 (209cfdce); RAW spec-pre SATISFIES_SPEC; RAW sec-pre NO_SECURITY_BLOCKERS; 2 evidence gaps closed by read
 - R3-001 PASS 2026-11-14T22:29:35Z planner ref=odd/mini/q102-p1-c3001-correction.md@r2; RAW spec-post ses_e23d5165effeyMwCwF4h4XLXzP WITH_CONCERNS adjudicated non-blocking; writer relay; diff bytes unobserved
+- R3-001 PASS 2026-11-15T06:43:16Z planner ref=plan odd/mini/q102-p1-c3001-correction.md@r4 commit 630860417290db55; RAW spec-pre SATISFIES_SPEC ses_e22118c18ffepbp978tdvKe3wX; RAW sec-pre NO_SECURITY_BLOCKERS ses_e22118c19ffef5M3gcjwQkMNzu
