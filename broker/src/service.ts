@@ -693,7 +693,6 @@ async function createWorkerForSession(
         workerState: "ACTIVE",
         baselineRef: baselineRef(sessionID),
         snapshotIdentity: snapshot,
-        resultRef: undefined,
         error: undefined,
         resources: {
           cpu: ctx.budget.perWorkerCpu,
@@ -2695,14 +2694,31 @@ export function buildPrepareResultOp(ctx: OpContext): OpHandler {
       if (record.state === "RESULT_READY" && record.resultRef && !hasLiveWorker) {
         return { resultRef: record.resultRef, state: record.state, imported: false };
       }
+      // A record with no live worker cannot export: surface the canonical
+      // no-worker refusal before the baseline pin (the same fail-closed path
+      // runPrepare would take), never a baseline refusal for an export that
+      // could not happen anyway.
+      requireActiveWorker(record);
+      // Pin the export baseline BEFORE the export at EVERY re-exporting state
+      // (T5): a refusal then creates no result ref and leaves the worker and
+      // record untouched, instead of publishing a ref that can never be paired.
+      const resultBaseline = await exportBaselineCommit(ctx, req.sessionID);
       const ref = await runPrepare(ctx, req.sessionID);
       if (record.state === "SANDBOX_ACTIVE") {
+        // The exported pair is fixed in the SAME write as the fresh ref. The
+        // finish claim means no competing write can move the baseline between
+        // the export and this record update.
         record = ctx.store.transition(
           req.sessionID,
           "SANDBOX_ACTIVE",
           "RESULT_READY",
-          { resultRef: ref },
+          { resultRef: ref, resultBaseline },
         );
+      } else {
+        // A RESULT_READY record with a live worker re-exports in place (T5):
+        // persist the same pinned pair through a plain touch, mirroring the
+        // removeWorkerVerified RESULT_READY path.
+        record = ctx.store.touch(req.sessionID, { resultRef: ref, resultBaseline });
       }
       // The result is host-side now (ref + bundle), so the transient worker has
       // nothing left to give: release it immediately instead of holding a pool
@@ -3288,8 +3304,19 @@ async function keepResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promise
     if (record.state === "SANDBOX_ACTIVE") {
       // §20 KEEP: prepare the result first, then retire the transient worker.
       // The lifecycle claim is already held by this operation (no reentrancy).
+      // A record with no live worker cannot export: surface the canonical
+      // no-worker refusal before the baseline pin (NC4), never a baseline
+      // refusal for an export that could not happen anyway.
+      requireActiveWorker(record);
+      // Pinned or refused (T4/T5): the baseline is resolved BEFORE the export,
+      // so an unresolvable baseline fails the keep before any result ref is
+      // created; the record and the worker stay exactly as they were.
+      const resultBaseline = await exportBaselineCommit(ctx, req.sessionID);
       const ref = await runPrepare(ctx, req.sessionID);
-      record = ctx.store.transition(req.sessionID, "SANDBOX_ACTIVE", "RESULT_READY", { resultRef: ref });
+      record = ctx.store.transition(req.sessionID, "SANDBOX_ACTIVE", "RESULT_READY", {
+        resultRef: ref,
+        resultBaseline,
+      });
     }
     if (record.state !== "RESULT_READY" && record.state !== "APPLIED") {
       throw new StateError(`cannot keep result from state ${record.state}`);
@@ -4054,6 +4081,96 @@ const RESULT_INSTALL_POLICY: ResultRefPolicy = {
  * persisted record, requires the record to be in the sandbox result namespace
  * and bound to the same project as the caller, and fails closed otherwise.
  */
+
+/** A pinned export baseline is a full lowercase commit id (SHA-1 or SHA-256). */
+const RESULT_BASELINE_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * The baseline revision to diff against a durable result (q152 T2).
+ *
+ * A record that exported its result carries the EXPORT-TIME baseline commit
+ * (`resultBaseline`), so a later reactivation that repoints the mutable
+ * baseline ref cannot change the diffed range. A record without the field keeps
+ * the previous behaviour: the baseline ref name, resolved at diff time.
+ *
+ * A PRESENT but malformed value is a hard refusal. It is never silently
+ * replaced by the mutable ref, because that would hide exactly the range
+ * substitution this pin exists to prevent.
+ */
+function resultBaselineRevision(record: SessionRecord, prefix: string): string {
+  const pinned = record.resultBaseline;
+  if (pinned === undefined) return record.baselineRef ?? baselineRef(record.sessionID);
+  if (!RESULT_BASELINE_COMMIT_RE.test(pinned)) {
+    throw new StateError(
+      `${prefix}: stored result baseline is malformed; refusing to diff an unverified range`,
+    );
+  }
+  return pinned;
+}
+
+/**
+ * The export-time baseline commit to pin with a fresh result ref (q152 T2/T4).
+ *
+ * Sourcing order, identical at every export site: (1) a FRESH store read's
+ * broker-attested `snapshotIdentity.commit` - written by the same transition
+ * that moved the result ref, so no race and no spawn; (2) otherwise a read-only
+ * resolve of the record's baseline ref through the shared capped spawn,
+ * project-bound through the registered project's directory.
+ *
+ * There is no third source: a fresh export is PINNED or REFUSED. A result
+ * published without its baseline would later be diffed against the mutable
+ * baseline ref, silently substituting B'->C for the exported B->C (F2), so an
+ * unresolvable baseline is a typed refusal rather than an unpinned export. A
+ * later read of the mutable ref is never a source.
+ */
+async function exportBaselineCommit(
+  ctx: OpContext,
+  sessionID: string,
+): Promise<string> {
+  const fresh = ctx.store.get(sessionID);
+  const snapshotCommit = (fresh as SessionRecordWithSnapshotIdentity | undefined)?.snapshotIdentity
+    ?.commit;
+  if (snapshotCommit !== undefined && RESULT_BASELINE_COMMIT_RE.test(snapshotCommit)) {
+    return snapshotCommit;
+  }
+  if (!fresh) {
+    throw new StateError(
+      `refusing to publish an unpinned result: session ${sessionID} has no record to read a baseline ref from`,
+    );
+  }
+  if (fresh.projectID === undefined) {
+    throw new StateError(
+      `refusing to publish an unpinned result: session ${sessionID} is not bound to a registered project, so its baseline ref cannot be resolved`,
+    );
+  }
+  const refName = fresh.baselineRef ?? baselineRef(sessionID);
+  let resolved: HostStepResult;
+  try {
+    const repoDir = projectDirFor(ctx, fresh.projectID);
+    resolved = await runHostStep(
+      ctx,
+      ["git", "rev-parse", "--verify", `${refName}^{commit}`],
+      repoDir,
+      30_000,
+    );
+  } catch (err) {
+    throw new StateError(
+      `refusing to publish an unpinned result: the baseline ref ${refName} could not be resolved ` +
+        `(${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  const commit = resolved.status === 0 ? resolved.stdout.trim().toLowerCase() : "";
+  if (!RESULT_BASELINE_COMMIT_RE.test(commit)) {
+    const why = resolved.timedOut
+      ? "the resolve timed out"
+      : `status ${resolved.status}${resolved.stderr.trim() === "" ? "" : `, ${resolved.stderr.trim()}`}`;
+    throw new StateError(
+      `refusing to publish an unpinned result: the baseline ref ${refName} did not resolve to a commit (${why})`,
+    );
+  }
+  return commit;
+}
+
 function resolveResultRefs(
   ctx: OpContext,
   callerSessionID: string,
@@ -4083,7 +4200,7 @@ function resolveResultRefs(
       );
     }
     return {
-      baseline: record.baselineRef ?? baselineRef(record.sessionID),
+      baseline: resultBaselineRevision(record, prefix),
       result: record.resultRef,
     };
   }
@@ -4114,7 +4231,7 @@ function resolveResultRefs(
     );
   }
   return {
-    baseline: record.baselineRef ?? baselineRef(sandboxSessionID),
+    baseline: resultBaselineRevision(record, prefix),
     result: record.resultRef,
   };
 }
@@ -4358,6 +4475,101 @@ export function buildResultDiffOp(ctx: OpContext): OpHandler {
   };
 }
 
+/**
+ * The read-policy refusal for a session with no readable result. Only this
+ * exact wording licenses the SANDBOX_ACTIVE durable-ref fallback below: every
+ * other failure (project binding, malformed id, ...) keeps its original error.
+ */
+function isNoReadableResultError(err: unknown, sandboxSessionID: unknown): boolean {
+  if (!(err instanceof StateError)) return false;
+  if (sandboxSessionID === undefined) {
+    return err.message === "cannot read result: no B→C result for this session";
+  }
+  if (typeof sandboxSessionID !== "string") return false;
+  return (
+    err.message === `cannot read result: sandbox session ${sandboxSessionID} has no B→C result`
+  );
+}
+
+/**
+ * Read-only resolution of a session's B→C result refs.
+ *
+ * A reactivation can leave a durable result on disk
+ * (`refs/opencode-sandbox/result/<id>`) while the record is SANDBOX_ACTIVE and
+ * no longer advertises the ref. That exported result is still readable, so the
+ * read op falls back to the canonical broker-derived ref for exactly that
+ * state. Nothing else is widened: only the read-policy "no B→C result" wording
+ * triggers it; the record must exist, be bound to the caller's project and be
+ * SANDBOX_ACTIVE; a non-canonical stored ref is never "healed"; the ref is
+ * verified read-only first and any failure rethrows the ORIGINAL error.
+ */
+async function resolveReadResultRefs(
+  ctx: OpContext,
+  callerSessionID: string,
+  projectID: string,
+  projectRoot: string,
+  sandboxSessionID: unknown,
+): Promise<{ baseline: string; result: string }> {
+  try {
+    return resolveResultRefs(
+      ctx,
+      callerSessionID,
+      projectID,
+      sandboxSessionID,
+      RESULT_READ_POLICY,
+    );
+  } catch (err) {
+    if (!isNoReadableResultError(err, sandboxSessionID)) throw err;
+    const sessionID =
+      sandboxSessionID === undefined ? callerSessionID : (sandboxSessionID as string);
+    const record = ctx.store.get(sessionID);
+    // Project binding is checked BEFORE any git spawn, and an undefined
+    // projectID never matches: the fallback fails closed.
+    if (
+      record === undefined ||
+      record.projectID !== projectID ||
+      record.state !== "SANDBOX_ACTIVE"
+    ) {
+      throw err;
+    }
+    const canonical = resultRef(sessionID);
+    if (record.resultRef !== undefined && record.resultRef !== canonical) throw err;
+    // Read-only probe of the broker-derived ref. The probe is the only spawn
+    // this fallback adds and it never mutates the working tree, index or refs.
+    const resolved = await runHostStep(
+      ctx,
+      buildResultCommitArgv(canonical),
+      projectRoot,
+      60_000,
+    );
+    const commit = resolved.stdout.trim().toLowerCase();
+    if (
+      resolved.status !== 0 ||
+      resolved.timedOut ||
+      !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)
+    ) {
+      // The probe's stdout/stderr is discarded: the original refusal survives
+      // byte for byte.
+      throw err;
+    }
+    // A field-absent record keeps the pre-T2 read behaviour: the mutable
+    // baseline ref, resolved at diff time. Such a record is either a pre-T2
+    // export or a post-T2 export whose sourcing yielded no commit; if the
+    // baseline ref is repointed after the export, the diffed range moves with
+    // it (B'->C instead of B->C). The limitation is visible in the payload's
+    // baseline identity fields; nothing is inferred and nothing is persisted.
+    // legacy record without resultBaseline: diff against the current baseline ref, which may have moved; re-export for an exact result
+    const baseline =
+      record.resultBaseline === undefined
+        ? (record.baselineRef ?? baselineRef(sessionID))
+        : resultBaselineRevision(record, "cannot read result");
+    return {
+      baseline,
+      result: canonical,
+    };
+  }
+}
+
 export function buildSandboxResultOp(ctx: OpContext): OpHandler {
   return async (req) => {
     const payload = payloadOf(req) as {
@@ -4367,23 +4579,23 @@ export function buildSandboxResultOp(ctx: OpContext): OpHandler {
     };
     authorizeHostDispatch(ctx, "sandboxResult", req.sessionID, req.agent);
     const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
-    const { baseline, result } = resolveResultRefs(
+    const { baseline, result } = await resolveReadResultRefs(
       ctx,
       req.sessionID,
       projectID,
+      projectRoot,
       payload.sandboxSessionID,
-      RESULT_READ_POLICY,
     );
     // Resolve the comparison ref BEFORE any spawn so a bad second session
     // fails closed without touching git.
     let comparison: { sessionID: string; result: string } | null = null;
     if (payload.compareSandboxSessionID !== undefined) {
-      const other = resolveResultRefs(
+      const other = await resolveReadResultRefs(
         ctx,
         req.sessionID,
         projectID,
+        projectRoot,
         payload.compareSandboxSessionID,
-        RESULT_READ_POLICY,
       );
       comparison = {
         sessionID: payload.compareSandboxSessionID as string,
@@ -5354,13 +5566,21 @@ export async function removeWorkerVerified(
       proof.reason !== "status-unreadable";
     if (exportable) {
       try {
+        // Pin BEFORE the export (T5): a refusal unwinds into the catch below
+        // before any result ref exists, so the worker is kept, the record is
+        // unchanged and no unpinned result is published. The pair is then fixed
+        // in the SAME write as the fresh ref, on BOTH the transition and the
+        // plain touch, so records never split-brain.
+        const resultBaseline = await exportBaselineCommit(ctx, record.sessionID);
         const ref = await (opts.prepare ?? runPrepare)(ctx, record.sessionID);
+        const resultPatch: Partial<SessionRecord> = {
+          resultRef: ref,
+          resultBaseline,
+        };
         if (record.state === "SANDBOX_ACTIVE") {
-          ctx.store.transition(record.sessionID, "SANDBOX_ACTIVE", "RESULT_READY", {
-            resultRef: ref,
-          });
+          ctx.store.transition(record.sessionID, "SANDBOX_ACTIVE", "RESULT_READY", resultPatch);
         } else {
-          ctx.store.touch(record.sessionID, { resultRef: ref });
+          ctx.store.touch(record.sessionID, resultPatch);
         }
         exported = true;
       } catch (err) {

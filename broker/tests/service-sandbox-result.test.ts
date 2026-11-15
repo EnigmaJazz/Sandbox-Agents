@@ -5,13 +5,26 @@
  * bounded/redacted patch, the two-ref comparison mode, and that a read never
  * mutates the working tree or the index.
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
-import { GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
-import { buildSandboxResultOp, type OpContext } from "../src/service.ts";
+import { bundlePathFor, GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
+import {
+  buildApplyResultOp,
+  buildDiscardResultOp,
+  buildEnsureWorkerOp,
+  buildGitCommitOp,
+  buildKeepResultOp,
+  buildSandboxResultInstallOp,
+  buildSandboxResultOp,
+  removeWorkerVerified,
+  type OpContext,
+} from "../src/service.ts";
 import { StateError } from "../src/state.ts";
 import { ValidationError } from "../src/validation.ts";
-import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
+import type { BrokerRequestEnvelope, SessionRecord, SessionState } from "../src/types.ts";
 
 const ORCHESTRATOR = "gentle-orchestrator";
 const projectRoot = process.cwd();
@@ -115,6 +128,16 @@ const PATCH_RULE: StubRule = {
     stdout: "diff --git a/a.ts b/a.ts\n@@ -1 +1,3 @@\n+api_key=supersecretvalue\n",
     stderr: "",
   },
+};
+
+const RESOLVED_COMMIT = "0123456789abcdef0123456789abcdef01234567";
+const RESOLVES_RULE: StubRule = {
+  match: (argv) => argv[1] === "rev-parse",
+  result: { status: 0, stdout: `${RESOLVED_COMMIT}\n`, stderr: "" },
+};
+const REV_PARSE_FAILS_RULE: StubRule = {
+  match: (argv) => argv[1] === "rev-parse",
+  result: { status: 128, stdout: "", stderr: "fatal: Needed a single revision" },
 };
 
 const READ_SUBCOMMANDS = new Set([
@@ -248,7 +271,7 @@ describe("sandboxResult read — fail closed", () => {
   });
 
   test("refuses a session with no durable result", async () => {
-    const { calls, spawn } = spawnStub([]);
+    const { calls, spawn } = spawnStub([REV_PARSE_FAILS_RULE]);
     const ctx = makeCtx(spawn, {
       "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
       "worker-7": readableRecord("worker-7", { state: "SANDBOX_ACTIVE", resultRef: undefined }),
@@ -258,7 +281,9 @@ describe("sandboxResult read — fail closed", () => {
         request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
       ),
     ).rejects.toThrow(StateError);
-    expect(calls).toHaveLength(0);
+    // A SANDBOX_ACTIVE record is probed read-only; the failed probe keeps the
+    // original refusal and spawns nothing else.
+    expect(calls).toEqual([["git", "rev-parse", "--verify", `${RESULT_7}^{commit}`]]);
   });
 
   test("refuses a session bound to another project", async () => {
@@ -455,5 +480,496 @@ describe("sandboxResult read — working tree and index untouched", () => {
       expect(mutating.has(argv[1] ?? "")).toBe(false);
       expect(argv).not.toContain("--index");
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// q152: durable protected-path result readback after a refused apply /
+// reactivation. The read op is the ONLY place that gains a fallback; apply,
+// install, commit, keep and discard never act on a retained stale ref.
+// ---------------------------------------------------------------------------
+
+const FULL_PATCH = PATCH_RULE.result.stdout;
+const FULL_PATCH_BYTES = Buffer.byteLength(FULL_PATCH, "utf8");
+
+/** Stateful record seam for the ops that transition the record (stubbed spawn). */
+function statefulCtx(
+  initial: SessionRecord,
+  spawn: OpContext["git"]["spawn"],
+  overrides: {
+    stateDir?: string;
+    projectPath?: string;
+    adapter?: Record<string, unknown>;
+  } = {},
+): { ctx: OpContext; record: () => SessionRecord } {
+  let record = initial;
+  const config = defaultConfig({
+    ...(overrides.stateDir ? { stateDir: overrides.stateDir } : {}),
+    readOnlyAgents: [ORCHESTRATOR],
+    projects: [{ id: "test", path: overrides.projectPath ?? projectRoot }],
+  });
+  const ctx = {
+    config,
+    store: {
+      get: () => record,
+      list: () => [record],
+      touch: (_id: string, patch: Partial<SessionRecord> = {}) =>
+        (record = { ...record, ...patch }),
+      transition: (
+        _id: string,
+        from: SessionState,
+        to: SessionState,
+        patch: Partial<SessionRecord> = {},
+      ) => {
+        if (record.state !== from) {
+          throw new Error(`unexpected state ${record.state}, expected ${from}`);
+        }
+        return (record = { ...record, ...patch, state: to });
+      },
+    },
+    adapter: {
+      stop: async () => undefined,
+      remove: async () => undefined,
+      ...overrides.adapter,
+    },
+    budget: {}, resources: {}, pool: { allocations: [] }, hostRead: { has: () => false }, logger: {},
+    git: { runnerMode: "planned", spawn },
+  } as unknown as OpContext;
+  return { ctx, record: () => record };
+}
+
+/** The read receipt is complete: non-empty diff text and the full patch bytes. */
+function expectFullPatchReader(result: {
+  patch: string;
+  patchBytes?: number;
+  rawPatchTruncated: boolean;
+}): void {
+  expect(result.patch).toContain("diff --git a/a.ts b/a.ts");
+  expect(result.rawPatchTruncated).toBe(false);
+  expect(result.patchBytes).toBe(FULL_PATCH_BYTES);
+}
+
+function envelope(
+  operation: BrokerRequestEnvelope["operation"],
+  sessionID: string,
+  payload: Record<string, unknown>,
+): BrokerRequestEnvelope {
+  return { version: 1, id: `${operation}-${sessionID}`, operation, sessionID, payload };
+}
+
+describe("protected-path result readback after a refused apply", () => {
+  test("PC1: a RESULT_READY protected result keeps its durable ref and full patch", async () => {
+    const { calls, spawn } = spawnStub([IDENTITY_RULE, NUMSTAT_RULE, PATHS_RULE, PATCH_RULE]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
+      "worker-7": readableRecord("worker-7", {
+        state: "RESULT_READY",
+        error: "result touches protected paths: broker/src/service.ts",
+      }),
+    });
+
+    const result = (await buildSandboxResultOp(ctx)(
+      request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+    )) as { patch: string; patchBytes?: number; patchTruncated: boolean; rawPatchTruncated: boolean };
+
+    expect(result.patch.length).toBeGreaterThan(0);
+    expect(result.patchTruncated).toBe(false);
+    expectFullPatchReader(result);
+    // A readable state needs no reactivation probe.
+    expect(calls.some((argv) => argv[1] === "rev-parse")).toBe(false);
+  });
+
+  test("PC2: after reactivation the durable ref is readable with the ref cleared or retained", async () => {
+    for (const resultRef of [undefined, RESULT_7]) {
+      const { calls, spawn } = spawnStub([
+        RESOLVES_RULE,
+        IDENTITY_RULE,
+        NUMSTAT_RULE,
+        PATHS_RULE,
+        PATCH_RULE,
+      ]);
+      const ctx = makeCtx(spawn, {
+        "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
+        "worker-7": readableRecord("worker-7", {
+          state: "SANDBOX_ACTIVE",
+          resultRef,
+          workerName: "worker-7",
+          workerState: "ACTIVE",
+        }),
+      });
+      const result = (await buildSandboxResultOp(ctx)(
+        request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+      )) as {
+        sessionID: string;
+        result: { ref: string };
+        baseline: { ref: string };
+        patch: string;
+        patchBytes?: number;
+        rawPatchTruncated: boolean;
+      };
+      expect(result.sessionID).toBe("worker-7");
+      expect(result.result.ref).toBe(RESULT_7);
+      expect(result.baseline.ref).toBe(BASELINE_7);
+      expectFullPatchReader(result);
+      // The ref is broker-derived, never caller-supplied.
+      expect(calls).toContainEqual(["git", "rev-parse", "--verify", `${RESULT_7}^{commit}`]);
+    }
+  });
+
+  test("NC1: applyResult still refuses a protected result and never touches the file", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "protected-readback-"));
+    try {
+      const stub = spawnStub([
+        {
+          match: (argv) => argv.includes("--name-only"),
+          result: { status: 0, stdout: "broker/src/service.ts\u0000", stderr: "" },
+        },
+        {
+          match: (argv) => argv.includes("ls-files"),
+          result: { status: 0, stdout: "", stderr: "" },
+        },
+        {
+          match: (argv) => argv.includes("ls-tree"),
+          result: { status: 0, stdout: "", stderr: "" },
+        },
+      ]);
+      const state = statefulCtx(
+        readableRecord("worker-7", {
+          state: "RESULT_READY",
+          workerName: "worker-7",
+          workerState: "ACTIVE",
+          error: "result touches protected paths: broker/src/service.ts",
+        }),
+        stub.spawn,
+        { stateDir, projectPath: "/repo" },
+      );
+
+      await expect(
+        buildApplyResultOp(state.ctx)(envelope("applyResult", "worker-7", { confirm: "APPLY" })),
+      ).rejects.toThrow(/^result touches protected paths \(S7\/S17\): broker\/src\/service\.ts$/);
+
+      // Fail closed: the refusal restores RESULT_READY and keeps the durable
+      // result; no working-tree write ever ran.
+      expect(state.record().state).toBe("RESULT_READY");
+      expect(state.record().resultRef).toBe(RESULT_7);
+      expect(
+        stub.calls.some((argv) => argv.includes("apply") || argv.includes("restore")),
+      ).toBe(false);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("NC2: a reactivated session whose durable ref does not resolve keeps the exact refusal", async () => {
+    const { calls, spawn } = spawnStub([REV_PARSE_FAILS_RULE]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
+      "worker-7": readableRecord("worker-7", { state: "SANDBOX_ACTIVE", resultRef: undefined }),
+    });
+
+    await expect(
+      buildSandboxResultOp(ctx)(
+        request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+      ),
+    ).rejects.toThrow("cannot read result: sandbox session worker-7 has no B→C result");
+    expect(calls).toEqual([["git", "rev-parse", "--verify", `${RESULT_7}^{commit}`]]);
+  });
+
+  test("NC3: a non-eligible or non-canonical surviving ref rethrows the original refusal without a probe", async () => {
+    for (const record of [
+      readableRecord("worker-7", { state: "FAILED_CLOSED" }),
+      readableRecord("worker-7", { state: "SANDBOX_ACTIVE", projectID: undefined }),
+      readableRecord("worker-7", {
+        state: "SANDBOX_ACTIVE",
+        resultRef: "refs/opencode-sandbox/result/somebody-else",
+      }),
+    ]) {
+      const stub = spawnStub([]);
+      const ctx = makeCtx(stub.spawn, {
+        "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
+        "worker-7": record,
+      });
+      await expect(
+        buildSandboxResultOp(ctx)(
+          request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+        ),
+      ).rejects.toThrow("cannot read result: sandbox session worker-7 has no B→C result");
+      expect(stub.calls).toHaveLength(0);
+    }
+  });
+
+  test("NC4: after reactivation with the ref retained, install/commit/apply/discard still refuse on state", async () => {
+    const activated = () =>
+      readableRecord("worker-7", {
+        state: "SANDBOX_ACTIVE",
+        agent: ORCHESTRATOR,
+        workerName: "worker-7",
+        workerState: "ACTIVE",
+      });
+    const cases: { run: (ctx: OpContext) => Promise<unknown>; message: string }[] = [
+      {
+        run: (ctx) =>
+          buildSandboxResultInstallOp(ctx)(
+            envelope("sandboxResultInstall", "worker-7", {
+              projectDir: projectRoot,
+              sandboxSessionID: "worker-7",
+              expectedResultCommit: "a".repeat(40),
+            }),
+          ),
+        message: "cannot install result: sandbox session worker-7 has no B→C result",
+      },
+      {
+        run: (ctx) =>
+          buildGitCommitOp(ctx)(
+            envelope("gitCommit", "worker-7", {
+              projectDir: projectRoot,
+              message: "commit the retained result",
+              sandboxSessionID: "worker-7",
+            }),
+          ),
+        message: "cannot commit: sandbox session worker-7 has no applied B→C result",
+      },
+      {
+        run: (ctx) =>
+          buildApplyResultOp(ctx)(envelope("applyResult", "worker-7", { confirm: "APPLY" })),
+        message: "cannot apply result from state SANDBOX_ACTIVE",
+      },
+      {
+        run: (ctx) =>
+          buildDiscardResultOp(ctx)(envelope("discardResult", "worker-7", { confirm: "REJECT" })),
+        message: "cannot discard result from state SANDBOX_ACTIVE",
+      },
+    ];
+    for (const { run, message } of cases) {
+      const stub = spawnStub([]);
+      await expect(run(statefulCtx(activated(), stub.spawn).ctx)).rejects.toThrow(message);
+      expect(stub.calls).toHaveLength(0);
+    }
+  });
+
+  test("NC4: keep never returns a retained ref without re-exporting (fails closed without a worker)", async () => {
+    const stub = spawnStub([]);
+    // `keepResult` has no payload allowlist entry (pre-existing gap): the
+    // confirm-gated envelope is labelled applyResult, as other suites do.
+    const state = statefulCtx(
+      readableRecord("worker-7", { state: "SANDBOX_ACTIVE", agent: ORCHESTRATOR }),
+      stub.spawn,
+    );
+
+    await expect(
+      buildKeepResultOp(state.ctx)(envelope("applyResult", "worker-7", { confirm: "KEEP" })),
+    ).rejects.toThrow("session worker-7 has no worker recorded — fail closed");
+    expect(state.record().state).toBe("SANDBOX_ACTIVE");
+    expect(stub.calls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// q152 T2/T3 — the export baseline is pinned with the result and diffed on
+// every path. Stub-spawn coverage for the pinned pair, the malformed refusal
+// and the rehydrate->rollback cycle; the REAL lifecycle pair test lives in
+// service-sandbox-result-lifecycle.test.ts. A field-absent (legacy) record
+// keeps the pre-T2 mutable-baseline read and spawns no derivation.
+// ---------------------------------------------------------------------------
+
+const RESULT_COMMIT = "2222222222222222222222222222222222222222";
+const EXPORT_BASELINE = "4444444444444444444444444444444444444444";
+
+/** `git rev-parse [--quiet] <ref>^{commit}` resolves to `sha`. */
+function revParseResolves(ref: string, sha: string): StubRule {
+  return {
+    match: (argv) =>
+      argv[1] === "rev-parse" && argv.some((arg) => arg.startsWith(ref)),
+    result: { status: 0, stdout: `${sha}\n`, stderr: "" },
+  };
+}
+
+const READ_RULES: StubRule[] = [IDENTITY_RULE, NUMSTAT_RULE, PATHS_RULE, PATCH_RULE];
+
+describe("q152 T2 — pinned export baseline (stub spawn)", () => {
+  test("T3-R1: a legacy record reads the mutable baseline and spawns no derivation", async () => {
+    // A field-absent record (pre-T2 export, or a post-T2 export whose sourcing
+    // yielded no commit) keeps the pre-T2 read behaviour: the record's own
+    // baseline ref. The baseline must come from the record, never from the
+    // result commit's history.
+    const { calls, spawn } = spawnStub([RESOLVES_RULE, ...READ_RULES]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", resultRef: undefined }),
+      "worker-7": readableRecord("worker-7", {
+        state: "SANDBOX_ACTIVE",
+        resultRef: undefined,
+      }),
+    });
+
+    const result = (await buildSandboxResultOp(ctx)(
+      request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+    )) as { baseline: { ref: string }; patch: string };
+
+    expect(result.baseline.ref).toBe(BASELINE_7);
+    expect(result.patch).toContain("diff --git");
+    // (a) No parent guess: the derivation spawn is gone for good.
+    expect(calls.filter((argv) => argv[1] === "rev-list")).toHaveLength(0);
+    // (b) ...and by no other means either: the exact spawn list is the read-only
+    // probe plus the five read spawns, in order, with nothing else.
+    expect(calls).toEqual([
+      ["git", "rev-parse", "--verify", `${RESULT_7}^{commit}`],
+      ["git", "show", "-s", "--format=%H%x00%cI%x00%s", RESULT_7],
+      ["git", "diff", "--numstat", "--no-renames", "-z", BASELINE_7, RESULT_7, "--", "."],
+      ["git", "diff", "--name-only", "--no-renames", "-z", BASELINE_7, RESULT_7, "--", "."],
+      ["git", "diff", BASELINE_7, RESULT_7, "--", "."],
+      ["git", "diff", BASELINE_7, RESULT_7, "--", "."],
+    ]);
+    // Still in-memory only: the record is never rewritten.
+    expect(ctx.store.get("worker-7")!.resultBaseline).toBeUndefined();
+  });
+
+  test("T2-R5: a malformed resultBaseline hard-refuses on read and install, never falls back", async () => {
+    for (const bad of ["", "ABC".repeat(14), "0123abcd", "z".repeat(40)]) {
+      const readStub = spawnStub([...READ_RULES]);
+      const readCtx = makeCtx(readStub.spawn, {
+        "session-1": readableRecord("session-1", {
+          state: "HOST_READ_ONLY",
+          resultRef: undefined,
+        }),
+        "worker-7": readableRecord("worker-7", { resultBaseline: bad }),
+      });
+      await expect(
+        buildSandboxResultOp(readCtx)(
+          request({ projectDir: projectRoot, sandboxSessionID: "worker-7" }),
+        ),
+      ).rejects.toThrow(
+        "cannot read result: stored result baseline is malformed; refusing to diff an unverified range",
+      );
+      expect(readStub.calls).toHaveLength(0);
+
+      const installStub = spawnStub([]);
+      const installCtx = makeCtx(installStub.spawn, {
+        "session-1": readableRecord("session-1", {
+          state: "HOST_READ_ONLY",
+          resultRef: undefined,
+          agent: ORCHESTRATOR,
+        }),
+        "worker-7": readableRecord("worker-7", { resultBaseline: bad }),
+      });
+      await expect(
+        buildSandboxResultInstallOp(installCtx)(
+          envelope("sandboxResultInstall", "session-1", {
+            projectDir: projectRoot,
+            sandboxSessionID: "worker-7",
+            expectedResultCommit: "a".repeat(40),
+          }),
+        ),
+      ).rejects.toThrow(
+        "cannot install result: stored result baseline is malformed; refusing to diff an unverified range",
+      );
+      expect(installStub.calls).toHaveLength(0);
+    }
+  });
+
+  test("T2-R6: a rehydrate->rollback cycle (811->919) preserves the pinned pair", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "q152-cycle-"));
+    try {
+      mkdirSync(join(stateDir, "bundles"), { recursive: true, mode: 0o700 });
+      writeFileSync(bundlePathFor(stateDir, "worker-7"), "bundle");
+      for (const withField of [true, false]) {
+        const stub = spawnStub([
+          revParseResolves(BASELINE_7, EXPORT_BASELINE),
+          revParseResolves(RESULT_7, RESULT_COMMIT),
+          {
+            match: (argv) => argv[1] === "merge-base",
+            result: { status: 0, stdout: "", stderr: "" },
+          },
+          ...READ_RULES,
+        ]);
+        const record = readableRecord("worker-7", {
+          state: "RESULT_READY",
+          workerName: "worker-7",
+          workerState: "DESTROYED",
+          ...(withField ? { resultBaseline: EXPORT_BASELINE } : {}),
+        });
+        const state = statefulCtx(record, stub.spawn, {
+          stateDir,
+          projectPath: projectRoot,
+          adapter: {
+            workerNameFor: (sessionID: string) => `worker-${sessionID}`,
+            createWorker: async () => {
+              throw new Error("rehydrate failed");
+            },
+          },
+        });
+
+        await expect(
+          buildEnsureWorkerOp(state.ctx)(
+            envelope("ensureWorker", "worker-7", { projectDir: projectRoot }),
+          ),
+        ).rejects.toThrow("rehydrate failed");
+        expect(state.record().state).toBe("RESULT_READY");
+        expect(state.record().resultBaseline, `field=${withField}`).toBe(
+          withField ? EXPORT_BASELINE : undefined,
+        );
+        expect(state.record().resultRef).toBe(RESULT_7);
+
+        const read = (await buildSandboxResultOp(state.ctx)(
+          envelope("sandboxResult", "worker-7", { projectDir: projectRoot }),
+        )) as { baseline: { ref: string } };
+        expect(read.baseline.ref, `field=${withField}`).toBe(
+          withField ? EXPORT_BASELINE : BASELINE_7,
+        );
+        expect(stub.calls).toContainEqual([
+          "git",
+          "diff",
+          withField ? EXPORT_BASELINE : BASELINE_7,
+          RESULT_7,
+          "--",
+          ".",
+        ]);
+      }
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("T2-R4: removeWorkerVerified's export pins the baseline on a RESULT_READY record", async () => {
+    const exportedCommit = "7777777777777777777777777777777777777777";
+    let status = " M dirty.txt";
+    let head = "8".repeat(40);
+    const stub = spawnStub([revParseResolves(RESULT_7, exportedCommit)]);
+    const record = readableRecord("worker-7", {
+      state: "RESULT_READY",
+      workerName: "worker-7",
+      workerState: "ACTIVE",
+    }) as SessionRecord & { snapshotIdentity?: { commit: string } };
+    record.snapshotIdentity = {
+      commit: EXPORT_BASELINE,
+      tree: "9".repeat(40),
+      source: "worktree",
+      headSha: "a".repeat(40),
+    };
+    const state = statefulCtx(record, stub.spawn, {
+      adapter: {
+        exec: async (_name: string, argv: string[]) => {
+          if (argv.includes("status")) {
+            return { status: 0, stdout: status, stderr: "", timedOut: false };
+          }
+          if (argv.includes("rev-parse")) {
+            return { status: 0, stdout: `${head}\n`, stderr: "", timedOut: false };
+          }
+          return { status: 0, stdout: "", stderr: "", timedOut: false };
+        },
+      },
+    });
+
+    const outcome = await removeWorkerVerified(state.ctx, state.record(), {
+      exportFirst: true,
+      prepare: async () => {
+        status = "";
+        head = exportedCommit;
+        return RESULT_7;
+      },
+    });
+
+    expect(outcome.exported).toBe(true);
+    expect(state.record().resultRef).toBe(RESULT_7);
+    expect(state.record().resultBaseline).toBe(EXPORT_BASELINE);
   });
 });

@@ -64,9 +64,16 @@ function makeHarness(initial: SessionRecord[], opts: { throwOnTouch?: string } =
     if (worker.startsWith("worker-")) return worker.slice("worker-".length);
     return undefined;
   };
+  // The host side of the proof: a result ref resolves to the exported commit,
+  // and the canonical baseline ref runSnapshot() creates for the session
+  // (`refs/opencode-sandbox/baseline/<sessionID>`) resolves to the same
+  // deterministic identity. A seed may name the baseline explicitly
+  // (`baselineRef`) or leave it to be derived from the session id; both forms
+  // must resolve, because an export now pins the export-time baseline commit
+  // and refuses to publish an unpinned result (q152 T4).
   const exportedShaForRef = (ref: string): string | undefined => {
     const name = ref
-      .replace(/^refs\/opencode-sandbox\/result\//, "")
+      .replace(/^refs\/opencode-sandbox\/(?:result|baseline)\//, "")
       .replace(/\^\{commit\}$/, "");
     for (const id of exported.keys()) {
       if (name === id || name.startsWith(`${id}-`)) return exported.get(id);
