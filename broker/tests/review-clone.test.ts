@@ -3,8 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { SpawnFn } from "../src/msb.ts";
-import { reviewStageAtClone, type OpContext } from "../src/service.ts";
+import { assertAssessmentEnvelope, reviewStageAtClone, STAGE_ASSESS_FAILED, STAGE_REVIEW_DUE, type OpContext } from "../src/service.ts";
 import { GitGuardError } from "../src/gitguard.ts";
+import { StateError } from "../src/state.ts";
 import { SddRuntimeError } from "../src/sdd-runtime.ts";
 import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import {
@@ -160,13 +161,28 @@ describe("ensureReviewCloneRoot", () => {
     expect(() => ensureReviewCloneRoot(stateDir)).toThrow("review clone root is a symbolic link");
   });
 
-  test("refuses a symlinked ancestor under the state directory", () => {
+  test("refuses a symlinked ancestor under the state directory and names the offending path", () => {
     const base = tempDir("review-clone-ancestor-link-");
     const target = join(base, "target");
     const alias = join(base, "alias");
     mkdirSync(join(target, "state"), { recursive: true });
     symlinkSync(target, alias);
-    expect(() => ensureReviewCloneRoot(join(alias, "state"))).toThrow("stateDir or one of its ancestors is a symbolic link");
+    const caught = (() => {
+      try {
+        ensureReviewCloneRoot(join(alias, "state"));
+        return undefined;
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    // C3 owner ruling: a symlinked broker state folder is unsupported, and the
+    // refusal names the offending (symlinked) path itself, not the path after it.
+    expect(message).toContain("unsupported");
+    expect(message).toContain("symbolic link");
+    expect(message).toContain(alias);
+    expect(message).not.toContain(join(alias, "state"));
   });
 
   test("refuses a regular file at the root path", () => {
@@ -488,6 +504,78 @@ describe("materializeReviewClone", () => {
   });
 });
 
+describe("C3: a symlinked broker state folder is unsupported", () => {
+  function symlinkedState() {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-state-link-")));
+    dirs.push(base);
+    const realState = join(base, "real-state");
+    const source = join(base, "source");
+    mkdirSync(realState, { mode: 0o700 });
+    mkdirSync(source);
+    const linkedState = join(base, "state-link");
+    symlinkSync(realState, linkedState);
+    return { base, realState, source, linkedState };
+  }
+
+  test("refuses a symlinked state directory, names the cause, and creates nothing at the real location", async () => {
+    const { realState, source, linkedState } = symlinkedState();
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const caught = await materializeReviewClone(
+      { ...cloneInput(), stateDir: linkedState },
+      { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) },
+    ).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("root");
+    const message = (caught as Error).message;
+    expect(message).toContain("unsupported");
+    expect(message).toContain("symbolic link");
+    expect(message).toContain(linkedState); // the offending path is observable here (the gate stays path-free)
+    expect(calls).toHaveLength(0);
+    // Nothing this refused call created survives under the real state location.
+    expect(existsSync(join(realState, REVIEW_CLONE_DIR_NAME))).toBe(false);
+    expect(existsSync(join(linkedState, REVIEW_CLONE_DIR_NAME))).toBe(false);
+  });
+
+  test("C3 PIN: a pre-existing root and leaf not created by the refused call are never removed", async () => {
+    const { realState, source, linkedState } = symlinkedState();
+    const root = join(realState, REVIEW_CLONE_DIR_NAME);
+    const leaf = reviewClonePathFor(realState, "project", CHAIN, 1, 1);
+    mkdirSync(leaf, { recursive: true, mode: 0o700 });
+    chmodSync(root, 0o700);
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const caught = await materializeReviewClone(
+      { ...cloneInput(), stateDir: linkedState },
+      { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) },
+    ).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("root");
+    // The created-gate is strict: only what THIS call created may be removed.
+    expect(existsSync(root)).toBe(true);
+    expect(existsSync(leaf)).toBe(true);
+    expect(readdirSync(leaf)).toEqual([]);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("P7 PIN: a missing stateDir keeps its raw ENOENT class, never the symlink message", async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "review-clone-missing-state-")));
+    dirs.push(base);
+    const source = join(base, "source");
+    mkdirSync(source);
+    const missing = join(base, "absent-state");
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    const caught = await materializeReviewClone(
+      { ...cloneInput(), stateDir: missing },
+      { projects: [{ id: "project", path: source }], spawn: scriptedAdapter(calls) },
+    ).catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("root");
+    expect((caught as Error).message).toContain("ENOENT");
+    expect((caught as Error).message).not.toContain("unsupported");
+    expect(existsSync(join(missing, REVIEW_CLONE_DIR_NAME))).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe("reviewStageAtClone refusals", () => {
   const chainRecord = (patch: Partial<ChainRecord> = {}): ChainRecord => ({
     id: CHAIN,
@@ -597,8 +685,11 @@ describe("reviewStageAtClone refusals", () => {
     }
   });
 
-  test("a status-0 envelope is returned as produced: review_due is the gate's refusal, never the helper's", async () => {
-    for (const json of [{ review_due: true }, { risk: "medium" }]) {
+  test("a status-0 envelope is returned as produced and the helper discards the clone it created (corr-R3-002)", async () => {
+    for (const [json, expectedRefusal] of [
+      [{ review_due: true }, STAGE_REVIEW_DUE],
+      [{ risk: "medium" }, STAGE_ASSESS_FAILED],
+    ] as const) {
       const { stateDir, ctx } = helperSetup();
       const leaf = reviewClonePathFor(stateDir, "fixture", CHAIN, 1, 1);
       const gitCalls: Array<{ argv: string[]; cwd: string }> = [];
@@ -614,11 +705,27 @@ describe("reviewStageAtClone refusals", () => {
           }) as SpawnFn,
         },
       );
-      expect(value).toMatchObject({ status: 0, json, result: RESULT, clonePath: leaf, cloneCreated: true });
+      // The helper consumed ownership by discarding the clone, so the gate must never remove this pathname again.
+      expect(value).toMatchObject({ status: 0, json, result: RESULT, clonePath: leaf, cloneCreated: false });
       expect(gitCalls).toHaveLength(4);
       expect(reviewCalls).toHaveLength(1);
-      // The helper keeps the leaf it created; only the approval gate discards it.
-      expect(existsSync(leaf)).toBe(true);
+      // The helper never decides, but it does not leave its reserved leaf behind for a
+      // gate that abandoned this call (timed out) and will never observe the envelope.
+      expect(existsSync(leaf)).toBe(false);
+      // The refusal stays the gate's: the shared validator still refuses the envelope
+      // it received, with the one generic, path-free mapped message.
+      const refusal = (() => {
+        try {
+          assertAssessmentEnvelope(value);
+          return undefined;
+        } catch (error) {
+          return error;
+        }
+      })();
+      expect(refusal).toBeInstanceOf(StateError);
+      expect((refusal as Error).message).toBe(expectedRefusal);
+      expect((refusal as Error).message).not.toContain(stateDir);
+      expect((refusal as Error).message).not.toContain("/");
     }
   });
 });
