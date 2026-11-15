@@ -360,7 +360,7 @@ export async function materializeReviewClone(
  * assessment failure. A path outside the root, a symlink leaf, an unsafe
  * mode or an unset ownership flag refuses and deletes nothing.
  */
-export function removeCreatedReviewClone(stateDir: string, clone: MaterializedReviewClone): boolean {
+export function removeCreatedReviewClone(stateDir: string, clone: { path: string; created: boolean }): boolean {
   if (clone.created !== true) return false;
   const root = resolve(reviewCloneRoot(stateDir));
   const target = resolve(clone.path);

@@ -7640,6 +7640,11 @@ export interface StageReviewCloneResult {
   clonePath: string;
   /** The pinned stage commit the broker materialised and assessed (broker-derived). */
   result: string;
+  /**
+   * Set ONLY at the single production return, from the materialiser's `created`
+   * flag. Absent on seam/stub envelopes, so a stub can never trigger deletion.
+   */
+  cloneCreated?: boolean;
 }
 
 /** Materialise a broker-derived clone for one READY/APPROVED stage and assess it there. */
@@ -7701,11 +7706,10 @@ export async function reviewStageAtClone(
     }
     return result;
   };
-  // The clone identity here is broker-derived; ANY post-materialisation assessment
-  // failure removes the clone this call created (a materialisation failure keeps its
-  // leaf, P1b). A status-0 envelope that the shared validator refuses is exactly such
-  // a failure: without this, `materializeReviewClone`'s create-only leaf would make
-  // every retry fail with EEXIST and leak a reserved path.
+  // The clone identity here is broker-derived; a transport/runtime assessment failure
+  // removes the clone this call created (a materialisation failure keeps its leaf, P1b).
+  // Semantic refusals are NOT decided here: the envelope is returned as produced and the
+  // approval gate owns that refusal and the discard of the clone it reserved.
   const discardOnFailure = () => {
     try {
       removeCreatedReviewClone(ctx.config.stateDir, clone);
@@ -7725,10 +7729,9 @@ export async function reviewStageAtClone(
     if (assessed.status !== 0) {
       throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
     }
-    // The SAME validator the approval gate runs: a semantic refusal here is a refusal
-    // everywhere, and it is a `StateError` whose reason the gate forwards verbatim.
-    assertAssessmentEnvelope(assessed);
-    return { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result };
+    // The envelope is returned AS PRODUCED: the approval gate owns the semantic refusal
+    // (`assertAssessmentEnvelope` + candidate binding) and discards the clone it reserved.
+    return { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result, cloneCreated: clone.created };
   } catch (error) {
     discardOnFailure();
     throw error;

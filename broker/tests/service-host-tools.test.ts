@@ -1656,7 +1656,7 @@ describe("shared-clone review authority (D1)", () => {
   function reviewSpawn(calls: Array<{ argv: string[]; cwd?: string }>): SpawnFn {
     return async (argv, options) => {
       calls.push({ argv, ...(options.cwd === undefined ? {} : { cwd: options.cwd }) });
-      return { status: 0, stdout: JSON.stringify({ risk: "medium", review_due: false }), stderr: "", timedOut: false };
+      return { status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false };
     };
   }
 

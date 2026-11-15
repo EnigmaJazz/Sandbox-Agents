@@ -6,7 +6,6 @@ import type { SpawnFn } from "../src/msb.ts";
 import { reviewStageAtClone, type OpContext } from "../src/service.ts";
 import { GitGuardError } from "../src/gitguard.ts";
 import { SddRuntimeError } from "../src/sdd-runtime.ts";
-import { StateError } from "../src/state.ts";
 import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import {
   REVIEW_CLONE_DIR_NAME,
@@ -598,46 +597,29 @@ describe("reviewStageAtClone refusals", () => {
     }
   });
 
-  test("a status-0 envelope the validator refuses is a reason-mapped StateError and removes the clone, so the retry recreates the leaf", async () => {
-    const { stateDir, ctx } = helperSetup();
-    const leaf = reviewClonePathFor(stateDir, "fixture", CHAIN, 1, 1);
-    // `ok` keeps the resolved envelope and the rejection apart: `.catch()` alone would
-    // hand a success back as if it were the caught value.
-    const attempt = async (stdout: unknown) => {
+  test("a status-0 envelope is returned as produced: review_due is the gate's refusal, never the helper's", async () => {
+    for (const json of [{ review_due: true }, { risk: "medium" }]) {
+      const { stateDir, ctx } = helperSetup();
+      const leaf = reviewClonePathFor(stateDir, "fixture", CHAIN, 1, 1);
       const gitCalls: Array<{ argv: string[]; cwd: string }> = [];
       const reviewCalls: string[][] = [];
-      const seen: { caught?: unknown; value?: unknown } = {};
-      await reviewStageAtClone(
+      const value = await reviewStageAtClone(
         ctx,
         { chainID: CHAIN, n: 1, acquire: async () => ({ chain: chainRecord(), stage: stageRecord() }) },
         {
           gitSpawn: scriptedAdapter(gitCalls),
           reviewSpawn: (async (argv: string[]) => {
             reviewCalls.push(argv);
-            return { status: 0, stdout: JSON.stringify(stdout), stderr: "", timedOut: false };
+            return { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false };
           }) as SpawnFn,
         },
-      ).then(
-        (value) => { seen.value = value; },
-        (error: unknown) => { seen.caught = error; },
       );
-      return { ...seen, gitCalls, reviewCalls };
-    };
-    // 1st: a status-0 envelope with no usable fields is a semantic rejection AFTER a successful materialise.
-    const first = await attempt({ assessment: { tier: "medium" } });
-    expect(first.value).toBeUndefined();
-    expect(first.caught).toBeInstanceOf(StateError);
-    expect((first.caught as Error).message).toMatch(/stage review assessment failed/);
-    expect(first.gitCalls).toHaveLength(4);
-    expect(first.reviewCalls).toHaveLength(1);
-    expect(existsSync(leaf)).toBe(false);
-    // 2nd: the same create-only leaf is free again, so the retry succeeds instead of failing EEXIST.
-    const second = await attempt({ review_due: false });
-    expect(second.caught).toBeUndefined();
-    expect(second.value).toMatchObject({ status: 0, json: { review_due: false }, result: RESULT });
-    expect(second.gitCalls).toHaveLength(4);
-    expect(second.reviewCalls).toHaveLength(1);
-    expect(existsSync(leaf)).toBe(true);
+      expect(value).toMatchObject({ status: 0, json, result: RESULT, clonePath: leaf, cloneCreated: true });
+      expect(gitCalls).toHaveLength(4);
+      expect(reviewCalls).toHaveLength(1);
+      // The helper keeps the leaf it created; only the approval gate discards it.
+      expect(existsSync(leaf)).toBe(true);
+    }
   });
 });
 

@@ -33,6 +33,7 @@ import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { buildChangedPathsArgv, buildCheckArgv, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
+import { removeCreatedReviewClone } from "./review-clone.ts";
 import {
   assessmentTier,
   assertAssessmentEnvelope,
@@ -659,11 +660,26 @@ async function assessStageForApproval(ctx: OpContext, chainID: string, n: number
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
-  // The shape rules live in ONE pure validator shared with `reviewStageAtClone`, so a
-  // seam-injected envelope and the real path cannot drift. It owns `review_due`.
-  assertAssessmentEnvelope(envelope);
+  // The shape rules live in ONE pure validator and this gate is its only production caller:
+  // it owns `review_due`, the shape refusal, and the discard of the clone the helper reserved.
+  const discard = () => {
+    try {
+      removeCreatedReviewClone(ctx.config.stateDir, { path: envelope.clonePath, created: envelope.cloneCreated === true });
+    } catch {
+      // Best-effort: a discard failure must never mask the refusal that follows.
+    }
+  };
+  try {
+    assertAssessmentEnvelope(envelope);
+  } catch (error) {
+    discard();
+    throw error;
+  }
   // The assessment is clone-bound to a broker-derived commit; it must be the pinned result.
-  if (envelope.result !== result) throw new StateError(STAGE_CANDIDATE_MISMATCH);
+  if (envelope.result !== result) {
+    discard();
+    throw new StateError(STAGE_CANDIDATE_MISMATCH);
+  }
   return { tier: assessmentTier(envelope), reviewedCandidate: result };
 }
 

@@ -652,23 +652,44 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
   });
 
   test("F2: a status-0 envelope rejected after assessment removes its clone, and the next attempt approves", async () => {
+    for (const [json, pattern] of [
+      [{ risk: "medium" }, /stage review assessment failed/],
+      [{ review_due: true }, /review_due/],
+    ] as const) {
+      const e = fixture();
+      const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+      let calls = 0;
+      const spawn: SpawnFn = async () => {
+        calls += 1;
+        return calls === 1
+          ? { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false }
+          : { status: 0, stdout: JSON.stringify({ review_due: false }), stderr: "", timedOut: false };
+      };
+      (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) =>
+        reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: spawn });
+      await refusedLeavesHost(e, () => e.decide("stageApprove", 1), pattern);
+      expect(calls).toBe(1);
+      expect(existsSync(leaf)).toBe(false); // no reserved leaf left behind by the rejected attempt
+      expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+      // The retry wins the SAME create-only leaf: a leftover would surface as EEXIST.
+      expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+      expect(calls).toBe(2);
+      expect(existsSync(leaf)).toBe(true);
+    }
+  });
+
+  test("F2: a candidate-mismatch refusal discards the clone this call reserved, and the retry recreates it", async () => {
     const e = fixture();
     const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
     let calls = 0;
-    const spawn: SpawnFn = async () => {
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = async () => {
       calls += 1;
-      return calls === 1
-        ? { status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false }
-        : { status: 0, stdout: JSON.stringify({ review_due: false }), stderr: "", timedOut: false };
+      mkdirSync(leaf, { recursive: true, mode: 0o700 });
+      return { status: 0, json: { review_due: false }, clonePath: leaf, result: calls === 1 ? e.s2 : e.s1, cloneCreated: true };
     };
-    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) =>
-      reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: spawn });
-    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /stage review assessment failed/);
-    expect(calls).toBe(1);
-    expect(existsSync(leaf)).toBe(false); // no reserved leaf left behind by the rejected attempt
-    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
-    // The retry wins the SAME create-only leaf: a leftover would surface as EEXIST.
-    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /did not cover the reviewed candidate/);
+    expect(existsSync(leaf)).toBe(false);
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", reviewedCandidate: e.s1 });
     expect(calls).toBe(2);
     expect(existsSync(leaf)).toBe(true);
   });
