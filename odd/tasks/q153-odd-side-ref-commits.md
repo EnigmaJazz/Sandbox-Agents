@@ -155,9 +155,31 @@ Forecast ≈ 397 authored lines, patch well under 100 KiB — tight by design. T
 ## 11. Tracking-acknowledgement limitation (on record)
 This unit dismantles the tracker-commit mechanism, but the DEPLOYED broker still commits `host_plan_write`/`host_gate_verdict` tracker writes to the branch HEAD. This plan write (r2) and the Gate 1 log entry therefore each land a tracker commit on `feat/odd-side-ref-commits` — expected, kept to a minimum, every hash+path reported by the planner, NOT treated as failure, and NOT routed to the side ref.
 
+## 12. Review-size exception (owner-granted 2026-11-15)
+
+The PM stopped T1 before install because the implemented change exceeds the brief's "UNDER 400 authored lines" ceiling. Measured against `b7581770` (writer result `59b94592`, later installed via `host_sandbox_result_install`):
+
+| Path | Added | Removed |
+|---|---|---|
+| `broker/src/service.ts` | 222 | 196 |
+| `broker/tests/plan-doc-commit.test.ts` | 193 | 43 |
+| `broker/tests/plan-archive.test.ts` | 44 | 131 |
+| `broker/tests/gate-verdict-auto.test.ts` | 1 | 1 |
+| `broker/tests/task-mark.test.ts` | 7 | 2 |
+| `docs/config-manifest-host-tools.md` | 9 | 8 |
+| **Total** | **476** | **381** |
+
+Authored changed lines = 857 (additions + deletions); additions alone (476) also breach 400, so the ceiling is exceeded under either reading.
+
+**Owner decision (2026-11-15): granted a review-size exception for 857 authored lines.** Rationale on record: the change is one atomic mechanism (recorder + archive conversion + exclude helper + their controls) that cannot be split without leaving archive bookkeeping still committing on the branch; the 381 deletions are largely the dead `reconcilePlanArchiveCommit`/`preHead`/`planArchiveIndexEntries`/`restorePlanArchiveIndex`/`PlanArchiveUncertainError` machinery whose removal is the point of §5.2; and no compliant trim remained (deleting only the r2-added controls still measured ~418, and dropping controls would violate the required positive/negative control contract).
+
+Consequence for review: the unit is reviewed as one candidate of 857 authored lines. Codex reviews before the owner's commit.
+
+**Fresh evidence measured on the installed tree (orchestrator, `host_test_run runner=broker-unit` at HEAD `c2d5ac49` with the six installed paths dirty):** 2230 pass / 9 skip / **0 fail**, 10 409 expect() calls, 2239 tests across 114 files, exit 0. This is the first clean full-suite run on this branch: the three EACCES `mkdir /nonexistent` failures recorded by the writer inside the sandbox did **not** reproduce on the host, and the two `v2-launch` profile-drift failures do not occur on this branch.
 
 ## Revisions
 - r1 2026-11-15T13:27:01Z planner: T1 plan r2: side-ref recorder via plumbing, CAS rebuild fix, archive conversion; advisor findings adopted
+- r2 2026-11-15T17:14:09Z gentle-orchestrator: T1: owner granted the 857-line review-size exception (option a); record 857 authored lines and the host suite result
 
 ## Gates
 - T1 PASS 2026-11-15T13:27:09Z planner ref=plan r2 (odd/tasks/q153-odd-side-ref-commits.md rev1, commit 3cb517be); RAW advisor-spec-pre ses_e20a8f18effewUpEt15tpjbyRv + advisor-integration-pre ses_e20a8f18fffeUctx1X5VGhvm02; findings adopted
