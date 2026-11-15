@@ -47,3 +47,6 @@ r1 2026-11-15 planner: Finalised plan v1 for Gate 1. The brief said "no extra pl
 
 ## Revisions
 - r1 2026-11-15T00:09:44Z planner: Finalised u2 plan incorporating advisor-integration-pre and advisor-spec-pre findings; Gate 1 document per gate-log requirement (u1 precedent).
+
+## Gates
+- q145-reaper-reexport-churn-u2 PASS 2026-11-15T00:10:37Z planner ref=odd/tasks/q145-reaper-reexport-churn-u2.md rev1 commit 7b999d538a080dd2b3bfcb9f9b5afcc4d0b02980; advisors ses_e237edd14ffeBwGEdGZbK7WbiR (integration-pre), ses_e237edd13ffejx6AtLOoLXAF0x (spec-pre)
