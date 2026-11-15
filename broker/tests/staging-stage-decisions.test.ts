@@ -14,11 +14,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
-import { spawnArgv } from "../src/msb.ts";
+import { spawnArgv, type SpawnFn } from "../src/msb.ts";
 import { PolicyError } from "../src/policy.ts";
+import { reviewClonePathFor } from "../src/review-clone.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, type OpContext } from "../src/service.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, reviewStageAtClone, type OpContext } from "../src/service.ts";
 import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
@@ -532,9 +533,8 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
 
   test.each([
     [{ risk: "medium", review_due: false }, "medium"],
-    [{ risk: "high" }, "high"],
+    [{ risk: "high", review_due: false }, "high"],
     [{ risk: "low", review_due: false }, "passive"],
-    [{ risk: "low" }, "high"],
   ] as const)("a real-shaped risk envelope %j approves with tier %s and exposes it through stageShow and stageList", async (json, tier) => {
     const e = fixture();
     assess(e, async () => ({ status: 0, json, clonePath: "", result: e.s1 }));
@@ -547,17 +547,130 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
   });
 
   test.each([
-    ["an absent candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "" }), /reviewed candidate/],
-    ["a different candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "", result: e.s2 }), /reviewed candidate/],
+    ["an absent candidate", (e: Env) => ({ status: 0, json: { tier: "medium", review_due: false }, clonePath: "" }), /reviewed candidate/],
+    ["a different candidate", (e: Env) => ({ status: 0, json: { tier: "medium", review_due: false }, clonePath: "", result: e.s2 }), /reviewed candidate/],
     ["a real-shaped risk assessment of a different candidate", (e: Env) => ({ status: 0, json: { risk: "medium", review_due: false }, clonePath: "", result: e.s2 }), /reviewed candidate/],
     ["review_due:true with a passive tier", (e: Env) => ({ status: 0, json: { tier: "passive", review_due: true }, clonePath: "", result: e.s1 }), /review_due/],
-    ["an invalid explicit risk", (e: Env) => ({ status: 0, json: { risk: "bogus" }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
+    ["a real-shaped risk envelope with no review_due", (e: Env) => ({ status: 0, json: { risk: "low" }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
+    ["an invalid explicit risk", (e: Env) => ({ status: 0, json: { risk: "bogus", review_due: false }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
   ] as const)("%s is refused, leaving READY and recording nothing", async (_label, make, pattern) => {
     const e = fixture();
     assess(e, async () => make(e));
     await refusedLeavesHost(e, () => e.decide("stageApprove", 1), pattern);
     expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
     expect(await history(e, 1)).toEqual([]);
+  });
+
+  test("F1: a shape-invalid envelope is refused by the gate itself, whatever its candidate; a non-review_due envelope never approves", async () => {
+    const e = fixture();
+    const cases: Array<[string, unknown]> = [
+      ["array envelope", []],
+      ["missing review_due", { risk: "medium" }],
+      ["non-boolean review_due", { risk: "medium", review_due: "no" }],
+      ["empty envelope", {}],
+      ["nested assessment without review_due", { assessment: { tier: "medium" } }],
+    ];
+    for (const [label, json] of cases) {
+      const f = fixture();
+      assess(f, async () => ({ status: 0, json, clonePath: "", result: f.s1 }));
+      await refusedLeavesHost(f, () => f.decide("stageApprove", 1), /stage review assessment failed/);
+      expect((await f.dispatch("stageShow", "rev", { chainID: f.chain, n: 1 })).stage.state, label).toBe("READY");
+      expect(await history(f, 1), label).toEqual([]);
+    }
+    // Error-code precedence: shape validity is decided before the candidate check.
+    assess(e, async () => ({ status: 0, json: {}, clonePath: "", result: e.s2 }));
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /stage review assessment failed/);
+    // ...and before review_due, so an invalid explicit tier still owns the refusal.
+    const g = fixture();
+    assess(g, async () => ({ status: 0, json: { tier: "urgent", review_due: true }, clonePath: "", result: g.s1 }));
+    await refusedLeavesHost(g, () => g.decide("stageApprove", 1), /stage review assessment failed/);
+  });
+
+  test("F1 positive control: the pinned compatibility envelope (no tier, no risk, review_due:false) still approves", async () => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json: { review_due: false }, clonePath: "", result: e.s1 }));
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+  });
+
+  /**
+   * F3: a tier KEY is a claim even when its value is nullish/undefined. The outcome
+   * string makes the RED failure name the APPROVED the gate observed; on a refusal it
+   * also proves READY, no recorded event and a byte-identical host.
+   */
+  const approveOutcome = async (e: Env): Promise<string> => {
+    const before = hostFingerprint(e.repo);
+    const outcome = await e.decide("stageApprove", 1).then(
+      (out) => `APPROVED (tier ${out.tier})`,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    if (outcome.startsWith("APPROVED")) return outcome;
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+    expect(await history(e, 1)).toEqual([]);
+    expect(hostFingerprint(e.repo)).toBe(before);
+    return outcome;
+  };
+
+  test.each([
+    ["top-level tier:null (the true RED)", { tier: null, review_due: false }],
+    ["top-level tier:undefined", { tier: undefined, review_due: false }],
+    ["assessment.tier:undefined", { assessment: { tier: undefined }, review_due: false }],
+    ["tier:high with assessment.tier:null", { tier: "high", assessment: { tier: null }, review_due: false }],
+    ["tier:high with assessment.tier:urgent", { tier: "high", assessment: { tier: "urgent" }, review_due: false }],
+    ["tier:undefined with assessment.tier:high", { tier: undefined, assessment: { tier: "high" }, review_due: false }],
+    ["tier:null with assessment.tier:high (the third hole)", { tier: null, assessment: { tier: "high" }, review_due: false }],
+  ] as Array<[string, unknown]>)("F3: %s is a present claim and refuses approval", async (label, json) => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json, clonePath: "", result: e.s1 }));
+    expect(await approveOutcome(e), label).toContain("stage review assessment failed");
+  });
+
+  test.each([
+    ["an invalid numeric tier", { tier: 42, review_due: false }],
+    ["an invalid object tier", { tier: {}, review_due: false }],
+    ["an invalid string tier", { tier: "bogus", review_due: false }],
+    ["assessment.tier:null (already refused today)", { assessment: { tier: null }, review_due: false }],
+    ["assessment.tier:bogus", { assessment: { tier: "bogus" }, review_due: false }],
+  ] as Array<[string, unknown]>)("F3 PIN: %s is refused, before and after the presence rule", async (label, json) => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json, clonePath: "", result: e.s1 }));
+    expect(await approveOutcome(e), label).toContain("stage review assessment failed");
+  });
+
+  test("F3 PIN: the no-tier compatibility envelope still approves as passive", async () => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json: { review_due: false }, clonePath: "", result: e.s1 }));
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+  });
+
+  test("F3 PIN: an inherited tier is not an own claim, so it never triggers the refusal", async () => {
+    const e = fixture();
+    const inherited = Object.create({ tier: "urgent" }) as Record<string, unknown>;
+    inherited.review_due = false;
+    assess(e, async () => ({ status: 0, json: inherited, clonePath: "", result: e.s1 }));
+    // The validator reads own properties only; the byte-identical map still fails closed to high.
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "high", reviewedCandidate: e.s1 });
+  });
+
+  test("F2: a status-0 envelope rejected after assessment removes its clone, and the next attempt approves", async () => {
+    const e = fixture();
+    const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+    let calls = 0;
+    const spawn: SpawnFn = async () => {
+      calls += 1;
+      return calls === 1
+        ? { status: 0, stdout: JSON.stringify({ risk: "medium" }), stderr: "", timedOut: false }
+        : { status: 0, stdout: JSON.stringify({ review_due: false }), stderr: "", timedOut: false };
+    };
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) =>
+      reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: spawn });
+    await refusedLeavesHost(e, () => e.decide("stageApprove", 1), /stage review assessment failed/);
+    expect(calls).toBe(1);
+    expect(existsSync(leaf)).toBe(false); // no reserved leaf left behind by the rejected attempt
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("READY");
+    // The retry wins the SAME create-only leaf: a leftover would surface as EEXIST.
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", tier: "passive", reviewedCandidate: e.s1 });
+    expect(calls).toBe(2);
+    expect(existsSync(leaf)).toBe(true);
   });
 
   test("an assessor that never settles is bounded and refused, never approved", async () => {

@@ -35,6 +35,7 @@ import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
 import {
   assessmentTier,
+  assertAssessmentEnvelope,
   authorizeHostDispatch,
   buildApplyPreview,
   ensureCompleteApplyPreview,
@@ -44,6 +45,7 @@ import {
   rawChangesBetween,
   resolveCanonicalProjectRoot,
   reviewStageAtClone,
+  STAGE_ASSESS_FAILED,
   writeFileAtomic,
   pruneTestRunLogs,
   writeTestRunLog,
@@ -636,12 +638,10 @@ function protectedConfirmed(p: Record<string, unknown>, stage: StageStatus): boo
   return stage.touchesProtected === true;
 }
 
-/** P1c-A: the ONE refusal for an assessment that could not be obtained or read. */
-const STAGE_ASSESS_FAILED = "stage review assessment failed: the stage stays READY and no APPROVED event was recorded";
-const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): the broker cannot approve it until the review-record binding lands (NEEDS_INPUT)";
-const STAGE_CANDIDATE_MISMATCH = "stage review assessment did not cover the reviewed candidate (the pinned result commit): no APPROVED event was recorded";
+/** P1c-A: bound for one assessment; the seam cannot hang the gate. */
 const STAGE_ASSESS_TIMEOUT_MS = 120_000;
-const REVIEW_TIERS: readonly ReviewTier[] = ["high", "medium", "passive"];
+/** P1c-A: the assessment was obtained but does not cover the pinned result commit. */
+const STAGE_CANDIDATE_MISMATCH = "stage review assessment did not cover the reviewed candidate (the pinned result commit): no APPROVED event was recorded";
 
 async function assessStageForApproval(ctx: OpContext, chainID: string, n: number, result: string): Promise<{ tier: ReviewTier; reviewedCandidate: string }> {
   const assess = ctx.stageReviewAssess ?? ((id: string, stage: number) => reviewStageAtClone(ctx, { chainID: id, n: stage }));
@@ -651,21 +651,17 @@ async function assessStageForApproval(ctx: OpContext, chainID: string, n: number
   try {
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("stage review assessor timed out")), timeoutMs); });
     envelope = await Promise.race([assess(chainID, n), timeout]);
-  } catch {
+  } catch (error) {
+    // A semantic refusal already names its reason (`review_due`, shape, ...); anything
+    // earlier is a ValidationError/ReviewCloneError/SddRuntimeError and maps to the one code.
+    if (error instanceof StateError) throw error;
     throw new StateError(STAGE_ASSESS_FAILED);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
-  if (typeof envelope !== "object" || envelope === null || envelope.status !== 0) throw new StateError(STAGE_ASSESS_FAILED);
-  const json = envelope.json;
-  if (typeof json !== "object" || json === null) throw new StateError(STAGE_ASSESS_FAILED);
-  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; risk?: unknown; review_due?: unknown };
-  const declared = record.tier ?? record.assessment?.tier;
-  if (declared !== undefined && !REVIEW_TIERS.includes(declared as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
-  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low domain is refused here, before it can map to a tier.
-  if (record.risk !== undefined && record.risk !== "high" && record.risk !== "medium" && record.risk !== "low") throw new StateError(STAGE_ASSESS_FAILED);
-  // NO positive second-approve path in P1c-A: a candidate due for review is never approved here.
-  if (record.review_due === true) throw new StateError(STAGE_REVIEW_DUE);
+  // The shape rules live in ONE pure validator shared with `reviewStageAtClone`, so a
+  // seam-injected envelope and the real path cannot drift. It owns `review_due`.
+  assertAssessmentEnvelope(envelope);
   // The assessment is clone-bound to a broker-derived commit; it must be the pinned result.
   if (envelope.result !== result) throw new StateError(STAGE_CANDIDATE_MISMATCH);
   return { tier: assessmentTier(envelope), reviewedCandidate: result };

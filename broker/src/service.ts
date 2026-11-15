@@ -7337,6 +7337,67 @@ export function assessmentTier(value: unknown): ReviewTier {
 }
 
 /**
+ * P1c-A: the pinned assessment tiers. `assessmentTier` maps the real envelope
+ * domain (explicit `tier`/`assessment.tier`, else `risk`) into this set.
+ */
+export const REVIEW_TIERS: readonly ReviewTier[] = ["high", "medium", "passive"];
+
+/** P1c-A: the ONE refusal message for an assessment that could not be obtained or read. */
+export const STAGE_ASSESS_FAILED = "stage review assessment failed: the stage stays READY and no APPROVED event was recorded";
+/** P1c-A: an assessment that is due may not be approved by the broker yet (NEEDS_INPUT). */
+export const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): the broker cannot approve it until the review-record binding lands (NEEDS_INPUT)";
+
+const OWN = Object.prototype.hasOwnProperty;
+const ownsKey = (value: object, key: string): boolean => OWN.call(value, key);
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * P1c-A/SP-3 (F1): the ONE pure, side-effect-free envelope validator. The
+ * approval gate and `reviewStageAtClone` both call it, so their rules cannot
+ * drift: a seam envelope the gate refuses is refused by the helper too, with the
+ * same reason-mapped `StateError`.
+ *
+ * Refusal order is frozen (error-code precedence), so each guard owns its code:
+ * array/status -> tier validity -> risk validity -> `review_due` boolean ->
+ * `review_due === true` (review due, NOT a failed assessment) -> usable field.
+ * `assessmentTier` stays byte-identical and is consulted only once the shape is
+ * known good; the candidate check stays with the caller that knows the pinned
+ * result (it takes no expected result).
+ *
+ * Seam objects are read by OWN property only: an inherited `review_due` or a
+ * prototype-injected field must never satisfy a rule.
+ */
+export function assertAssessmentEnvelope(value: unknown): ReviewTier {
+  const own = (target: Record<string, unknown>, key: string): unknown => (ownsKey(target, key) ? target[key] : undefined);
+  if (!isPlainObject(value) || own(value, "status") !== 0) throw new StateError(STAGE_ASSESS_FAILED);
+  const json = own(value, "json");
+  // An array is an object by `typeof`, and `{}` maps to a tier: both are refused.
+  if (!isPlainObject(json)) throw new StateError(STAGE_ASSESS_FAILED);
+  const assessment = own(json, "assessment");
+  if (assessment !== undefined && !isPlainObject(assessment)) throw new StateError(STAGE_ASSESS_FAILED);
+  // P1c-A/SP-3 (F3): presence, not `??`, decides. A tier KEY is a claim even when
+  // its value is nullish/undefined, so each level is checked only when its own key
+  // is present; any present value outside the pinned domain is refused.
+  if (ownsKey(json, "tier") && !REVIEW_TIERS.includes(own(json, "tier") as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  if (assessment !== undefined) {
+    const nested = assessment as Record<string, unknown>;
+    if (ownsKey(nested, "tier") && !REVIEW_TIERS.includes(own(nested, "tier") as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  }
+  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low domain is refused here, before it can map to a tier.
+  const risk = own(json, "risk");
+  if (risk !== undefined && risk !== "high" && risk !== "medium" && risk !== "low") throw new StateError(STAGE_ASSESS_FAILED);
+  // A missing, inherited or non-boolean `review_due` is not evidence of anything: refuse it.
+  // This IS the usable-field rule: the only pinned-compatible no-tier/no-risk envelope
+  // carries `review_due: false`, so `{}` and `{ assessment: { tier } }` fail here, explicitly.
+  const reviewDue = own(json, "review_due");
+  if (typeof reviewDue !== "boolean") throw new StateError(STAGE_ASSESS_FAILED);
+  // NO positive second-approve path in P1c-A: a candidate due for review is never approved here.
+  if (reviewDue === true) throw new StateError(STAGE_REVIEW_DUE);
+  return assessmentTier(value);
+}
+
+/**
  * First parent of the evidence commit, or undefined when the commit is a root
  * commit (or otherwise unresolvable). `git rev-parse <commit>^` is argv-only and
  * never widens the assessed range to a branch name.
@@ -7640,13 +7701,11 @@ export async function reviewStageAtClone(
     }
     return result;
   };
-  const executor = new SddRuntimeExecutor({
-    binary: ctx.config.sddRuntime.binary,
-    projects: ctx.config.projects,
-    spawn: reviewSpawn,
-    reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
-  });
-  // The clone identity here is broker-derived; ONLY a post-materialisation assessment failure removes the clone this call created (a materialisation failure keeps its leaf, P1b).
+  // The clone identity here is broker-derived; ANY post-materialisation assessment
+  // failure removes the clone this call created (a materialisation failure keeps its
+  // leaf, P1b). A status-0 envelope that the shared validator refuses is exactly such
+  // a failure: without this, `materializeReviewClone`'s create-only leaf would make
+  // every retry fail with EEXIST and leak a reserved path.
   const discardOnFailure = () => {
     try {
       removeCreatedReviewClone(ctx.config.stateDir, clone);
@@ -7655,10 +7714,20 @@ export async function reviewStageAtClone(
     }
   };
   try {
+    // Constructed INSIDE the guard: a throwing constructor would otherwise leak the leaf.
+    const executor = new SddRuntimeExecutor({
+      binary: ctx.config.sddRuntime.binary,
+      projects: ctx.config.projects,
+      spawn: reviewSpawn,
+      reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
+    });
     const assessed = await executor.reviewAssess({ projectDir: clone.path, baseRef: stage.baseline, committedOnly: true });
     if (assessed.status !== 0) {
       throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
     }
+    // The SAME validator the approval gate runs: a semantic refusal here is a refusal
+    // everywhere, and it is a `StateError` whose reason the gate forwards verbatim.
+    assertAssessmentEnvelope(assessed);
     return { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result };
   } catch (error) {
     discardOnFailure();
