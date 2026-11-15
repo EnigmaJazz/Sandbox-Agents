@@ -659,9 +659,11 @@ async function assessStageForApproval(ctx: OpContext, chainID: string, n: number
   if (typeof envelope !== "object" || envelope === null || envelope.status !== 0) throw new StateError(STAGE_ASSESS_FAILED);
   const json = envelope.json;
   if (typeof json !== "object" || json === null) throw new StateError(STAGE_ASSESS_FAILED);
-  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; review_due?: unknown };
+  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; risk?: unknown; review_due?: unknown };
   const declared = record.tier ?? record.assessment?.tier;
   if (declared !== undefined && !REVIEW_TIERS.includes(declared as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low domain is refused here, before it can map to a tier.
+  if (record.risk !== undefined && record.risk !== "high" && record.risk !== "medium" && record.risk !== "low") throw new StateError(STAGE_ASSESS_FAILED);
   // NO positive second-approve path in P1c-A: a candidate due for review is never approved here.
   if (record.review_due === true) throw new StateError(STAGE_REVIEW_DUE);
   // The assessment is clone-bound to a broker-derived commit; it must be the pinned result.

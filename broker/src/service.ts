@@ -7310,17 +7310,29 @@ const TASK_MARK_ASSESS_TIMEOUT_MS = 120_000;
 
 export type ReviewTier = "high" | "medium" | "passive";
 
-/** Pinned envelope -> tier map (P1c-A): explicit `tier`/`assessment.tier` wins; no tier + `review_due: false` is passive; anything else is `high`. */
+/**
+ * Pinned envelope -> tier map (P1c-A): explicit `tier`/`assessment.tier` wins; otherwise the real envelope `risk`
+ * domain maps high->high, medium->medium, low->passive only with `review_due: false`; no tier and no risk +
+ * `review_due: false` stays passive; anything else fails closed to `high`.
+ */
 export function assessmentTier(value: unknown): ReviewTier {
   if (typeof value !== "object" || value === null) return "high";
   const result = value as { status?: unknown; json?: unknown };
   if (result.status !== 0) return "high";
   const json = result.json;
   if (typeof json !== "object" || json === null) return "high";
-  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; review_due?: unknown };
+  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; risk?: unknown; review_due?: unknown };
   const tier = record.tier ?? record.assessment?.tier;
-  if (tier === "high" || tier === "medium" || tier === "passive") return tier;
-  if (tier === undefined && record.review_due === false) return "passive";
+  if (tier !== undefined) return tier === "high" || tier === "medium" || tier === "passive" ? tier : "high";
+  // Real envelopes carry `risk`, not `tier` (tracker Tier-2: risk:medium, no tier key).
+  if (record.risk !== undefined) {
+    if (record.risk === "high") return "high";
+    if (record.risk === "medium") return "medium";
+    // Pinned choice: low is passive only when the envelope explicitly says no review is due; otherwise fail closed.
+    if (record.risk === "low") return record.review_due === false ? "passive" : "high";
+    return "high";
+  }
+  if (record.review_due === false) return "passive";
   return "high";
 }
 
@@ -7616,13 +7628,14 @@ export async function reviewStageAtClone(
   // hands a byte-capped prefix to the JSON parse (a truncated body can still be
   // valid JSON, so truncation must be rejected on the flag, not on parse).
   const reviewSpawn: SpawnFn = async (argv, options) => {
-    let result;
+    let result: SpawnResult;
     try {
       result = await (seams.reviewSpawn ?? ctx.git.spawn)(argv, options);
     } catch (error) {
       if (error instanceof SddRuntimeError) throw error;
       throw new SddRuntimeError("review assess could not be spawned");
-    }    if (result.outputTruncated === true || result.stderrTruncated === true) {
+    }
+    if (result.outputTruncated === true || result.stderrTruncated === true) {
       throw new SddRuntimeError("review assess output exceeded its bound");
     }
     return result;

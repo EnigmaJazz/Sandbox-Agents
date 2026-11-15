@@ -621,6 +621,8 @@ describe("removeCreatedReviewClone", () => {
     expect(lstatSync(linked).isSymbolicLink()).toBe(true);
     const unsafe = reviewClonePathFor(stateDir, "project", CHAIN, 3, 1);
     mkdirSync(unsafe, { mode: 0o755 });
+    // mkdirSync's mode is masked by the process umask (host UMask=0077 creates 0700); chmod makes the fixture explicit.
+    chmodSync(unsafe, 0o755);
     expect(() => removeCreatedReviewClone(stateDir, cloneAt(unsafe))).toThrow(/unsafe mode/);
     expect([existsSync(outside), existsSync(unsafe)]).toEqual([true, true]);
   });

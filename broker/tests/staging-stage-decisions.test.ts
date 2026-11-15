@@ -475,15 +475,24 @@ describe("protected (S17) stages: approvable per stage, never applied through th
 describe("P1c-A: the approval gate records a native-review assessment", () => {
   const assess = (e: Env, value: (chainID: string, n: number) => Promise<unknown>) => { (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = value; };
 
-  test("assessmentTier pins the envelope map: explicit tier wins, review_due:false is passive, anything else fails closed to high", () => {
+  test("assessmentTier pins the envelope map: explicit tier wins, else the risk domain, review_due:false is passive only with neither, anything else fails closed to high", () => {
     const cases: Array<[unknown, string]> = [
       [{ status: 0, json: { tier: "high" } }, "high"],
       [{ status: 0, json: { assessment: { tier: "medium" } } }, "medium"],
       [{ status: 0, json: { tier: "passive" } }, "passive"],
+      [{ status: 0, json: { tier: "passive", risk: "high" } }, "passive"], // explicit tier wins
       [{ status: 0, json: { review_due: false } }, "passive"],
       [{ status: 0, json: { review_due: true } }, "high"],
       [{ status: 0, json: { tier: "urgent" } }, "high"],
       [{ status: 0, json: { tier: "urgent", review_due: false } }, "high"],
+      // Real-shaped envelopes carry `risk`, never `tier` (tracker Tier-2: risk:medium, no tier key).
+      [{ status: 0, json: { risk: "medium", review_due: false } }, "medium"],
+      [{ status: 0, json: { risk: "high" } }, "high"], // also the taskMarkTier-facing map (taskMarkTier calls assessmentTier)
+      [{ status: 0, json: { risk: "low", review_due: false } }, "passive"], // pinned low -> passive choice; the owner may veto
+      [{ status: 0, json: { risk: "low" } }, "high"],
+      [{ status: 0, json: { risk: "low", review_due: true } }, "high"],
+      [{ status: 0, json: { risk: "bogus" } }, "high"],
+      [{ status: 0, json: { risk: "bogus", review_due: false } }, "high"],
       [{ status: 1, json: { tier: "passive" } }, "high"],
       [{ status: 0, json: "not-json" }, "high"],
       [undefined, "high"],
@@ -522,9 +531,27 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
   });
 
   test.each([
+    [{ risk: "medium", review_due: false }, "medium"],
+    [{ risk: "high" }, "high"],
+    [{ risk: "low", review_due: false }, "passive"],
+    [{ risk: "low" }, "high"],
+  ] as const)("a real-shaped risk envelope %j approves with tier %s and exposes it through stageShow and stageList", async (json, tier) => {
+    const e = fixture();
+    assess(e, async () => ({ status: 0, json, clonePath: "", result: e.s1 }));
+    const out = await e.decide("stageApprove", 1);
+    expect(out).toMatchObject({ state: "APPROVED", tier, reviewedCandidate: e.s1 });
+    const { stage } = await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 });
+    expect(stage).toMatchObject({ state: "APPROVED", tier, reviewedCandidate: e.s1 });
+    const listed = (await e.dispatch("stageList", "rev", { chainID: e.chain })).stages.find((candidate: any) => candidate.n === 1);
+    expect(listed).toMatchObject({ state: "APPROVED", tier, reviewedCandidate: e.s1 });
+  });
+
+  test.each([
     ["an absent candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "" }), /reviewed candidate/],
     ["a different candidate", (e: Env) => ({ status: 0, json: { tier: "medium" }, clonePath: "", result: e.s2 }), /reviewed candidate/],
+    ["a real-shaped risk assessment of a different candidate", (e: Env) => ({ status: 0, json: { risk: "medium", review_due: false }, clonePath: "", result: e.s2 }), /reviewed candidate/],
     ["review_due:true with a passive tier", (e: Env) => ({ status: 0, json: { tier: "passive", review_due: true }, clonePath: "", result: e.s1 }), /review_due/],
+    ["an invalid explicit risk", (e: Env) => ({ status: 0, json: { risk: "bogus" }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
   ] as const)("%s is refused, leaving READY and recording nothing", async (_label, make, pattern) => {
     const e = fixture();
     assess(e, async () => make(e));
