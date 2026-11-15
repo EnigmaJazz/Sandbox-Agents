@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { GitGuardError } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
@@ -165,6 +165,7 @@ export interface MaterializedReviewClone {
   source: string;
   baseline: string;
   result: string;
+  created: boolean;
 }
 
 export type ReviewClonePhase =
@@ -351,7 +352,42 @@ export async function materializeReviewClone(
     throw new ReviewCloneError("baseline", "the baseline commit does not resolve to the pinned baseline");
   }
   verifyReservedLeaf(clonePath);
-  return { path: clonePath, source, baseline, result };
+  return { path: clonePath, source, baseline, result, created: true };
+}
+
+/**
+ * P1c-A: delete a clone this broker created after a post-materialisation
+ * assessment failure. A path outside the root, a symlink leaf, an unsafe
+ * mode or an unset ownership flag refuses and deletes nothing.
+ */
+export function removeCreatedReviewClone(stateDir: string, clone: { path: string; created: boolean }): boolean {
+  if (clone.created !== true) return false;
+  const root = resolve(reviewCloneRoot(stateDir));
+  const target = resolve(clone.path);
+  const relativePath = relative(root, target);
+  const escapes = relativePath === "" || relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+  if (escapes) throw new ReviewCloneError("postcondition", "the clone path is outside the review clone root");
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(target);
+  } catch {
+    return false;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new ReviewCloneError("postcondition", "the clone leaf is a symbolic link or not a directory");
+  }
+  if ((info.mode & 0o777) !== 0o700) {
+    throw new ReviewCloneError("postcondition", "the clone leaf has unsafe mode");
+  }
+  let canonical: string;
+  try {
+    canonical = realpathSync(target);
+  } catch {
+    throw new ReviewCloneError("postcondition", "the clone leaf cannot be inspected");
+  }
+  if (canonical !== target) throw new ReviewCloneError("postcondition", "the clone leaf does not resolve to its canonical path");
+  rmSync(target, { recursive: true, force: false });
+  return true;
 }
 
 const ZERO_COMMIT = "0".repeat(40);

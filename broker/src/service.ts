@@ -38,7 +38,7 @@ import type { HostReadExecutor } from "./hostread.ts";
 import type { Logger, LogEntry } from "./logging.ts";
 import type { Budget, HostResources, WorkerPool } from "./policy.ts";
 import type { SpawnFn, SpawnResult } from "./msb.ts";
-import { isFullCommitId, materializeReviewClone, reviewCloneRoot, type ReviewCloneSpawn } from "./review-clone.ts";
+import { isFullCommitId, materializeReviewClone, removeCreatedReviewClone, reviewCloneRoot, type ReviewCloneSpawn } from "./review-clone.ts";
 import { SddRuntimeExecutor, SddRuntimeError } from "./sdd-runtime.ts";
 import {
   assertArgv,
@@ -202,6 +202,10 @@ export interface OpContext {
     runnerMode: "planned" | "real";
   };
   reviewAssess?: (payload: { projectDir: string; baseRef: string; committedOnly: true }) => Promise<{ status: number | null; json: unknown }>;
+  /** P1c-A: `(chainID, stageNumber)` only, so identity is broker-derived. Unset in production (the helper runs); tests replace it so a decision never spawns. */
+  stageReviewAssess?: (chainID: string, n: number) => Promise<StageReviewCloneResult>;
+  /** Test seam: bound for one assessment (default 120000). Never a request field. */
+  stageReviewAssessTimeoutMs?: number;
 }
 
 export type OpHandler = (req: BrokerRequestEnvelope) => Promise<unknown>;
@@ -7304,17 +7308,93 @@ export function buildPlanArchiveOp(ctx: OpContext): OpHandler {
 const TASK_MARK_COMMIT_RE = /^[0-9a-f]{40}$/;
 const TASK_MARK_ASSESS_TIMEOUT_MS = 120_000;
 
-type ReviewTier = "high" | "medium" | "passive";
+export type ReviewTier = "high" | "medium" | "passive";
 
-function assessmentTier(value: unknown): ReviewTier {
+/**
+ * Pinned envelope -> tier map (P1c-A): explicit `tier`/`assessment.tier` wins; otherwise the real envelope `risk`
+ * domain maps high->high, medium->medium, low->passive only with `review_due: false`; no tier and no risk +
+ * `review_due: false` stays passive; anything else fails closed to `high`.
+ */
+export function assessmentTier(value: unknown): ReviewTier {
   if (typeof value !== "object" || value === null) return "high";
   const result = value as { status?: unknown; json?: unknown };
   if (result.status !== 0) return "high";
   const json = result.json;
   if (typeof json !== "object" || json === null) return "high";
-  const record = json as { tier?: unknown; assessment?: { tier?: unknown } };
+  const record = json as { tier?: unknown; assessment?: { tier?: unknown }; risk?: unknown; review_due?: unknown };
   const tier = record.tier ?? record.assessment?.tier;
-  return tier === "high" || tier === "medium" || tier === "passive" ? tier : "high";
+  if (tier !== undefined) return tier === "high" || tier === "medium" || tier === "passive" ? tier : "high";
+  // Real envelopes carry `risk`, not `tier` (tracker Tier-2: risk:medium, no tier key).
+  if (record.risk !== undefined) {
+    if (record.risk === "high") return "high";
+    if (record.risk === "medium") return "medium";
+    // Pinned choice: low is passive only when the envelope explicitly says no review is due; otherwise fail closed.
+    if (record.risk === "low") return record.review_due === false ? "passive" : "high";
+    return "high";
+  }
+  if (record.review_due === false) return "passive";
+  return "high";
+}
+
+/**
+ * P1c-A: the pinned assessment tiers. `assessmentTier` maps the real envelope
+ * domain (explicit `tier`/`assessment.tier`, else `risk`) into this set.
+ */
+export const REVIEW_TIERS: readonly ReviewTier[] = ["high", "medium", "passive"];
+
+/** P1c-A: the ONE refusal message for an assessment that could not be obtained or read. */
+export const STAGE_ASSESS_FAILED = "stage review assessment failed: the stage stays READY and no APPROVED event was recorded";
+/** P1c-A: an assessment that is due may not be approved by the broker yet (NEEDS_INPUT). */
+export const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): the broker cannot approve it until the review-record binding lands (NEEDS_INPUT)";
+
+const OWN = Object.prototype.hasOwnProperty;
+const ownsKey = (value: object, key: string): boolean => OWN.call(value, key);
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * P1c-A/SP-3 (F1): the ONE pure, side-effect-free envelope validator. The
+ * approval gate and `reviewStageAtClone` both call it, so their rules cannot
+ * drift: a seam envelope the gate refuses is refused by the helper too, with the
+ * same reason-mapped `StateError`.
+ *
+ * Refusal order is frozen (error-code precedence), so each guard owns its code:
+ * array/status -> tier validity -> risk validity -> `review_due` boolean ->
+ * `review_due === true` (review due, NOT a failed assessment) -> usable field.
+ * `assessmentTier` stays byte-identical and is consulted only once the shape is
+ * known good; the candidate check stays with the caller that knows the pinned
+ * result (it takes no expected result).
+ *
+ * Seam objects are read by OWN property only: an inherited `review_due` or a
+ * prototype-injected field must never satisfy a rule.
+ */
+export function assertAssessmentEnvelope(value: unknown): ReviewTier {
+  const own = (target: Record<string, unknown>, key: string): unknown => (ownsKey(target, key) ? target[key] : undefined);
+  if (!isPlainObject(value) || own(value, "status") !== 0) throw new StateError(STAGE_ASSESS_FAILED);
+  const json = own(value, "json");
+  // An array is an object by `typeof`, and `{}` maps to a tier: both are refused.
+  if (!isPlainObject(json)) throw new StateError(STAGE_ASSESS_FAILED);
+  const assessment = own(json, "assessment");
+  if (assessment !== undefined && !isPlainObject(assessment)) throw new StateError(STAGE_ASSESS_FAILED);
+  // P1c-A/SP-3 (F3): presence, not `??`, decides. A tier KEY is a claim even when
+  // its value is nullish/undefined, so each level is checked only when its own key
+  // is present; any present value outside the pinned domain is refused.
+  if (ownsKey(json, "tier") && !REVIEW_TIERS.includes(own(json, "tier") as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  if (assessment !== undefined) {
+    const nested = assessment as Record<string, unknown>;
+    if (ownsKey(nested, "tier") && !REVIEW_TIERS.includes(own(nested, "tier") as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
+  }
+  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low domain is refused here, before it can map to a tier.
+  const risk = own(json, "risk");
+  if (risk !== undefined && risk !== "high" && risk !== "medium" && risk !== "low") throw new StateError(STAGE_ASSESS_FAILED);
+  // A missing, inherited or non-boolean `review_due` is not evidence of anything: refuse it.
+  // This IS the usable-field rule: the only pinned-compatible no-tier/no-risk envelope
+  // carries `review_due: false`, so `{}` and `{ assessment: { tier } }` fail here, explicitly.
+  const reviewDue = own(json, "review_due");
+  if (typeof reviewDue !== "boolean") throw new StateError(STAGE_ASSESS_FAILED);
+  // NO positive second-approve path in P1c-A: a candidate due for review is never approved here.
+  if (reviewDue === true) throw new StateError(STAGE_REVIEW_DUE);
+  return assessmentTier(value);
 }
 
 /**
@@ -7544,26 +7624,34 @@ export const registerProjectOperationMap = {
 export interface StageReviewCloneInput {
   chainID: string;
   n: number;
-  /** Trusted broker runtime executable (never a request field). */
-  runtimeBinary: string;
-  /** Review-binary spawn seam (the existing runtime SpawnFn/env semantics). */
-  spawn: SpawnFn;
   /** Test/composition seam; production uses the typed `stageShow` read. */
   acquire?: (chainID: string, n: number) => Promise<{ chain: ChainRecord; stage: StageStatus }>;
-  /** Test seam for the Git legs; production uses the replacement adapter. */
+}
+
+/** Test-only injection for the Git and review legs; a decision never supplies one (binary and Git adapter are broker-held). */
+export interface StageReviewCloneSeams {
   gitSpawn?: ReviewCloneSpawn;
+  reviewSpawn?: SpawnFn;
 }
 
 export interface StageReviewCloneResult {
   status: number | null;
   json: unknown;
   clonePath: string;
+  /** The pinned stage commit the broker materialised and assessed (broker-derived). */
+  result: string;
+  /**
+   * Set ONLY at the single production return, from the materialiser's `created`
+   * flag. Absent on seam/stub envelopes, so a stub can never trigger deletion.
+   */
+  cloneCreated?: boolean;
 }
 
 /** Materialise a broker-derived clone for one READY/APPROVED stage and assess it there. */
 export async function reviewStageAtClone(
   ctx: OpContext,
   input: StageReviewCloneInput,
+  seams: StageReviewCloneSeams = {},
 ): Promise<StageReviewCloneResult> {
   const acquire = input.acquire ?? ((chainID: string, n: number) => stageShow(ctx, chainID, n));
   const { chain, stage } = await acquire(input.chainID, input.n);
@@ -7598,7 +7686,7 @@ export async function reviewStageAtClone(
     },
     {
       projects: ctx.config.projects,
-      ...(input.gitSpawn === undefined ? {} : { spawn: input.gitSpawn }),
+      ...(seams.gitSpawn === undefined ? {} : { spawn: seams.gitSpawn }),
     },
   );
   // SPEC-POST-B2/SEC-POST-2: the generic runtime `run` keeps its behaviour, so
@@ -7606,24 +7694,48 @@ export async function reviewStageAtClone(
   // hands a byte-capped prefix to the JSON parse (a truncated body can still be
   // valid JSON, so truncation must be rejected on the flag, not on parse).
   const reviewSpawn: SpawnFn = async (argv, options) => {
-    const result = await input.spawn(argv, options);
+    let result: SpawnResult;
+    try {
+      result = await (seams.reviewSpawn ?? ctx.git.spawn)(argv, options);
+    } catch (error) {
+      if (error instanceof SddRuntimeError) throw error;
+      throw new SddRuntimeError("review assess could not be spawned");
+    }
     if (result.outputTruncated === true || result.stderrTruncated === true) {
       throw new SddRuntimeError("review assess output exceeded its bound");
     }
     return result;
   };
-  const executor = new SddRuntimeExecutor({
-    binary: input.runtimeBinary,
-    projects: ctx.config.projects,
-    spawn: reviewSpawn,
-    reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
-  });
-  // The clone identity here is broker-derived; no request value reaches it.
-  const assessed = await executor.reviewAssess({ projectDir: clone.path, baseRef: stage.baseline, committedOnly: true });
-  if (assessed.status !== 0) {
-    throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
+  // The clone identity here is broker-derived; a transport/runtime assessment failure
+  // removes the clone this call created (a materialisation failure keeps its leaf, P1b).
+  // Semantic refusals are NOT decided here: the envelope is returned as produced and the
+  // approval gate owns that refusal and the discard of the clone it reserved.
+  const discardOnFailure = () => {
+    try {
+      removeCreatedReviewClone(ctx.config.stateDir, clone);
+    } catch {
+      // The refusal stands even if a leftover leaf must be reported instead.
+    }
+  };
+  try {
+    // Constructed INSIDE the guard: a throwing constructor would otherwise leak the leaf.
+    const executor = new SddRuntimeExecutor({
+      binary: ctx.config.sddRuntime.binary,
+      projects: ctx.config.projects,
+      spawn: reviewSpawn,
+      reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
+    });
+    const assessed = await executor.reviewAssess({ projectDir: clone.path, baseRef: stage.baseline, committedOnly: true });
+    if (assessed.status !== 0) {
+      throw new SddRuntimeError(`review assess exited with status ${assessed.status === null ? "null" : String(assessed.status)}`);
+    }
+    // The envelope is returned AS PRODUCED: the approval gate owns the semantic refusal
+    // (`assertAssessmentEnvelope` + candidate binding) and discards the clone it reserved.
+    return { status: assessed.status, json: assessed.json, clonePath: clone.path, result: clone.result, cloneCreated: clone.created };
+  } catch (error) {
+    discardOnFailure();
+    throw error;
   }
-  return { status: assessed.status, json: assessed.json, clonePath: clone.path };
 }
 
 export { formatBytes };

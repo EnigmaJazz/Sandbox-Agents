@@ -33,7 +33,10 @@ import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { buildChangedPathsArgv, buildCheckArgv, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
+import { removeCreatedReviewClone } from "./review-clone.ts";
 import {
+  assessmentTier,
+  assertAssessmentEnvelope,
   authorizeHostDispatch,
   buildApplyPreview,
   ensureCompleteApplyPreview,
@@ -42,11 +45,15 @@ import {
   projectDirFor,
   rawChangesBetween,
   resolveCanonicalProjectRoot,
+  reviewStageAtClone,
+  STAGE_ASSESS_FAILED,
   writeFileAtomic,
   pruneTestRunLogs,
   writeTestRunLog,
   type OpContext,
   type OpHandler,
+  type ReviewTier,
+  type StageReviewCloneResult,
 } from "./service.ts";
 import { StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
@@ -79,6 +86,10 @@ export interface StageEvent {
   protectedConfirmed?: true;
   /** APPLIED by `stageReconcile`: the host content was verified, not applied by the broker. */
   reconciled?: true;
+  /** P1c-A: the native-review assessment tier recorded with an APPROVED event. */
+  tier?: ReviewTier;
+  /** P1c-A: the pinned stage result commit the assessment actually reviewed. */
+  reviewedCandidate?: string;
 }
 
 export interface StageStatus {
@@ -96,6 +107,10 @@ export interface StageStatus {
   history?: StageEvent[];
   /** Ids of the broker's stage-bound testRun logs (D30), present only when evidence was recorded. A pointer, never trusted: gateVerdictAuto re-validates the log. */
   testRunRefs?: string[];
+  /** P1c-A: from the newest APPROVED event — the assessment tier. */
+  tier?: ReviewTier;
+  /** P1c-A: from the newest APPROVED event — the reviewed candidate commit. */
+  reviewedCandidate?: string;
 }
 
 export interface ChainStatus {
@@ -230,7 +245,9 @@ function loadEvents(ctx: OpContext, id: string): StageEvent[] {
   const valid = (e: Partial<StageEvent>): boolean =>
     Number.isInteger(e.n) && (e.n as number) >= 1 && EVENT_NAMES.includes(e.event as StageEvent["event"]) && typeof e.result === "string" && SHA_RE.test(e.result) &&
     typeof e.at === "string" && typeof e.by?.sessionID === "string" && typeof e.by.agent === "string" &&
-    (e.attempt === undefined || (Number.isInteger(e.attempt) && e.attempt >= 2));
+    (e.attempt === undefined || (Number.isInteger(e.attempt) && e.attempt >= 2)) &&
+    (e.tier === undefined || e.tier === "high" || e.tier === "medium" || e.tier === "passive") &&
+    (e.reviewedCandidate === undefined || (typeof e.reviewedCandidate === "string" && SHA_RE.test(e.reviewedCandidate)));
   if (!Array.isArray(parsed.events) || !parsed.events.every((e) => typeof e === "object" && e !== null && valid(e))) {
     throw new StateError(`corrupt decision record ${id}: shape validation failed`);
   }
@@ -248,6 +265,21 @@ function decidedState(events: readonly StageEvent[], n: number, attempt = 1): De
 /** The state of stage `n`'s newest attempt (the one with events; older attempts are never APPLIED). */
 function latestState(events: readonly StageEvent[], n: number): Decided | undefined {
   return decidedState(events, n, Math.max(1, ...events.filter((e) => e.n === n).map(attemptOf)));
+}
+
+/**
+ * R3-001: the ONE pure predicate behind the re-approval remedy: this exact `(n, attempt)` is
+ * decided APPROVED by an EXISTING newest APPROVED event that carries no `reviewedCandidate`
+ * (a legacy approval, recorded before the P1c-A apply guard). `stageApply` still refuses such
+ * an event; `stageApprove` re-assesses and appends a NEW one. Deny by default: an
+ * APPLY_REFUSED-only history has no APPROVED event to refresh, so it mints nothing, and every
+ * other decided state (REJECTED, STALE, APPLIED, APPLYING, or a candidate-carrying APPROVED)
+ * is false. The precheck and the append-time guard share this so they cannot drift.
+ */
+function legacyApproval(events: readonly StageEvent[], n: number, attempt: number): boolean {
+  if (decidedState(events, n, attempt) !== "APPROVED") return false;
+  const approved = events.filter((e) => e.n === n && attemptOf(e) === attempt && e.event === "APPROVED").pop();
+  return approved !== undefined && approved.reviewedCandidate === undefined;
 }
 
 /** Append event(s) after `guard` accepted the current events, in one atomic write. Synchronous on purpose (no interleaving). */
@@ -277,6 +309,10 @@ async function chainStages(ctx: OpContext, id: string): Promise<{ chain: ChainRe
     const stage: StageStatus = { n, sessionID: s.sessionID, state, ...attemptField(s.chain), baseline };
     const own = events.filter((e) => e.n === n); // every attempt: a rebuild keeps its predecessors' history
     if (own.length > 0) stage.history = own;
+    // P1c-A: the reviewer sees the assessment recorded with the newest APPROVED event of this attempt.
+    const approved = own.filter((e) => attemptOf(e) === attempt && e.event === "APPROVED").pop();
+    if (approved?.tier !== undefined) stage.tier = approved.tier;
+    if (approved?.reviewedCandidate !== undefined) stage.reviewedCandidate = approved.reviewedCandidate;
     if (result) {
       const diff = await git(buildChangedPathsArgv(baseline, result));
       const parsed = parseNulDelimitedPaths(diff.stdout);
@@ -603,15 +639,69 @@ function protectedConfirmed(p: Record<string, unknown>, stage: StageStatus): boo
   return stage.touchesProtected === true;
 }
 
+/** P1c-A: bound for one assessment; the seam cannot hang the gate. */
+const STAGE_ASSESS_TIMEOUT_MS = 120_000;
+/** P1c-A: the assessment was obtained but does not cover the pinned result commit. */
+const STAGE_CANDIDATE_MISMATCH = "stage review assessment did not cover the reviewed candidate (the pinned result commit): no APPROVED event was recorded";
+
+async function assessStageForApproval(ctx: OpContext, chainID: string, n: number, result: string): Promise<{ tier: ReviewTier; reviewedCandidate: string }> {
+  const assess = ctx.stageReviewAssess ?? ((id: string, stage: number) => reviewStageAtClone(ctx, { chainID: id, n: stage }));
+  const timeoutMs = Number.isSafeInteger(ctx.stageReviewAssessTimeoutMs) && (ctx.stageReviewAssessTimeoutMs as number) > 0 ? (ctx.stageReviewAssessTimeoutMs as number) : STAGE_ASSESS_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let envelope: StageReviewCloneResult;
+  try {
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("stage review assessor timed out")), timeoutMs); });
+    envelope = await Promise.race([assess(chainID, n), timeout]);
+  } catch (error) {
+    // A semantic refusal already names its reason (`review_due`, shape, ...); anything
+    // earlier is a ValidationError/ReviewCloneError/SddRuntimeError and maps to the one code.
+    if (error instanceof StateError) throw error;
+    throw new StateError(STAGE_ASSESS_FAILED);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  // The shape rules live in ONE pure validator and this gate is its only production caller:
+  // it owns `review_due`, the shape refusal, and the discard of the clone the helper reserved.
+  const discard = () => {
+    try {
+      removeCreatedReviewClone(ctx.config.stateDir, { path: envelope.clonePath, created: envelope.cloneCreated === true });
+    } catch {
+      // Best-effort: a discard failure must never mask the refusal that follows.
+    }
+  };
+  try {
+    assertAssessmentEnvelope(envelope);
+  } catch (error) {
+    discard();
+    throw error;
+  }
+  // The assessment is clone-bound to a broker-derived commit; it must be the pinned result.
+  if (envelope.result !== result) {
+    discard();
+    throw new StateError(STAGE_CANDIDATE_MISMATCH);
+  }
+  return { tier: assessmentTier(envelope), reviewedCandidate: result };
+}
+
 export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string, unknown>) {
   const { id, n, result, stage } = await decisionTarget(ctx, by, p);
   assertViewComplete(stage);
   const confirmed = protectedConfirmed(p, stage);
-  recordEvent(ctx, id, { n, event: "APPROVED", result, by, ...attemptField(stage), ...(confirmed ? { protectedConfirmed: true as const } : {}) }, (events) => {
-    const state = decidedState(events, n, attemptOf(stage));
-    if (state) throw new StateError(`stage ${n} is already ${state}; only a READY stage can be approved`);
+  // Refuse a decided stage BEFORE any clone or assessment effect (identity = chain id + stage number only).
+  // R3-001: the ONE exception is a legacy approval (no reviewed candidate): it is re-assessed and
+  // re-recorded below, which is the remedy `stageApply`'s refusal names.
+  const attempt = attemptOf(stage);
+  const events = loadEvents(ctx, id);
+  const current = decidedState(events, n, attempt);
+  if (current && !legacyApproval(events, n, attempt)) throw new StateError(`stage ${n} is already ${current}; only a READY stage can be approved`);
+  const { tier, reviewedCandidate } = await assessStageForApproval(ctx, id, n, result);
+  recordEvent(ctx, id, { n, event: "APPROVED", result, by, tier, reviewedCandidate, ...attemptField(stage), ...(confirmed ? { protectedConfirmed: true as const } : {}) }, (events) => {
+    // Deny by default on the append-time read: only an untouched stage or the SAME legacy approval
+    // observed above may append; any decision that landed during the assessment is refused.
+    const state = decidedState(events, n, attempt);
+    if (state && !legacyApproval(events, n, attempt)) throw new StateError(`stage ${n} is already ${state}; only a READY stage can be approved`);
   });
-  return { chainID: id, n, state: "APPROVED", result };
+  return { chainID: id, n, state: "APPROVED", result, tier, reviewedCandidate };
 }
 
 /**
@@ -684,6 +774,8 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
     // The approval is of one commit: the APPROVED event, the payload and the pinned stage ref must all name it (a host-side ref rewrite after approval is refused).
     const approved = loadEvents(ctx, id).filter((e) => e.n === n && attemptOf(e) === attempt && e.event === "APPROVED").pop();
     if (!approved || approved.result !== result) throw new StateError(`stage ${n}: stage ref moved since approval; the approved result commit is not the one to apply`);
+    // P1c-A defence in depth: an APPROVED event without a matching reviewed candidate (a legacy or fixture record) is never applied.
+    if (approved.reviewedCandidate !== result) throw new StateError(`stage ${n}: the APPROVED event carries no reviewed candidate for the applied result; re-approve the stage`);
     // S17 / AGENTS.md: protected paths are never applied from an agent session, whatever was confirmed at approval (applyResult's rule).
     if (stage.touchesProtected) throw new StateError(`stage ${n} touches protected paths (S7/S17); the owner applies it by hand`);
     const diverged = await hostDivergence(ctx, key, chain.projectID, stage.baseline);
