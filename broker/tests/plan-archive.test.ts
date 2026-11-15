@@ -16,6 +16,7 @@ import { ValidationError } from "../src/validation.ts";
 
 const ORCHESTRATOR = "gentle-orchestrator";
 const SESSION = "session-plan-archive";
+const STATE_DIR = join(tmpdir(), "plan-archive-state");
 
 interface SpawnOptionsLike { cwd?: string; env?: Record<string, string> }
 interface SpawnResultLike { status: number | null; stdout: string; stderr: string; timedOut: boolean }
@@ -41,7 +42,7 @@ function spawnRealGit(): Spawn {
 }
 
 function makeContext(root: string, identity = "planner", spawn: Spawn = spawnRealGit(), overrides: Record<string, unknown> = {}) {
-  const config = defaultConfig({ projects: [{ id: "plan-archive-test", path: root }], readOnlyAgents: [ORCHESTRATOR], ...overrides });
+  const config = defaultConfig({ projects: [{ id: "plan-archive-test", path: root }], readOnlyAgents: [ORCHESTRATOR], stateDir: STATE_DIR, ...overrides });
   const record: SessionRecord = {
     sessionID: SESSION, state: "HOST_READ_ONLY", agent: identity,
     createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
@@ -93,39 +94,61 @@ function seed(root: string, relative: string, text: string): string {
 }
 
 const gitOut = (root: string, args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
+const headOf = (root: string) => gitOut(root, ["rev-parse", "HEAD"]).trim();
+const sideRefOf = (root: string) => `refs/odd/${gitOut(root, ["symbolic-ref", "--short", "HEAD"]).trim()}`;
+const stagedOf = (root: string) => gitOut(root, ["diff", "--cached", "--name-only"]).split("\n").filter((line) => line.length > 0);
+
+function refExists(root: string, ref: string): boolean {
+  try {
+    execFileSync("git", ["-C", root, "rev-parse", "--verify", "--quiet", ref], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe("host plan archive", () => {
-  test("archives tasks and mini documents with the exact commit", withRepo(async (root) => {
+  test("records both archive moves on the branch side ref without moving HEAD", withRepo(async (root) => {
     const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
     const mini = seed(root, "odd/mini/beta.md", "# beta\n");
     writeFileSync(join(root, "seed.txt"), "seed changed\n");
     writeFileSync(join(root, "staged.txt"), "staged\n");
     execFileSync("git", ["-C", root, "add", "staged.txt"]);
+    const beforeHead = headOf(root);
+    const beforeStaged = stagedOf(root);
 
     const tasksResult = await buildPlanArchiveOp(makeContext(root))(request(root, {}, "planner"));
     const miniResult = await buildPlanArchiveOp(makeContext(root, "pm-odd"))(
       request(root, { target: "mini", name: "beta" }, "pm-odd"),
     );
+    const ref = sideRefOf(root);
 
-    expect(tasksResult).toMatchObject({ target: "tasks", path: "odd/tasks/alpha.md", archivedPath: "odd/tasks/archive/alpha.md", committed: true });
+    expect(tasksResult).toMatchObject({ target: "tasks", path: "odd/tasks/alpha.md", archivedPath: "odd/tasks/archive/alpha.md", committed: true, ref });
     expect((tasksResult as { commit: string }).commit).toMatch(/^[0-9a-f]{40}$/);
-    expect(miniResult).toMatchObject({ target: "mini", committed: true });
+    expect(miniResult).toMatchObject({ target: "mini", committed: true, ref });
     expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
     expect(readFileSync(join(root, "odd/mini/archive/beta.md"), "utf8")).toBe("# beta\n");
     expect(existsSync(source)).toBe(false);
     expect(existsSync(mini)).toBe(false);
-    expect(gitOut(root, ["log", "-1", "--format=%s"]).trim()).toBe("docs(odd): archive mini/beta");
-    expect(gitOut(root, ["log", "-2", "--format=%s"]).trim()).toBe("docs(odd): archive mini/beta\ndocs(odd): archive tasks/alpha");
-    expect(gitOut(root, ["show", "--format=", "--name-status", "-M", "HEAD^"]).trim()).toContain("odd/tasks/alpha.md");
-    expect(gitOut(root, ["show", "--format=", "--name-status", "-M", "HEAD"]).trim()).toContain("odd/mini/beta.md");
+    expect(gitOut(root, ["log", "-2", "--format=%s", ref]).trim()).toBe("docs(odd): archive mini/beta\ndocs(odd): archive tasks/alpha");
+    expect(gitOut(root, ["show", "--format=", "--name-status", "-M", `${ref}^`]).trim()).toBe("A\todd/tasks/archive/alpha.md");
+    expect(gitOut(root, ["show", "--format=", "--name-status", "-M", ref]).trim()).toBe("A\todd/mini/archive/beta.md");
+    const tree = gitOut(root, ["ls-tree", "-r", "--name-only", ref]).trim().split("\n");
+    expect(tree).toContain("odd/tasks/archive/alpha.md");
+    expect(tree).toContain("odd/mini/archive/beta.md");
+    expect(tree).not.toContain("odd/tasks/alpha.md");
+    expect(headOf(root)).toBe(beforeHead);
+    expect(stagedOf(root)).toEqual(beforeStaged);
     const status = gitOut(root, ["status", "--porcelain"]);
     expect(status).toContain("A  staged.txt");
     expect(status).toContain(" M seed.txt");
+    expect(status).toContain(" D odd/tasks/alpha.md");
+    expect(status).toContain(" D odd/mini/beta.md");
   }));
 
   test("refuses missing source, occupied destination, protected path, bad name, target, note and pair", withRepo(async (root) => {
     const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
-    const head = gitOut(root, ["rev-parse", "HEAD"]).trim();
+    const head = headOf(root);
     const op = (payload: Record<string, unknown>, overrides: Record<string, unknown> = {}) =>
       buildPlanArchiveOp(makeContext(root, "planner", spawnRealGit(), overrides))(request(root, payload));
 
@@ -142,7 +165,7 @@ describe("host plan archive", () => {
     await expect(op({ note: "" })).rejects.toThrow(/PLAN_ARCHIVE_NOTE_INVALID/);
     expect(() => assertPlanArchivePair("tasks", "alpha", "odd/tasks/alpha.md", "odd/mini/archive/alpha.md"))
       .toThrow(/PLAN_ARCHIVE_PATH_ESCAPE/);
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(head);
+    expect(headOf(root)).toBe(head);
   }));
 
   test("binds the payload agent to the session identity and target allowlist", withRepo(async (root) => {
@@ -166,7 +189,7 @@ describe("host plan archive", () => {
     const blocked = new Promise<void>((resolve) => { entered = resolve; });
     const real = spawnRealGit();
     const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("docs(odd): archive tasks/alpha"))) {
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("docs(odd): archive tasks/alpha"))) {
         entered();
         await gate;
       }
@@ -186,13 +209,13 @@ describe("host plan archive", () => {
     expect(existsSync(join(root, "odd/tasks/archive/alpha.md"))).toBe(true);
   }));
 
-  test("rolls the move and index back when the commit fails", withRepo(async (root) => {
+  test("rolls the move back when the side-ref record fails", withRepo(async (root) => {
     const original = "# alpha\n";
     const source = seed(root, "odd/tasks/alpha.md", original);
-    const head = gitOut(root, ["rev-parse", "HEAD"]).trim();
+    const head = headOf(root);
     const real = spawnRealGit();
     const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
         return { status: 1, stdout: "", stderr: "simulated commit failure\n", timedOut: false };
       }
       return real(argv, opts);
@@ -202,20 +225,119 @@ describe("host plan archive", () => {
       .rejects.toThrow(/PLAN_ARCHIVE_COMMIT_FAILED.*simulated commit failure/);
     expect(readFileSync(source, "utf8")).toBe(original);
     expect(existsSync(join(root, "odd/tasks/archive/alpha.md"))).toBe(false);
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(head);
+    expect(headOf(root)).toBe(head);
     expect(gitOut(root, ["diff", "--cached", "--name-only"]).trim()).toBe("");
     expect(gitOut(root, ["status", "--porcelain"]).trim()).toBe("");
+    expect(refExists(root, sideRefOf(root))).toBe(false);
   }));
 
-  test("reconciles a timed-out commit that advanced HEAD as committed", withRepo(async (root) => {
+  test("keeps the move and reports uncertainty when the record outcome is unreadable", withRepo(async (root) => {
+    const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
+    const head = headOf(root);
+    const real = spawnRealGit();
+    const ref = sideRefOf(root);
+    let tipReads = 0;
+    const spawn: Spawn = async (argv, opts) => {
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
+        throw Object.assign(new Error("spawn EIO"), { code: "EIO" });
+      }
+      if (argv[1] === "rev-parse" && argv[2] === "--verify" && argv[3] === "--quiet" && argv[4] === ref) {
+        tipReads += 1;
+        if (tipReads > 1) return { status: 128, stdout: "", stderr: "fatal: unreadable\n", timedOut: false };
+      }
+      return real(argv, opts);
+    };
+
+    const failure = await buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root))
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(String(failure)).toContain("PLAN_ARCHIVE_COMMIT_UNCERTAIN");
+    const cause = (failure as { cause?: { committed?: boolean; outcome?: string } }).cause;
+    expect(cause?.committed).toBe(false);
+    expect(cause?.outcome).toBe("uncertain");
+    expect(existsSync(source)).toBe(false);
+    expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
+    expect(headOf(root)).toBe(head);
+  }));
+
+  test("keeps an earlier ambiguous attempt uncertain when a later CAS loss is clean", withRepo(async (root) => {
+    const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
+    const head = headOf(root);
+    const real = spawnRealGit();
+    const ref = sideRefOf(root);
+    let updateRefs = 0;
+    const spawn: Spawn = async (argv, opts) => {
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
+        updateRefs += 1;
+        // Every attempt moves the side ref behind the recorder's back; only the
+        // first one then fails ambiguously, with no exit status at all.
+        const tree = gitOut(root, ["rev-parse", "HEAD^{tree}"]).trim();
+        const decoy = gitOut(root, ["commit-tree", tree, "-m", `concurrent ${updateRefs}`]).trim();
+        gitOut(root, ["update-ref", ref, decoy]);
+        if (updateRefs === 1) throw Object.assign(new Error("spawn ETIMEDOUT"), { code: "ETIMEDOUT" });
+        return { status: 1, stdout: "", stderr: "stale info\n", timedOut: false };
+      }
+      return real(argv, opts);
+    };
+
+    const failure = await buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root))
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(String(failure)).toContain("PLAN_ARCHIVE_COMMIT_UNCERTAIN");
+    expect(String(failure)).not.toContain("PLAN_ARCHIVE_COMMIT_FAILED");
+    const cause = (failure as { cause?: { committed?: boolean; outcome?: string } }).cause;
+    expect(cause?.committed).toBe(false);
+    expect(cause?.outcome).toBe("uncertain");
+    expect(updateRefs).toBe(3);
+    // Uncertainty never triggers the rollback: the move stands.
+    expect(existsSync(source)).toBe(false);
+    expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
+    expect(headOf(root)).toBe(head);
+  }));
+
+  test("keeps a signal-killed CAS attempt uncertain when later CAS losses are clean", withRepo(async (root) => {
+    const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
+    const head = headOf(root);
+    const real = spawnRealGit();
+    const ref = sideRefOf(root);
+    let updateRefs = 0;
+    const spawn: Spawn = async (argv, opts) => {
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
+        updateRefs += 1;
+        // A concurrent writer moves the side ref first, so every attempt loses its
+        // compare-and-swap. The first attempt is then killed by a signal and reports
+        // no exit status at all, which proves nothing about publication.
+        const tree = gitOut(root, ["rev-parse", "HEAD^{tree}"]).trim();
+        const decoy = gitOut(root, ["commit-tree", tree, "-m", `concurrent ${updateRefs}`]).trim();
+        gitOut(root, ["update-ref", ref, decoy]);
+        if (updateRefs === 1) return { status: null, stdout: "", stderr: "", timedOut: false };
+        return { status: 1, stdout: "", stderr: "stale info\n", timedOut: false };
+      }
+      return real(argv, opts);
+    };
+
+    const failure = await buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root))
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(String(failure)).toContain("PLAN_ARCHIVE_COMMIT_UNCERTAIN");
+    expect(String(failure)).not.toContain("PLAN_ARCHIVE_COMMIT_FAILED");
+    const cause = (failure as { cause?: { committed?: boolean; outcome?: string } }).cause;
+    expect(cause?.committed).toBe(false);
+    expect(cause?.outcome).toBe("uncertain");
+    expect(updateRefs).toBe(3);
+    // Uncertainty never reverses the move: the archive stays in place.
+    expect(existsSync(join(root, "odd/tasks/archive/alpha.md"))).toBe(true);
+    expect(existsSync(source)).toBe(false);
+    expect(headOf(root)).toBe(head);
+  }));
+
+  test("never undoes a move whose side-ref update landed under a spawn failure", withRepo(async (root) => {
     const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
     const real = spawnRealGit();
     const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
-        const result = await real(argv, opts);
-        // A real commit landed, but the runner reports a signal/timeout code.
-        if (result.status !== 0) return result;
-        return { status: 143, stdout: result.stdout, stderr: "", timedOut: true };
+      if (argv[1] === "update-ref" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
+        await real(argv, opts);
+        throw Object.assign(new Error("spawn EBUSY"), { code: "EBUSY" });
       }
       return real(argv, opts);
     };
@@ -223,118 +345,9 @@ describe("host plan archive", () => {
     const result = await buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root));
 
     expect(result).toMatchObject({ committed: true });
-    expect((result as { commitWarning?: string }).commitWarning).toBeDefined();
-    expect(gitOut(root, ["log", "-1", "--format=%s"]).trim()).toBe("docs(odd): archive tasks/alpha");
-    expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
-    expect(existsSync(source)).toBe(false);
-    expect(gitOut(root, ["status", "--porcelain"]).trim()).toBe("");
-  }));
-
-  test("reconciles a status-zero commit timeout instead of reporting a clean success", withRepo(async (root) => {
-    const original = "# alpha\n";
-    const source = seed(root, "odd/tasks/alpha.md", original);
-    const head = gitOut(root, ["rev-parse", "HEAD"]).trim();
-    const real = spawnRealGit();
-    const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
-        // The runner reports a timeout with status 0 and the commit never landed;
-        // if `timedOut` is not forwarded this is mistaken for a clean success.
-        return { status: 0, stdout: "", stderr: "", timedOut: true };
-      }
-      return real(argv, opts);
-    };
-
-    await expect(buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root)))
-      .rejects.toThrow(/PLAN_ARCHIVE_COMMIT_FAILED: git step timed out/);
-    expect(readFileSync(source, "utf8")).toBe(original);
-    expect(existsSync(join(root, "odd/tasks/archive/alpha.md"))).toBe(false);
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(head);
-    expect(gitOut(root, ["status", "--porcelain"]).trim()).toBe("");
-  }));
-
-  test("treats a timed-out diff comparison as an uncertain commit outcome", withRepo(async (root) => {
-    const original = "# alpha\n";
-    const source = seed(root, "odd/tasks/alpha.md", original);
-    const earlier = gitOut(root, ["rev-parse", "HEAD"]).trim();
-    // Advance HEAD so reconciliation sees a real commit id that differs from the
-    // pre-operation HEAD without the archive commit landing.
-    writeFileSync(join(root, "later.txt"), "later\n");
-    execFileSync("git", ["-C", root, "add", "later.txt"]);
-    execFileSync("git", ["-C", root, "commit", "-qm", "later"]);
-    const preHead = gitOut(root, ["rev-parse", "HEAD"]).trim();
-    expect(earlier).not.toBe(preHead);
-    const real = spawnRealGit();
-    let commitAttempted = false;
-    const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
-        commitAttempted = true;
-        // Status-zero timeout that never landed the archive commit.
-        return { status: 0, stdout: "", stderr: "", timedOut: true };
-      }
-      if (commitAttempted && argv[1] === "rev-parse" && argv[2] === "HEAD") {
-        return { status: 0, stdout: `${earlier}\n`, stderr: "", timedOut: false };
-      }
-      if (commitAttempted && argv[1] === "diff") {
-        // A killed comparison reports status 0 without finishing the tree check.
-        return { status: 0, stdout: "", stderr: "", timedOut: true };
-      }
-      return real(argv, opts);
-    };
-
-    await expect(buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root)))
-      .rejects.toThrow(/PLAN_ARCHIVE_UNCERTAIN_STATE/);
-    // The move must NOT be undone: the incomplete comparison cannot prove the
-    // commit is absent.
-    expect(existsSync(source)).toBe(false);
-    expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe(original);
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(preHead);
-  }));
-
-  test("fails closed when reconciliation cannot spawn git", withRepo(async (root) => {
-    const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
-    const head = gitOut(root, ["rev-parse", "HEAD"]).trim();
-    const real = spawnRealGit();
-    let commitAttempted = false;
-    const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
-        commitAttempted = true;
-        return { status: null, stdout: "", stderr: "", timedOut: true };
-      }
-      if (commitAttempted && argv[1] === "rev-parse" && argv[2] === "HEAD") {
-        throw Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN" });
-      }
-      return real(argv, opts);
-    };
-
-    await expect(buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root)))
-      .rejects.toThrow(/PLAN_ARCHIVE_UNCERTAIN_STATE/);
     expect(existsSync(source)).toBe(false);
     expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(head);
-  }));
-
-  test("never rolls back a commit spawn rejection that reconciliation cannot resolve", withRepo(async (root) => {
-    const source = seed(root, "odd/tasks/alpha.md", "# alpha\n");
-    const head = gitOut(root, ["rev-parse", "HEAD"]).trim();
-    const real = spawnRealGit();
-    let commitAttempted = false;
-    const spawn: Spawn = async (argv, opts) => {
-      if (argv[1] === "commit" && argv.some((arg) => arg.includes("archive tasks/alpha"))) {
-        commitAttempted = true;
-        throw Object.assign(new Error("spawn EBUSY"), { code: "EBUSY" });
-      }
-      if (commitAttempted && argv[1] === "rev-parse" && argv[2] === "HEAD") {
-        throw Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN" });
-      }
-      return real(argv, opts);
-    };
-
-    await expect(buildPlanArchiveOp(makeContext(root, "planner", spawn))(request(root)))
-      .rejects.toThrow(/PLAN_ARCHIVE_UNCERTAIN_STATE/);
-    // The move must NOT be undone: a rejected commit invocation may have landed.
-    expect(existsSync(source)).toBe(false);
-    expect(readFileSync(join(root, "odd/tasks/archive/alpha.md"), "utf8")).toBe("# alpha\n");
-    expect(gitOut(root, ["rev-parse", "HEAD"]).trim()).toBe(head);
+    expect(gitOut(root, ["rev-parse", sideRefOf(root)]).trim()).toBe((result as { commit: string }).commit);
   }));
 
   test("names both paths when a move-back fails", () => {

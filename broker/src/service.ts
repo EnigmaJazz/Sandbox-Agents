@@ -24,7 +24,7 @@ import {
   realpathSync,
   type Stats,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
@@ -6608,14 +6608,16 @@ async function writePlanDocAtomically(
 // Plan documents under odd/tasks/ and odd/mini/ are broker-owned bytes: workers
 // are refused on those roots, so a human should not have to commit every
 // broker-written revision by hand. After a plan mutation is durable the broker
-// commits exactly that one document.
+// records exactly that revision on the branch side ref `refs/odd/<branch>`;
+// HEAD, the real index and the worktree never move.
 // ---------------------------------------------------------------------------
 
 /**
  * Plan document commit environment: no system/global config and no optional
  * locks. The broker's fixed sandbox identity is supplied through
  * `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, so a repository with no `user.email` still
- * commits without inheriting the host user's identity.
+ * commits without inheriting the host user's identity. `commit-tree` neither
+ * signs nor runs hooks (intentional delta vs `git commit`).
  */
 const PLAN_DOC_COMMIT_ENV: Record<string, string> = {
   GIT_CONFIG_NOSYSTEM: "1",
@@ -6627,11 +6629,24 @@ const PLAN_DOC_COMMIT_ENV: Record<string, string> = {
 const PLAN_DOC_COMMIT_TIMEOUT_MS = 30_000;
 const PLAN_DOC_COMMIT_ERROR_MAX = 200;
 const PLAN_DOC_COMMIT_PATH_RE = /^odd\/(?:tasks|mini)\/[a-z0-9][a-z0-9-]{0,63}\.md$/;
+/** The core recorder also serves archive destinations (`odd/<target>/archive/<name>.md`). */
+const PLAN_DOC_SIDE_REF_PATH_RE = /^odd\/(?:tasks|mini)\/(?:archive\/)?[a-z0-9][a-z0-9-]{0,63}\.md$/;
+const PLAN_DOC_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const PLAN_DOC_ZERO_COMMIT = "0".repeat(40);
+const PLAN_DOC_SIDE_REF_ATTEMPTS = 3;
 
 export interface PlanDocCommitResult {
   committed: boolean;
-  /** Full 40-hex commit id when `committed` is true. */
+  /**
+   * Non-publication classification: `"not-recorded"` is a proven miss,
+   * `"uncertain"` may have landed; `"recorded"` is reserved (success returns
+   * `{committed: true, commit, ref}` without it).
+   */
+  outcome?: "recorded" | "not-recorded" | "uncertain";
+  /** Full 40-hex commit id of the side-ref record when `committed` is true. */
   commit?: string;
+  /** `refs/odd/...` side ref that received the record when `committed` is true. */
+  ref?: string;
   /** First stderr line of the failing git step, bounded to 200 characters. */
   commitError?: string;
 }
@@ -6659,18 +6674,22 @@ function planDocCommitError(stderr: string): string {
 }
 
 /**
- * Commit exactly one plan document after its durable write.
+ * Record exactly one plan document revision after its durable write.
  *
  * - argv only, no shell; cwd is the canonical project root; 30s per step.
- * - Selection is by PATHSPEC (`git commit -m <message> -- <path>`), so
- *   unrelated staged or unstaged changes are neither included nor able to
- *   block the commit.
- * - A *new* document must first be known to git (a pathspec commit only
- *   accepts paths already known to git): only that single path is registered
- *   with `git add --`, never `-A` and never the index as the selection.
- * - An unchanged document (bytes equal to HEAD) is not committed.
- * - A commit failure never rolls back the durable write: it returns
- *   `committed: false` plus a bounded `commitError`.
+ * - Selection is by PATH: only the named document enters the side-ref tree;
+ *   unrelated staged or unstaged changes are never included.
+ * - The record lands on `refs/odd/<branch>` through plumbing (`hash-object`,
+ *   a temp index with `read-tree`/`update-index`, `write-tree`, `commit-tree`,
+ *   then a compare-and-swap `update-ref`). HEAD, the real index and the
+ *   worktree never move.
+ * - An unchanged document (bytes equal to the current side-ref tip) is not
+ *   recorded again.
+ * - A record failure never rolls back the durable write: it returns
+ *   `committed: false` plus a bounded `commitError`. The result is
+ *   `outcome: "uncertain"` once any compare-and-swap attempt threw or timed
+ *   out, or when the side ref cannot be read after a write attempt: an
+ *   earlier attempt may have landed even though a later one cleanly lost.
  */
 export async function commitPlanDocRevision(
   ctx: OpContext,
@@ -6682,44 +6701,221 @@ export async function commitPlanDocRevision(
   if (!isWithin(projectRoot, resolve(projectRoot, relative))) {
     throw new StateError(`PLAN_DOC_COMMIT_PATH_ESCAPE: ${relative}`);
   }
-  const step = (argv: string[]) =>
-    runHostStep(ctx, argv, projectRoot, PLAN_DOC_COMMIT_TIMEOUT_MS, { ...PLAN_DOC_COMMIT_ENV });
+  return recordPlanDocSideRef(ctx, projectRoot, { add: [relative], remove: [] }, message);
+}
+
+/** Conservative git-refname guard: an unsafe branch name degrades to a bounded failure. */
+function assertPlanDocSideRefBranch(branch: string): string {
+  if (
+    !PLAN_DOC_BRANCH_RE.test(branch) ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".lock") ||
+    branch.split("/").some((segment) => segment.startsWith("."))
+  ) {
+    throw new StateError(`PLAN_DOC_SIDE_REF_BRANCH_INVALID: ${branch}`);
+  }
+  return branch;
+}
+
+/** `refs/odd/<branch>`; a detached HEAD uses `refs/odd/detached-<sha|unborn>`. */
+async function planDocSideRef(
+  step: (argv: string[], env?: Record<string, string>) => Promise<HostStepResult>,
+): Promise<string> {
+  const symbolic = await step(["git", "symbolic-ref", "-q", "HEAD"]);
+  if (symbolic.status === 0 && !symbolic.timedOut) {
+    const full = symbolic.stdout.trim();
+    const branch = full.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : "";
+    return `refs/odd/${assertPlanDocSideRefBranch(branch)}`;
+  }
+  const head = await step(["git", "rev-parse", "HEAD"]);
+  const id = head.stdout.trim();
+  const suffix = head.status === 0 && !head.timedOut && /^[0-9a-f]{40}$/.test(id) ? id : "unborn";
+  return `refs/odd/detached-${suffix}`;
+}
+
+/** Current 40-hex side-ref tip, or `undefined` when the ref does not exist yet. */
+async function readPlanDocSideRefTip(
+  step: (argv: string[], env?: Record<string, string>) => Promise<HostStepResult>,
+  ref: string,
+): Promise<string | undefined> {
+  const result = await step(["git", "rev-parse", "--verify", "--quiet", ref]);
+  const id = result.stdout.trim();
+  if (result.status === 0 && !result.timedOut && /^[0-9a-f]{40}$/.test(id)) return id;
+  if (result.status === 1 && !result.timedOut && id.length === 0) return undefined;
+  throw planArchiveFailure("PLAN_DOC_SIDE_REF_UNREADABLE", result);
+}
+
+/**
+ * Refuse a symbolic target side ref: `rev-parse` follows it and a bare
+ * `update-ref` writes THROUGH it, moving the referent. Exit 1 (absent or
+ * direct ref) is safe; anything else is unreadable.
+ */
+async function assertPlanDocSideRefNotSymbolic(
+  step: (argv: string[], env?: Record<string, string>) => Promise<HostStepResult>,
+  ref: string,
+): Promise<void> {
+  const result = await step(["git", "symbolic-ref", "-q", ref]);
+  if (result.status === 0 && !result.timedOut) {
+    throw new StateError(`PLAN_DOC_SIDE_REF_SYMBOLIC: ${ref} is a symbolic ref`);
+  }
+  if (result.status === 1 && !result.timedOut) return;
+  throw planArchiveFailure("PLAN_DOC_SIDE_REF_UNREADABLE", result);
+}
+
+/**
+ * Record plan-document bytes on the branch side ref. Add/remove paths are
+ * validated here (the archive core needs `archive/` destinations), then the
+ * tree is built in a temp index and the ref moved by compare-and-swap. Every
+ * failure is reported, never thrown; a concurrent side-ref winner is rebuilt
+ * on, bounded at three attempts.
+ */
+async function recordPlanDocSideRef(
+  ctx: OpContext,
+  projectRoot: string,
+  paths: { add: readonly string[]; remove: readonly string[] },
+  message: string,
+): Promise<PlanDocCommitResult> {
+  let tempIndex: string | undefined;
+  let writeAttempted = false;
+  // Set when a compare-and-swap attempt reported nothing conclusive (a throw or
+  // a timeout): that attempt may have landed even if a later one cleanly loses.
+  let ambiguous = false;
   try {
-    const known = await step(["git", "ls-files", "--error-unmatch", "--", relative]);
-    if (known.status === 0) {
-      const changed = await step(["git", "diff", "--quiet", "HEAD", "--", relative]);
-      if (changed.status === 0) return { committed: false };
-      if (changed.status !== 1) {
-        return { committed: false, commitError: planDocCommitError(changed.stderr) };
+    for (const relative of [...paths.add, ...paths.remove]) {
+      if (!PLAN_DOC_SIDE_REF_PATH_RE.test(relative) || !isWithin(projectRoot, resolve(projectRoot, relative))) {
+        throw new StateError(`PLAN_DOC_COMMIT_PATH_OUTSIDE_PLAN_ROOT: ${relative}`);
       }
-    } else if (known.status === 1) {
-      const added = await step(["git", "add", "--", relative]);
-      if (added.status !== 0) {
-        return { committed: false, commitError: planDocCommitError(added.stderr) };
+    }
+    const step = (argv: string[], env?: Record<string, string>) =>
+      runHostStep(ctx, argv, projectRoot, PLAN_DOC_COMMIT_TIMEOUT_MS, { ...PLAN_DOC_COMMIT_ENV, ...env });
+    const ref = await planDocSideRef(step);
+    await assertPlanDocSideRefNotSymbolic(step, ref);
+    let tip = await readPlanDocSideRefTip(step, ref);
+    const blobs: { path: string; sha: string }[] = [];
+    for (const relative of paths.add) {
+      const hashed = await step(["git", "hash-object", "--no-filters", "--", relative]);
+      const sha = hashed.stdout.trim();
+      if (hashed.status !== 0 || hashed.timedOut || !/^[0-9a-f]{40}$/.test(sha)) {
+        throw planArchiveFailure("PLAN_DOC_COMMIT_HASH_FAILED", hashed);
       }
-    } else {
-      return { committed: false, commitError: planDocCommitError(known.stderr) };
+      blobs.push({ path: relative, sha });
     }
-    const commit = await step(["git", "commit", "-m", message, "--", relative]);
-    if (commit.status !== 0) {
-      return { committed: false, commitError: planDocCommitError(commit.stderr) };
+    if (tip !== undefined) {
+      let unchanged = true;
+      for (const blob of blobs) {
+        const current = await step(["git", "rev-parse", "--verify", "--quiet", `${tip}:${blob.path}`]);
+        if (current.status !== 0 || current.stdout.trim() !== blob.sha) { unchanged = false; break; }
+      }
+      for (const relative of paths.remove) {
+        if (!unchanged) break;
+        const present = await step(["git", "rev-parse", "--verify", "--quiet", `${tip}:${relative}`]);
+        if (present.status === 0) unchanged = false;
+      }
+      if (unchanged) return { committed: false };
     }
-    const head = await step(["git", "rev-parse", "HEAD"]);
-    const commitID = head.stdout.trim();
-    if (head.status !== 0 || !/^[0-9a-f]{40}$/.test(commitID)) {
-      return {
-        committed: false,
-        commitError: planDocCommitError(head.stderr) || "git rev-parse HEAD returned no commit id",
-      };
+    for (const blob of blobs) {
+      const written = await step(["git", "hash-object", "-w", "--no-filters", "--", blob.path]);
+      if (written.status !== 0 || written.timedOut) throw planArchiveFailure("PLAN_DOC_COMMIT_HASH_FAILED", written);
     }
-    return { committed: true, commit: commitID };
+    mkdirSync(join(ctx.config.stateDir, "plan-ref"), { recursive: true, mode: 0o700 });
+    tempIndex = join(ctx.config.stateDir, "plan-ref", `${randomUUID().replace(/-/g, "")}.index`);
+    const indexEnv = { GIT_INDEX_FILE: tempIndex };
+    let failure: PlanDocCommitResult = { committed: false, commitError: "git update-ref did not run" };
+    // `observed === tip` proves only that THIS attempt did not move the ref; a
+    // PREVIOUS ambiguous attempt may already have landed its record, so clean
+    // exhaustion is still uncertain.
+    const fail = (): PlanDocCommitResult =>
+      ambiguous ? { committed: false, outcome: "uncertain", commitError: failure.commitError } : failure;
+    for (let attempt = 1; attempt <= PLAN_DOC_SIDE_REF_ATTEMPTS; attempt += 1) {
+      const seeded = await step(["git", "read-tree", ...(tip === undefined ? ["--empty"] : [tip])], indexEnv);
+      if (seeded.status !== 0 || seeded.timedOut) {
+        throw planArchiveFailure("PLAN_DOC_SIDE_REF_READ_TREE_FAILED", seeded);
+      }
+      for (const blob of blobs) {
+        const added = await step(
+          ["git", "update-index", "--add", "--cacheinfo", `100644,${blob.sha},${blob.path}`], indexEnv,
+        );
+        if (added.status !== 0 || added.timedOut) throw planArchiveFailure("PLAN_DOC_SIDE_REF_INDEX_FAILED", added);
+      }
+      for (const relative of paths.remove) {
+        const removed = await step(["git", "update-index", "--force-remove", "--", relative], indexEnv);
+        if (removed.status !== 0 || removed.timedOut) throw planArchiveFailure("PLAN_DOC_SIDE_REF_INDEX_FAILED", removed);
+      }
+      const treeRun = await step(["git", "write-tree"], indexEnv);
+      const tree = treeRun.stdout.trim();
+      if (treeRun.status !== 0 || treeRun.timedOut || !/^[0-9a-f]{40}$/.test(tree)) {
+        throw planArchiveFailure("PLAN_DOC_SIDE_REF_TREE_FAILED", treeRun);
+      }
+      const commitRun = await step(
+        ["git", "commit-tree", tree, ...(tip === undefined ? [] : ["-p", tip]), "-m", message],
+      );
+      const newCommit = commitRun.stdout.trim();
+      if (commitRun.status !== 0 || commitRun.timedOut || !/^[0-9a-f]{40}$/.test(newCommit)) {
+        throw planArchiveFailure("PLAN_DOC_SIDE_REF_COMMIT_FAILED", commitRun);
+      }
+      // Re-check the target on every retry; a write never follows a symbolic
+      // ref. `--no-deref` is defence in depth for the check/write race.
+      await assertPlanDocSideRefNotSymbolic(step, ref);
+      // From here a CAS attempt may have landed: an unreadable reconciliation
+      // can no longer prove non-publication.
+      writeAttempted = true;
+      let updated: HostStepResult | undefined;
+      try {
+        updated = await step(["git", "update-ref", "--no-deref", "-m", message, ref, newCommit, tip ?? PLAN_DOC_ZERO_COMMIT]);
+      } catch (error) {
+        // No exit status at all: this attempt may have moved the ref.
+        ambiguous = true;
+        failure = {
+          committed: false,
+          outcome: "not-recorded",
+          commitError: planDocCommitError(error instanceof Error ? error.message : String(error)),
+        };
+      }
+      if (updated !== undefined && updated.status === 0 && !updated.timedOut) {
+        return { committed: true, commit: newCommit, ref };
+      }
+      if (updated !== undefined) {
+        // Only a NUMERIC nonzero exit WITHOUT a timeout proves non-publication.
+        // A null status means the child terminated without an exit status (a
+        // signal, or a spawn error), so the ref may already have moved.
+        const provenNonPublication =
+          typeof updated.status === "number" && updated.status !== 0 && !updated.timedOut;
+        if (!provenNonPublication) ambiguous = true;
+        failure = {
+          committed: false,
+          outcome: "not-recorded",
+          commitError: planDocCommitError(updated.stderr) ||
+            (updated.timedOut
+              ? "git update-ref timed out"
+              : typeof updated.status === "number"
+                ? `git update-ref exited ${String(updated.status)}`
+                : "git update-ref terminated without an exit status (signal/unknown)"),
+        };
+      }
+      const observed = await readPlanDocSideRefTip(step, ref);
+      if (observed === newCommit) return { committed: true, commit: newCommit, ref };
+      if (observed === undefined || observed === tip) return fail();
+      tip = observed;
+    }
+    return fail();
   } catch (error) {
     // A spawn/guard failure is reported, never thrown: the document write is
-    // already durable and must stand.
-    return {
-      committed: false,
-      commitError: planDocCommitError(error instanceof Error ? error.message : String(error)),
-    };
+    // already durable and must stand. The result is uncertain once a CAS
+    // attempt threw, timed out, or terminated without an exit status, or when a
+    // reconciliation AFTER a write attempt cannot be read; every pre-write
+    // failure is a plain refusal.
+    const commitError = planDocCommitError(error instanceof Error ? error.message : String(error));
+    const result: PlanDocCommitResult = { committed: false, commitError };
+    if (ambiguous || (writeAttempted && commitError.includes("PLAN_DOC_SIDE_REF_UNREADABLE"))) {
+      result.outcome = "uncertain";
+    }
+    return result;
+  } finally {
+    if (tempIndex !== undefined) {
+      try { unlinkSync(tempIndex); } catch { /* best-effort: a killed process may leave a stale index */ }
+    }
   }
 }
 
@@ -7198,15 +7394,8 @@ export function buildPlanDocWriteOp(ctx: OpContext): OpHandler {
 }
 
 // ---------------------------------------------------------------------------
-// Plan document archive (fixed same-repository move + path-scoped commit)
+// Plan document archive (fixed same-repository move + side-ref record)
 // ---------------------------------------------------------------------------
-
-interface PlanArchiveIndexEntry {
-  mode: string;
-  sha: string;
-}
-
-class PlanArchiveUncertainError extends StateError {}
 
 export function planArchiveRelativePaths(
   target: "tasks" | "mini",
@@ -7237,29 +7426,6 @@ function planArchiveFailure(code: string, result: HostStepResult): StateError {
   return new StateError(`${code}: ${detail}`);
 }
 
-async function planArchiveIndexEntries(
-  ctx: OpContext,
-  projectRoot: string,
-  paths: readonly string[],
-): Promise<Map<string, PlanArchiveIndexEntry>> {
-  const result = await runHostStep(
-    ctx,
-    ["git", "ls-files", "--stage", "-z", "--", ...paths],
-    projectRoot,
-    PLAN_DOC_COMMIT_TIMEOUT_MS,
-    { ...PLAN_DOC_COMMIT_ENV },
-  );
-  if (result.status !== 0) throw planArchiveFailure("PLAN_ARCHIVE_INDEX_UNREADABLE", result);
-  const entries = new Map<string, PlanArchiveIndexEntry>();
-  for (const record of result.stdout.split("\0")) {
-    const tab = record.indexOf("\t");
-    if (tab < 0) continue;
-    const [mode, sha] = record.slice(0, tab).split(" ");
-    if (mode && sha) entries.set(record.slice(tab + 1), { mode, sha });
-  }
-  return entries;
-}
-
 /** Refuse preexisting staged or conflicted entries on the two participating paths. */
 async function assertPlanArchiveIndexClean(
   ctx: OpContext,
@@ -7282,25 +7448,6 @@ async function assertPlanArchiveIndexClean(
   }
 }
 
-/** Restore only the two path-scoped index entries captured before the move. */
-async function restorePlanArchiveIndex(
-  ctx: OpContext,
-  projectRoot: string,
-  paths: readonly string[],
-  before: Map<string, PlanArchiveIndexEntry>,
-): Promise<void> {
-  for (const path of paths) {
-    const entry = before.get(path);
-    const argv = entry
-      ? ["git", "update-index", "--add", "--cacheinfo", `${entry.mode},${entry.sha},${path}`]
-      : ["git", "update-index", "--force-remove", "--", path];
-    const result = await runHostStep(
-      ctx, argv, projectRoot, PLAN_DOC_COMMIT_TIMEOUT_MS, { ...PLAN_DOC_COMMIT_ENV },
-    );
-    if (result.status !== 0) throw planArchiveFailure(`PLAN_ARCHIVE_INDEX_RESTORE_FAILED: ${path}`, result);
-  }
-}
-
 /** Move the archived bytes back; a failure names both relative paths. */
 export function rollbackPlanArchiveMove(
   source: string,
@@ -7318,37 +7465,6 @@ export function rollbackPlanArchiveMove(
     );
     (error as { cause?: unknown }).cause = cause;
     throw error;
-  }
-}
-
-/**
- * Reconcile an ambiguous commit result against the pre-operation HEAD and the
- * exact two-path committed state. Never undo a commit that may have landed.
- */
-async function reconcilePlanArchiveCommit(
-  ctx: OpContext,
-  projectRoot: string,
-  source: string,
-  destination: string,
-  preHead: string,
-): Promise<"committed" | "not-committed" | "uncertain"> {
-  try {
-    const step = (argv: string[]) =>
-      runHostStep(ctx, argv, projectRoot, PLAN_DOC_COMMIT_TIMEOUT_MS, { ...PLAN_DOC_COMMIT_ENV });
-    const head = await step(["git", "rev-parse", "HEAD"]);
-    const id = head.stdout.trim();
-    if (head.status !== 0 || head.timedOut || !/^[0-9a-f]{40}$/.test(id)) return "uncertain";
-    if (id === preHead) return "not-committed";
-    const diff = await step(["git", "diff", "--quiet", "HEAD", "--", source, destination]);
-    // `git diff --quiet` reports only through its exit status, so a killed or
-    // timed-out comparison must never be read as a completed clean tree.
-    if (diff.timedOut) return "uncertain";
-    if (diff.status === 0) return "committed";
-    return diff.status === 1 ? "not-committed" : "uncertain";
-  } catch {
-    // A spawn/runner failure is never thrown to the rollback path: a possibly
-    // committed archive must not be undone on an unreconciled lookup error.
-    return "uncertain";
   }
 }
 
@@ -7401,8 +7517,6 @@ export function buildPlanArchiveOp(ctx: OpContext): OpHandler {
     const [firstKey, secondKey] = [sourceAbsolute, destinationAbsolute].sort() as [string, string];
     return withPlanDocLock(firstKey, () => withPlanDocLock(secondKey, async () => {
       const paths = [source, destination];
-      const step = (argv: string[]) =>
-        runHostStep(ctx, argv, projectRoot, PLAN_DOC_COMMIT_TIMEOUT_MS, { ...PLAN_DOC_COMMIT_ENV });
       const recheck = () => {
         assertPlanDocWriteNoSymlinks(projectRoot, sourceAbsolute);
         assertPlanDocWriteNoSymlinks(projectRoot, destinationAbsolute);
@@ -7421,10 +7535,7 @@ export function buildPlanArchiveOp(ctx: OpContext): OpHandler {
         throw new ValidationError(`PLAN_ARCHIVE_DESTINATION_EXISTS: ${destination}`);
       }
 
-      const indexBefore = await planArchiveIndexEntries(ctx, projectRoot, paths);
       await assertPlanArchiveIndexClean(ctx, projectRoot, paths);
-      const preHeadResult = await step(["git", "rev-parse", "HEAD"]);
-      const preHead = preHeadResult.status === 0 ? preHeadResult.stdout.trim() : "";
 
       mkdirSync(dirname(destinationAbsolute), { recursive: true, mode: 0o755 });
       recheck();
@@ -7436,89 +7547,38 @@ export function buildPlanArchiveOp(ctx: OpContext): OpHandler {
       }
 
       let moved = false;
+      let uncertain = false;
       try {
         renameSync(sourceAbsolute, destinationAbsolute);
         moved = true;
         fsyncPlanDocDirectory(dirname(destinationAbsolute));
-        const add = await step(["git", "add", "-A", "--", source, destination]);
-        if (add.status !== 0 || add.timedOut) throw planArchiveFailure("PLAN_ARCHIVE_STAGE_FAILED", add);
-        const message = `docs(odd): archive ${target}/${payload.name}`;
-        let commit: HostStepResult;
-        try {
-          commit = await step(["git", "commit", "-m", message, "--", source, destination]);
-        } catch (spawnError) {
-          // A rejected commit invocation is ambiguous: the runner can fail after
-          // the child updated HEAD. Reconcile against the pre-operation HEAD; a
-          // commit that may have landed is never reverse-renamed.
-          const reconciled = await reconcilePlanArchiveCommit(ctx, projectRoot, source, destination, preHead);
-          if (reconciled === "committed") {
-            return {
-              target, path: source, archivedPath: destination, committed: true,
-              commitWarning: "commit spawn failed, but HEAD advanced and both paths are committed",
-            };
-          }
-          if (reconciled === "uncertain") {
-            throw new PlanArchiveUncertainError(
-              `PLAN_ARCHIVE_UNCERTAIN_STATE: ${source} -> ${destination}: commit spawn failed and the outcome could not be reconciled; the move was not undone`,
-            );
-          }
-          const failure = new StateError(
-            `PLAN_ARCHIVE_COMMIT_FAILED: commit spawn failed: ${spawnError instanceof Error ? spawnError.message : String(spawnError)}`,
-          );
-          (failure as { cause?: unknown }).cause = spawnError;
+        // The same side-ref recorder as plan/gate/tick writes: HEAD, the real
+        // index and the worktree stay untouched, so a TRACKED source keeps its
+        // index entry and reports ` D <source>` afterwards by design.
+        const recorded = await recordPlanDocSideRef(
+          ctx, projectRoot, { add: [destination], remove: [source] },
+          `docs(odd): archive ${target}/${payload.name}`,
+        );
+        if (recorded.committed === false && recorded.outcome === "uncertain") {
+          // Never undo a move whose record may have landed: the side ref is
+          // the proof, not the absence of an error.
+          uncertain = true;
+          const failure = new StateError(`PLAN_ARCHIVE_COMMIT_UNCERTAIN: ${recorded.commitError ?? "no record id"}`);
+          (failure as { cause?: unknown }).cause = recorded;
           throw failure;
         }
-        if (commit.status !== 0 || commit.timedOut) {
-          // Reconcile every failed/ambiguous commit against the pre-operation
-          // HEAD: an unchanged HEAD is cheaply "not-committed", while an
-          // advanced HEAD protects post-commit-hook and signal races (e.g. a
-          // commit killed with 143 after it updated HEAD). An unborn HEAD with a
-          // plain nonzero exit has no commit to protect and still rolls back.
-          // A status-zero timeout must also reconcile: `timeout` can leave the
-          // commit applied even when the runner reports success.
-          const reconciled = preHead !== "" || commit.timedOut || commit.status === null
-            ? await reconcilePlanArchiveCommit(ctx, projectRoot, source, destination, preHead)
-            : "not-committed";
-          if (reconciled === "committed") {
-            return {
-              target, path: source, archivedPath: destination, committed: true,
-              commitWarning: "commit result was ambiguous, but HEAD advanced and both paths are committed",
-            };
-          }
-          if (reconciled === "uncertain") {
-            throw new PlanArchiveUncertainError(
-              `PLAN_ARCHIVE_UNCERTAIN_STATE: ${source} -> ${destination}: commit outcome could not be reconciled; the move was not undone`,
-            );
-          }
-          throw planArchiveFailure("PLAN_ARCHIVE_COMMIT_FAILED", commit);
-        }
-        let commitID: string | undefined;
-        let commitWarning: string | undefined;
-        try {
-          const head = await step(["git", "rev-parse", "HEAD"]);
-          const id = head.stdout.trim();
-          if (head.status === 0 && /^[0-9a-f]{40}$/.test(id)) commitID = id;
-          else commitWarning = planDocCommitError(head.stderr) || "git rev-parse HEAD returned no commit id";
-        } catch (error) {
-          commitWarning = planDocCommitError(error instanceof Error ? error.message : String(error)) ||
-            "git rev-parse HEAD failed";
+        if (recorded.committed === false) {
+          const failure = new StateError(`PLAN_ARCHIVE_COMMIT_FAILED: ${recorded.commitError ?? "no record id"}`);
+          (failure as { cause?: unknown }).cause = recorded;
+          throw failure;
         }
         return {
           target, path: source, archivedPath: destination, committed: true,
-          ...(commitID === undefined ? {} : { commit: commitID }),
-          ...(commitWarning === undefined ? {} : { commitWarning }),
+          commit: recorded.commit, ref: recorded.ref,
         };
       } catch (error) {
-        if (!moved || error instanceof PlanArchiveUncertainError) throw error;
+        if (!moved || uncertain) throw error;
         rollbackPlanArchiveMove(sourceAbsolute, destinationAbsolute, source, destination);
-        try {
-          await restorePlanArchiveIndex(ctx, projectRoot, paths, indexBefore);
-        } catch (indexError) {
-          const detail = indexError instanceof Error ? indexError.message : String(indexError);
-          const failure = new StateError(`PLAN_ARCHIVE_ROLLBACK_FAILED: ${source} -> ${destination}: ${detail}`);
-          (failure as { cause?: unknown }).cause = error;
-          throw failure;
-        }
         throw error;
       }
     }));
