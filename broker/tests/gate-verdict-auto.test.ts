@@ -130,7 +130,7 @@ function fixture(opts: { plan?: string; runners?: boolean } = {}): Env {
       mkdirSync(join(repo, path, ".."), { recursive: true });
       writeFileSync(join(repo, path), content);
     }
-    git(repo, "add", "-A");
+    if (Object.keys(files).length > 0) git(repo, "add", "--", ...Object.keys(files));
     git(repo, "commit", "-q", "--allow-empty", "-m", `stage ${counter}`);
     const result = git(repo, "rev-parse", "HEAD");
     git(repo, "checkout", "-q", "main");

@@ -340,14 +340,17 @@ are already-retired tools and are not registered.
 
 `host_plan_archive` is a fixed same-repository move of `odd/<target>/<name>.md` to
 `odd/<target>/archive/<name>.md` (`target` is exactly `tasks` or `mini`; fields are
-`projectDir`, `target`, `name`, `note`, `agent`). It commits exactly the two move paths
-with `docs(odd): archive <target>/<name>`, requests no approval, and refuses a missing
-source, occupied destination, protected/escaping path, nonregular or hardlinked source, a
-staged/conflicted entry on either path, and an agent outside the target allowlist. A commit
-failure restores the source and its index entries; a failed move-back reports
-`PLAN_ARCHIVE_ROLLBACK_FAILED` with both relative paths. Like every plugin fragment in this
-manifest, the tool row is a manual delivery: it is NOT INSTALLED until the user merges and
-restarts.
+`projectDir`, `target`, `name`, `note`, `agent`). It records the two move paths on the
+branch side ref `refs/odd/<branch>` with `docs(odd): archive <target>/<name>`, requests
+no approval, and refuses a missing source, occupied destination, protected/escaping path,
+nonregular or hardlinked source, a staged/conflicted entry on either path, and an agent
+outside the target allowlist. Plan bookkeeping never moves HEAD, the index or the
+worktree, and the side ref is a broker audit record, not input to native review. A proven
+record failure restores the source; an uncertain record outcome leaves the move in place
+and reports `PLAN_ARCHIVE_COMMIT_UNCERTAIN`; a failed move-back reports
+`PLAN_ARCHIVE_ROLLBACK_FAILED` with both relative paths. Like every plugin fragment in
+this manifest, the tool row is a manual delivery: it is NOT INSTALLED until the user
+merges and restarts.
 
 `host_register_project` takes an optional `worktreeRoot` boolean (spec D36, `workflow_optimisation` multi-tier). With it, `path` must be `<root>/<project>`: the script creates the project folder (and the root, if its parent exists) and registers the ROOT once (read grant in both nono profiles, `BROKER_PROJECTS`, launcher root). It runs no `git init` and creates no `.atl` or `.codegraph`, and it cannot be combined with `createRemote` or `makePublic`. The project name must match `^[a-z][a-z0-9._-]{0,63}$`; the root obeys the same bans as any project, checked on the lexical and the canonical path (`validation.ts` `assertRegisterableWorktreeTarget`). The broker resolves every worktree under the registered root to that one project (`resolveProjectID`).
 

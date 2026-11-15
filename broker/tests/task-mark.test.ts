@@ -35,7 +35,11 @@ function withProject(run: (root: string, evidenceCommit: string, parentCommit: s
 }
 
 function makeContext(root: string, identity = "pm-odd", assessor: (args?: unknown) => Promise<unknown> = async () => ({ status: 0, json: { tier: "medium" } })) {
-  const config = defaultConfig({ projects: [{ id: "task-mark-test", path: root }], readOnlyAgents: [ORCHESTRATOR] });
+  const config = defaultConfig({
+    projects: [{ id: "task-mark-test", path: root }],
+    readOnlyAgents: [ORCHESTRATOR],
+    stateDir: join(tmpdir(), "task-mark-state"),
+  });
   const record: SessionRecord = {
     sessionID: "session-task-mark",
     state: "HOST_READ_ONLY",
@@ -50,10 +54,11 @@ function makeContext(root: string, identity = "pm-odd", assessor: (args?: unknow
     logger: {},
     git: {
       runnerMode: "planned",
-      spawn: async (argv: string[], options: { cwd: string }) => {
+      spawn: async (argv: string[], options: { cwd: string; env?: Record<string, string> }) => {
         try {
           const stdout = execFileSync(argv[0]!, argv.slice(1), {
             cwd: options.cwd,
+            env: { ...process.env, ...(options.env ?? {}) },
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
           });
