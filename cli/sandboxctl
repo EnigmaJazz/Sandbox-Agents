@@ -12,6 +12,9 @@
  *   sandboxctl stop <session>
  *   sandboxctl inspect-unexported <session>   (read-only report, Q145)
  *   sandboxctl force-release <session>        (owner only: TTY + typed session ID, Q145)
+ *   sandboxctl consent-record <projectDir> <label[,label]> <note>  (owner only, P1e t2)
+ *   sandboxctl consent-list <projectDir>      (owner only, P1e t2)
+ *   sandboxctl consent-revoke <projectDir> <label[,label]> <note>  (owner only, P1e t2)
  *   sandboxctl cleanup
  *   sandboxctl apply <session>     (requires deliberate interactive confirmation)
  *
@@ -32,6 +35,7 @@ import {
   type BrokerClient,
 } from "../opencode/plugins/lib/broker-client.ts";
 import { escapeForTerminal, formatUnexportedReport, type UnexportedReportView } from "./unexported-report.ts";
+import { buildOwnerProof, readOwnerCredential, resolveBrokerStateDir } from "../broker/src/owner-auth.ts";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -64,6 +68,40 @@ function requireSession(sessionID: string | undefined): string {
     throw new Error(`invalid session ID: ${String(sessionID)}`);
   }
   return sessionID;
+}
+
+/** P1e t2: the owner names an absolute project directory (the broker re-checks it against the allowlist). */
+function requireProjectDir(projectDir: string | undefined): string {
+  if (!projectDir || !projectDir.startsWith("/")) {
+    throw new Error(`project directory must be an absolute path: ${String(projectDir)}`);
+  }
+  return projectDir;
+}
+
+/** One owner statement may cover a comma-separated list of named changes; never a wildcard. */
+function parseLabels(value: string | undefined): string[] {
+  const labels = (value ?? "")
+    .split(",")
+    .map((label) => label.trim())
+    .filter((label) => label.length > 0);
+  if (labels.length === 0) throw new Error("at least one change label is required");
+  return labels;
+}
+
+/**
+ * P1e t2 (F1): the broker authorizes consent operations by POSITIVE proof, not
+ * by the absence of a session record. Read the broker-provisioned credential
+ * (0600, outside every agent-visible read grant) and sign this exact operation
+ * and payload; the proof never leaves the request and is never printed.
+ */
+function ownerProofFor(
+  operation: "reviewConsentRecord" | "reviewConsentList" | "reviewConsentRevoke",
+  projectDir: string,
+  labels: string[],
+  note: string,
+): string {
+  const secret = readOwnerCredential(resolveBrokerStateDir());
+  return buildOwnerProof(secret, operation, { projectDir, labels, note });
 }
 
 async function doctor(): Promise<void> {
@@ -100,7 +138,8 @@ async function doctor(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const [command, sessionArg] = process.argv.slice(2);
+  const [command, ...args] = process.argv.slice(2);
+  const sessionArg = args[0];
   if (!command || command === "--help" || command === "-h") {
     console.log(`sandboxctl — thin client for the opencode sandbox broker
 
@@ -120,6 +159,13 @@ Commands:
   force-release <session>
                          Owner only: release a worker whose export cannot be
                          proven clean; the exported result is kept (TTY only)
+  consent-record <projectDir> <label[,label]> <note>
+                         Owner only: record native-review consent for the named
+                         changes for the rest of today
+  consent-list <projectDir>
+                         Owner only: read the project's consent records + audit
+  consent-revoke <projectDir> <label[,label]> <note>
+                         Owner only: revoke recorded consent (e.g. a re-plan)
   cleanup                Destroy all workers after confirmation
   apply <session>        APPLY: integrate the result after interactive confirmation`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
@@ -226,6 +272,64 @@ Commands:
           lossDigest: report.lossDigest,
         });
         console.log(JSON.stringify(result));
+        break;
+      }
+
+      case "consent-record": {
+        const projectDir = requireProjectDir(args[0]);
+        const labels = parseLabels(args[1]);
+        const note = args.slice(2).join(" ").trim();
+        if (note.length === 0) {
+          throw new Error(
+            "consent-record requires an owner note: sandboxctl consent-record <projectDir> <label[,label]> <note>",
+          );
+        }
+        console.log(`Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`);
+        if (!(await confirm("Record native-review consent for these changes for the rest of today?"))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("reviewConsentRecord", "sandboxctl", {
+          projectDir,
+          labels,
+          note,
+          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note),
+        });
+        console.log(JSON.stringify(result, null, 2));
+        break;
+      }
+
+      case "consent-list": {
+        const projectDir = requireProjectDir(args[0]);
+        const result = await client.request("reviewConsentList", "sandboxctl", {
+          projectDir,
+          ownerProof: ownerProofFor("reviewConsentList", projectDir, [], ""),
+        });
+        console.log(JSON.stringify(result, null, 2));
+        break;
+      }
+
+      case "consent-revoke": {
+        const projectDir = requireProjectDir(args[0]);
+        const labels = parseLabels(args[1]);
+        const note = args.slice(2).join(" ").trim();
+        if (note.length === 0) {
+          throw new Error(
+            "consent-revoke requires a reason: sandboxctl consent-revoke <projectDir> <label[,label]> <note>",
+          );
+        }
+        console.log(`Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`);
+        if (!(await confirm("Revoke recorded native-review consent for these changes?"))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("reviewConsentRevoke", "sandboxctl", {
+          projectDir,
+          labels,
+          note,
+          ownerProof: ownerProofFor("reviewConsentRevoke", projectDir, labels, note),
+        });
+        console.log(JSON.stringify(result, null, 2));
         break;
       }
 

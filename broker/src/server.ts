@@ -68,6 +68,8 @@ import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
 import { cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
+import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
+import { ensureOwnerCredential } from "./owner-auth.ts";
 import { SANDBOX_OPERATIONS } from "./types.ts";
 import {
   buildApplyOp,
@@ -287,6 +289,26 @@ export class RequestLineFramer {
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
 
+/**
+ * Operations that must never create or persist a session record.
+ *
+ * - resultDiff is a strict read.
+ * - reviewPersistPreflight/toolAdmission are probes.
+ * - P1e t2 (F2): the three owner-only consent operations authorize ONLY by the
+ *   broker-provisioned owner proof (owner-auth.ts), never by session identity.
+ *   Touching the fixed `sandboxctl` identity would persist a record that then
+ *   blocks the next request and survives a restart, so these ops stay out of the
+ *   touch path entirely.
+ */
+const NO_SESSION_TOUCH_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>([
+  "resultDiff",
+  "reviewPersistPreflight",
+  "toolAdmission",
+  "reviewConsentRecord",
+  "reviewConsentList",
+  "reviewConsentRevoke",
+]);
+
 interface SocketLike {
   write(data: string | Uint8Array): number;
   end?(): void;
@@ -500,6 +522,10 @@ export class BrokerServer {
 
   /** Bind the Unix socket and start serving. Resolves once listening. */
   async start(): Promise<void> {
+    // Provision the owner credential BEFORE the socket exists: the consent
+    // operations fail closed without it, and a symlinked/unsafe credential path
+    // must abort startup rather than leave a listener that cannot authorize.
+    ensureOwnerCredential(this.config.stateDir);
     const socketPath = this.config.socketPath;
     mkdirSync(join(socketPath, ".."), { recursive: true, mode: 0o700 });
     await recoverStaleSocket(socketPath);
@@ -750,8 +776,9 @@ export class BrokerServer {
         const result = await this.withSessionLock(envelope.sessionID, () =>
           this.dispatch(envelope!, sendProgress),
         );
-        // resultDiff is a strict read and must not create/touch session state.
-        if (envelope.operation !== "resultDiff" && envelope.operation !== "reviewPersistPreflight" && envelope.operation !== "toolAdmission") {
+        // Ops in NO_SESSION_TOUCH_OPERATIONS are strict reads/probes or authorize
+        // ONLY by the owner proof: they must not create/touch session state.
+        if (!NO_SESSION_TOUCH_OPERATIONS.has(envelope.operation)) {
           try { this.ctx.store.touch(envelope.sessionID, { lastOperation: envelope.operation }, envelope.operation); } catch {}
         }
 
@@ -973,6 +1000,12 @@ export class BrokerServer {
         return buildInspectUnexportedOp(this.ctx)(req);
       case "forceReleaseUnexported":
         return buildForceReleaseUnexportedOp(this.ctx)(req);
+      case "reviewConsentRecord":
+        return buildReviewConsentRecordOp(this.ctx)(req);
+      case "reviewConsentList":
+        return buildReviewConsentListOp(this.ctx)(req);
+      case "reviewConsentRevoke":
+        return buildReviewConsentRevokeOp(this.ctx)(req);
       case "listWorkers":
         return buildListWorkersOp(this.ctx)(req);
       case "hostSystemSummary":

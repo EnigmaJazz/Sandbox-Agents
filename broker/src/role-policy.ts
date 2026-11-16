@@ -197,6 +197,8 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   discardResult: "MUTATE_PROJECT", keepResult: "MUTATE_PROJECT", destroyWorker: "MUTATE_PROJECT", listWorkers: "HOST_READ_STRUCTURED",
   // Q145: owner-only (sandboxctl); HOST_ADMIN_STRUCTURED denies every agent role and the read-only orchestrator.
   inspectUnexported: "HOST_ADMIN_STRUCTURED", forceReleaseUnexported: "HOST_ADMIN_STRUCTURED",
+  // P1e t2: owner-only advance consent (Q145 precedent); denied to every agent role and the read-only orchestrator.
+  reviewConsentRecord: "HOST_ADMIN_STRUCTURED", reviewConsentList: "HOST_ADMIN_STRUCTURED", reviewConsentRevoke: "HOST_ADMIN_STRUCTURED",
   ast_grep_search: "READ_PROJECT", codegraph_aft_callgraph: "READ_PROJECT",
   sddStatus: "HOST_READ_STRUCTURED", sddContinue: "HOST_READ_STRUCTURED", sddTaskResult: "HOST_READ_STRUCTURED",
   reviewAssess: "HOST_READ_STRUCTURED", reviewModeStatus: "HOST_READ_STRUCTURED", reviewStatus: "HOST_READ_STRUCTURED",

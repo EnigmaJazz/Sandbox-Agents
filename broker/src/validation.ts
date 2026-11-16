@@ -98,6 +98,29 @@ export function assertMaxBytes(value: string, max: number, what: string): void {
   }
 }
 
+/**
+ * P1e: one owner-declared change label, the advance-consent key. Empty,
+ * padded, control-carrying, over-long and malformed values are typed refusals.
+ * The deferred `chainCreate` label (this unit's remainder) reuses this
+ * validator, so a chain and its consent record share one key shape.
+ */
+export const CHAIN_LABEL_MAX_BYTES = 120;
+export const CHAIN_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+
+export function assertChainLabel(value: unknown): asserts value is string {
+  if (typeof value !== "string" || value.length === 0 || value.trim() !== value) {
+    throw new ValidationError(
+      "label must be a non-empty string without leading or trailing whitespace (CHAIN_LABEL_REQUIRED)",
+    );
+  }
+  if (Buffer.byteLength(value, "utf8") > CHAIN_LABEL_MAX_BYTES) {
+    throw new ValidationError(`label exceeds ${CHAIN_LABEL_MAX_BYTES} bytes (CHAIN_LABEL_TOO_LONG)`);
+  }
+  if (!CHAIN_LABEL_RE.test(value)) {
+    throw new ValidationError(`label must match ${String(CHAIN_LABEL_RE)} (CHAIN_LABEL_INVALID)`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Shell metacharacter rejection (argv, query, service/container names)
 // ---------------------------------------------------------------------------
@@ -1291,6 +1314,12 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   advisorRead: ["id"],
   advisorRespond: ["id", "status", "verdict", "findings", "reviewerResult"],
   evidenceKeep: ["requestId", "paths"],
+  // P1e t2: owner-only advance consent (sandboxctl only; never an agent tool). No lineage, chain or
+  // candidate field exists yet: t2 only records the day-stamped owner statement and its audit events.
+  // `ownerProof` is the broker-verified request proof (owner-auth.ts); it is never echoed back.
+  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof"],
+  reviewConsentList: ["projectDir", "ownerProof"],
+  reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof"],
 };
 
 export function assertPayloadKeys(operation: string, payload: unknown): void {

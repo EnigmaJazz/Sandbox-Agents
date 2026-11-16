@@ -8,8 +8,10 @@
  * report. They are not authoritative until the manual gates pass (see
  * docs/manual-verification.md). No secrets live here.
  */
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { resolveBrokerStateDir, registerOwnerCredentialAgentRoots } from "./owner-auth.ts";
+import { reviewCloneRoot } from "./review-clone.ts";
 import {
   DEFAULT_REVIEW_RUN_CAPS,
   DEFAULT_REVIEW_RUN_MAX_RUNS,
@@ -452,10 +454,7 @@ export function defaultConfig(
     process.env.XDG_RUNTIME_DIR && process.env.XDG_RUNTIME_DIR.length > 0
       ? process.env.XDG_RUNTIME_DIR
       : tmpdir();
-  const stateDir = resolve(
-    process.env.BROKER_STATE_DIR ??
-      join(homedir(), ".local", "state", "opencode-sandbox"),
-  );
+  const stateDir = resolveBrokerStateDir();
   const cfg: BrokerConfig = {
     socketPath: join(runtimeDir, "opencode-sandbox-broker.sock"),
     stateDir,
@@ -614,6 +613,22 @@ export function defaultConfig(
       `invalid reviewHelperInterpreter: expected a non-empty absolute path (got ${JSON.stringify(merged.reviewHelperInterpreter)})`,
     );
   }
+  // F4: the owner credential may never sit in a root the confined agent reads.
+  // Register the exact roots this configuration grants — the S6 external read
+  // roots, every registered project root, and the review-clone root the installed
+  // nono profile grants — so owner-auth refuses to provision or read the
+  // credential inside any of them (OWNER_CREDENTIAL_EXPOSED).
+  let agentReviewCloneRoot: string;
+  try {
+    agentReviewCloneRoot = reviewCloneRoot(merged.stateDir);
+  } catch (error) {
+    throw new ConfigError(`invalid stateDir: ${(error as Error).message}`);
+  }
+  registerOwnerCredentialAgentRoots(merged.stateDir, {
+    approvedExternalReadRoots: merged.approvedExternalReadRoots,
+    projectRoots: merged.projects.map((project) => project.path),
+    reviewCloneRoot: agentReviewCloneRoot,
+  });
   return merged;
 }
 
