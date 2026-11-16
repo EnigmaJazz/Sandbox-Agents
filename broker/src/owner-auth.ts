@@ -55,7 +55,19 @@
  * session id. That remains a known gap outside this correction's scope.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PolicyError } from "./policy.ts";
@@ -193,12 +205,18 @@ function assertStateDirOutsideAgentRoots(stateRoot: string): void {
 /**
  * Read and validate the broker's owner credential, or refuse with a typed
  * PolicyError. An agent-readable state directory is refused before the file is
- * inspected (F4); a symlink, a non-regular file, a non-canonical path, a mode
- * other than 0600 and an unexpected length all fail closed; nothing is repaired.
+ * inspected (F4); a symlink, a non-regular file, a mode other than 0600 and an
+ * unexpected length all fail closed; nothing is repaired. R3: the credential
+ * path is compared canonical-to-canonical (F4's canonicalPath contract), so a
+ * state directory behind a symlinked ANCESTOR is supported, while the credential
+ * FILE itself must still be a regular, non-symlinked file.
  */
 export function readOwnerCredential(stateDir: string): Buffer {
   const path = ownerCredentialPath(stateDir);
-  assertStateDirOutsideAgentRoots(resolve(stateDir));
+  const stateRoot = resolve(stateDir);
+  assertStateDirOutsideAgentRoots(stateRoot);
+  // The C3 ruling stands at the state directory ITSELF; only ANCESTORS may be links.
+  assertStateDirNotSymlink(stateRoot);
   let info: ReturnType<typeof lstatSync>;
   try {
     info = lstatSync(path);
@@ -215,16 +233,21 @@ export function readOwnerCredential(stateDir: string): Buffer {
   }
   if ((info.mode & 0o777) !== OWNER_CREDENTIAL_MODE) {
     throw new PolicyError(
-      `owner credential has an unsafe mode: observed mode 0o${(info.mode & 0o777).toString(8)}; expected 0o600 (OWNER_CREDENTIAL_MODE)`,
+      `owner credential has an unsafe mode: observed mode 0o${(info.mode & 0o777).toString(8)}; expected 0o600; run 'chmod 600 ${path}' or remove it and restart the broker to re-provision (OWNER_CREDENTIAL_MODE)`,
     );
   }
+  // R3: canonical-to-canonical comparison. realpath resolves every symlinked
+  // ANCESTOR (a supported layout), so requiring it to equal the lexical path
+  // wrongly aborted startup; the canonical credential must instead sit at its
+  // canonical state-dir location. A symlinked FILE was refused above.
+  const canonicalState = canonicalPath(stateRoot);
   let canonical: string;
   try {
     canonical = realpathSync(path);
   } catch {
     throw new PolicyError("owner credential cannot be inspected (OWNER_CREDENTIAL_UNREADABLE)");
   }
-  if (canonical !== path) {
+  if (canonical !== join(canonicalState, OWNER_CREDENTIAL_FILE_NAME)) {
     throw new PolicyError("owner credential does not resolve to its canonical path (OWNER_CREDENTIAL_CANONICAL)");
   }
   let secret: Buffer;
@@ -234,17 +257,39 @@ export function readOwnerCredential(stateDir: string): Buffer {
     throw new PolicyError("owner credential cannot be read (OWNER_CREDENTIAL_UNREADABLE)");
   }
   if (secret.length !== OWNER_CREDENTIAL_BYTES) {
-    throw new PolicyError("owner credential has an unexpected length (OWNER_CREDENTIAL_INVALID)");
+    throw new PolicyError(
+      `owner credential has an unexpected length; remove ${path} and restart the broker to re-provision it (OWNER_CREDENTIAL_INVALID)`,
+    );
   }
   return secret;
 }
 
 /**
- * Broker startup provisioning: create the credential once, then always
- * re-validate it. An existing file is never rewritten and never repaired, so an
- * unsafe pre-existing path aborts startup instead of silently changing policy.
- * A state directory that is or lies inside an agent-readable root is refused
- * (F4) before anything is created.
+ * Best-effort directory fsync so a published credential survives a crash. This
+ * is durability only, never a policy decision: the credential is already linked.
+ */
+function fsyncDirectory(dir: string): void {
+  try {
+    const fd = openSync(dir, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Some filesystems refuse directory fsync; the link itself already holds.
+  }
+}
+
+/**
+ * Broker startup provisioning: create the credential crash-safely, then always
+ * re-validate it. R4: the secret goes to a 0600 temp file in the SAME directory,
+ * is fsync'd, then published with an EXCLUSIVE hard link, so an interrupted run
+ * leaves either the complete credential or a temp file the read path never
+ * accepts — never a short or wrongly-moded credential in place. A pre-existing
+ * unsafe credential is refused with a typed repair error naming the file, never
+ * trusted and never silently rotated. A state directory inside an agent-readable
+ * root is refused (F4) before anything is created.
  */
 export function ensureOwnerCredential(stateDir: string): { path: string; created: boolean } {
   const path = ownerCredentialPath(stateDir);
@@ -261,23 +306,44 @@ export function ensureOwnerCredential(stateDir: string): { path: string; created
   assertStateDirNotSymlink(stateRoot);
   // F4: re-check now that the directory exists and realpath resolves it fully.
   assertStateDirOutsideAgentRoots(stateRoot);
+  // The temp name can never be mistaken for the credential: the read path only
+  // ever opens the exact `${OWNER_CREDENTIAL_FILE_NAME}` entry.
+  const tempPath = join(
+    stateRoot,
+    `${OWNER_CREDENTIAL_FILE_NAME}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
   let created = false;
   try {
-    // O_CREAT|O_EXCL: a concurrent or pre-existing path (including a symlink) is EEXIST, never overwritten.
-    writeFileSync(path, randomBytes(OWNER_CREDENTIAL_BYTES), { mode: OWNER_CREDENTIAL_MODE, flag: "wx" });
-    created = true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-      throw new PolicyError("cannot provision the owner credential (OWNER_CREDENTIAL_WRITE)");
-    }
-  }
-  if (created) {
+    const fd = openSync(tempPath, "wx", OWNER_CREDENTIAL_MODE);
     try {
-      chmodSync(path, OWNER_CREDENTIAL_MODE);
+      writeFileSync(fd, randomBytes(OWNER_CREDENTIAL_BYTES));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    // Umask can only narrow the mode; make exactly 0600 explicit before publishing.
+    chmodSync(tempPath, OWNER_CREDENTIAL_MODE);
+    try {
+      // link(2) is atomic and EXCLUSIVE: EEXIST means a credential already exists,
+      // which is then validated below instead of being overwritten.
+      linkSync(tempPath, path);
+      created = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new PolicyError("cannot provision the owner credential (OWNER_CREDENTIAL_WRITE)");
+      }
+    }
+  } catch (error) {
+    if (error instanceof PolicyError) throw error;
+    throw new PolicyError("cannot provision the owner credential (OWNER_CREDENTIAL_WRITE)");
+  } finally {
+    try {
+      unlinkSync(tempPath);
     } catch {
-      throw new PolicyError("cannot set the owner credential mode (OWNER_CREDENTIAL_MODE)");
+      // Already linked under the credential name, or never created at all.
     }
   }
+  if (created) fsyncDirectory(stateRoot);
   readOwnerCredential(stateRoot);
   return { path, created };
 }
