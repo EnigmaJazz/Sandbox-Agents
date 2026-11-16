@@ -1478,8 +1478,9 @@ export function findProject<T extends { id: string; path: string }>(
  * that file is writable by whatever works in the worktree, so it is trusted only when git's own back-link
  * agrees: the target must be `<repo>/.git/worktrees/<name>`, outside the worktree, and its `gitdir` file must
  * name THIS worktree's `.git`. A pointer redirected at any other repository fails the back-link.
+ * Shared with `gitguard.ts` (host-git guard), so the pointer rule has exactly one implementation.
  */
-function verifiedLinkedGitDir(repoDir: string): string | undefined {
+export function verifiedLinkedGitDir(repoDir: string): string | undefined {
   try {
     const dotGit = join(realpathSync(repoDir), ".git");
     const match = /^gitdir:\s*(.+)$/.exec(readFileSync(dotGit, "utf8").split("\n", 1)[0]?.trim() ?? "");
