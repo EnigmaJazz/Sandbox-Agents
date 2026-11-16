@@ -50,6 +50,7 @@
  */
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { verifiedLinkedGitDir } from "./validation.ts";
 
 /** Named refusal raised when an execution-bearing git command would read a
  *  repository-local config key that command-line `-c` cannot neutralize. */
@@ -559,6 +560,32 @@ function unescape(value: string): string {
   return value.replace(/\\(.)/g, "$1");
 }
 
+/**
+ * Resolve the git directory the spawned git will read, or null (fail closed).
+ *
+ * Allowlisted shapes:
+ * - `<cwd>/.git` is a DIRECTORY: an ordinary checkout; returned as-is.
+ * - `GIT_DIR` in the spawn environment: trusted because it is broker-pinned.
+ *   Every host-git spawn site in `service.ts`, `staging-chain.ts` and
+ *   `advisor-records.ts` derives it from `gitDirFor` (which verifies a `.git`
+ *   FILE identically), never from agent input. Audited 2026-11-16 for q150.
+ * - `<cwd>/.git` is a FILE: followed ONLY when `verifiedLinkedGitDir` proves
+ *   git's own back-link — the target is an existing `<X>/.git/worktrees/<name>`
+ *   admin entry, outside this worktree, whose `gitdir` file names THIS `.git`.
+ *   Why safe: the pointer file is agent-writable, so the back-link (plus the
+ *   admin-entry location) is the structural evidence that the resolved gitdir
+ *   belongs to this checkout instead of an arbitrary, bare, or foreign
+ *   repository. Every other pointer returns null, which both call sites turn
+ *   into their typed GitGuardError refusal before any spawn.
+ *
+ * A submodule store (`<X>/.git/modules/<name>`) is NOT allowlisted: git writes
+ * no `gitdir` back-link there (observed empirically), so it cannot be verified,
+ * and the broker never creates submodules. That refusal is intended.
+ *
+ * `verifiedLinkedGitDir` reads only the first line of the pointer and trims its
+ * edges (the same line git reads), and returns a realpath-canonical entry, so a
+ * symlinked worktree path yields the gitdir git itself will use.
+ */
 function resolveGitDir(
   cwd: string | undefined,
   env: Record<string, string | undefined> | undefined,
@@ -574,12 +601,7 @@ function resolveGitDir(
   if (stats === null) return null;
   if (stats.isDirectory()) return dotGit;
   if (!stats.isFile()) return null;
-  const pointer = readFileSync(dotGit, "utf8").split("\n", 1)[0]?.trim() ?? "";
-  const match = /^gitdir:\s*(.+)$/.exec(pointer);
-  if (match === null) return null;
-  const target = match[1]!.trim();
-  const dir = isAbsolute(target) ? target : resolve(base, target);
-  return isDirectory(dir) ? dir : null;
+  return verifiedLinkedGitDir(base) ?? null;
 }
 
 function resolveCommonDir(
