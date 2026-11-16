@@ -1,0 +1,550 @@
+/**
+ * P1e t2 correction (F1 + F2): owner-only consent operations exercised through
+ * the REAL Unix-socket request path, not direct handler calls.
+ *
+ * F1 — the broker must demand POSITIVE owner proof. A client that invents a
+ * session id the store has never seen (the exact bypass the absence-based check
+ * allowed) is refused with a typed policy error, while the same request carrying
+ * a valid owner proof succeeds. A proof is bound to the operation and payload, so
+ * a captured one cannot be replayed for a different project, label set or note,
+ * and it expires after OWNER_PROOF_WINDOW_MS.
+ *
+ * F2 — record -> list -> revoke must work in sequence on one socket and across a
+ * broker restart with the fixed `sandboxctl` identity, which requires these
+ * operations to stay out of the session-touch path entirely (no state record is
+ * created for that identity; asserted directly on the store, with a
+ * session-touching operation as the positive control).
+ *
+ * Why an agent process cannot reach the credential is pinned here too: it is a
+ * 0600 file directly under the broker state dir, NOT under review-clones (the
+ * only state-dir path the installed nono profile grants the confined OpenCode
+ * process), and sandbox workers have no host mount at all.
+ *
+ * F3 — the proof timestamp is INSIDE the HMAC, so a captured proof cannot be
+ * renewed by swapping in a current in-window timestamp (which would re-arm a
+ * revoked or expired consent). The tamper test below swaps the timestamp of a
+ * captured, otherwise valid proof and expects OWNER_PROOF_INVALID; the
+ * untampered proof is the positive control. Replay of the same payload inside the
+ * 120 s window is a recorded, PARKED follow-up (bounded window is the accepted
+ * mitigation).
+ *
+ * F4 — the credential is refused when the canonical state dir IS or LIES INSIDE a
+ * root the confined agent can read (an S6 external read root, a registered
+ * project root, or the review-clone root): mode 0600 does not exclude a same-UID
+ * agent, so location is part of the boundary. A symlinked ancestor cannot hide an
+ * exposed location.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaultConfig } from "../src/config.ts";
+import {
+  OWNER_CREDENTIAL_FILE_NAME,
+  OWNER_PROOF_WINDOW_MS,
+  buildOwnerProof,
+  ensureOwnerCredential,
+  ownerCredentialPath,
+  readOwnerCredential,
+} from "../src/owner-auth.ts";
+import { BrokerServer } from "../src/server.ts";
+import { SessionStore } from "../src/state.ts";
+
+const roots: string[] = [];
+
+afterAll(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+interface Harness {
+  root: string;
+  repo: string;
+  stateDir: string;
+  socketPath: string;
+  server: BrokerServer;
+}
+
+async function harness(): Promise<Harness> {
+  const root = mkdtempSync(join(tmpdir(), "review-consent-transport-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  const stateDir = join(root, "state");
+  const socketPath = join(root, "broker.sock");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  const server = new BrokerServer(
+    defaultConfig({ stateDir, socketPath, projects: [{ id: "repo", path: repo }] }),
+  );
+  await server.start();
+  return { root, repo, stateDir, socketPath, server };
+}
+
+interface TransportResponse {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: { code: string; message: string };
+}
+
+interface Client {
+  request(operation: string, sessionID: string, payload?: unknown): Promise<TransportResponse>;
+  close(): void;
+}
+
+/** One NDJSON connection, usable for a whole request sequence (the F2 shape). */
+async function connect(socketPath: string): Promise<Client> {
+  let rx = "";
+  const pending = new Map<string, (response: TransportResponse) => void>();
+  let seq = 0;
+  const socket = await Bun.connect({
+    unix: socketPath,
+    socket: {
+      data(_socket, data: Buffer) {
+        rx += data.toString("utf8");
+        let newline: number;
+        while ((newline = rx.indexOf("\n")) !== -1) {
+          const line = rx.slice(0, newline);
+          rx = rx.slice(newline + 1);
+          let frame: TransportResponse;
+          try {
+            frame = JSON.parse(line) as TransportResponse;
+          } catch {
+            continue;
+          }
+          pending.get(frame.id)?.(frame);
+          pending.delete(frame.id);
+        }
+      },
+      error() {
+        /* the request timeout reports the failure */
+      },
+    },
+  });
+  return {
+    request(operation, sessionID, payload) {
+      const id = `${operation}-${++seq}`;
+      return new Promise<TransportResponse>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`broker did not answer ${operation}`));
+        }, 5_000);
+        pending.set(id, (response) => {
+          clearTimeout(timer);
+          resolve(response);
+        });
+        socket.write(`${JSON.stringify({ version: 1, id, operation, sessionID, payload })}\n`);
+      });
+    },
+    close() {
+      socket.end();
+    },
+  };
+}
+
+/** A refusal must be a typed policy error, never an internal failure. */
+function refusal(response: TransportResponse): string {
+  expect(response.ok).toBe(false);
+  expect(response.error?.code).toBe("policy");
+  return response.error?.message ?? "";
+}
+
+function proofFor(h: Harness, operation: string, projectDir: string, labels: string[], note: string, now?: Date): string {
+  return buildOwnerProof(readOwnerCredential(h.stateDir), operation, { projectDir, labels, note }, now);
+}
+
+describe("F1: forged fresh session ids are refused; a valid owner proof succeeds", () => {
+  test("record and revoke without proof are refused over the main socket, then succeed with proof", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const labels = ["change-a"];
+      const note = "owner confirmed";
+
+      // The F1 bypass: a session id the store has never seen.
+      const forgedRecord = await client.request("reviewConsentRecord", "forged-fresh-id", {
+        projectDir: h.repo,
+        labels,
+        note,
+      });
+      expect(refusal(forgedRecord)).toMatch(/OWNER_PROOF_REQUIRED/);
+
+      const forgedRevoke = await client.request("reviewConsentRevoke", "forged-fresh-id", {
+        projectDir: h.repo,
+        labels,
+        note,
+      });
+      expect(refusal(forgedRevoke)).toMatch(/OWNER_PROOF_REQUIRED/);
+
+      // A malformed proof and a stale proof are distinct typed refusals.
+      const malformed = await client.request("reviewConsentRecord", "forged-fresh-id", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: "not-a-proof",
+      });
+      expect(refusal(malformed)).toMatch(/OWNER_PROOF_INVALID/);
+
+      const stale = proofFor(h, "reviewConsentRecord", h.repo, labels, note, new Date(Date.now() - 600_000));
+      const staleResponse = await client.request("reviewConsentRecord", "forged-fresh-id", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: stale,
+      });
+      expect(refusal(staleResponse)).toMatch(/OWNER_PROOF_STALE/);
+
+      // Positive control: the same requests with the owner proof succeed.
+      const valid = proofFor(h, "reviewConsentRecord", h.repo, labels, note);
+      const recorded = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: valid,
+      });
+      expect(recorded.ok).toBe(true);
+      const records = (recorded.result as { records: Array<{ label: string }> }).records;
+      expect(records.map((record) => record.label)).toEqual(["change-a"]);
+
+      const revoked = await client.request("reviewConsentRevoke", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: proofFor(h, "reviewConsentRevoke", h.repo, labels, note),
+      });
+      expect(revoked.ok).toBe(true);
+      const revokedRecords = (revoked.result as { records: Array<{ revokedAt?: string }> }).records;
+      expect(revokedRecords[0]!.revokedAt).toBeDefined();
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+
+  test("a captured proof cannot be replayed for a different label set or note", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const captured = proofFor(h, "reviewConsentRecord", h.repo, ["change-a"], "owner confirmed");
+      const widened = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels: ["change-a", "change-b"],
+        note: "owner confirmed",
+        ownerProof: captured,
+      });
+      expect(refusal(widened)).toMatch(/OWNER_PROOF_INVALID/);
+
+      const renoted = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels: ["change-a"],
+        note: "a different statement",
+        ownerProof: captured,
+      });
+      expect(refusal(renoted)).toMatch(/OWNER_PROOF_INVALID/);
+
+      // Positive control: the untouched payload is accepted, so the refusals above
+      // are about the binding, not about a broken proof.
+      const exact = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels: ["change-a"],
+        note: "owner confirmed",
+        ownerProof: captured,
+      });
+      expect(exact.ok).toBe(true);
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+});
+
+describe("F3: the proof timestamp is inside the HMAC and cannot be renewed", () => {
+  test("swapping in a current in-window timestamp is refused; the untampered proof is accepted", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const labels = ["change-a"];
+      const note = "owner confirmed";
+      // Signed one minute ago: still inside the 120 s window, so the proof is
+      // genuinely usable. Only the timestamp will be swapped below.
+      const captured = proofFor(h, "reviewConsentRecord", h.repo, labels, note, new Date(Date.now() - 60_000));
+      const [capturedAt, tag] = captured.split(".") as [string, string];
+      expect(Date.now() - Number(capturedAt)).toBeLessThan(OWNER_PROOF_WINDOW_MS);
+
+      // F3: a captured proof could be renewed indefinitely when the timestamp sat
+      // OUTSIDE the HMAC — the unchanged tag still verified against a current
+      // timestamp, re-arming revoked or expired consent. It must now be refused.
+      const renewed = `${Date.now()}.${tag}`;
+      const tampered = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: renewed,
+      });
+      expect(refusal(tampered)).toMatch(/OWNER_PROOF_INVALID/);
+
+      // Positive control: the same proof with its own timestamp is accepted, so
+      // the refusal above is about the timestamp binding, not a broken proof.
+      const accepted = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: captured,
+      });
+      expect(accepted.ok).toBe(true);
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+});
+
+describe("F2: record -> list -> revoke with the fixed sandboxctl identity", () => {
+  test("the sequence succeeds on one socket", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const labels = ["change-a", "change-b"];
+      const note = "owner confirmed the schedule";
+      const recorded = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: proofFor(h, "reviewConsentRecord", h.repo, labels, note),
+      });
+      expect(recorded.ok).toBe(true);
+
+      const listed = await client.request("reviewConsentList", "sandboxctl", {
+        projectDir: h.repo,
+        ownerProof: proofFor(h, "reviewConsentList", h.repo, [], ""),
+      });
+      expect(listed.ok).toBe(true);
+      expect((listed.result as { records: unknown[] }).records).toHaveLength(2);
+
+      const revoked = await client.request("reviewConsentRevoke", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note: "scope revised",
+        ownerProof: proofFor(h, "reviewConsentRevoke", h.repo, labels, "scope revised"),
+      });
+      expect(revoked.ok).toBe(true);
+      for (const record of (revoked.result as { records: Array<{ revokedAt?: string }> }).records) {
+        expect(record.revokedAt).toBeDefined();
+      }
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+
+  test("the sequence succeeds across a broker restart on the same state dir", async () => {
+    const h = await harness();
+    const labels = ["change-a"];
+    const note = "owner confirmed";
+
+    const first = await connect(h.socketPath);
+    try {
+      const recorded = await first.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note,
+        ownerProof: proofFor(h, "reviewConsentRecord", h.repo, labels, note),
+      });
+      expect(recorded.ok).toBe(true);
+    } finally {
+      first.close();
+      h.server.shutdown();
+    }
+
+    // New server instance, same stateDir: the previously persisted record must be
+    // readable and revocable — a session record left by the first process would
+    // have blocked exactly this.
+    const restarted = new BrokerServer(
+      defaultConfig({ stateDir: h.stateDir, socketPath: h.socketPath, projects: [{ id: "repo", path: h.repo }] }),
+    );
+    await restarted.start();
+    const second = await connect(h.socketPath);
+    try {
+      const listed = await second.request("reviewConsentList", "sandboxctl", {
+        projectDir: h.repo,
+        ownerProof: proofFor(h, "reviewConsentList", h.repo, [], ""),
+      });
+      expect(listed.ok).toBe(true);
+      expect((listed.result as { records: Array<{ label: string }> }).records.map((record) => record.label)).toEqual(["change-a"]);
+
+      const revoked = await second.request("reviewConsentRevoke", "sandboxctl", {
+        projectDir: h.repo,
+        labels,
+        note: "revoked after restart",
+        ownerProof: proofFor(h, "reviewConsentRevoke", h.repo, labels, "revoked after restart"),
+      });
+      expect(revoked.ok).toBe(true);
+    } finally {
+      second.close();
+      restarted.shutdown();
+    }
+  });
+
+  test("these operations never create a session record for the owner identity", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const labels = ["change-a"];
+      const note = "owner confirmed";
+      expect(
+        (
+          await client.request("reviewConsentRecord", "sandboxctl", {
+            projectDir: h.repo,
+            labels,
+            note,
+            ownerProof: proofFor(h, "reviewConsentRecord", h.repo, labels, note),
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await client.request("reviewConsentList", "sandboxctl", {
+            projectDir: h.repo,
+            ownerProof: proofFor(h, "reviewConsentList", h.repo, [], ""),
+          })
+        ).ok,
+      ).toBe(true);
+
+      const store = new SessionStore(h.stateDir);
+      expect(store.get("sandboxctl")).toBeUndefined();
+
+      // Positive control: the assertion above is observable — a session-touching
+      // operation DOES persist a record for its identity.
+      const metrics = await client.request("metrics", "touch-probe");
+      expect(metrics.ok).toBe(true);
+      expect(store.get("touch-probe")).toBeDefined();
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+});
+
+describe("owner credential: provisioning and refusals", () => {
+  function credentialDir(): string {
+    const root = mkdtempSync(join(tmpdir(), "owner-credential-"));
+    roots.push(root);
+    return root;
+  }
+
+  test("startup provisions a 0600 secret directly under the state dir, outside review-clones", () => {
+    const stateDir = credentialDir();
+    const { path, created } = ensureOwnerCredential(stateDir);
+    expect(created).toBe(true);
+    expect(path).toBe(join(stateDir, OWNER_CREDENTIAL_FILE_NAME));
+    expect(readOwnerCredential(stateDir)).toHaveLength(32);
+    // Not under review-clones: that is the ONLY state-dir path the installed nono
+    // profile grants the confined OpenCode process, so no agent can read this.
+    expect(path.startsWith(`${join(stateDir, "review-clones")}/`)).toBe(false);
+    // A second call re-validates without rewriting.
+    expect(ensureOwnerCredential(stateDir).created).toBe(false);
+  });
+
+  test("refuses a symlinked credential, a non-0600 credential and a missing credential", () => {
+    const symlinked = credentialDir();
+    mkdirSync(symlinked, { recursive: true });
+    const target = join(symlinked, "elsewhere");
+    ensureOwnerCredential(target);
+    symlinkSync(ownerCredentialPath(target), ownerCredentialPath(symlinked));
+    expect(() => ensureOwnerCredential(symlinked)).toThrow(/OWNER_CREDENTIAL_SYMLINK/);
+    expect(() => readOwnerCredential(symlinked)).toThrow(/OWNER_CREDENTIAL_SYMLINK/);
+
+    const loose = credentialDir();
+    mkdirSync(loose, { recursive: true });
+    writeFileSync(ownerCredentialPath(loose), Buffer.alloc(32, 1), { mode: 0o644 });
+    expect(() => ensureOwnerCredential(loose)).toThrow(/OWNER_CREDENTIAL_MODE/);
+
+    const missing = credentialDir();
+    mkdirSync(missing, { recursive: true });
+    expect(() => readOwnerCredential(missing)).toThrow(/OWNER_CREDENTIAL_MISSING/);
+
+    const empty = credentialDir();
+    mkdirSync(empty, { recursive: true });
+    ensureOwnerCredential(empty);
+    unlinkSync(ownerCredentialPath(empty));
+    expect(() => readOwnerCredential(empty)).toThrow(/OWNER_CREDENTIAL_MISSING/);
+  });
+});
+
+/**
+ * F4: a relocated state dir must never place the same-UID agent's owner
+ * credential inside a root that agent can read. Mode 0600 is not an isolation
+ * boundary against a same-UID process, so the LOCATION is enforced instead, on
+ * both the provisioning and the read path.
+ */
+describe("F4: the owner credential may not live in an agent-readable root", () => {
+  /** A tmp base with a project root the agent reads and its sibling state dir. */
+  function layout(): { base: string; repo: string; stateDir: string; socketPath: string } {
+    const base = mkdtempSync(join(tmpdir(), "owner-credential-f4-"));
+    roots.push(base);
+    const repo = join(base, "repo");
+    const stateDir = join(base, "state");
+    const socketPath = join(base, "broker.sock");
+    mkdirSync(repo, { recursive: true });
+    return { base, repo, stateDir, socketPath };
+  }
+
+  test("a state dir inside a registered project root is refused for provisioning AND reading", () => {
+    const { repo, socketPath } = layout();
+    const exposed = join(repo, "state");
+    // The broker's own configuration registers the project root as agent-readable.
+    defaultConfig({ stateDir: exposed, socketPath, projects: [{ id: "repo", path: repo }] });
+
+    expect(() => ensureOwnerCredential(exposed)).toThrow(/OWNER_CREDENTIAL_EXPOSED/);
+    // The refusal names the offending ROOT (never a secret) ...
+    expect(() => ensureOwnerCredential(exposed)).toThrow(realpathSync(repo));
+    // ... and provisioning never happened: nothing was created in the root.
+    expect(existsSync(exposed)).toBe(false);
+
+    // Read path: a 0600 credential already sitting there is never opened.
+    mkdirSync(exposed, { recursive: true });
+    writeFileSync(ownerCredentialPath(exposed), Buffer.alloc(32, 7), { mode: 0o600 });
+    expect(() => readOwnerCredential(exposed)).toThrow(/OWNER_CREDENTIAL_EXPOSED/);
+  });
+
+  test("a symlinked state-dir ancestor cannot hide an exposed location", () => {
+    const { base, repo, socketPath } = layout();
+    const alias = join(base, "alias");
+    symlinkSync(repo, alias, "dir");
+    const throughAlias = join(alias, "state");
+    defaultConfig({ stateDir: throughAlias, socketPath, projects: [{ id: "repo", path: repo }] });
+
+    // Provisioning: the canonical location is inside the project root, so the
+    // refusal fires before anything is created.
+    expect(() => ensureOwnerCredential(throughAlias)).toThrow(/OWNER_CREDENTIAL_EXPOSED/);
+    expect(existsSync(join(repo, "state"))).toBe(false);
+
+    // Reading through the same alias is refused too, before any file is opened.
+    mkdirSync(join(repo, "state"), { recursive: true });
+    writeFileSync(ownerCredentialPath(join(repo, "state")), Buffer.alloc(32, 7), { mode: 0o600 });
+    expect(() => readOwnerCredential(throughAlias)).toThrow(/OWNER_CREDENTIAL_EXPOSED/);
+  });
+
+  test("positive control: the default sibling state dir is provisioned and read under the same guard", () => {
+    const { repo, stateDir, socketPath } = layout();
+    defaultConfig({ stateDir, socketPath, projects: [{ id: "repo", path: repo }] });
+    const { path, created } = ensureOwnerCredential(stateDir);
+    expect(created).toBe(true);
+    expect(path).toBe(join(stateDir, OWNER_CREDENTIAL_FILE_NAME));
+    // The read path accepts it: only review-clones INSIDE the state dir is
+    // agent-readable, and the credential is not under it.
+    expect(readOwnerCredential(stateDir)).toHaveLength(32);
+  });
+
+  test("broker startup refuses to listen when the configured state dir is exposed", async () => {
+    const { repo, socketPath } = layout();
+    const exposed = join(repo, "state");
+    const server = new BrokerServer(
+      defaultConfig({ stateDir: exposed, socketPath, projects: [{ id: "repo", path: repo }] }),
+    );
+    await expect(server.start()).rejects.toThrow(/OWNER_CREDENTIAL_EXPOSED/);
+    expect(existsSync(socketPath)).toBe(false);
+    // The constructor may have created the state directory itself, but startup
+    // never provisioned a credential inside the agent-readable root.
+    expect(existsSync(ownerCredentialPath(exposed))).toBe(false);
+  });
+});

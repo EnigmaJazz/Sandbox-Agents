@@ -51,6 +51,10 @@ export type Operation =
   // Q145: owner-only, through sandboxctl; never an agent tool.
   | "inspectUnexported"
   | "forceReleaseUnexported"
+  // P1e t2: owner-only advance-consent records, through sandboxctl; never an agent tool.
+  | "reviewConsentRecord"
+  | "reviewConsentList"
+  | "reviewConsentRevoke"
   | "listWorkers"
   | "metrics"
   // Host-side SDD runtime: fixed argv and trusted project roots only.
@@ -169,6 +173,9 @@ export const SANDBOX_GUARD_CLASS = {
   destroyWorker: "sandbox-dispatch-guard",
   inspectUnexported: "sandbox-dispatch-guard",
   forceReleaseUnexported: "sandbox-dispatch-guard",
+  reviewConsentRecord: "exempt-from-sandbox-guard",
+  reviewConsentList: "exempt-from-sandbox-guard",
+  reviewConsentRevoke: "exempt-from-sandbox-guard",
   listWorkers: "sandbox-dispatch-guard",
   metrics: "exempt-from-sandbox-guard",
   sddStatus: "exempt-from-sandbox-guard",
@@ -269,6 +276,9 @@ export const OPERATIONS: readonly Operation[] = [
   "destroyWorker",
   "inspectUnexported",
   "forceReleaseUnexported",
+  "reviewConsentRecord",
+  "reviewConsentList",
+  "reviewConsentRevoke",
   "listWorkers",
   "metrics",
   "sddStatus",
@@ -696,6 +706,34 @@ export interface ReviewStatusPayload {
   intendedUntrackedSelection?: string;
   lenses?: string;
   lensesReason?: string;
+}
+
+/**
+ * P1e t2: owner-only advance-consent payloads. One owner statement may name a
+ * LIST of owner-declared change labels; there is no project- or lane-level
+ * blanket form and no candidate/lineage field yet (t3 supplies the consumption).
+ *
+ * `ownerProof` is the sandboxctl-issued request proof (owner-auth.ts). The broker
+ * verifies it against the credential no agent process can read; it is the ONLY
+ * authority for these operations and is never echoed in a result or an error.
+ */
+export interface ReviewConsentRecordPayload {
+  projectDir: string;
+  labels: string[];
+  note: string;
+  ownerProof: string;
+}
+
+export interface ReviewConsentListPayload {
+  projectDir: string;
+  ownerProof: string;
+}
+
+export interface ReviewConsentRevokePayload {
+  projectDir: string;
+  labels: string[];
+  note: string;
+  ownerProof: string;
 }
 
 /** Read-only per-lens reviewer context; the broker returns a plain-text block. */
