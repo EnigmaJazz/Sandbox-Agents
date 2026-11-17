@@ -1222,6 +1222,9 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
     "locale", "policy", "trace",
     // External advisors (A4): start without a runtime agent and register the lineage.
     "externalLenses",
+    // P1e t3: the chain whose STORED label may supply advance consent. Resolved
+    // broker-side and never forwarded to the runtime; a payload label is refused.
+    "chainID",
   ],
   reviewCaptureResult: [
     "projectDir", "agent", "input", "inputJson", "lens", "order", "target", "lineage",
@@ -1294,7 +1297,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // is refused by broker/src/orca.ts, never dropped.
   orcaReport: ["terminal", "taskId", "dispatchId", "type", "subject", "body", "outcome", "options", "phase"],
   // Staging chains (staging-chain.ts); the broker derives every baseline, so no ref or commit is accepted.
-  chainCreate: ["projectDir", "lane"],
+  chainCreate: ["projectDir", "lane", "label"],
   chainStatus: ["chainID"],
   chainAttach: ["chainID", "sessionID"],
   stageList: ["chainID"],

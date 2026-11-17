@@ -57,7 +57,16 @@ import {
 } from "./service.ts";
 import { StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
-import { ValidationError, assertPayloadKeys, assertRefComponent, assertSessionID, gitDirFor } from "./validation.ts";
+import {
+  CHAIN_LABEL_MAX_BYTES,
+  CHAIN_LABEL_RE,
+  ValidationError,
+  assertChainLabel,
+  assertPayloadKeys,
+  assertRefComponent,
+  assertSessionID,
+  gitDirFor,
+} from "./validation.ts";
 
 /** Lane -> default maximum stages (plan: feature 5, fix 2). */
 export const CHAIN_LANES = { feature: 5, fix: 2 } as const;
@@ -69,6 +78,14 @@ export interface ChainRecord {
   lane: ChainLane;
   maxStages: number;
   createdAt: string;
+  /**
+   * P1e t3: the owner-declared change label this chain is bound to, validated at
+   * creation with the consent store's own key shape (`assertChainLabel`). Written
+   * once with the record; absent means an unlabeled chain, which is never
+   * consent-eligible. Every chain bearing the same label on the same day resolves
+   * to the same consent record (see review-consent.ts).
+   */
+  label?: string;
 }
 
 /** Who decided, when, on which result commit. Recorded append-only per chain (see decisions below). */
@@ -144,7 +161,11 @@ function loadChain(ctx: OpContext, id: string): ChainRecord {
   } catch (err) {
     throw new StateError(`corrupt chain record ${id}: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (c.id !== id || typeof c.projectID !== "string" || !Number.isInteger(c.maxStages) || (c.maxStages as number) < 1 || typeof c.createdAt !== "string" || !Object.hasOwn(CHAIN_LANES, String(c.lane))) {
+  // P1e t3: a stored label must keep the exact key shape the consent store accepts, or the record is corrupt.
+  const labelValid =
+    c.label === undefined ||
+    (typeof c.label === "string" && Buffer.byteLength(c.label, "utf8") <= CHAIN_LABEL_MAX_BYTES && CHAIN_LABEL_RE.test(c.label));
+  if (c.id !== id || typeof c.projectID !== "string" || !Number.isInteger(c.maxStages) || (c.maxStages as number) < 1 || typeof c.createdAt !== "string" || !Object.hasOwn(CHAIN_LANES, String(c.lane)) || !labelValid) {
     throw new StateError(`corrupt chain record ${id}: shape validation failed`);
   }
   return c as ChainRecord;
@@ -203,21 +224,38 @@ function claims(ctx: OpContext, id: string, ready: ReadonlyMap<string, string>):
   return [...newest.values()].sort((a, b) => a.chain!.n - b.chain!.n);
 }
 
-export function chainCreate(ctx: OpContext, input: { projectID: string; lane: string }): ChainRecord {
+export function chainCreate(ctx: OpContext, input: { projectID: string; lane: string; label?: unknown }): ChainRecord {
   projectDirFor(ctx, input.projectID); // allowlist check
   if (!Object.hasOwn(CHAIN_LANES, input.lane)) throw new ValidationError("lane must be feature or fix");
   const lane = input.lane as ChainLane;
+  // P1e t3: the label is optional and, when present, keeps the SAME key shape the
+  // consent store validates. It is bound here, once, and never rewritten.
+  if (input.label !== undefined) assertChainLabel(input.label);
+  const label = input.label as string | undefined;
   const chain: ChainRecord = {
     id: `c${randomBytes(6).toString("hex")}`,
     projectID: input.projectID,
     lane,
     maxStages: CHAIN_LANES[lane],
     createdAt: new Date().toISOString(),
+    ...(label === undefined ? {} : { label }),
   };
   const dir = join(ctx.config.stateDir, "chains");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileAtomic(chainPath(ctx, chain.id), JSON.stringify(chain, null, 2)); // written once
   return chain;
+}
+
+/**
+ * P1e t3: the identity a review start may consume advance consent for. The label
+ * is read from the STORED record only (a request can never supply it), and a
+ * chain created without a label is never consent-eligible. Refuses (StateError /
+ * ValidationError) rather than guessing, so the caller can fall back to the
+ * interactive consent path.
+ */
+export function chainConsentBinding(ctx: OpContext, id: string): { projectID: string; label?: string } {
+  const chain = loadChain(ctx, id);
+  return chain.label === undefined ? { projectID: chain.projectID } : { projectID: chain.projectID, label: chain.label };
 }
 
 // ---------------------------------------------------------------------------
@@ -931,7 +969,7 @@ export function buildChainCreateOp(ctx: OpContext): OpHandler {
     authorizeHostDispatch(ctx, "chainCreate", req.sessionID, req.agent);
     const p = payloadFor("chainCreate", req.payload);
     const { projectID } = resolveCanonicalProjectRoot(ctx, p.projectDir);
-    return chainCreate(ctx, { projectID, lane: strictString(p.lane, "lane") });
+    return chainCreate(ctx, { projectID, lane: strictString(p.lane, "lane"), label: p.label });
   };
 }
 

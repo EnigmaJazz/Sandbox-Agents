@@ -1,9 +1,17 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { SddRuntimeExecutor } from "./sdd-runtime.ts";
+import type { SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
 import type { BrokerRequestEnvelope } from "./types.ts";
 import { assertPayloadKeys, resolveProjectID, ValidationError } from "./validation.ts";
-import { authorizeHostDispatch, type OpContext } from "./service.ts";
+import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
+import { redact } from "./logging.ts";
+import {
+  finalizeReviewConsent,
+  recordConsentConsumptionFailure,
+  reserveReviewConsent,
+  type ConsentReservation,
+} from "./review-consent.ts";
+import { chainConsentBinding } from "./staging-chain.ts";
 import { assertLegacySddEnabled } from "./legacy-sdd.ts";
 import { markExternalLensLineage } from "./advisor-lineages.ts";
 import { guardExternalLensCapture, relayAdvisorResponse } from "./advisor-relay.ts";
@@ -264,6 +272,93 @@ function assertTraceOutsideProject(projectDir: string, trace: unknown): void {
   }
 }
 
+/**
+ * P1e t3: resolve the review-start chain SERVER-SIDE and reserve the day-scoped
+ * consent record for its STORED label, in ONE synchronous section (the reserve
+ * helper awaits nothing). The label is never read from the payload — that would
+ * be a self-grant. An unknown chain, an unlabeled chain, a chain of another
+ * project or a non-canonical projectDir all reserve nothing, so the interactive
+ * path runs exactly as before and never becomes a reviewStart error. Only a
+ * corrupt or unwritable consent store fails closed (it propagates) instead of
+ * silently degrading the audit trail.
+ */
+function reserveConsentForReviewStart(
+  ctx: SddOpContext,
+  payload: SddPayload,
+  projectDir: string,
+): ConsentReservation | undefined {
+  const chainID = payload.chainID;
+  if (chainID === undefined) return undefined;
+  if (typeof chainID !== "string" || chainID.length === 0) {
+    throw new ValidationError("chainID must be a non-empty string");
+  }
+  let projectID: string;
+  try {
+    // The owner-ops namespace: consent records are keyed by this exact projectID.
+    projectID = resolveCanonicalProjectRoot(ctx, projectDir).projectID;
+  } catch {
+    return undefined; // canonical refusal: no consumption, never a reviewStart error
+  }
+  let binding: { projectID: string; label?: string };
+  try {
+    binding = chainConsentBinding(ctx, chainID);
+  } catch {
+    return undefined; // unknown or corrupt chain: interactive path
+  }
+  if (binding.projectID !== projectID || binding.label === undefined) return undefined;
+  return reserveReviewConsent(ctx, { projectID, chainID, label: binding.label });
+}
+
+/** The provider lineage of a successful start, or undefined when it produced none usable. */
+function startedLineage(started: SddRuntimeResult): string | undefined {
+  if (started.status !== 0) return undefined;
+  const lineage = (started.json as { lineage_id?: unknown } | null)?.lineage_id;
+  return typeof lineage === "string" && lineage.length > 0 && lineage.length <= 512 && !/[\u0000-\u001f\u007f]/.test(lineage)
+    ? lineage
+    : undefined;
+}
+
+/**
+ * Post-start audit completion: CONSUMED with the lineage, or CONSUME_FAILED. The
+ * result the caller receives is never rewritten, and the reservation is never
+ * un-burned — a recording failure is logged, not retried into another outcome.
+ */
+function completeConsentConsumption(
+  ctx: SddOpContext,
+  sessionID: string,
+  reservation: ConsentReservation | undefined,
+  outcome: { lineage: string } | { failure: string },
+): void {
+  if (!reservation) return;
+  try {
+    const recorded =
+      "lineage" in outcome
+        ? finalizeReviewConsent(ctx, reservation, outcome.lineage)
+        : recordConsentConsumptionFailure(ctx, reservation, outcome.failure);
+    // A false return is a real audit gap, never a silent drop: the start already
+    // happened under this arm, but its spot in the record could not be written.
+    if (!recorded) {
+      ctx.logger?.log?.({
+        sessionID,
+        operation: "reviewConsentConsume",
+        result: "error",
+        error: `consumption event not recorded for chain ${reservation.chainID} (CONSUME_AUDIT_INCOMPLETE); the burn stands`,
+      });
+    }
+  } catch (error) {
+    try {
+      ctx.logger?.log?.({
+        sessionID,
+        operation: "reviewConsentConsume",
+        result: "error",
+        error: redact(error instanceof Error ? error.message : String(error)).slice(0, 500),
+      });
+    } catch {
+      // Logging must not turn a completed start (or a refusal) into another failure.
+    }
+  }
+}
+
 /** Review start validates trace at the broker boundary, then preserves the provider token verbatim. */
 export function buildReviewStartOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
@@ -281,29 +376,56 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     if (externalLenses === true && payload.agent !== undefined) {
       throw new PolicyError("externalLenses starts a review without a runtime agent; do not pass agent");
     }
-    const started = await ctx.sddRuntime.reviewStart({
-      projectDir,
-      ...reviewOptional(payload, [
-        "agent",
-        "contract",
-        "target",
-        "projection",
-        "focus",
-        "lenses",
-        "lensesReason",
-        "untrackedScope",
-        "expectedUntrackedInventory",
-        "intendedUntracked",
-        "baseRef",
-        "committedOnly",
-        "workspaceOverlay",
-        "lineage",
-        "consent",
-        "locale",
-        "policy",
-        "trace",
-      ]),
-    });
+    // Order (t3): authorize -> canonical projectID -> chain resolution -> ONE
+    // synchronous reserve section -> dispatch. The reserve happens before any
+    // await, so the store already carries RESERVED when the runtime is invoked.
+    const reservation = reserveConsentForReviewStart(ctx, payload, projectDir);
+    let started: SddRuntimeResult;
+    try {
+      started = await ctx.sddRuntime.reviewStart({
+        projectDir,
+        ...reviewOptional(payload, [
+          "agent",
+          "contract",
+          "target",
+          "projection",
+          "focus",
+          "lenses",
+          "lensesReason",
+          "untrackedScope",
+          "expectedUntrackedInventory",
+          "intendedUntracked",
+          "baseRef",
+          "committedOnly",
+          "workspaceOverlay",
+          "lineage",
+          "consent",
+          "locale",
+          "policy",
+          "trace",
+        ]),
+        // Store-over-caller precedence: reviewOptional copies a caller `consent`
+        // verbatim, so a reserved record must override it here. chainID itself is
+        // broker-side only and is never forwarded.
+        ...(reservation === undefined ? {} : { consent: "granted" }),
+      });
+    } catch (error) {
+      completeConsentConsumption(ctx, req.sessionID, reservation, {
+        failure: `review start did not run: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      throw error;
+    }
+    const lineage = startedLineage(started);
+    completeConsentConsumption(
+      ctx,
+      req.sessionID,
+      reservation,
+      lineage !== undefined
+        ? { lineage }
+        : {
+            failure: `review start ${started.status === null ? "returned no exit status" : `exited ${started.status}`} without a usable lineage_id`,
+          },
+    );
     if (externalLenses === true && started.status === 0) {
       const lineage = (started.json as { lineage_id?: unknown } | null)?.lineage_id;
       if (typeof lineage === "string") {

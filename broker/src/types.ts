@@ -570,6 +570,12 @@ export interface ReviewStartPayload {
   locale?: ReviewLocale;
   policy?: string;
   trace?: string;
+  /**
+   * P1e t3: the staging chain whose STORED owner-declared label decides whether a
+   * day-scoped advance-consent record supplies `consent: "granted"`. Broker-side
+   * only: never forwarded to the runtime, and a payload `label` is refused.
+   */
+  chainID?: string;
 }
 
 export interface ReviewCaptureResultPayload {
