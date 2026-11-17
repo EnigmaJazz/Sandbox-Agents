@@ -282,14 +282,17 @@ function fsyncDirectory(dir: string): void {
 }
 
 /**
- * Broker startup provisioning: create the credential crash-safely, then always
- * re-validate it. R4: the secret goes to a 0600 temp file in the SAME directory,
- * is fsync'd, then published with an EXCLUSIVE hard link, so an interrupted run
- * leaves either the complete credential or a temp file the read path never
- * accepts — never a short or wrongly-moded credential in place. A pre-existing
- * unsafe credential is refused with a typed repair error naming the file, never
- * trusted and never silently rotated. A state directory inside an agent-readable
- * root is refused (F4) before anything is created.
+ * Broker startup provisioning: create the credential crash-safely when it is
+ * ABSENT, then always re-validate it. An existing entry is never re-provisioned:
+ * a healthy restart creates no temp file, so a full disk or exhausted inodes
+ * cannot turn a valid restart into OWNER_CREDENTIAL_WRITE. R4: when the entry is
+ * absent, the secret goes to a 0600 temp file in the SAME directory, is fsync'd,
+ * then published with an EXCLUSIVE hard link, so an interrupted run leaves
+ * either the complete credential or a temp file the read path never accepts —
+ * never a short or wrongly-moded credential in place. A pre-existing unsafe
+ * credential is refused with a typed repair error naming the file, never trusted
+ * and never silently rotated. A state directory inside an agent-readable root is
+ * refused (F4) before anything is created.
  */
 export function ensureOwnerCredential(stateDir: string): { path: string; created: boolean } {
   const path = ownerCredentialPath(stateDir);
@@ -306,6 +309,22 @@ export function ensureOwnerCredential(stateDir: string): { path: string; created
   assertStateDirNotSymlink(stateRoot);
   // F4: re-check now that the directory exists and realpath resolves it fully.
   assertStateDirOutsideAgentRoots(stateRoot);
+  // Owner-authorized 2026-11-17 (verbatim "Yes"): probe the credential BEFORE any
+  // temp-file work. An entry that already exists is validated below and never
+  // re-provisioned, so a healthy restart needs no new file. Only a genuine ENOENT
+  // provisions; an entry we could not inspect is left to validation (which refuses
+  // a symlink, a non-regular file or an unsafe mode with its typed error) rather
+  // than being created over.
+  let credentialAbsent = false;
+  try {
+    lstatSync(path);
+  } catch (error) {
+    credentialAbsent = (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+  if (!credentialAbsent) {
+    readOwnerCredential(stateRoot);
+    return { path, created: false };
+  }
   // The temp name can never be mistaken for the credential: the read path only
   // ever opens the exact `${OWNER_CREDENTIAL_FILE_NAME}` entry.
   const tempPath = join(
