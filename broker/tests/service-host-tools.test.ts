@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
+import { recordLineageOwner } from "../src/advisor-lineages.ts";
 import { PolicyError } from "../src/policy.ts";
 import { authorizeHostDispatch, reviewStageAtClone } from "../src/service.ts";
 import { buildGhIssueCreateOp, buildGitBranchOp, buildGitHeadOp, buildGitWorktreeOp, buildGitCommitOp, buildGitPushOp, buildRegisterProjectOp } from "../src/service.ts";
@@ -133,6 +134,33 @@ function request(
     ...(agent ? { agent } : {}),
     payload,
   };
+}
+
+/** Q158: a direct capture is gated on EVERY lineage, so forwarding tests seed
+ *  the owning session and a provider revision instead of relying on a bypass. */
+const GATED_REVISION = `sha256:${"a".repeat(64)}`;
+const GATED_LINEAGE = "review-0123456789abcdef";
+
+function makeCaptureCtx(): { ctx: SddOpContext; projectRoot: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "q158-capture-forward-"));
+  const projectRoot = join(root, "repo");
+  mkdirSync(projectRoot);
+  const ctx = makeCtx();
+  ctx.config.projects = [{ id: "repo", path: projectRoot }];
+  // defaultConfig resolves stateDir from the environment (/nonexistent here).
+  ctx.config.stateDir = join(root, "state");
+  recordLineageOwner(ctx, "repo", GATED_LINEAGE, "session-1", ORCHESTRATOR);
+  (ctx.sddRuntime as unknown as { reviewStatus: () => Promise<unknown> }).reviewStatus = async () => ({
+    status: 0,
+    stderr: "",
+    json: {
+      next_transition: {
+        kind: "collect",
+        collect: { inputs: [{ arguments: [{ name: "expected-revision", value: GATED_REVISION }] }] },
+      },
+    },
+  });
+  return { ctx, projectRoot, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 const READ_REQUESTS: Array<[BrokerRequestEnvelope["operation"], Record<string, unknown>]> = [
@@ -309,6 +337,32 @@ describe("host tool authorization", () => {
       const ctx = makeCtx({ recordAgent: "general" });
       const handler = HANDLERS[operation]!(ctx);
       await expect(handler(request(operation, payload, "general"))).rejects.toThrow(PolicyError);
+      expect((ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls.length).toBe(0);
+    }
+  });
+
+  // Q158: identity comes from the broker-resolved envelope session only. A
+  // payload `sessionID` is an undeclared key, never an ownership claim.
+  test("gated capture builders never accept a payload sessionID", async () => {
+    const gated = [
+      "reviewCaptureResult",
+      "reviewCaptureUnachievable",
+      "reviewAcknowledgeApproved",
+      "reviewCaptureCorrectionPlan",
+      "reviewCaptureRefuter",
+      "reviewCaptureValidation",
+    ];
+    for (const operation of gated) {
+      const ctx = makeCtx();
+      await expect(
+        HANDLERS[operation]!(ctx)(
+          request(
+            operation as BrokerRequestEnvelope["operation"],
+            { projectDir: "/repo", sessionID: "session-1" },
+            ORCHESTRATOR,
+          ),
+        ),
+      ).rejects.toThrow("unexpected field 'sessionID'");
       expect((ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls.length).toBe(0);
     }
   });
@@ -1312,13 +1366,22 @@ describe("host tool untracked and review status forwarding", () => {
   });
 
   test("review capture-result forwards the inline inputJson body", async () => {
-    const ctx = makeCtx();
-    await buildReviewCaptureResultOp(ctx)(
-      request("reviewCaptureResult", { projectDir: "/repo", inputJson: '{"a":1}' }, ORCHESTRATOR),
-    );
-    const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls[0]!;
-    expect(call.method).toBe("reviewCaptureResult");
-    expect(call.payload).toMatchObject({ projectDir: "/repo", inputJson: '{"a":1}' });
+    const { ctx, projectRoot, cleanup } = makeCaptureCtx();
+    try {
+      await buildReviewCaptureResultOp(ctx)(
+        request(
+          "reviewCaptureResult",
+          { projectDir: projectRoot, inputJson: '{"a":1}', lineage: GATED_LINEAGE, expectedRevision: GATED_REVISION },
+          ORCHESTRATOR,
+        ),
+      );
+      const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls.find(
+        (candidate) => candidate.method === "reviewCaptureResult",
+      )!;
+      expect(call.payload).toMatchObject({ projectDir: projectRoot, inputJson: '{"a":1}' });
+    } finally {
+      cleanup();
+    }
   });
 
 });
@@ -1580,13 +1643,28 @@ describe("host review lifecycle routing", () => {
   });
 
   test("review capture-result forwards the project-relative input path", async () => {
-    const ctx = makeCtx();
-    await buildReviewCaptureResultOp(ctx)(
-      request("reviewCaptureResult", { projectDir: "/repo", input: "openspec/result.json", order: 2 }, ORCHESTRATOR),
-    );
-    const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls[0]!;
-    expect(call.method).toBe("reviewCaptureResult");
-    expect(call.payload).toMatchObject({ projectDir: "/repo", input: "openspec/result.json", order: 2 });
+    const { ctx, projectRoot, cleanup } = makeCaptureCtx();
+    try {
+      await buildReviewCaptureResultOp(ctx)(
+        request(
+          "reviewCaptureResult",
+          {
+            projectDir: projectRoot,
+            input: "openspec/result.json",
+            order: 2,
+            lineage: GATED_LINEAGE,
+            expectedRevision: GATED_REVISION,
+          },
+          ORCHESTRATOR,
+        ),
+      );
+      const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls.find(
+        (candidate) => candidate.method === "reviewCaptureResult",
+      )!;
+      expect(call.payload).toMatchObject({ projectDir: projectRoot, input: "openspec/result.json", order: 2 });
+    } finally {
+      cleanup();
+    }
   });
 
   test("review recover rejects undeclared keys and non-orchestrator callers", async () => {
