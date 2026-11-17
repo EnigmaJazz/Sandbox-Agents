@@ -22,6 +22,7 @@ import {
   recordLineageOwner,
 } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
+import { resolveProjectID } from "../src/validation.ts";
 import {
   assertCaptureOwner,
   buildReviewAcknowledgeApprovedOp,
@@ -134,7 +135,22 @@ function setup() {
   const startInternal = async () => {
     await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode" }));
   };
-  return { ctx, projectPath, stateDir, unregistered, calls, provider, mark, req, startInternal };
+  /**
+   * A linked worktree under the registered root: <root>/<project>/<name> with a
+   * `.git` FILE whose verified back-link lives at <repo>/.git/worktrees/<name>.
+   * A plain directory would resolve to the root id and never reproduce the
+   * virtual `~` id this regression is about.
+   */
+  const linkedWorktree = () => {
+    const worktreePath = join(projectPath, "project", "worktree");
+    const gitEntry = join(root, "main", ".git", "worktrees", "worktree");
+    mkdirSync(worktreePath, { recursive: true });
+    mkdirSync(gitEntry, { recursive: true });
+    writeFileSync(join(worktreePath, ".git"), `gitdir: ${gitEntry}\n`);
+    writeFileSync(join(gitEntry, "gitdir"), `${join(worktreePath, ".git")}\n`);
+    return worktreePath;
+  };
+  return { ctx, projectPath, stateDir, unregistered, calls, provider, mark, req, startInternal, linkedWorktree };
 }
 
 const PAYLOADS: Record<string, Record<string, unknown>> = {
@@ -466,5 +482,38 @@ describe("the owner record is written at lineage creation", () => {
     expect(readFileSync(ownerPath(stateDir), "utf8")).toBe(before);
     await expect(start(OTHER)).rejects.toThrow(/already bound/);
     expect(readFileSync(ownerPath(stateDir), "utf8")).toBe(before);
+  });
+});
+
+describe("a linked worktree keys capture binding by the base project id", () => {
+  test("reviewStart records the owner under the base id, never the virtual worktree id", async () => {
+    const { ctx, linkedWorktree, req } = setup();
+    const projectDir = linkedWorktree();
+    expect(resolveProjectID(projectDir, ctx.config.projects)).toContain("~");
+    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir, target: TARGET }));
+    expect(readLineageOwner(ctx, "repo", LINEAGE)).toMatchObject({ sessionID: OWNER, projectId: "repo" });
+  });
+
+  test("a capture from the owning session reaches the runtime", async () => {
+    const { ctx, linkedWorktree, calls, req } = setup();
+    const projectDir = linkedWorktree();
+    recordLineageOwner(ctx, "repo", LINEAGE, OWNER, ORCH);
+    await buildReviewCaptureUnachievableOp(ctx)(
+      req("reviewCaptureUnachievable", OWNER, { projectDir, ...PAYLOADS.reviewCaptureUnachievable }),
+    );
+    expect(calls.filter((call) => call.method === "reviewCaptureUnachievable")).toHaveLength(1);
+  });
+
+  test("a capture from a foreign session is refused as a non-owner", async () => {
+    const { ctx, linkedWorktree, calls, req } = setup();
+    const projectDir = linkedWorktree();
+    recordLineageOwner(ctx, "repo", LINEAGE, OWNER, ORCH);
+    const error = await refusal(
+      buildReviewCaptureUnachievableOp(ctx)(
+        req("reviewCaptureUnachievable", OTHER, { projectDir, ...PAYLOADS.reviewCaptureUnachievable }),
+      ),
+    );
+    expect(error.code).toBe(CAPTURE_LINEAGE_NON_OWNER);
+    expect(calls.filter((call) => call.method === "reviewCaptureUnachievable")).toHaveLength(0);
   });
 });

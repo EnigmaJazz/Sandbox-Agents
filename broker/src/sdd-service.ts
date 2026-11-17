@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { SddRuntimeExecutor } from "./sdd-runtime.ts";
 import type { BrokerRequestEnvelope } from "./types.ts";
-import { assertPayloadKeys, resolveProjectID, ValidationError } from "./validation.ts";
+import { assertPayloadKeys, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, type OpContext } from "./service.ts";
 import { assertLegacySddEnabled } from "./legacy-sdd.ts";
 import {
@@ -370,7 +370,7 @@ async function gateCapture(
   const projectDir = requireProjectDir(payload);
   let projectId: string;
   try {
-    projectId = resolveProjectID(projectDir, ctx.config.projects);
+    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
   } catch {
     const named =
       typeof payload.lineage === "string" && CAPTURE_LINEAGE_RE.test(payload.lineage)
@@ -413,7 +413,7 @@ function recordEstablishedLineage(
   }
   let projectId: string;
   try {
-    projectId = resolveProjectID(projectDir, ctx.config.projects);
+    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
   } catch {
     throw bindingRefusal(
       operation,
