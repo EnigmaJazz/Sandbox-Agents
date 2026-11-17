@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isExternalLensLineage } from "../src/advisor-lineages.ts";
+import { CAPTURE_LINEAGE_NON_OWNER, CAPTURE_LINEAGE_UNKNOWN, CaptureBindingError, isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
 import { buildAdvisorAskOp, buildAdvisorReadOp, buildAdvisorRespondOp } from "../src/advisor-records.ts";
 import { defaultConfig } from "../src/config.ts";
 import { buildReviewCaptureResultOp, buildReviewStartOp, type SddOpContext } from "../src/sdd-service.ts";
@@ -16,10 +16,12 @@ import type { BrokerRequestEnvelope } from "../src/types.ts";
 
 const ORCH = "gentle-orchestrator";
 const ORCH_SESSION = "ses_orchestrator";
+const OTHER_SESSION = "ses_other";
 const ADVISOR = "advisor-repo-aaaaaaaaaaaaaaaa";
 const LINEAGE = "review-d6d1312c5655c0de";
 const SUBJECT = `sha256:${"a".repeat(64)}`;
 const TARGET = `sha256:${"b".repeat(64)}`;
+const REVISION = `sha256:${"c".repeat(64)}`;
 
 interface Provider {
   target: string;
@@ -67,21 +69,29 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), "advisor-relay-"));
   roots.push(root);
   const projectPath = join(root, "repo");
+  const stateDir = join(root, "state");
   mkdirSync(projectPath);
   const provider: Provider = { target: TARGET, subject: SUBJECT, revision: `sha256:${"c".repeat(64)}`, context: "rctx2_one", collecting: true };
   const captures: Array<Record<string, unknown>> = [];
   const starts: Array<Record<string, unknown>> = [];
+  let statusCalls = 0;
   const capturePlan: { preflight: unknown; capture: unknown } = {
     preflight: { status: 0, stderr: "", json: { validation: "accepted", admission_decision: "completed" } },
     capture: { status: 0, stderr: "", json: { state: "approved" } },
   };
   const ctx = {
-    config: defaultConfig({ stateDir: join(root, "state"), projects: [{ id: "repo", path: projectPath }], readOnlyAgents: [ORCH] }),
+    config: defaultConfig({ stateDir, projects: [{ id: "repo", path: projectPath }], readOnlyAgents: [ORCH] }),
     store: {
-      get: (id: string) => (id === ORCH_SESSION ? { sessionID: id, state: "HOST_READ_ONLY", agent: ORCH, createdAt: "", updatedAt: "" } : undefined),
+      get: (id: string) =>
+        id === ORCH_SESSION || id === OTHER_SESSION
+          ? { sessionID: id, state: "HOST_READ_ONLY", agent: ORCH, createdAt: "", updatedAt: "" }
+          : undefined,
     },
     sddRuntime: {
-      reviewStatus: async () => collect(provider),
+      reviewStatus: async () => {
+        statusCalls += 1;
+        return collect(provider);
+      },
       reviewLensContext: async () => ({
         status: 0,
         stderr: "",
@@ -100,8 +110,9 @@ function setup() {
   const req = (operation: string, sessionID: string, payload: Record<string, unknown>) =>
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
   const start = (payload: Record<string, unknown>) => buildReviewStartOp(ctx)(req("reviewStart", ORCH_SESSION, { projectDir: projectPath, ...payload }));
-  const capture = (payload: Record<string, unknown>) =>
-    buildReviewCaptureResultOp(ctx)(req("reviewCaptureResult", ORCH_SESSION, { projectDir: projectPath, ...payload })) as Promise<any>;
+  const captureAs = (sessionID: string, payload: Record<string, unknown>) =>
+    buildReviewCaptureResultOp(ctx)(req("reviewCaptureResult", sessionID, { projectDir: projectPath, ...payload })) as Promise<any>;
+  const capture = (payload: Record<string, unknown>) => captureAs(ORCH_SESSION, payload);
   const result = () => ({
     subject_hash: provider.subject,
     inspection: { status: "completed", paths: ["a.ts"] },
@@ -128,7 +139,7 @@ function setup() {
     await buildAdvisorRespondOp(ctx)(req("advisorRespond", ADVISOR, { id, status: "submitted", reviewerResult: result() }));
     return id;
   };
-  return { ctx, provider, captures, starts, capturePlan, start, capture, ask, submitted, result, projectPath };
+  return { ctx, provider, captures, starts, capturePlan, start, capture, captureAs, ask, submitted, result, projectPath, stateDir, statusCalls: () => statusCalls };
 }
 
 describe("starting an external-lens review", () => {
@@ -147,10 +158,12 @@ describe("starting an external-lens review", () => {
     expect(starts).toHaveLength(0);
   });
 
-  test("an ordinary start registers nothing", async () => {
+  test("an ordinary start records lineage ownership but no external marker", async () => {
     const { ctx, start } = setup();
     await start({ agent: "opencode" });
     expect(isExternalLensLineage(ctx, "repo", LINEAGE)).toBe(false);
+    // Every supported start records ownership: the marker only means external-lens.
+    expect(readLineageOwner(ctx, "repo", LINEAGE)).toMatchObject({ sessionID: ORCH_SESSION });
   });
 });
 
@@ -238,7 +251,7 @@ describe("relaying a stored advisor response", () => {
     const { start, submitted, capture, captures } = setup();
     await start({ externalLenses: true });
     const id = await submitted();
-    for (const extra of [{ lineage: LINEAGE }, { target: TARGET }, { inputJson: "{}" }, { input: "r.json" }, { agent: "opencode" }, { subjectHash: SUBJECT }]) {
+    for (const extra of [{ lineage: LINEAGE }, { target: TARGET }, { inputJson: "{}" }, { input: "r.json" }, { agent: "opencode" }, { subjectHash: SUBJECT }, { expectedRevision: `sha256:${"c".repeat(64)}` }]) {
       await expect(capture({ inputFromAdvisorResponse: id, ...extra })).rejects.toThrow("inputFromAdvisorResponse");
     }
     expect(captures).toHaveLength(0);
@@ -257,19 +270,87 @@ describe("relaying a stored advisor response", () => {
   });
 });
 
+describe("relay ownership binding (Q158)", () => {
+  test("a non-owner relay is refused before any provider call", async () => {
+    const { start, submitted, captureAs, captures, statusCalls } = setup();
+    await start({ externalLenses: true });
+    const id = await submitted();
+    const before = statusCalls();
+    let refused: unknown;
+    try {
+      await captureAs(OTHER_SESSION, { inputFromAdvisorResponse: id });
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused).toBeInstanceOf(CaptureBindingError);
+    expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_NON_OWNER);
+    expect(statusCalls()).toBe(before);
+    expect(captures).toHaveLength(0);
+  });
+
+  test("the gate binds the stored lineage, never a caller-supplied one", async () => {
+    const { start, submitted, captureAs, captures, statusCalls } = setup();
+    await start({ externalLenses: true });
+    const id = await submitted();
+    const before = statusCalls();
+    let refused: unknown;
+    try {
+      await captureAs(OTHER_SESSION, { inputFromAdvisorResponse: id, lineage: "review-0123456789abcdef" });
+    } catch (error) {
+      refused = error;
+    }
+    expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_NON_OWNER);
+    expect(statusCalls()).toBe(before);
+    expect(captures).toHaveLength(0);
+  });
+
+  test("ownership is checked on an ordinary lineage before the external-lens relay check", async () => {
+    const { start, submitted, captureAs, capture, captures, statusCalls, stateDir } = setup();
+    await start({ externalLenses: true });
+    const id = await submitted();
+    // Without the marker the lineage is an ordinary one for the relay; its
+    // ownership record still binds the session that started it.
+    rmSync(join(stateDir, "advisor", "repo", "external-lineages", LINEAGE));
+    const before = statusCalls();
+    let refused: unknown;
+    try {
+      await captureAs(OTHER_SESSION, { inputFromAdvisorResponse: id });
+    } catch (error) {
+      refused = error;
+    }
+    expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_NON_OWNER);
+    expect(statusCalls()).toBe(before);
+    // The owner passes the ownership gate and is then refused by the relay's
+    // external-lens rule: ownership is checked on every lineage, not only marked ones.
+    await expect(capture({ inputFromAdvisorResponse: id })).rejects.toThrow("not an external-lens lineage");
+    expect(captures).toHaveLength(0);
+  });
+});
+
 describe("closing the self-approval hole", () => {
   test("free-form input and agents are refused on an external-lens lineage", async () => {
     const { start, capture, captures } = setup();
     await start({ externalLenses: true });
-    await expect(capture({ lineage: LINEAGE, inputJson: '{"findings":[]}' })).rejects.toThrow("external-lens");
-    await expect(capture({ lineage: LINEAGE, input: "result.json" })).rejects.toThrow("external-lens");
-    await expect(capture({ lineage: LINEAGE, agent: "opencode" })).rejects.toThrow("external-lens");
+    await expect(capture({ lineage: LINEAGE, expectedRevision: REVISION, inputJson: '{"findings":[]}' })).rejects.toThrow("external-lens");
+    await expect(capture({ lineage: LINEAGE, expectedRevision: REVISION, input: "result.json" })).rejects.toThrow("external-lens");
+    await expect(capture({ lineage: LINEAGE, expectedRevision: REVISION, agent: "opencode" })).rejects.toThrow("external-lens");
     expect(captures).toHaveLength(0);
   });
 
-  test("ordinary lineages keep their existing capture behaviour", async () => {
-    const { capture, captures } = setup();
-    await capture({ lineage: "review-0123456789abcdef", agent: "opencode" });
-    expect(captures).toHaveLength(1);
+  test("ordinary lineages are gated too: an unowned one is refused, a started one captures", async () => {
+    const unowned = setup();
+    let refused: unknown;
+    try {
+      await unowned.capture({ lineage: "review-0123456789abcdef", agent: "opencode" });
+    } catch (error) {
+      refused = error;
+    }
+    expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_UNKNOWN);
+    expect(unowned.captures).toHaveLength(0);
+
+    const owned = setup();
+    await owned.start({ agent: "opencode" });
+    await owned.capture({ lineage: LINEAGE, expectedRevision: REVISION, agent: "opencode" });
+    expect(owned.captures).toHaveLength(1);
   });
 });
