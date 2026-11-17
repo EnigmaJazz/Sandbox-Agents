@@ -35,7 +35,20 @@
  * exposed location.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -437,6 +450,9 @@ describe("owner credential: provisioning and refusals", () => {
     expect(created).toBe(true);
     expect(path).toBe(join(stateDir, OWNER_CREDENTIAL_FILE_NAME));
     expect(readOwnerCredential(stateDir)).toHaveLength(32);
+    // R4: the published credential is exactly 0600 and no temp file survives.
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readdirSync(stateDir)).toEqual([OWNER_CREDENTIAL_FILE_NAME]);
     // Not under review-clones: that is the ONLY state-dir path the installed nono
     // profile grants the confined OpenCode process, so no agent can read this.
     expect(path.startsWith(`${join(stateDir, "review-clones")}/`)).toBe(false);
@@ -467,6 +483,117 @@ describe("owner credential: provisioning and refusals", () => {
     ensureOwnerCredential(empty);
     unlinkSync(ownerCredentialPath(empty));
     expect(() => readOwnerCredential(empty)).toThrow(/OWNER_CREDENTIAL_MISSING/);
+  });
+
+  test("R3: a state dir behind a symlinked ancestor provisions and reads", () => {
+    const root = credentialDir();
+    const real = join(root, "real");
+    mkdirSync(real, { recursive: true });
+    const alias = join(root, "alias");
+    symlinkSync(real, alias, "dir");
+    const stateDir = join(alias, "state");
+
+    const { path, created } = ensureOwnerCredential(stateDir);
+    expect(created).toBe(true);
+    expect(path).toBe(join(stateDir, OWNER_CREDENTIAL_FILE_NAME));
+    expect(readOwnerCredential(stateDir)).toHaveLength(32);
+    // A second startup re-validates through the aliased path instead of aborting.
+    expect(ensureOwnerCredential(stateDir).created).toBe(false);
+  });
+
+  test("R3: broker startup listens with a state dir behind a symlinked ancestor", async () => {
+    const root = credentialDir();
+    const repo = join(root, "repo");
+    const real = join(root, "real");
+    const socketPath = join(root, "broker.sock");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, join(root, "alias"), "dir");
+    const stateDir = join(root, "alias", "state");
+    const server = new BrokerServer(defaultConfig({ stateDir, socketPath, projects: [{ id: "repo", path: repo }] }));
+
+    await server.start();
+    try {
+      expect(existsSync(socketPath)).toBe(true);
+      expect(readOwnerCredential(stateDir)).toHaveLength(32);
+    } finally {
+      server.shutdown();
+    }
+  });
+
+  test("R4: an interrupted provision is refused with a typed repair error, never trusted", () => {
+    // A short credential left by an interrupted write: refused, named, not rotated.
+    const shortDir = credentialDir();
+    mkdirSync(shortDir, { recursive: true });
+    writeFileSync(ownerCredentialPath(shortDir), Buffer.alloc(7, 3), { mode: 0o600 });
+    expect(() => ensureOwnerCredential(shortDir)).toThrow(/OWNER_CREDENTIAL_INVALID/);
+    expect(() => ensureOwnerCredential(shortDir)).toThrow(ownerCredentialPath(shortDir));
+    expect(readFileSync(ownerCredentialPath(shortDir))).toHaveLength(7);
+
+    // A wrong-mode credential is refused too (never silently chmod-repaired).
+    const looseDir = credentialDir();
+    mkdirSync(looseDir, { recursive: true });
+    writeFileSync(ownerCredentialPath(looseDir), Buffer.alloc(32, 4), { mode: 0o644 });
+    expect(() => ensureOwnerCredential(looseDir)).toThrow(/OWNER_CREDENTIAL_MODE/);
+
+    // A leftover temp file is never mistaken for the credential.
+    const tempDir = credentialDir();
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(join(tempDir, `${OWNER_CREDENTIAL_FILE_NAME}.tmp-1-deadbeef`), Buffer.alloc(32, 5), { mode: 0o600 });
+    expect(() => readOwnerCredential(tempDir)).toThrow(/OWNER_CREDENTIAL_MISSING/);
+    expect(ensureOwnerCredential(tempDir).created).toBe(true);
+    expect(readOwnerCredential(tempDir)).toHaveLength(32);
+  });
+
+  /**
+   * Owner-authorized 2026-11-17 (verbatim "Yes"): a healthy restart must not
+   * create a file. Before this fix every startup wrote and fsync'd a temp
+   * credential even with a valid credential already in place, so a full disk or
+   * exhausted inodes failed a valid restart with OWNER_CREDENTIAL_WRITE.
+   */
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+  test.skipIf(isRoot)("a read-only state dir validates an existing credential and starts the broker", async () => {
+    const root = credentialDir();
+    const repo = join(root, "repo");
+    const stateDir = join(root, "state");
+    const socketPath = join(root, "broker.sock");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    // The previous run provisioned the credential and its store directories.
+    ensureOwnerCredential(stateDir);
+    const server = new BrokerServer(
+      defaultConfig({ stateDir, socketPath, projects: [{ id: "repo", path: repo }] }),
+    );
+    // 0500: readable and searchable, but no entry may be created inside.
+    chmodSync(stateDir, 0o500);
+    try {
+      // No temp file: the existing credential is validated in place.
+      expect(ensureOwnerCredential(stateDir)).toEqual({
+        path: join(stateDir, OWNER_CREDENTIAL_FILE_NAME),
+        created: false,
+      });
+      await server.start();
+      expect(existsSync(socketPath)).toBe(true);
+      expect(readOwnerCredential(stateDir)).toHaveLength(32);
+    } finally {
+      chmodSync(stateDir, 0o700);
+      server.shutdown();
+    }
+  });
+
+  test.skipIf(isRoot)("positive control: a missing credential in a non-writable dir fails OWNER_CREDENTIAL_WRITE", () => {
+    const stateDir = join(credentialDir(), "state");
+    mkdirSync(stateDir, { recursive: true });
+    chmodSync(stateDir, 0o500);
+    try {
+      // Provisioning IS attempted when nothing exists, so the test above cannot
+      // pass vacuously: the blocked write is reported here.
+      expect(() => ensureOwnerCredential(stateDir)).toThrow(/OWNER_CREDENTIAL_WRITE/);
+      expect(existsSync(ownerCredentialPath(stateDir))).toBe(false);
+    } finally {
+      chmodSync(stateDir, 0o700);
+    }
   });
 });
 
