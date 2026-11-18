@@ -22,6 +22,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   assertOwnerProof,
@@ -451,7 +452,7 @@ interface StartHarness {
   dispatch: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
 }
 
-const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-lineage-1" }, stderr: "" };
+const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-lineage1" }, stderr: "" };
 
 /** A review-start handler wired to a stub runtime, over two approved projects. */
 function startHarness(
@@ -519,7 +520,7 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     expect(reserved.note).toBeUndefined();
     expect(Number.isFinite(Date.parse(reserved.at))).toBe(true);
     expect(reserved.day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    expect(consumed).toMatchObject({ event: "CONSUMED", chainID: chain.id, lineage: "review-lineage-1", day: reserved.day });
+    expect(consumed).toMatchObject({ event: "CONSUMED", chainID: chain.id, lineage: "review-lineage1", day: reserved.day });
     expect(consentActive(record!, new Date())).toBe(false);
   });
 
@@ -530,6 +531,36 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     // The pre-existing interactive path is neither widened nor narrowed by t3.
     expect(h.calls[0]).toMatchObject({ consent: "granted" });
     expect(existsSync(join(h.stateDir, "review-consent", "repo.json"))).toBe(false);
+  });
+});
+
+describe("Q158 ownership at review start", () => {
+  test("an external-lens start spends the reserved consent record AND records ownership before the marker", async () => {
+    const h = startHarness();
+    recordFor(h.ctx, ["change-a"]);
+    const chain = chainOf(h.ctx, "change-a");
+    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
+    expect(started.status).toBe(0);
+    // Consent: the reservation is spent with the lineage this start established.
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
+    expect(h.calls[0]).not.toHaveProperty("chainID"); // broker-side only, never forwarded
+    const [record] = reviewConsentList(h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+    expect(record!.events[2]).toMatchObject({ event: "CONSUMED", lineage: "review-lineage1" });
+    // Ownership: recorded for this start under the project the broker resolved.
+    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
+    // Marker: applied from that recorded projectId, so the external-lens flow accepts the lineage.
+    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
+  });
+
+  test("positive control: an external-lens start without a reservation still records ownership and marks the lineage", async () => {
+    const h = startHarness();
+    const started = await h.dispatch({ projectDir: h.repo, externalLenses: true });
+    expect(started.status).toBe(0);
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
+    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
   });
 });
 
@@ -634,7 +665,7 @@ describe("P1e t3: every consumed arm records its own lineage", () => {
     let starts = 0;
     const h = startHarness(async () => {
       starts += 1;
-      return { status: 0, json: { lineage_id: `review-lineage-${starts}` }, stderr: "" };
+      return { status: 0, json: { lineage_id: `review-lineage${starts}` }, stderr: "" };
     });
     recordFor(h.ctx, ["change-a"]);
     const first = chainOf(h.ctx, "change-a");
@@ -642,7 +673,7 @@ describe("P1e t3: every consumed arm records its own lineage", () => {
 
     const afterFirst = reviewConsentList(h.ctx, "repo").records[0]!;
     expect(afterFirst.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
-    expect(afterFirst.events.find((event) => event.event === "CONSUMED")!.lineage).toBe("review-lineage-1");
+    expect(afterFirst.events.find((event) => event.event === "CONSUMED")!.lineage).toBe("review-lineage1");
 
     // t2 re-arm semantics are unchanged: a new owner statement clears the burn and
     // keeps the audit trail, so the new arm can be consumed exactly once more.
@@ -666,8 +697,8 @@ describe("P1e t3: every consumed arm records its own lineage", () => {
       "CONSUMED",
     ]);
     expect(afterSecond.events.filter((event) => event.event === "CONSUMED").map((event) => event.lineage)).toEqual([
-      "review-lineage-1",
-      "review-lineage-2",
+      "review-lineage1",
+      "review-lineage2",
     ]);
     expect(afterSecond.consumedAt).toBeDefined();
     expect(consentActive(afterSecond, new Date())).toBe(false);
@@ -685,9 +716,9 @@ describe("P1e t3 F1: an in-flight arm keeps its terminal audit across a re-arm",
       starts += 1;
       if (starts === 1) {
         await gate;
-        return { status: 0, json: { lineage_id: "review-lineage-A" }, stderr: "" };
+        return { status: 0, json: { lineage_id: "review-lineageA" }, stderr: "" };
       }
-      return { status: 0, json: { lineage_id: "review-lineage-B" }, stderr: "" };
+      return { status: 0, json: { lineage_id: "review-lineageB" }, stderr: "" };
     });
     recordFor(h.ctx, ["change-a"]);
     const chainA = chainOf(h.ctx, "change-a");
@@ -731,8 +762,8 @@ describe("P1e t3 F1: an in-flight arm keeps its terminal audit across a re-arm",
     ]);
     const terminals = record.events.filter((event) => event.event === "CONSUMED");
     expect(terminals.map((event) => [event.arm, event.chainID, event.lineage])).toEqual([
-      [2, chainB.id, "review-lineage-B"],
-      [1, chainA.id, "review-lineage-A"],
+      [2, chainB.id, "review-lineageB"],
+      [1, chainA.id, "review-lineageA"],
     ]);
 
     // Positive control: the SAME arm still refuses a second consumption. A has a
@@ -837,7 +868,7 @@ describe("P1e t3: reload gate for the consumption events", () => {
     projectID: "repo",
     label: "change-a",
     target: "reviewStart",
-    lineage: "review-lineage-1",
+    lineage: "review-lineage1",
     ...overrides,
   });
   const fileFor = (events: unknown[]) => ({
@@ -947,7 +978,7 @@ describe("P1e t3: reload gate for the consumption events", () => {
           ownerProof: "1.a",
           events: [],
           consumedAt: "2026-11-16T00:00:00.000Z",
-          lineage: "review-lineage-1",
+          lineage: "review-lineage1",
         }),
       ).toThrow(ValidationError);
     }
@@ -1029,16 +1060,16 @@ describe("P1e t3 F2: one arm numbering for legacy and explicit events", () => {
     ];
     expect(legacyTerminal.lineage).toBe("review-lineage-legacy");
     expect(newReserved).toMatchObject({ event: "RESERVED", arm: 2, chainID: chain.id });
-    expect(newTerminal).toMatchObject({ event: "CONSUMED", arm: 2, lineage: "review-lineage-1" });
+    expect(newTerminal).toMatchObject({ event: "CONSUMED", arm: 2, lineage: "review-lineage1" });
   });
 
   test("a duplicate CONSUMED for one arm is refused across formats; two distinct arms load", () => {
     const h = startHarness();
     // Legacy first, then the same arm named explicitly: the SAME arm twice.
-    writeStore(h, [recorded, legacyConsumed(), { ...legacyConsumed(), arm: 1, lineage: "review-lineage-1" }]);
+    writeStore(h, [recorded, legacyConsumed(), { ...legacyConsumed(), arm: 1, lineage: "review-lineage1" }]);
     expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
     // Reverse order is the same arm too, never two arms.
-    writeStore(h, [recorded, { ...legacyConsumed(), arm: 1, lineage: "review-lineage-1" }, legacyConsumed()]);
+    writeStore(h, [recorded, { ...legacyConsumed(), arm: 1, lineage: "review-lineage1" }, legacyConsumed()]);
     expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
     // Positive control: the legacy first arm plus an explicit SECOND arm load.
     writeStore(h, [

@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
 import type { BrokerRequestEnvelope } from "./types.ts";
-import { assertPayloadKeys, resolveProjectID, ValidationError } from "./validation.ts";
+import { assertPayloadKeys, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
@@ -13,7 +13,19 @@ import {
 } from "./review-consent.ts";
 import { chainConsentBinding } from "./staging-chain.ts";
 import { assertLegacySddEnabled } from "./legacy-sdd.ts";
-import { markExternalLensLineage } from "./advisor-lineages.ts";
+import {
+  CAPTURE_LINEAGE_MISSING,
+  CAPTURE_LINEAGE_NON_OWNER,
+  CAPTURE_LINEAGE_UNKNOWN,
+  CAPTURE_REVISION_MISMATCH,
+  CAPTURE_REVISION_MISSING,
+  CaptureBindingError,
+  markExternalLensLineage,
+  readLineageOwner,
+  recordLineageOwner,
+  type CaptureBindingCode,
+} from "./advisor-lineages.ts";
+import { readRelayableLensResponse } from "./advisor-records.ts";
 import { guardExternalLensCapture, relayAdvisorResponse } from "./advisor-relay.ts";
 import { PolicyError } from "./policy.ts";
 
@@ -224,6 +236,204 @@ function reviewOptional(payload: SddPayload, keys: readonly string[]): SddPayloa
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Q158 capture binding: ONE marker-scoped ownership gate
+// ---------------------------------------------------------------------------
+const CAPTURE_LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
+
+/** Inputs for {@link assertCaptureOwner}; identity is the envelope session. */
+export interface CaptureBindingRequest {
+  projectDir: string;
+  projectId: string;
+  sessionID: string;
+  operation: string;
+  /** Direct capture: the request's provider-issued lineage. */
+  lineage?: unknown;
+  /** Direct capture: the request's provider-issued expected revision. */
+  expectedRevision?: unknown;
+  /** Relay capture: the stored advisor response whose lineage binds the call. */
+  relayResponseID?: unknown;
+}
+
+function bindingRefusal(
+  operation: string,
+  lineage: string | undefined,
+  code: CaptureBindingCode,
+  reason: string,
+): CaptureBindingError {
+  const subject = lineage === undefined ? "an unnamed lineage" : `lineage ${lineage}`;
+  return new CaptureBindingError(code, `review ${operation} refused for ${subject}: ${reason}`);
+}
+
+/**
+ * Bounded deep scan for the provider-issued current revision. `review status
+ * --next-transition` carries it as a `{"name":"expected-revision","value":…}`
+ * argument in the collecting (and acknowledge) transition.
+ */
+function providerRevision(json: unknown): string | undefined {
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: json, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop()!;
+    if (depth > 12 || value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) stack.push({ value: item, depth: depth + 1 });
+      continue;
+    }
+    const record = value as Record<string, unknown>;
+    if (record.name === "expected-revision" && typeof record.value === "string" && record.value.length > 0) {
+      return record.value;
+    }
+    for (const key of Object.keys(record)) stack.push({ value: record[key], depth: depth + 1 });
+  }
+  return undefined;
+}
+
+function assertOwnership(
+  ctx: SddOpContext,
+  projectId: string,
+  sessionID: string,
+  operation: string,
+  lineage: string,
+): void {
+  const record = readLineageOwner(ctx, projectId, lineage);
+  if (!record || record.projectId !== projectId) {
+    throw bindingRefusal(operation, lineage, CAPTURE_LINEAGE_UNKNOWN, "the ownership record is missing or unreadable");
+  }
+  // The owner key is the broker-resolved envelope session; an identity the
+  // broker store cannot resolve is refused exactly like a foreign session.
+  // Delegation is intentionally unsupported: a distinct child/descendant
+  // session is a non-owner, because the owning session performs every capture.
+  const session = typeof sessionID === "string" && sessionID.length > 0 ? ctx.store.get(sessionID) : undefined;
+  if (!session || record.sessionID !== sessionID) {
+    throw bindingRefusal(operation, lineage, CAPTURE_LINEAGE_NON_OWNER, "the requesting session is not the lineage owner");
+  }
+}
+
+/**
+ * The single capture gate, applied to EVERY lineage. A marker only selects the
+ * external-lens advisor flow; it never turns ownership checking off.
+ *
+ * Direct captures bind owner + revision (the revision is provider truth read
+ * through the existing read-only `reviewStatus`); relay captures bind owner
+ * only — the caller carries no revision there by construction and the relay's
+ * own fresh status refetch stays the revision-freshness control.
+ */
+export async function assertCaptureOwner(ctx: SddOpContext, request: CaptureBindingRequest): Promise<void> {
+  const { operation, projectDir, projectId, sessionID } = request;
+
+  if (request.relayResponseID !== undefined) {
+    const stored = readRelayableLensResponse(ctx, projectId, request.relayResponseID);
+    const lineage = stored.review.lineage;
+    if (typeof lineage !== "string" || !CAPTURE_LINEAGE_RE.test(lineage)) {
+      throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_UNKNOWN, "the stored review lineage is unreadable");
+    }
+    assertOwnership(ctx, projectId, sessionID, operation, lineage);
+    return;
+  }
+
+  const lineage = request.lineage;
+  if (typeof lineage !== "string" || lineage.length === 0) {
+    throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_MISSING, "lineage is missing");
+  }
+  // Never echo an unvalidated lineage: only a review token may reach the message.
+  if (!CAPTURE_LINEAGE_RE.test(lineage)) {
+    throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_UNKNOWN, "lineage is not a review lineage token");
+  }
+
+  assertOwnership(ctx, projectId, sessionID, operation, lineage);
+
+  if (typeof request.expectedRevision !== "string" || request.expectedRevision.length === 0) {
+    throw bindingRefusal(operation, lineage, CAPTURE_REVISION_MISSING, "expectedRevision is missing");
+  }
+  // Status failure is unknown, never non-owner: ownership already passed.
+  const status = await ctx.sddRuntime.reviewStatus({ projectDir, lineage });
+  if (status.status !== 0) {
+    throw bindingRefusal(operation, lineage, CAPTURE_LINEAGE_UNKNOWN, "the provider status is unavailable");
+  }
+  const current = providerRevision(status.json);
+  if (current === undefined) {
+    throw bindingRefusal(operation, lineage, CAPTURE_LINEAGE_UNKNOWN, "the provider reported no current revision");
+  }
+  if (current !== request.expectedRevision) {
+    throw bindingRefusal(
+      operation,
+      lineage,
+      CAPTURE_REVISION_MISMATCH,
+      "expectedRevision does not match the provider's current revision",
+    );
+  }
+}
+
+/**
+ * Resolve the project and run the gate for one builder. An unresolvable
+ * project is a TYPED refusal: without a project id the ownership store cannot
+ * be keyed, so the capture must fail closed instead of passing through.
+ */
+async function gateCapture(
+  ctx: SddOpContext,
+  req: BrokerRequestEnvelope,
+  payload: SddPayload,
+  operation: string,
+): Promise<void> {
+  const projectDir = requireProjectDir(payload);
+  let projectId: string;
+  try {
+    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
+  } catch {
+    const named =
+      typeof payload.lineage === "string" && CAPTURE_LINEAGE_RE.test(payload.lineage)
+        ? payload.lineage
+        : undefined;
+    throw bindingRefusal(
+      operation,
+      named,
+      CAPTURE_LINEAGE_UNKNOWN,
+      "the project does not resolve in the trusted allowlist",
+    );
+  }
+  await assertCaptureOwner(ctx, {
+    projectDir,
+    projectId,
+    sessionID: req.sessionID,
+    operation,
+    ...(payload.inputFromAdvisorResponse !== undefined
+      ? { relayResponseID: payload.inputFromAdvisorResponse }
+      : { lineage: payload.lineage, expectedRevision: payload.expectedRevision }),
+  });
+}
+
+/**
+ * Record ownership for a lineage the broker itself just established. Called
+ * for EVERY supported start/materialize success that yields a lineage_id; the
+ * external-lens marker is applied separately and only for that start kind.
+ */
+function recordEstablishedLineage(
+  ctx: SddOpContext,
+  req: BrokerRequestEnvelope,
+  projectDir: string,
+  operation: string,
+  result: { json: unknown },
+): string | undefined {
+  const lineage = (result.json as { lineage_id?: unknown } | null)?.lineage_id;
+  if (typeof lineage !== "string") return undefined;
+  if (!CAPTURE_LINEAGE_RE.test(lineage)) {
+    throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_UNKNOWN, "the established lineage is unreadable");
+  }
+  let projectId: string;
+  try {
+    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
+  } catch {
+    throw bindingRefusal(
+      operation,
+      lineage,
+      CAPTURE_LINEAGE_UNKNOWN,
+      "the project does not resolve in the trusted allowlist",
+    );
+  }
+  recordLineageOwner(ctx, projectId, lineage, req.sessionID, ctx.store.get(req.sessionID)?.agent);
+  return projectId;
+}
+
 const REVIEW_TRACE_REFUSAL =
   "reviewStart trace must resolve unambiguously outside the project root";
 
@@ -426,10 +636,16 @@ export function buildReviewStartOp(ctx: SddOpContext) {
             failure: `review start ${started.status === null ? "returned no exit status" : `exited ${started.status}`} without a usable lineage_id`,
           },
     );
-    if (externalLenses === true && started.status === 0) {
-      const lineage = (started.json as { lineage_id?: unknown } | null)?.lineage_id;
-      if (typeof lineage === "string") {
-        markExternalLensLineage(ctx, resolveProjectID(projectDir, ctx.config.projects), lineage);
+    // Q158: ownership is recorded for EVERY supported start that yields a
+    // lineage, external-lens or internal, BEFORE any marker is written. The
+    // marker is then applied only to the external-lens start kind, keyed by the
+    // projectId that ownership call resolved (never a second resolution).
+    if (started.status === 0) {
+      const projectId = recordEstablishedLineage(ctx, req, projectDir, "reviewStart", started);
+      const markerLineage =
+        lineage !== undefined && CAPTURE_LINEAGE_RE.test(lineage) ? lineage : undefined;
+      if (externalLenses === true && projectId !== undefined && markerLineage !== undefined) {
+        markExternalLensLineage(ctx, projectId, markerLineage);
       }
     }
     return started;
@@ -446,11 +662,12 @@ export function buildReviewCaptureResultOp(ctx: SddOpContext) {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureResult", req.sessionID, req.agent);
     const projectDir = requireProjectDir(payload);
+    await gateCapture(ctx, req, payload, "reviewCaptureResult");
     if (payload.inputFromAdvisorResponse !== undefined) {
       return relayAdvisorResponse(ctx, projectDir, payload);
     }
     guardExternalLensCapture(ctx, projectDir, payload);
-    return ctx.sddRuntime.reviewCaptureResult({
+    const captured = await ctx.sddRuntime.reviewCaptureResult({
       projectDir,
       ...reviewOptional(payload, [
         "agent",
@@ -467,6 +684,12 @@ export function buildReviewCaptureResultOp(ctx: SddOpContext) {
         "preflight",
       ]),
     });
+    // A materialize route that establishes a lineage records this session as
+    // its owner, exactly like a start; a response without lineage_id is inert.
+    if (payload.materialize === true && captured.status === 0) {
+      recordEstablishedLineage(ctx, req, projectDir, "reviewCaptureResult", captured);
+    }
+    return captured;
   };
 }
 
@@ -475,6 +698,7 @@ export function buildReviewCaptureUnachievableOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureUnachievable", req.sessionID, req.agent);
+    await gateCapture(ctx, req, payload, "reviewCaptureUnachievable");
     return ctx.sddRuntime.reviewCaptureUnachievable({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -496,6 +720,7 @@ export function buildReviewAcknowledgeApprovedOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewAcknowledgeApproved", req.sessionID, req.agent);
+    await gateCapture(ctx, req, payload, "reviewAcknowledgeApproved");
     return ctx.sddRuntime.reviewAcknowledgeApproved({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, ["lineage", "target", "expectedRevision", "token"]),
@@ -508,6 +733,7 @@ export function buildReviewCaptureCorrectionPlanOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureCorrectionPlan", req.sessionID, req.agent);
+    await gateCapture(ctx, req, payload, "reviewCaptureCorrectionPlan");
     return ctx.sddRuntime.reviewCaptureCorrectionPlan({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -527,6 +753,7 @@ export function buildReviewCaptureRefuterOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureRefuter", req.sessionID, req.agent);
+    await gateCapture(ctx, req, payload, "reviewCaptureRefuter");
     return ctx.sddRuntime.reviewCaptureRefuter({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -547,6 +774,7 @@ export function buildReviewCaptureValidationOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureValidation", req.sessionID, req.agent);
+    await gateCapture(ctx, req, payload, "reviewCaptureValidation");
     return ctx.sddRuntime.reviewCaptureValidation({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
