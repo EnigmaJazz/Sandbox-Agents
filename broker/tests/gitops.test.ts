@@ -30,6 +30,8 @@ import {
   GIT_OUTPUT_MAX_BYTES,
   globMatch,
   computeDivergence,
+  exemptUntrackedOutsideDelta,
+  parseNulDelimitedPaths,
   parseLsTreeLines,
   parseLsFilesLines,
   patchPathFor,
@@ -450,5 +452,115 @@ describe("S16 divergence detection", () => {
     expect(tree.get("README.md")).toBe("aaa");
     const files = parseLsFilesLines(["100644 bbb 0\tsrc/a.ts"]);
     expect(files.get("src/a.ts")).toBe("bbb");
+  });
+});
+
+describe("S16 untracked exemption (Q163)", () => {
+  const baseline = new Map([
+    ["src/a.ts", "aaa"],
+    ["src/b.ts", "bbb"],
+  ]);
+  /** The listing shape `git ls-files -o --exclude-standard -z` produces. */
+  const listing = (output: string) => parseNulDelimitedPaths(output);
+
+  test("an untracked, non-ignored file outside the delta is not divergence", () => {
+    const current = new Map(baseline);
+    current.set("AGENTS.md", "untracked");
+    const diverged = computeDivergence(baseline, current);
+    // Positive control: without the exemption the file IS reported.
+    expect(diverged).toEqual(["AGENTS.md"]);
+    expect(
+      exemptUntrackedOutsideDelta(diverged, {
+        baseline: new Set(baseline.keys()),
+        untracked: new Set(["AGENTS.md"]),
+        delta: new Set(["src/a.ts"]),
+      }),
+    ).toEqual([]);
+  });
+
+  test("a path tracked at the baseline but absent from the real index is divergence, never exempt", () => {
+    // `git rm --cached f.txt` plus a worktree edit: the path is in the baseline
+    // tree (tracked), the snapshot index reports a diverged OID, and the real
+    // index no longer holds it, so `ls-files -o` lists it as untracked. Baseline
+    // presence is what makes it a TRACKED change: the exemption must not reach it.
+    const base = new Map([...baseline, ["f.txt", "aaa"]]);
+    const current = new Map(base);
+    current.set("f.txt", "edited after rm --cached");
+    const diverged = computeDivergence(base, current);
+    expect(diverged).toEqual(["f.txt"]);
+    expect(
+      exemptUntrackedOutsideDelta(diverged, {
+        baseline: new Set(base.keys()),
+        untracked: new Set(["f.txt"]),
+        delta: new Set([]),
+      }),
+    ).toEqual(["f.txt"]);
+  });
+
+  test("an untracked file INSIDE the delta is still divergence", () => {
+    const current = new Map(baseline);
+    current.set("notes.md", "untracked at a delta path");
+    const scope = { baseline: new Set(baseline.keys()), untracked: new Set(["notes.md"]), delta: new Set(["notes.md"]) };
+    expect(exemptUntrackedOutsideDelta(computeDivergence(baseline, current), scope)).toEqual(["notes.md"]);
+  });
+
+  test("tracked modifications, deletions and index additions are all reported through the composition", () => {
+    const current = new Map(baseline);
+    current.set("src/a.ts", "edited"); // tracked, modified
+    current.delete("src/b.ts"); // tracked, deleted
+    // `git rm --cached` + an edit: present in the snapshot index, absent from
+    // the baseline, and NOT untracked (it is in the real index), so the
+    // listing below does not contain it.
+    current.set("removed-from-index.ts", "bytes");
+    const diverged = computeDivergence(baseline, current);
+    expect(diverged).toEqual(["removed-from-index.ts", "src/a.ts", "src/b.ts"]);
+    expect(
+      exemptUntrackedOutsideDelta(diverged, {
+        baseline: new Set(baseline.keys()),
+        untracked: new Set(["a-scratch-file.md"]),
+        delta: new Set([]),
+      }),
+    ).toEqual(["removed-from-index.ts", "src/a.ts", "src/b.ts"]);
+  });
+
+  test("an empty listing is a complete empty set, so nothing is exempted", () => {
+    const parsed = listing("");
+    expect(parsed).toEqual({ paths: [], complete: true });
+    const current = new Map(baseline);
+    current.set("scratch.md", "untracked");
+    // No `-o` entry names the file: it is exempted by nothing (fail closed).
+    expect(
+      exemptUntrackedOutsideDelta(computeDivergence(baseline, current), {
+        baseline: new Set(baseline.keys()),
+        untracked: new Set(parsed.paths),
+        delta: new Set([]),
+      }),
+    ).toEqual(["scratch.md"]);
+  });
+
+  test("refuses a missing or malformed scope instead of exempting", () => {
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], undefined as never),
+    ).toThrow(ValidationError);
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], null as never),
+    ).toThrow(ValidationError);
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], { untracked: new Set(), delta: new Set() } as never),
+    ).toThrow(ValidationError);
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], { baseline: new Set(), untracked: new Set() } as never),
+    ).toThrow(ValidationError);
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], { baseline: new Set(), delta: new Set() } as never),
+    ).toThrow(ValidationError);
+    // Arrays are not Sets: a caller passing a path list must not be excused.
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], { baseline: [], untracked: ["x.md"], delta: [] } as never),
+    ).toThrow(ValidationError);
+    // ...including a baseline given as an array while the other two are Sets.
+    expect(() =>
+      exemptUntrackedOutsideDelta(["x.md"], { baseline: ["x.md"], untracked: new Set(), delta: new Set() } as never),
+    ).toThrow(ValidationError);
   });
 });

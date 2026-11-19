@@ -72,6 +72,12 @@ function makeApplyContext(changedPath: string | string[], planRootProtection?: b
       runnerMode: "real",
       spawn: async (argv: string[]) => {
         calls.push(argv);
+        // applyResult is the STRICT S16 path (Q163): it never reads the
+        // untracked listing, so the pre-Q163 single `ls-files` branch stands and
+        // an `-o` vector would be a regression, not something to answer.
+        if (argv.includes("ls-files") && argv.includes("-o")) {
+          throw new Error(`strict apply spawns no untracked listing: ${argv.join(" ")}`);
+        }
         if (argv.includes("ls-files")) return ok("100644 base 0\topenspec/link\n");
         if (argv.includes("ls-tree")) return ok("100644 blob base\topenspec/link\n");
         if (argv.includes("--name-only")) return ok(`${(typeof changedPath === "string" ? [changedPath] : changedPath).join("\0")}\0`);

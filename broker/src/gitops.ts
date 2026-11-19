@@ -310,6 +310,59 @@ export function computeDivergence(baseline: TreeEntries, current: TreeEntries): 
   return diverged.sort();
 }
 
+/** The exemption channel's scope: every set is REQUIRED (a caller cannot silently widen the exemption). */
+export interface UntrackedExemptionScope {
+  /**
+   * Paths the baseline tree holds. A path here is TRACKED: a `git rm --cached`
+   * plus a worktree edit leaves it absent from the real index (so `ls-files -o`
+   * calls it untracked) while its OID still diverges. Tracked change ⇒ divergence.
+   */
+  baseline: ReadonlySet<string>;
+  /** Paths `git ls-files -o --exclude-standard` reports: present in the worktree, absent from the real index, not ignored. */
+  untracked: ReadonlySet<string>;
+  /** The B->C delta the apply will actually touch. A path here is never exempt. */
+  delta: ReadonlySet<string>;
+}
+
+/**
+ * S16 exemption (Q163): an untracked, non-ignored host file that the apply never
+ * touches is NOT divergence. `computeDivergence` materialises the host tree
+ * through `git add -A`, which stages such files, so they show up only on the
+ * current side with no baseline entry.
+ *
+ * Fail closed: every path is reported unless it is absent from the baseline,
+ * untracked, AND outside the delta. Baseline absence is what excludes tracked
+ * changes: `git rm --cached f.txt` followed by a worktree edit removes f.txt from
+ * the real index (so the listing reports it as untracked) while the baseline
+ * still tracks it — that is divergence, never an exemption. An untracked file
+ * the delta writes is never exempt either, because `git apply` would land on top
+ * of it. `scope` is mandatory at runtime as well as in the types: a missing or
+ * malformed scope is a ValidationError, never a silent empty exemption.
+ */
+export function exemptUntrackedOutsideDelta(
+  diverged: readonly string[],
+  scope: UntrackedExemptionScope,
+): string[] {
+  if (scope === null || typeof scope !== "object") {
+    throw new ValidationError("divergence exemption scope is required");
+  }
+  if (
+    !(scope.baseline instanceof Set) ||
+    !(scope.untracked instanceof Set) ||
+    !(scope.delta instanceof Set)
+  ) {
+    throw new ValidationError(
+      "divergence exemption scope requires baseline, untracked and delta path sets",
+    );
+  }
+  const kept: string[] = [];
+  for (const path of diverged) {
+    if (!scope.baseline.has(path) && scope.untracked.has(path) && !scope.delta.has(path)) continue;
+    kept.push(path);
+  }
+  return kept;
+}
+
 /**
  * §19.6: verify the B->C delta applies to the host with `git apply --check`.
  * The argv is constructed here (pure); execution is broker-gated.

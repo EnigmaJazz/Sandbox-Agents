@@ -34,7 +34,7 @@ boundary between broker and OpenCode process; session IDs are opencode-issued.
 | S13 | Session isolation | sessionID → exactly one worker; per-session lock serializes transitions; worker names derived from sessionID. |
 | S14 | Fail closed | Every error path returns an error; FAILED_CLOSED terminal state; no host fallback anywhere; guard also fails closed when broker unreachable. |
 | S15 | No direct worker→host write path | Result crosses via git bundle → import under `refs/opencode-sandbox/result/<id>` → apply is broker-side, gated. |
-| S16 | Divergence detected | `computeDivergence` (baseline tree vs current host tree) before apply; refusal retains result (unit-tested). |
+| S16 | Divergence detected | `computeDivergence` (baseline tree vs current host tree) before apply; refusal retains result (unit-tested). STAGE apply may exempt a host path absent from the pinned stage baseline only when it is also untracked, non-ignored and outside the stage's pinned delta; plain applyResult keeps strict treatment (no exemption); a path the baseline tracks is divergence even when `git rm --cached` later leaves it looking untracked; the B→C delta listing itself is fail-closed (truncated, incomplete or mis-rooted reads refuse). |
 | S17 | Config cannot modify itself | `protectedSecurityFiles` globs (broker src, nono profile, plugins, fragments, systemd unit, scripts, security/acceptance tests, threat model) rejected in apply; changes require manual review. |
 
 ## Direct project-document mutation (`planDocAppend`)

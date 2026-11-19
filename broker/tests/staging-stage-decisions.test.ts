@@ -15,11 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { spawnArgv, type SpawnFn } from "../src/msb.ts";
+import { GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
 import { PolicyError } from "../src/policy.ts";
 import { reviewClonePathFor } from "../src/review-clone.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, reviewStageAtClone, STAGE_ASSESS_FAILED, type OpContext } from "../src/service.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, hostDivergence, reviewStageAtClone, STAGE_ASSESS_FAILED, type OpContext } from "../src/service.ts";
 import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
@@ -408,17 +409,76 @@ describe("apply: owner approval, strict order, pinned ref, fail closed (S80, S81
     expect((await history(f, 1)).filter((x) => x.event === "APPLIED")).toHaveLength(1);
   });
 
-  test("host divergence from the stage baseline is refused, recorded, and the host is not modified", async () => {
+  test("host divergence from the stage baseline is refused, recorded, and the host is not modified (AC1)", async () => {
     const e = fixture();
     await e.decide("stageApprove", 1);
+    const headBefore = git(e.repo, "rev-parse", "HEAD");
     writeFileSync(join(e.repo, "a.txt"), "edited by the owner\n");
     await refusedLeavesHost(e, () => e.decide("stageApply", 1), /diverged/);
     expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
     expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
     expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("APPROVED");
+    // AC1: an apply is a WORKING-TREE operation. It never commits, never moves
+    // HEAD and never rewrites the index, so a refusal leaves the branch history
+    // exactly where it was. Asserted before and after the refusal.
+    expect(git(e.repo, "rev-parse", "HEAD")).toBe(headBefore);
     // reverting the divergence lets the same approval apply (nothing was consumed)
     writeFileSync(join(e.repo, "a.txt"), "a\n");
     expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    // AC1 continued: a SUCCESSFUL apply also leaves HEAD untouched (the change
+    // is in the working tree only, awaiting the owner's commit).
+    expect(git(e.repo, "rev-parse", "HEAD")).toBe(headBefore);
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+  });
+
+  test("Q163: an unrelated untracked host file does not block the apply, while one at a stage-written path does", async () => {
+    // (a) The exempt class: a non-ignored untracked file the stage delta never
+    // touches (HANDOFF.md/ses_*.bundle at this repo's root are the real-world
+    // shape). It must no longer manufacture an S16 refusal.
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked, never applied\n");
+    const headBefore = git(e.repo, "rev-parse", "HEAD");
+    const out = await e.decide("stageApply", 1);
+    expect(out).toMatchObject({ n: 1, state: "APPLIED", applied: true, result: e.s1 });
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLIED"]);
+    // Positive control: the scratch file is genuinely untracked and observable,
+    // so a vacuous fixture (an ignored or tracked file) cannot pass this test.
+    expect(git(e.repo, "status", "--porcelain=v1", "--untracked-files=all")).toBe("?? b.txt\n?? scratch-notes.md");
+    // AC1: the exempting apply is still a WORKING-TREE operation. It never
+    // commits, so HEAD is exactly where it was before the apply.
+    expect(git(e.repo, "rev-parse", "HEAD")).toBe(headBefore);
+
+    // The fail-closed class in the SAME test: an untracked file already sitting
+    // on a path the stage writes means `git apply` would land on top of it.
+    const f = fixture();
+    await f.decide("stageApprove", 1);
+    writeFileSync(join(f.repo, "b.txt"), "untracked at the stage's own path\n");
+    const before = hostFingerprint(f.repo);
+    await expect(f.decide("stageApply", 1)).rejects.toThrow(/diverged/);
+    // Nothing landed: no APPLIED event, host byte-identical including b.txt.
+    expect((await history(f, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(hostFingerprint(f.repo)).toBe(before);
+    expect(readFileSync(join(f.repo, "b.txt"), "utf8")).toBe("untracked at the stage's own path\n");
+  });
+
+  test("Q163: a genuinely empty stage delta fails closed before any host write", async () => {
+    const e = fixture();
+    // Pin stage 1 to the base commit, so the stage's own pinned diff is EMPTY:
+    // the only shape that would produce a `[]` exemption scope.
+    git(e.repo, "update-ref", `${REF(e.chain)}/stage/1`, e.base);
+    await e.decide("stageApprove", 1, { result: e.base });
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked, never applied\n");
+    const before = hostFingerprint(e.repo);
+    // OBSERVED: `git apply --check` refuses empty input ("No valid patches in
+    // input"), so the shared apply path fails closed. The `[]` scope is
+    // therefore inert in production: it can never reach a successful apply, so
+    // it can never exempt anything.
+    await expect(e.decide("stageApply", 1, { result: e.base })).rejects.toThrow(/git apply --check failed/);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(hostFingerprint(e.repo)).toBe(before);
+    expect(readFileSync(join(e.repo, "scratch-notes.md"), "utf8")).toBe("untracked, never applied\n");
   });
 
   test("a symlink in the stage diff is refused (existing apply rule)", async () => {
@@ -770,6 +830,344 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     await refusedLeavesHost(e, () => e.decide("stageApply", 1), /reviewed candidate/);
     expect((await history(e, 1)).map((event) => event.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
     expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
+  });
+});
+
+describe("Q163: S16 untracked exemption against a real repository", () => {
+  /** The divergence of the fixture's host against its base commit, SCOPED to `delta`. */
+  const divergence = (e: Env, delta: string[]): Promise<string[]> =>
+    hostDivergence(e.ctx, "w1", "repo", e.base, delta);
+  /** The divergence on the STRICT path (no delta argument): nothing is exempt. */
+  const strictDivergence = (e: Env): Promise<string[]> =>
+    hostDivergence(e.ctx, "w1", "repo", e.base);
+  /** The raw listing the exemption is built from (the fixture's own git, not the broker's). */
+  const untracked = (e: Env): string[] =>
+    git(e.repo, "ls-files", "-o", "--exclude-standard").split("\n").filter((line) => line.length > 0);
+  /** Record every spawn the broker issues, so "which listing ran" is asserted structurally. */
+  const spySpawns = (e: Env): string[][] => {
+    const calls: string[][] = [];
+    const original = e.ctx.git.spawn;
+    e.ctx.git.spawn = async (argv: string[], opts?: Parameters<typeof original>[1]) => {
+      calls.push(argv);
+      return original(argv, opts);
+    };
+    return calls;
+  };
+  /** Wrap the real spawn so the untracked listing fails closed in one of three ways. */
+  const breakListing = (e: Env, mode: "status" | "truncated" | "incomplete"): void => {
+    const original = e.ctx.git.spawn;
+    e.ctx.git.spawn = async (argv: string[], opts?: Parameters<typeof original>[1]) => {
+      if (argv.includes("-o") && argv.includes("--exclude-standard")) {
+        if (mode === "status") return { status: 128, stdout: "", stderr: "fatal: listing failed", timedOut: false };
+        if (mode === "truncated") return { status: 0, stdout: "scratch.md\u0000", stderr: "", timedOut: false, outputTruncated: true };
+        // Non-empty and unterminated: parseNulDelimitedPaths reports complete:false.
+        return { status: 0, stdout: "scratch.md", stderr: "", timedOut: false };
+      }
+      return original(argv, opts);
+    };
+  };
+
+  test("STRICT path (:369): the same untracked file IS divergence and no listing is read", async () => {
+    const e = fixture();
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked\n");
+    // Positive control for the exemption below: the file is genuinely untracked.
+    expect(untracked(e)).toEqual(["scratch-notes.md"]);
+
+    const strictCalls = spySpawns(e);
+    // applyResult's path passes no delta, so nothing is exempt: pre-Q163
+    // semantics exactly. This is the assertion that the feature did not widen
+    // the free apply path.
+    expect(await strictDivergence(e)).toEqual(["scratch-notes.md"]);
+    // STRUCTURAL: the strict call issues no untracked listing at all. These three
+    // spawns are the whole strict surface (`add -A`, `ls-files -s`, `ls-tree`),
+    // so nothing could have produced an exemption decision.
+    expect(strictCalls.map((argv) => argv.slice(1, 3).join(" "))).toEqual([
+      "add -A",
+      "ls-files -s",
+      "ls-tree -r",
+    ]);
+    expect(strictCalls[2]).toEqual(["git", "ls-tree", "-r", e.base]);
+    expect(strictCalls.some((argv) => argv.includes("-o"))).toBe(false);
+
+    // Positive control for the vector being asserted: the SCOPED path on the
+    // same host DOES spawn it, and exempts the same file.
+    const scopedCalls = spySpawns(e);
+    expect(await divergence(e, [])).toEqual([]);
+    expect(scopedCalls.some((argv) => argv.includes("-o") && argv.includes("--exclude-standard"))).toBe(true);
+  });
+
+  test("AC2: a bit-identical untracked copy at a stage-written path still refuses", async () => {
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    // EXACTLY the bytes the stage writes, so no content comparison could ever
+    // excuse it: the refusal must come from the path, not from the diff.
+    writeFileSync(join(e.repo, "b.txt"), "b\n");
+    const before = hostFingerprint(e.repo);
+    await expect(e.decide("stageApply", 1)).rejects.toThrow(/diverged/);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(hostFingerprint(e.repo)).toBe(before);
+    // The error NAMES the path, so the owner can act on it.
+    const shown = (await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage;
+    expect(shown.history.at(-1).reason).toMatch(/b\.txt/);
+    // Removing ONLY the obstruction lets the same approval apply.
+    rmSync(join(e.repo, "b.txt"));
+    expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+  });
+
+  test("AC3: a tracked edit, a tracked deletion and a staged addition outside the delta all refuse", async () => {
+    // Each case: refuse, then restore, then apply — so the refusal is the
+    // obstruction and not a broken fixture.
+    const edit = fixture();
+    await edit.decide("stageApprove", 1);
+    writeFileSync(join(edit.repo, "a.txt"), "edited\n");
+    await expect(edit.decide("stageApply", 1)).rejects.toThrow(/diverged/);
+    writeFileSync(join(edit.repo, "a.txt"), "a\n");
+    expect((await edit.decide("stageApply", 1)).state).toBe("APPLIED");
+
+    const deletion = fixture();
+    await deletion.decide("stageApprove", 1);
+    rmSync(join(deletion.repo, "a.txt"));
+    await expect(deletion.decide("stageApply", 1)).rejects.toThrow(/diverged/);
+    // A tracked path the host no longer has is divergence, never an exemption.
+    expect((await history(deletion, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    writeFileSync(join(deletion.repo, "a.txt"), "a\n");
+    expect((await deletion.decide("stageApply", 1)).state).toBe("APPLIED");
+
+    // SPEC-PRE FINDING (the exemption's sharpest edge): a STAGED addition outside
+    // the delta. `git add scratch.md` puts the path in the REAL index, so the
+    // untracked listing never names it — it must be divergence, not exempt.
+    const staged = fixture();
+    await staged.decide("stageApprove", 1);
+    writeFileSync(join(staged.repo, "scratch.md"), "staged, outside the delta\n");
+    git(staged.repo, "add", "scratch.md");
+    expect(untracked(staged)).toEqual([]); // the positive control: it is NOT in `-o`
+    await expect(staged.decide("stageApply", 1)).rejects.toThrow(/diverged/);
+    expect((await history(staged, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(existsSync(join(staged.repo, "b.txt"))).toBe(false);
+    // Restore = unstage; the file stays untracked and is then genuinely exempt.
+    git(staged.repo, "rm", "--cached", "-q", "scratch.md");
+    expect((await staged.decide("stageApply", 1)).state).toBe("APPLIED");
+    expect(readFileSync(join(staged.repo, "b.txt"), "utf8")).toBe("b\n");
+  });
+
+  test("AC4: two real stages — the applied file is untracked, and the next stage is scoped to its own delta", async () => {
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    // POSITIVE CONTROL for the whole test: the apply wrote the working tree only.
+    // b.txt is NOT in the real index (no `git add`, no commit), so `ls-files`
+    // reports nothing for it and status calls it untracked. If apply had touched
+    // the index this precondition would be false and the test vacuous.
+    expect(git(e.repo, "ls-files", "b.txt")).toBe("");
+    expect(git(e.repo, "status", "--porcelain=v1", "--untracked-files=all")).toBe("?? b.txt");
+
+    // Stage 2 adds c.txt on top of stage 1 (a plain, non-S17 path). The commit is
+    // built on a branch, which needs the working tree clear of the untracked
+    // b.txt the apply just wrote: the file is restored byte-identical afterwards,
+    // so the divergence checks below see exactly the post-apply host.
+    rmSync(join(e.repo, "b.txt"));
+    git(e.repo, "checkout", "-q", "-b", "plain2", e.s1);
+    writeFileSync(join(e.repo, "c.txt"), "c\n");
+    git(e.repo, "add", "-A");
+    git(e.repo, "commit", "-q", "-m", "plain stage 2");
+    const c = git(e.repo, "rev-parse", "HEAD");
+    git(e.repo, "checkout", "-q", "main");
+    writeFileSync(join(e.repo, "b.txt"), "b\n");
+    git(e.repo, "update-ref", `${REF(e.chain)}/stage/2`, c);
+    await e.decide("stageApprove", 2, { result: c });
+
+    // (1) b.txt modified: still untracked, and it is NOT in stage 2's delta, so
+    // the only reason it can refuse is stage 2's baseline (s1) holding it as a
+    // tracked path — the exemption must not reach a tracked-at-baseline file.
+    writeFileSync(join(e.repo, "b.txt"), "modified after stage 1\n");
+    const before = hostFingerprint(e.repo);
+    await expect(e.decide("stageApply", 2, { result: c })).rejects.toThrow(/diverged/);
+    expect((await history(e, 2)).map((x) => x.event)).toContain("APPLY_REFUSED");
+    expect(hostFingerprint(e.repo)).toBe(before);
+    expect(existsSync(join(e.repo, "c.txt"))).toBe(false);
+
+    // (2) b.txt deleted: a tracked path missing from the host is divergence too.
+    rmSync(join(e.repo, "b.txt"));
+    await expect(e.decide("stageApply", 2, { result: c })).rejects.toThrow(/diverged/);
+    expect(existsSync(join(e.repo, "c.txt"))).toBe(false);
+
+    // (3) restore the exact "b\n" the stage pinned, PLUS an unrelated untracked
+    // scratch file. Both are outside stage 2's delta, so the exemption MACHINERY
+    // must be active — mere containment ("nothing untracked at all") would not
+    // prove it, because the scratch file has to be seen and excused.
+    writeFileSync(join(e.repo, "b.txt"), "b\n");
+    writeFileSync(join(e.repo, "scratch-notes.md"), "unrelated untracked\n");
+    expect(untracked(e)).toEqual(["b.txt", "scratch-notes.md"]);
+    expect((await e.decide("stageApply", 2, { result: c })).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, "c.txt"), "utf8")).toBe("c\n");
+    // Still working-tree only after the second apply.
+    expect(git(e.repo, "ls-files", "c.txt")).toBe("");
+  });
+
+  test("AC5-exemption: the listing reads the REAL index, pins the exclude rules and is byte-capped", async () => {
+    const e = fixture();
+    const seen: { argv: string[]; opts?: Parameters<Parameters<typeof hostDivergence>[0]["git"]["spawn"]>[1] }[] = [];
+    const original = e.ctx.git.spawn;
+    e.ctx.git.spawn = async (argv, opts) => {
+      seen.push({ argv, opts });
+      return original(argv, opts);
+    };
+    expect(await divergence(e, ["b.txt"])).toEqual([]);
+    const listing = seen.find((s) => s.argv.includes("-o") && s.argv.includes("--exclude-standard"));
+    expect(listing).toBeDefined();
+    // POST-4 (pin-both-or-neither): the listing must NOT inherit the snapshot's
+    // temp index, or it would report the just-staged files as "untracked" and
+    // exempt precisely what the snapshot call staged.
+    expect(listing?.opts?.env?.GIT_INDEX_FILE).toBeUndefined();
+    expect(listing?.opts?.env?.GIT_DIR).toBe(join(e.repo, ".git"));
+    // The cap is load-bearing: without it the spawn's default bound applies and an
+    // over-cap listing is silently truncated instead of refused by outputTruncated.
+    expect(listing?.opts?.maxOutputBytes).toBe(GIT_OUTPUT_MAX_BYTES);
+    // The exclude-rule pins are on the listing AND on every snapshot spawn, so the
+    // three can never resolve `.git/info/exclude` differently.
+    expect(listing?.opts?.env?.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(listing?.opts?.env?.GIT_TERMINAL_PROMPT).toBe("0");
+    for (const token of ["add", "-s", "ls-tree"]) {
+      const spawn = seen.find((s) => s.argv.includes(token) && !s.argv.includes("-o"));
+      expect(spawn, token).toBeDefined();
+      expect(spawn?.opts?.env?.GIT_CONFIG_NOSYSTEM, token).toBe("1");
+      expect(spawn?.opts?.env?.GIT_TERMINAL_PROMPT, token).toBe("0");
+      expect(spawn?.opts?.env?.GIT_INDEX_FILE, token).toBeDefined();
+    }
+  });
+
+  test("AC5-exemption: every untracked-listing read failure refuses the stage and keeps the host", async () => {
+    for (const mode of ["status", "truncated", "incomplete"] as const) {
+      const e = fixture();
+      await e.decide("stageApprove", 1);
+      breakListing(e, mode);
+      const before = hostFingerprint(e.repo);
+      // The listing is the ONLY exemption channel, so a partial answer must
+      // never be read as "nothing is untracked": refuse instead.
+      await expect(e.decide("stageApply", 1)).rejects.toThrow(/cannot list untracked host files/);
+      expect(hostFingerprint(e.repo)).toBe(before);
+      expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
+      // Recorded as a clean refusal, and the stage stays APPROVED so the owner
+      // can retry once the host is fit to read.
+      expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+      expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("APPROVED");
+    }
+  });
+
+  test("an ignored scratch file is neither untracked nor divergence", async () => {
+    const e = fixture();
+    mkdirSync(join(e.repo, ".git/info"), { recursive: true });
+    writeFileSync(join(e.repo, ".git/info/exclude"), "ignored-scratch.log\n");
+    writeFileSync(join(e.repo, "ignored-scratch.log"), "ignored\n");
+    // The exclude rule is what removes it from the listing: with it the file is
+    // invisible to `-o --exclude-standard`, so the exemption is not even needed.
+    expect(untracked(e)).toEqual([]);
+    expect(await divergence(e, [])).toEqual([]);
+    // Positive control: the same file without the exclusion IS listed, so the
+    // empty listing above is a property of the rule, not of the fixture.
+    rmSync(join(e.repo, ".git/info/exclude"));
+    expect(untracked(e)).toEqual(["ignored-scratch.log"]);
+  });
+
+  test("a tracked edit is divergence", async () => {
+    const e = fixture();
+    writeFileSync(join(e.repo, "a.txt"), "edited by the owner\n");
+    // Not in `-o` (it is tracked), so no exemption can apply.
+    expect(untracked(e)).toEqual([]);
+    expect(await divergence(e, [])).toEqual(["a.txt"]);
+  });
+
+  test("an untracked file inside the delta is divergence, and the same file outside it is excused", async () => {
+    const e = fixture();
+    writeFileSync(join(e.repo, "b.txt"), "untracked at a stage-written path\n");
+    expect(untracked(e)).toEqual(["b.txt"]);
+    // The delta writes b.txt: `git apply` would land on top of an untracked file.
+    expect(await divergence(e, ["b.txt"])).toEqual(["b.txt"]);
+    // A delta that does not write it (the fix's normal case): excused.
+    expect(await divergence(e, ["a.txt"])).toEqual([]);
+    expect(await divergence(e, [])).toEqual([]);
+  });
+
+  test("a real `git rm --cached` plus a worktree edit is divergence, never exempt", async () => {
+    const e = fixture();
+    // The binding: a tracked change IS divergence. `rm --cached` removes the path
+    // from the real index (so the listing calls it untracked) while the baseline
+    // still tracks it: only baseline presence can tell them apart.
+    git(e.repo, "rm", "--cached", "-q", "a.txt");
+    writeFileSync(join(e.repo, "a.txt"), "edited after rm --cached\n");
+    expect(untracked(e)).toEqual(["a.txt"]);
+    // Positive control: a genuinely new file alongside it IS excused, so this
+    // test cannot pass by exempting nothing at all.
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked\n");
+    expect(await divergence(e, [])).toEqual(["a.txt"]);
+    // Same result when the stage's own delta names a.txt: tracked presence, not
+    // the delta, is what reports it.
+    expect(await divergence(e, ["a.txt"])).toEqual(["a.txt"]);
+  });
+
+  test("a malformed or missing delta scope fails closed before any listing", async () => {
+    const e = fixture();
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked\n");
+    for (const bad of [["../escape.md"], ["/abs.md"], ["a\\b.md"], ["a\u0000b.md"], [""], [5 as unknown as string]]) {
+      await expect(divergence(e, bad)).rejects.toThrow(/delta path/);
+    }
+    // Positive control: the safe delta does read the host and finds nothing.
+    expect(await divergence(e, ["a.txt"])).toEqual([]);
+  });
+
+  test("a null delta scope fails closed as a StateError, never as a TypeError", async () => {
+    const e = fixture();
+    // `null` can only arrive through an untyped seam, but it must be refused by
+    // the same guard as a malformed entry rather than crash on iteration.
+    await expect(hostDivergence(e.ctx, "w1", "repo", e.base, null as unknown as string[])).rejects.toThrow(
+      /delta path list is not an array/,
+    );
+    expect(await divergence(e, ["a.txt"])).toEqual([]); // positive control: the fixture still works
+  });
+
+  test("an operator-exported GIT_INDEX_FILE fails closed instead of exempting host-index files", async () => {
+    const e = fixture();
+    writeFileSync(join(e.repo, "scratch-notes.md"), "untracked\n");
+    const saved = process.env.GIT_INDEX_FILE;
+    process.env.GIT_INDEX_FILE = join(e.repo, ".git", "index");
+    try {
+      // Merge-mode child env cannot UNSET a key, so the guard must refuse
+      // before the listing: an inherited real index would make every
+      // host-index-tracked file look untracked and exempt.
+      await expect(divergence(e, [])).rejects.toThrow(/GIT_INDEX_FILE is set in the broker environment/);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_INDEX_FILE;
+      else process.env.GIT_INDEX_FILE = saved;
+    }
+    // Positive control: with the variable gone the same call succeeds.
+    expect(await divergence(e, [])).toEqual([]);
+  });
+
+  test("stageApply refuses through the exported-GIT_INDEX_FILE guard and records the refusal", async () => {
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    const before = hostFingerprint(e.repo);
+    const saved = process.env.GIT_INDEX_FILE;
+    process.env.GIT_INDEX_FILE = join(e.repo, ".git", "index");
+    try {
+      // Stage level, not just the helper: the refusal must come from the
+      // exported variable (never a silent exemption) and must be recorded as a
+      // clean APPLY_REFUSED, leaving the host untouched and the record
+      // inspectable back at APPROVED.
+      await expect(e.decide("stageApply", 1)).rejects.toThrow(/GIT_INDEX_FILE is set in the broker environment/);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_INDEX_FILE;
+      else process.env.GIT_INDEX_FILE = saved;
+    }
+    expect(hostFingerprint(e.repo)).toBe(before);
+    expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect((await e.dispatch("stageShow", "rev", { chainID: e.chain, n: 1 })).stage.state).toBe("APPROVED");
+    // Positive control: with the variable restored, the same approval applies,
+    // so the refusal above was the guard and not a broken fixture.
+    expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
   });
 });
 

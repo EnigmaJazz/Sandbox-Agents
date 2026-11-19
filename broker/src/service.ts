@@ -90,6 +90,7 @@ import {
   GIT_OUTPUT_MAX_BYTES,
   classifyRawDiff,
   computeDivergence,
+  exemptUntrackedOutsideDelta,
   parseLsFilesLines,
   parseLsTreeLines,
 } from "./gitops.ts";
@@ -2959,8 +2960,35 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       {},
     );
 
-    // §19.1 / S16: host must still match the baseline the worker was built from.
-    const divergence = await hostDivergence(ctx, req.sessionID, projectID, baselineRefName);
+    // Both pre-apply reads can throw, and a throw here leaves the record at
+    // APPLY_PENDING: transition back to RESULT_READY with the error, exactly as
+    // the divergence refusal below does, so the result stays inspectable. The
+    // wrap covers BOTH calls, in the order they run below.
+    const failBeforeApply = (err: unknown): never => {
+      ctx.store.transition(req.sessionID, "APPLY_PENDING", "RESULT_READY", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    };
+    let divergence: string[];
+    let changed: string[];
+    try {
+      // §19.1 / S16: host must still match the baseline the worker was built
+      // from. Q163 STRICT SCOPE: this path supplies no delta, so no untracked
+      // host file is exempt and the comparison is exactly the pre-Q163 one. Only
+      // the chained apply (staging-chain stageApply) scopes this check, passing
+      // the stage's own pinned delta for that.
+      divergence = await hostDivergence(ctx, req.sessionID, projectID, baselineRefName);
+      // §19.2-5: inspect changed paths; reject protected/symlink/submodule.
+      changed = await changedPathsBetween(
+        ctx,
+        projectID,
+        baselineRefName,
+        resultRefName,
+      );
+    } catch (err) {
+      return failBeforeApply(err);
+    }
     if (divergence.length > 0) {
       ctx.store.transition(req.sessionID, "APPLY_PENDING", "RESULT_READY", {
         error: `host diverged from baseline; result retained for reconciliation (${divergence.slice(0, 10).join(", ")})`,
@@ -2971,13 +2999,6 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       );
     }
 
-    // §19.2-5: inspect changed paths; reject protected/symlink/submodule.
-    const changed = await changedPathsBetween(
-      ctx,
-      projectID,
-      baselineRefName,
-      resultRefName,
-    );
     // S7/S17 protections are evaluated first and retain their existing refusal.
     const rejectedProtected = checkProtectedPaths(changed, [
       ...ctx.config.protectedPaths,
@@ -3110,13 +3131,60 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
     };
 }
 
-/** S16: compare current host tree with the baseline tree. */
+/** Control characters are never legitimate in a repo-relative path. */
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Q163: the delta is the ONLY exemption channel for the S16 untracked rule, so
+ * every entry must be a plain, repository-relative path. A malformed entry is a
+ * StateError: exempting on an unvalidated string could excuse a real divergence.
+ */
+function assertDeltaPaths(deltaPaths: unknown): void {
+  // The parameter is optional, so only an untyped seam can pass a non-list. It
+  // must fail closed with THIS StateError, never a TypeError from iterating it.
+  if (!Array.isArray(deltaPaths)) {
+    throw new StateError("cannot scope host divergence: delta path list is not an array");
+  }
+  for (const path of deltaPaths) {
+    if (typeof path !== "string" || path.length === 0) {
+      throw new StateError("cannot scope host divergence: delta path is not a non-empty string");
+    }
+    if (
+      CONTROL_CHARS_RE.test(path) ||
+      path.startsWith("/") ||
+      path.includes("\\") ||
+      path.split("/").includes("..")
+    ) {
+      throw new StateError(`cannot scope host divergence: unsafe delta path ${JSON.stringify(path)}`);
+    }
+  }
+}
+
+/**
+ * S16: compare current host tree with the baseline tree.
+ *
+ * Q163: `deltaPaths` is OPTIONAL and the exemption triggers on its PRESENCE, not
+ * its truthiness.
+ *   - `undefined` (the default, and what applyResult passes): the STRICT scope.
+ *     No untracked path list is read and nothing is exempt, so the result is
+ *     exactly the pre-Q163 `computeDivergence` comparison. The free apply path
+ *     is not widened by this feature.
+ *   - a path list, INCLUDING `[]`: the exemption scope. An untracked, non-ignored
+ *     host path outside the list is not divergence; `[]` therefore means "this
+ *     delta touches nothing", which is only correct for a genuine no-op delta
+ *     and is why the caller must supply a COMPLETE listing.
+ * The chained apply (staging-chain stageApply) is the only exemption caller, and
+ * it refuses a stage whose delta is unavailable rather than coercing to `[]`.
+ */
 export async function hostDivergence(
   ctx: OpContext,
   sessionID: string,
   projectID: string,
   baselineRefName: string,
+  deltaPaths?: readonly string[],
 ): Promise<string[]> {
+  const scoped = deltaPaths !== undefined;
+  if (deltaPaths !== undefined) assertDeltaPaths(deltaPaths);
   const project = findProject(ctx.config.projects, projectID);
   if (!project) throw new StateError("no projects configured");
   const gitDir = gitDirFor(project.path);
@@ -3131,8 +3199,30 @@ export async function hostDivergence(
   // `git add -A` would then reuse it as the staging index. Unlink it so
   // staging always starts clean; the finally below still removes it.
   removeArtifact({ kind: "divergence_index", path: tmpIndex });
+  if (scoped) {
+    // Q163 fail-closed guard, EXEMPTION BRANCH ONLY: the exemption is decided by
+    // the untracked listing below, and merge-mode child env is
+    // `{ ...process.env, ...env }` (msb.ts childEnvironment), which cannot
+    // UNSET a key. An operator-exported GIT_INDEX_FILE would make that listing
+    // read the real index and build a phantom untracked set that exempts
+    // host-index-tracked files. The strict branch reads no such listing, so it
+    // needs no guard and keeps its pre-Q163 behaviour exactly.
+    if (process.env.GIT_INDEX_FILE !== undefined) {
+      throw new StateError(
+        "cannot read host working tree: GIT_INDEX_FILE is set in the broker environment; S16 divergence cannot be scoped safely",
+      );
+    }
+  }
   try {
-    const env = { GIT_DIR: gitDir, GIT_INDEX_FILE: tmpIndex };
+    // D7: the exclude-rule resolution (GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT)
+    // is pinned on EVERY snapshot spawn, strict or scoped, so a listing can never
+    // resolve `.git/info/exclude` differently from the `add -A` snapshot.
+    const env = {
+      GIT_DIR: gitDir,
+      GIT_INDEX_FILE: tmpIndex,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+    };
     const currentTree = await ctx.git.spawn(["git", "add", "-A", "--"], {
       env,
       cwd: project.path,
@@ -3148,18 +3238,67 @@ export async function hostDivergence(
       cwd: project.path,
       timeoutMs: 60_000,
     });
+    // Q163: which host paths are untracked and non-ignored. GIT_INDEX_FILE is
+    // deliberately ABSENT: this spawn must consult the real index, never the
+    // throwaway one the snapshot just wrote. Strict mode never runs it.
+    const untracked = scoped
+      ? await untrackedHostPaths(ctx, gitDir, project.path)
+      : undefined;
     const baseline = await ctx.git.spawn(
       ["git", "ls-tree", "-r", baselineRefName],
       { env, timeoutMs: 60_000 },
     );
-    return computeDivergence(
-      parseLsTreeLines(baseline.stdout.split("\n")),
+    const baselineEntries = parseLsTreeLines(baseline.stdout.split("\n"));
+    const diverged = computeDivergence(
+      baselineEntries,
       parseLsFilesLines(lsFiles.stdout.split("\n")),
     );
+    if (!scoped) return diverged;
+    return exemptUntrackedOutsideDelta(diverged, {
+      baseline: new Set(baselineEntries.keys()),
+      untracked: new Set(untracked),
+      delta: new Set(deltaPaths),
+    });
   } finally {
     // The temp index is scratch: never leave it behind, even on a throw.
     removeArtifact({ kind: "divergence_index", path: tmpIndex });
   }
+}
+
+/**
+ * Q163: the untracked, non-ignored host paths an exemption may consider.
+ *
+ * Reads the REAL index (`GIT_INDEX_FILE` deliberately absent) and fails closed on
+ * every partial answer: a non-zero status, a byte-capped (truncated) listing, or
+ * output that does not end on a NUL delimiter. A silent subset here would exempt
+ * untracked files it never saw.
+ */
+async function untrackedHostPaths(
+  ctx: OpContext,
+  gitDir: string,
+  projectPath: string,
+): Promise<string[]> {
+  const listing = await ctx.git.spawn(
+    ["git", "ls-files", "-o", "--exclude-standard", "-z"],
+    {
+      env: { GIT_DIR: gitDir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+      cwd: projectPath,
+      timeoutMs: 60_000,
+      maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
+    },
+  );
+  if (listing.status !== 0 || listing.outputTruncated === true) {
+    throw new StateError(
+      `cannot list untracked host files: ${listing.outputTruncated === true ? "output truncated" : listing.stderr.trim()}`,
+    );
+  }
+  const parsed = parseNulDelimitedPaths(listing.stdout);
+  // Empty output is already a complete empty listing; anything else must end in
+  // NUL or the path list is incomplete and fails closed.
+  if (!parsed.complete) {
+    throw new StateError("cannot list untracked host files: output incomplete");
+  }
+  return parsed.paths;
 }
 
 /** §19.2: changed paths between baseline B and result C. */
@@ -3174,10 +3313,23 @@ async function changedPathsBetween(
   const gitDir = gitDirFor(project.path);
   const raw = await ctx.git.spawn(
     buildChangedPathsArgv(baselineRefName, resultRefName),
-    { env: { GIT_DIR: gitDir }, timeoutMs: 60_000 },
+    {
+      env: { GIT_DIR: gitDir },
+      // Q163 fail-closed: the delta is the ONLY exemption channel for the S16
+      // untracked rule, so a partial listing must be refused, never parsed. An
+      // explicit cap makes the truncation flag trustworthy at a known bound (a
+      // cap landing exactly on a NUL boundary would otherwise parse as a
+      // complete SUBSET and silently exempt real divergence), and the explicit
+      // cwd pins the `-- .` pathspec the argv carries to the project root.
+      cwd: project.path,
+      timeoutMs: 60_000,
+      maxOutputBytes: GIT_OUTPUT_MAX_BYTES,
+    },
   );
-  if (raw.status !== 0) {
-    throw new StateError(`cannot diff result: ${raw.stderr.trim()}`);
+  if (raw.status !== 0 || raw.outputTruncated === true) {
+    throw new StateError(
+      `cannot diff result: ${raw.outputTruncated === true ? "output truncated" : raw.stderr.trim()}`,
+    );
   }
   const parsed = parseNulDelimitedPaths(raw.stdout);
   if (!parsed.complete) {
