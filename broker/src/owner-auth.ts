@@ -71,6 +71,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PolicyError } from "./policy.ts";
+import type { ConsentCandidate } from "./types.ts";
 
 /** Literal single-component name; it is not — and cannot be — under review-clones. */
 export const OWNER_CREDENTIAL_FILE_NAME = "owner-credential";
@@ -81,8 +82,16 @@ export const OWNER_PROOF_WINDOW_MS = 120_000;
 /**
  * Signed-preimage version. v2 keeps the wire format `timestamp.tag` but
  * authenticates the timestamp, so a v1 proof can never be renewed (F3).
+ *
+ * v3 (Q162) appends the optional host candidate as a 7th preimage element, so a
+ * proof issued for one candidate cannot authorize another — including the same
+ * 40 characters under the other kind, or the candidate-less legacy shape. A
+ * 6-element preimage can never be confused with a 7-element one, and the kind
+ * lives INSIDE the serialized object, so no field boundary shifts. The bump is
+ * unconditional and accepted: broker and CLI ship as one artifact in this repo,
+ * and a pre-bump proof fails closed (the 120 s window makes that harmless).
  */
-const OWNER_PROOF_PREFIX = "opencode-sandbox-owner-proof-v2";
+const OWNER_PROOF_PREFIX = "opencode-sandbox-owner-proof-v3";
 const OWNER_CREDENTIAL_MODE = 0o600;
 const PROOF_RE = /^([0-9]{1,15})\.([0-9a-f]{64})$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
@@ -126,6 +135,15 @@ export interface OwnerProofFields {
   /** Label list in request order: a different set or order changes the tag. */
   labels: readonly string[];
   note: string;
+  /**
+   * Q162: the canonical VALIDATED candidate object (commit or branch selector),
+   * bound into the preimage as the 7th element ONLY when present — see
+   * ownerProofBinding below. The broker builds it from the validated payload and
+   * never from the raw request bytes. It is never normalized: the whole array is
+   * JSON-serialized, so the key order INSIDE this object is part of the signed
+   * bytes.
+   */
+  candidate?: ConsentCandidate;
 }
 
 /** The broker state directory sandboxctl must read the credential from (mirrors config.ts). */
@@ -389,9 +407,15 @@ function assertStateDirNotSymlink(stateRoot: string): void {
  * Unambiguous binding string: JSON escaping makes field boundaries explicit. The
  * issued-at timestamp is part of the signed message (F3), and both the signer and
  * the verifier build this string from the SAME timestamp value in the proof.
+ *
+ * Q162: the candidate is appended as a 7th element ONLY when the statement names
+ * one, so a legacy 6-element preimage keeps verifying and can never collide with
+ * a candidate-bearing one.
  */
 function ownerProofBinding(operation: string, fields: OwnerProofFields, issuedAt: number): string {
-  return JSON.stringify([OWNER_PROOF_PREFIX, operation, fields.projectDir, fields.labels, fields.note, issuedAt]);
+  const bound = [OWNER_PROOF_PREFIX, operation, fields.projectDir, fields.labels, fields.note, issuedAt];
+  if (fields.candidate !== undefined) bound.push(fields.candidate);
+  return JSON.stringify(bound);
 }
 
 /** Build a proof (`timestamp.hmac`) for one operation and payload. */

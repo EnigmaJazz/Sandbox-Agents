@@ -1317,12 +1317,15 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   advisorRead: ["id"],
   advisorRespond: ["id", "status", "verdict", "findings", "reviewerResult"],
   evidenceKeep: ["requestId", "paths"],
-  // P1e t2: owner-only advance consent (sandboxctl only; never an agent tool). No lineage, chain or
-  // candidate field exists yet: t2 only records the day-stamped owner statement and its audit events.
+  // P1e t2: owner-only advance consent (sandboxctl only; never an agent tool). No lineage or chain field
+  // is accepted from a request: the broker derives consumption itself.
   // `ownerProof` is the broker-verified request proof (owner-auth.ts); it is never echoed back.
-  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof"],
+  // Q162: `candidate` binds a statement to one host candidate (commit or branch). It is admitted on the
+  // two WRITING operations only, and it is bound into the proof; `reviewConsentList` stays a full dump
+  // with no selector, so a list can never be narrowed to one candidate.
+  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate"],
   reviewConsentList: ["projectDir", "ownerProof"],
-  reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof"],
+  reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof", "candidate"],
 };
 
 export function assertPayloadKeys(operation: string, payload: unknown): void {

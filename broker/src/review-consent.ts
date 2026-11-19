@@ -1,6 +1,8 @@
 /**
  * Advance-consent records for native review, P1e t2
- * (odd/tasks/q102-p1e-advance-consent.md).
+ * (odd/tasks/q102-p1e-advance-consent.md), extended by Q162
+ * (odd/tasks/q162-direct-commit-consent.md) with day-scoped consent for D40
+ * DIRECT commits.
  *
  * NOT INSTALLED: S17 security component (broker/src/**). The OWNER reviews the
  * diff and installs it by hand. Nothing here starts a review, runs a process or
@@ -11,6 +13,48 @@
  * labels; there is no project-, lane- or wildcard-level blanket form. t2 RECORDS
  * the day-stamped statement and its audit events; t3 CONSUMES one record at
  * review start (`reviewStart`) and enforces expiry and revocation there.
+ *
+ * Q162 CANDIDATE AXIS: a statement may additionally name ONE host candidate —
+ * `{kind:"commit",sha}` (full lowercase 40-hex) or `{kind:"branch",name}`. The
+ * label stays required; uniqueness and every match are keyed by
+ * `(projectID, label, candidate identity)`, where a legacy record's identity is
+ * "no candidate". Comparisons are KIND-AWARE deep equality, so a branch literally
+ * named with 40 hex characters is never a commit record of that string. The
+ * candidate is IMMUTABLE: a re-arm restates the day and preserves it. Chain-path
+ * consumption matches LEGACY records only, so a candidate record can never fund a
+ * chain spend and vice versa. Consumption for candidate records is resolved
+ * server-side against HEAD and lands in a later unit; this module owns the
+ * schema, the reload gate, the record/revoke/list operations and the proof.
+ *
+ * Q162 BRANCH PINNING RULE (AC1 fix cycle — ONE coherent rule, stated here):
+ *   - `{kind:"branch",name}` is a SELECTOR, never a stored identity. The
+ *     owner-facing `reviewConsentRecord` op resolves the name to its tip commit
+ *     AT RECORDING, inside the existing op (which already holds the canonical
+ *     project root), and stores the EXISTING commit form `{kind:"commit",sha}`.
+ *     A branch record therefore authorizes exactly the commit the owner saw when
+ *     they confirmed, and a tip that moves afterwards cannot match: the stored
+ *     sha is frozen, and nothing in this module ever re-resolves a stored
+ *     record's identity.
+ *   - The branch NAME is retained on the record as the `branchName` annotation:
+ *     display/audit text only, never part of the identity, never bound into the
+ *     proof, never compared for a match. `reviewConsentList` prints it so the
+ *     owner can still tell which branch a statement was made about.
+ *   - Revoke: the recorded identity is the pinned sha, and that is what
+ *     `reviewConsentList` exposes. `reviewConsentRevoke` ALSO accepts a branch
+ *     selector: it re-resolves the name and revokes the record pinned at the
+ *     CURRENT tip. If the branch has moved, the resolved tip matches no record
+ *     and the revoke fails closed into the existing typed `CONSENT_UNKNOWN_LABEL`
+ *     refusal — a moved tip can never revoke a record the owner did not name.
+ *   - An unresolvable selector (unknown branch, detached HEAD, a project root
+ *     that is not the repository toplevel, or any git failure) is a TYPED
+ *     `CONSENT_BRANCH_UNRESOLVED` refusal at recording/revoke: never a stored
+ *     guess, never a silently empty record.
+ *   - BYTE COMPATIBILITY: the reload gate still accepts a `{kind:"branch",name}`
+ *     candidate and its `branchName` annotation, so stores written before this
+ *     rule load unchanged; only the recording path can no longer MINT a branch
+ *     identity. The store-level writers keep storing what a caller hands them,
+ *     which is what makes those old bytes round-trip; every owner-facing path
+ *     goes through the resolving ops.
  *
  * Owner-only, through sandboxctl. The ENFORCING layer is the broker, and it now
  * demands POSITIVE proof of ownership (F1 correction): every request must carry
@@ -29,9 +73,16 @@
  * created for it.
  *
  * State: <stateDir>/review-consent/<projectID>.json, holding one record per
- * (projectID, owner-declared label) with append-only audit events. Writes are
- * whole-file temp+rename (`writeFileAtomic`, the chain-decision-log pattern) and
- * the read-check-write below is synchronous, so two calls cannot interleave.
+ * (projectID, owner-declared label, candidate identity) with append-only audit
+ * events. Writes are whole-file temp+rename (`writeFileAtomic`, the
+ * chain-decision-log pattern) and the read-check-write below is synchronous, so
+ * two calls cannot interleave.
+ *
+ * GIT SEAM (Q162 AC1): recording-time branch resolution uses `ctx.git.spawn`
+ * with an ARGV VECTOR and `cwd` = the canonical project root the op already
+ * resolved, so the projectID axis and the git cwd come from ONE canonical root.
+ * It never builds a shell string, never mutates the host worktree, and any
+ * failure is the typed `CONSENT_BRANCH_UNRESOLVED` refusal, never a stored guess.
  *
  * Consumption (t3) is append-only and two-phase. RESERVED is written
  * synchronously BEFORE the review start is dispatched and burns `consumedAt`, so
@@ -49,12 +100,18 @@
  * own terminal event. The reload gate admits at most one CONSUMED per arm; a
  * second CONSUMED inside the SAME arm is still corruption, and earlier lineages
  * are never rewritten.
+ *
+ * ROLLBACK (Q162, documented, accepted): an OLDER broker cannot load a store
+ * containing candidate consumption events, because its gate requires `chainID`.
+ * This repo ships broker and CLI as ONE artifact, so the only exposure is an
+ * explicit rollback, and the same precedent already applies to the t3 gate.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { assertOwnerProof, type OwnerProofFields } from "./owner-auth.ts";
 import { resolveCanonicalProjectRoot, writeFileAtomic, type OpContext, type OpHandler } from "./service.ts";
 import { StateError } from "./state.ts";
+import type { ConsentCandidate } from "./types.ts";
 import {
   assertChainLabel,
   assertNoControlChars,
@@ -71,6 +128,15 @@ export const CONSENT_NOTE_MAX_BYTES = 4000;
 export const CONSUME_REASON_MAX = 400;
 /** The chain id shape a consumption event is bound to (canonical form: staging-chain.ts CHAIN_ID_RE). */
 const CHAIN_ID_EVENT_RE = /^c[0-9a-f]{12}$/;
+/** Q162: a commit candidate is the FULL lowercase object id; case is never normalized. */
+const COMMIT_CANDIDATE_RE = /^[0-9a-f]{40}$/;
+/**
+ * Q162: a branch candidate is a conservative branch name. Narrower than git's
+ * full refname alphabet on purpose: every mismatch direction is fail-closed.
+ */
+const BRANCH_CANDIDATE_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
+/** Q162 AC1: the typed refusal every unresolvable branch selector raises at recording/revoke. */
+export const CONSENT_BRANCH_UNRESOLVED = "CONSENT_BRANCH_UNRESOLVED";
 /** A local day key, as `localDayKey` writes it. */
 const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** Control characters make an audit string read differently from its bytes. */
@@ -95,8 +161,19 @@ export interface ConsentEvent {
   day: string;
   /** RECORDED/REVOKED only: the owner's statement or revocation note. */
   note?: string;
-  /** Consumption events only: the chain whose stored label authorized the spend. */
+  /**
+   * Consumption events only (legacy shape): the chain whose stored label
+   * authorized the spend. Q162: a candidate-bound consumption event carries
+   * `candidate` INSTEAD of `chainID`, never both and never neither.
+   */
   chainID?: string;
+  /**
+   * Q162: the host candidate this event belongs to. On RESERVED/CONSUMED/
+   * CONSUME_FAILED it replaces `chainID`; on RECORDED/REVOKED of a
+   * candidate-bound record it is the record's candidate echoed, so the owner's
+   * statements and the spend read the same identity. Legacy bytes carry none.
+   */
+  candidate?: ConsentCandidate;
   /** Consumption events only: the consent namespace the record lives in. */
   projectID?: string;
   /** Consumption events only: the owner-declared label that was spent. */
@@ -115,10 +192,29 @@ export interface ConsentEvent {
   arm?: number;
 }
 
-/** One advance-consent record, keyed by (projectID, label). */
+/**
+ * One advance-consent record, keyed by (projectID, label, candidate identity).
+ *
+ * Q162: `candidate` is the optional host candidate the statement covers; a
+ * record without one is a legacy chain record, and its identity is "chain".
+ * IMMUTABLE once written — a re-arm updates validUntil/note/flags and appends a
+ * RECORDED event, and must never rewrite the candidate. Two records may share a
+ * label as long as their candidate identities differ.
+ */
 export interface ConsentRecord {
   projectID: string;
   label: string;
+  /** Q162: the host candidate this record is bound to; absent for the legacy chain record. */
+  candidate?: ConsentCandidate;
+  /**
+   * Q162 AC1: the branch NAME a commit candidate was pinned FROM, when the owner
+   * stated the consent as `--branch <name>`. DISPLAY/AUDIT TEXT ONLY: it is not
+   * part of the identity, is never compared for a match or a duplicate, and is
+   * never bound into the owner proof. Absent for a commit selector and for the
+   * legacy chain record; stores written before this rule carry none and load
+   * unchanged.
+   */
+  branchName?: string;
   /** ISO instant at the end of the confirming local day; enforced at consumption. */
   validUntil: string;
   createdAt: string;
@@ -132,10 +228,17 @@ export interface ConsentRecord {
   events: ConsentEvent[];
 }
 
-/** One pre-start reservation: the record it burned plus the identity its audit events carry. */
+/**
+ * One pre-start reservation: the record it burned plus the identity its audit
+ * events carry. Q162: exactly one of `chainID` (legacy chain reservation) or
+ * `candidate` (direct-candidate reservation) is present.
+ */
 export interface ConsentReservation {
   projectID: string;
-  chainID: string;
+  /** Legacy chain reservations only. */
+  chainID?: string;
+  /** Q162: direct-candidate reservations only. */
+  candidate?: ConsentCandidate;
   label: string;
   /** ISO instant the consent was spent on. */
   at: string;
@@ -159,9 +262,36 @@ export interface ConsentConsumeInput {
   now?: Date;
 }
 
+/**
+ * Q162 AC3: what the broker resolved from GIT at review start for a direct
+ * (chainless) start. `identities` are SERVER-RESOLVED — the HEAD commit and, when
+ * HEAD is attached and the project root is the repository toplevel, the current
+ * branch. They are never read from the request: the provider `target` token is
+ * opaque and is not an identity (D3).
+ */
+export interface DirectConsentReserveInput {
+  projectID: string;
+  /** Server-resolved identities, most specific first (HEAD commit, then branch). */
+  identities: readonly ConsentCandidate[];
+  /** Test seam only; a request can never supply it. */
+  now?: Date;
+}
+
 export interface ConsentRecordInput {
   labels: unknown;
   note: unknown;
+  /**
+   * Q162: the optional host candidate the statement is bound to. Absent keeps
+   * the legacy chain record. A request can never supply this bypassing
+   * validation: the operation validates it into the canonical two-key object.
+   */
+  candidate?: unknown;
+  /**
+   * Q162 AC1: the branch name a commit candidate was pinned FROM, recorded as
+   * display/audit text. Supplied ONLY by the resolving op (it is derived from the
+   * selector the owner named), never from a payload, and never part of identity.
+   */
+  branchName?: string;
   /** Test seam only; a request can never supply it. */
   now?: Date;
 }
@@ -221,6 +351,261 @@ export function assertConsentNote(value: unknown): string {
   return value;
 }
 
+// ---------------------------------------------------------------------------
+// Q162: candidate validation and the kind-aware identity used everywhere.
+// ---------------------------------------------------------------------------
+
+/**
+ * The conservative branch-name shape, with typed refusals first so the message
+ * says WHAT is wrong with a name that would otherwise only fail the allowlist.
+ * Shared by the selector validator and the `branchName` annotation validator, so
+ * a retained name can never be looser than the selector it came from.
+ */
+function assertBranchNameShape(name: string): void {
+  if (name.includes("..")) {
+    throw new ValidationError(`branch candidate must not contain '..' (CONSENT_CANDIDATE_BRANCH_DOTDOT)`);
+  }
+  if (name.endsWith("/")) {
+    throw new ValidationError(`branch candidate must not end with '/' (CONSENT_CANDIDATE_BRANCH_TRAILING_SLASH)`);
+  }
+  if (name.endsWith(".lock")) {
+    throw new ValidationError(`branch candidate must not end with '.lock' (CONSENT_CANDIDATE_BRANCH_LOCK)`);
+  }
+  if (name.endsWith(".")) {
+    throw new ValidationError(`branch candidate must not end with '.' (CONSENT_CANDIDATE_BRANCH_TRAILING_DOT)`);
+  }
+  if (!BRANCH_CANDIDATE_RE.test(name)) {
+    throw new ValidationError(
+      `branch candidate must match ${String(BRANCH_CANDIDATE_RE)} (CONSENT_CANDIDATE_BRANCH_INVALID)`,
+    );
+  }
+}
+
+/**
+ * Validate the optional host candidate of a statement and return the CANONICAL
+ * two-key object the broker stores, echoes and binds into the proof. Refusal is
+ * strict and never normalizes: an uppercase or short commit id and a branch name
+ * outside the conservative allowlist are refused, not repaired.
+ *
+ * Q162 AC1: a `branch` value here is a SELECTOR the owner named, not a stored
+ * identity — the recording/revoke ops resolve it to a tip. The reload gate uses
+ * {@link isConsentCandidate} for stored bytes, which still admits the legacy
+ * branch form.
+ */
+export function assertConsentCandidate(value: unknown): ConsentCandidate | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ValidationError(
+      "candidate must be an object with kind 'commit' (sha) or 'branch' (name) (CONSENT_CANDIDATE_REQUIRED)",
+    );
+  }
+  const kind = (value as { kind?: unknown }).kind;
+  if (kind === "commit") {
+    // The VALUE is checked before the key set so a missing field reports the
+    // useful refusal ("sha required"), and an EXTRA field reports the shape one.
+    const sha = (value as { sha?: unknown }).sha;
+    if (sha === undefined) {
+      throw new ValidationError("a commit candidate requires the commit id (CONSENT_CANDIDATE_COMMIT_REQUIRED)");
+    }
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    if (keys.join(",") !== "kind,sha") {
+      throw new ValidationError(
+        "candidate of kind 'commit' must carry exactly the keys kind and sha (CONSENT_CANDIDATE_SHAPE)",
+      );
+    }
+    if (typeof sha !== "string" || !COMMIT_CANDIDATE_RE.test(sha)) {
+      throw new ValidationError(
+        "a commit candidate must be the full lowercase 40-hex commit id; case is never normalized (CONSENT_CANDIDATE_COMMIT_INVALID)",
+      );
+    }
+    return { kind: "commit", sha };
+  }
+  if (kind === "branch") {
+    const name = (value as { name?: unknown }).name;
+    if (name === undefined) {
+      throw new ValidationError("a branch candidate requires a non-empty branch name (CONSENT_CANDIDATE_BRANCH_REQUIRED)");
+    }
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    if (keys.join(",") !== "kind,name") {
+      throw new ValidationError(
+        "candidate of kind 'branch' must carry exactly the keys kind and name (CONSENT_CANDIDATE_SHAPE)",
+      );
+    }
+    if (typeof name !== "string" || name.length === 0) {
+      throw new ValidationError("a branch candidate requires a non-empty branch name (CONSENT_CANDIDATE_BRANCH_REQUIRED)");
+    }
+    assertBranchNameShape(name);
+    return { kind: "branch", name };
+  }
+  throw new ValidationError(`candidate kind must be 'commit' or 'branch' (CONSENT_CANDIDATE_KIND)`);
+}
+
+/** True for a valid candidate of either kind (the reload gate's shape check). */
+function isConsentCandidate(value: unknown): value is ConsentCandidate {
+  try {
+    return assertConsentCandidate(value) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** True for a well-formed retained branch annotation (display text only). */
+function isBranchNameAnnotation(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
+  try {
+    assertBranchNameShape(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * KIND-AWARE identity equality: two candidates match only when their kinds and
+ * their value match. A branch named with 40 hex characters is therefore NEVER
+ * the same identity as a commit of that string, in any direction (lookup,
+ * duplicate, re-arm, terminal echo).
+ */
+export function sameConsentCandidate(
+  left: ConsentCandidate | undefined,
+  right: ConsentCandidate | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "commit" && right.kind === "commit") return left.sha === right.sha;
+  if (left.kind === "branch" && right.kind === "branch") return left.name === right.name;
+  return false;
+}
+
+/** A short, stable, non-secret rendering of a candidate for refusal messages. */
+function describeCandidate(candidate: ConsentCandidate | undefined): string {
+  if (candidate === undefined) return "the staging chain (no candidate)";
+  return candidate.kind === "commit" ? `commit ${candidate.sha}` : `branch ${candidate.name}`;
+}
+
+// ---------------------------------------------------------------------------
+// Q162 AC1: branch SELECTOR -> pinned tip, resolved at recording/revoke time.
+// ---------------------------------------------------------------------------
+
+/** Bound on the git output one resolution may retain (a ref name, never a diff). */
+const BRANCH_RESOLVE_MAX_OUTPUT_BYTES = 64 * 1024;
+/** Bound on one resolution spawn: two `rev-parse` calls, no history walk. */
+const BRANCH_RESOLVE_TIMEOUT_MS = 30_000;
+
+/** The typed refusal for every unresolvable branch selector, with bounded detail. */
+function branchUnresolved(name: string, why: string): ValidationError {
+  return new ValidationError(
+    `${CONSENT_BRANCH_UNRESOLVED}: branch "${name}" cannot be pinned to a commit at the approved project root (${why})`,
+  );
+}
+
+/**
+ * Run ONE git argv vector against the canonical project root through the broker's
+ * own git seam. Returns null on any failure (spawn rejection, timeout, truncation,
+ * non-zero status) so every caller turns it into the same typed refusal; it never
+ * guesses a value and never falls back to a different directory.
+ *
+ * The inherited environment is not overridden: `ctx.git.spawn` hardens every git
+ * vector at the single choke point (hardenGitArgv), and an inherited `GIT_DIR`
+ * can only make the toplevel check below FAIL CLOSED — a repository that is not
+ * the canonical project root is a typed refusal, never a different answer.
+ */
+async function gitStdout(
+  ctx: OpContext,
+  projectRoot: string,
+  args: readonly string[],
+): Promise<string | null> {
+  let result: Awaited<ReturnType<OpContext["git"]["spawn"]>>;
+  try {
+    result = await ctx.git.spawn(["git", ...args], {
+      cwd: projectRoot,
+      timeoutMs: BRANCH_RESOLVE_TIMEOUT_MS,
+      maxOutputBytes: BRANCH_RESOLVE_MAX_OUTPUT_BYTES,
+    });
+  } catch {
+    return null;
+  }
+  if (result.status !== 0 || result.timedOut || result.outputTruncated) return null;
+  return result.stdout.trim();
+}
+
+/**
+ * Resolve a branch SELECTOR to the tip commit it points at RIGHT NOW (Q162 AC1).
+ *
+ * This is the only place a branch name turns into an identity, and it runs at
+ * RECORDING/REVOKE time, never at consumption: the stored record carries the
+ * pinned `{kind:"commit",sha}`, so a later tip move cannot re-authorize anything.
+ *
+ * Fail-closed clauses, each a typed `CONSENT_BRANCH_UNRESOLVED`:
+ * - the approved project root must BE the repository toplevel (F5): for a
+ *   registered subdirectory of a larger repo the ref belongs to the enclosing
+ *   repository, so pinning a "branch of this project" would be a lie;
+ * - HEAD must be on a branch: with a detached HEAD there is no branch the owner's
+ *   statement can be anchored to, so the statement cannot be confirmed;
+ * - `refs/heads/<name>` must resolve to a commit — the explicit `refs/heads/`
+ *   prefix means a 40-hex branch name is never read as a raw object id, and a tag
+ *   or remote-tracking ref of the same name can never satisfy a branch selector;
+ * - any git failure resolves to the same refusal.
+ */
+async function resolveBranchTip(ctx: OpContext, projectRoot: string, name: string): Promise<string> {
+  if (ctx.git === undefined || typeof ctx.git.spawn !== "function") {
+    throw branchUnresolved(name, "no git seam is configured");
+  }
+  const toplevel = await gitStdout(ctx, projectRoot, ["rev-parse", "--show-toplevel"]);
+  if (toplevel === null || toplevel.length === 0) throw branchUnresolved(name, "the project root is not a git repository");
+  let canonicalToplevel: string;
+  let canonicalRoot: string;
+  try {
+    canonicalToplevel = realpathSync(toplevel);
+    canonicalRoot = realpathSync(projectRoot);
+  } catch {
+    throw branchUnresolved(name, "the repository toplevel does not resolve on the host");
+  }
+  if (canonicalToplevel !== canonicalRoot) {
+    throw branchUnresolved(name, "the project root is not the repository toplevel");
+  }
+  const head = await gitStdout(ctx, projectRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (head === null || head.length === 0) throw branchUnresolved(name, "HEAD is detached");
+  // `refs/heads/` is explicit so the name is never interpreted as a rev expression.
+  const sha = await gitStdout(ctx, projectRoot, ["rev-parse", "--verify", "--end-of-options", `refs/heads/${name}^{commit}`]);
+  if (sha === null || !COMMIT_CANDIDATE_RE.test(sha)) {
+    throw branchUnresolved(name, "no such local branch");
+  }
+  return sha;
+}
+
+/**
+ * Turn an owner-supplied candidate SELECTOR into the identity a record stores.
+ * A commit selector is already an identity and passes through verbatim; a branch
+ * selector is resolved to its tip and becomes the existing commit form, with the
+ * name retained only as `branchName` display text.
+ */
+async function pinCandidateSelector(
+  ctx: OpContext,
+  projectRoot: string,
+  candidate: ConsentCandidate | undefined,
+): Promise<{ candidate: ConsentCandidate | undefined; branchName: string | undefined }> {
+  if (candidate === undefined || candidate.kind === "commit") {
+    return { candidate, branchName: undefined };
+  }
+  const sha = await resolveBranchTip(ctx, projectRoot, candidate.name);
+  return { candidate: { kind: "commit", sha }, branchName: candidate.name };
+}
+
+/**
+ * ONE lookup helper for the candidate-aware paths (record, re-arm, duplicate,
+ * revoke): the record whose label matches AND whose candidate identity matches,
+ * with `undefined` meaning the legacy chain record. Chain-path consumption keeps
+ * its own legacy-only lookup (a chain spend must never find a candidate record).
+ */
+function findConsentRecord(
+  records: readonly ConsentRecord[],
+  label: string,
+  candidate: ConsentCandidate | undefined,
+): ConsentRecord | undefined {
+  return records.find((record) => record.label === label && sameConsentCandidate(record.candidate, candidate));
+}
+
 function consentPath(ctx: OpContext, projectID: string): string {
   assertProjectID(projectID);
   return join(ctx.config.stateDir, "review-consent", `${projectID}.json`);
@@ -232,7 +617,10 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   const event = value as Partial<ConsentEvent>;
   if (typeof event.at !== "string" || !Number.isFinite(Date.parse(event.at))) return false;
   if (typeof event.day !== "string" || !DAY_KEY_RE.test(event.day)) return false;
+  if (event.candidate !== undefined && !isConsentCandidate(event.candidate)) return false;
   if (event.event === "RECORDED" || event.event === "REVOKED") {
+    // Q162: `candidate` is the ONE field a statement event may add (the echo of
+    // its record's candidate). Everything else stays forbidden, unchanged.
     return (
       typeof event.note === "string" &&
       event.chainID === undefined &&
@@ -245,7 +633,12 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
     );
   }
   if (event.event !== "RESERVED" && event.event !== "CONSUMED" && event.event !== "CONSUME_FAILED") return false;
-  if (typeof event.chainID !== "string" || !CHAIN_ID_EVENT_RE.test(event.chainID)) return false;
+  // Q162: a consumption event carries EXACTLY ONE identity — the legacy chainID
+  // or a candidate. Both or neither is corruption, never a guess.
+  const hasChainID = event.chainID !== undefined;
+  const hasCandidate = event.candidate !== undefined;
+  if (hasChainID === hasCandidate) return false;
+  if (hasChainID && (typeof event.chainID !== "string" || !CHAIN_ID_EVENT_RE.test(event.chainID))) return false;
   if (typeof event.projectID !== "string" || event.projectID.length === 0) return false;
   if (typeof event.label !== "string") return false;
   try {
@@ -266,6 +659,41 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
     );
   }
   return event.lineage === undefined && (event.event === "RESERVED" ? event.reason === undefined : typeof event.reason === "string");
+}
+
+/**
+ * Q162 record-level identity invariant (the per-event gate above is not enough):
+ * a candidate-bound record's every consumption event carries EXACTLY that
+ * candidate and no chainID; a legacy record's every consumption event carries a
+ * chainID and no candidate. A statement echo, when present, must equal the
+ * record's candidate. Each terminal event must echo the identity of its OWN
+ * arm's RESERVED event, so a re-arm can never mix two candidates' audits.
+ */
+function identityInvariantHolds(record: ConsentRecord): boolean {
+  const recordCandidate = record.candidate;
+  if (recordCandidate !== undefined && !isConsentCandidate(recordCandidate)) return false;
+  for (const event of record.events) {
+    if (event.event === "RECORDED" || event.event === "REVOKED") {
+      if (event.candidate !== undefined && !sameConsentCandidate(event.candidate, recordCandidate)) return false;
+      continue;
+    }
+    if (recordCandidate === undefined) {
+      // Legacy record: a chain identity and no candidate.
+      if (event.candidate !== undefined || event.chainID === undefined) return false;
+    } else {
+      // Candidate record: exactly this candidate and no chain identity.
+      if (event.chainID !== undefined) return false;
+      if (!sameConsentCandidate(event.candidate, recordCandidate)) return false;
+    }
+    if (event.event === "CONSUMED" || event.event === "CONSUME_FAILED") {
+      if (event.arm === undefined) continue;
+      const reserved = record.events.find((other) => other.event === "RESERVED" && other.arm === event.arm);
+      if (reserved === undefined) continue;
+      if (!sameConsentCandidate(reserved.candidate, event.candidate)) return false;
+      if (reserved.chainID !== event.chainID) return false;
+    }
+  }
+  return true;
 }
 
 /** One RECORDED statement opens a consumption arm; the count is that arm's number. */
@@ -319,6 +747,10 @@ function isConsentRecord(value: unknown): value is ConsentRecord {
   return (
     typeof record.projectID === "string" &&
     typeof record.label === "string" &&
+    (record.candidate === undefined || isConsentCandidate(record.candidate)) &&
+    // Q162 AC1: the retained branch name is display text only. When present it
+    // must be a well-formed branch name; it never affects identity or matching.
+    (record.branchName === undefined || isBranchNameAnnotation(record.branchName)) &&
     typeof record.validUntil === "string" &&
     Number.isFinite(Date.parse(record.validUntil)) &&
     typeof record.createdAt === "string" &&
@@ -330,6 +762,9 @@ function isConsentRecord(value: unknown): value is ConsentRecord {
       (typeof record.consumedAt === "string" && Number.isFinite(Date.parse(record.consumedAt)))) &&
     Array.isArray(record.events) &&
     record.events.every(isConsentEvent) &&
+    // Q162: the record's candidate and its consumption events must agree — the
+    // per-event gate admits either identity, this clause pins WHICH one.
+    identityInvariantHolds(record as ConsentRecord) &&
     // An event may only name an arm the record has already opened, and every
     // event that names one is counted under that same 1-based number. Cardinality:
     // at most one CONSUMED per arm. A RECORDED statement opens a new arm, so a
@@ -363,13 +798,25 @@ function writeConsent(ctx: OpContext, projectID: string, records: ConsentRecord[
 }
 
 /**
- * Record one owner statement for a list of labels. A label already active is a
- * duplicate and is refused; an expired or revoked label is re-armed in place,
- * appending a new RECORDED event so the audit trail is never rewritten.
+ * Record one owner statement for a list of labels.
+ *
+ * Q162: the statement may be bound to a host candidate. Uniqueness is per
+ * `(projectID, label, candidate identity)` — the legacy record's identity is
+ * "no candidate" — so the duplicate refusal, the in-place re-arm and the append
+ * all resolve through ONE kind-aware lookup. A second ACTIVE record for the same
+ * identity is refused; an expired, revoked or consumed one is re-armed in place
+ * with a new RECORDED event and its candidate preserved, never rewritten.
  */
 export function reviewConsentRecord(ctx: OpContext, projectID: string, input: ConsentRecordInput): ConsentRecord[] {
   const labels = assertConsentLabels(input.labels);
   const note = assertConsentNote(input.note);
+  const candidate = assertConsentCandidate(input.candidate);
+  const branchName = input.branchName;
+  if (branchName !== undefined) {
+    // The annotation is display text derived from a branch the caller named, so
+    // it is validated with the same conservative allowlist as the selector.
+    assertBranchNameShape(branchName);
+  }
   const now = input.now ?? new Date();
   const at = now.toISOString();
   const day = localDayKey(now);
@@ -377,10 +824,10 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
   const records = loadConsent(ctx, projectID);
   const touched: ConsentRecord[] = [];
   for (const label of labels) {
-    const existing = records.find((record) => record.label === label);
+    const existing = findConsentRecord(records, label, candidate);
     if (existing && consentActive(existing, now)) {
       throw new StateError(
-        `consent for "${label}" is already active until ${existing.validUntil} (CONSENT_DUPLICATE_ACTIVE)`,
+        `consent for "${label}" is already active until ${existing.validUntil} for ${describeCandidate(candidate)} (CONSENT_DUPLICATE_ACTIVE)`,
       );
     }
     if (existing) {
@@ -390,17 +837,23 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
       // t3: an explicit owner re-arm also clears the consumption burn (single-shot is
       // per statement, not a permanent tombstone); the consumption events stay.
       delete existing.consumedAt;
-      existing.events.push({ event: "RECORDED", at, note, day });
+      // Q162: the candidate is IMMUTABLE — re-arm only restates the day. The
+      // branch annotation describes the SAME pinned commit, so a re-arm re-states
+      // it (or keeps the stored one when the owner named the sha directly).
+      if (branchName !== undefined) existing.branchName = branchName;
+      existing.events.push({ event: "RECORDED", at, note, day, ...(candidate === undefined ? {} : { candidate }) });
       touched.push(existing);
       continue;
     }
     const created: ConsentRecord = {
       projectID,
       label,
+      ...(candidate === undefined ? {} : { candidate }),
+      ...(branchName === undefined ? {} : { branchName }),
       validUntil,
       createdAt: at,
       note,
-      events: [{ event: "RECORDED", at, note, day }],
+      events: [{ event: "RECORDED", at, note, day, ...(candidate === undefined ? {} : { candidate }) }],
     };
     records.push(created);
     touched.push(created);
@@ -409,24 +862,43 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
   return touched;
 }
 
-/** Owner/Tier-2 revocation on a re-plan (P1e-F1): append REVOKED and void the record. */
+/**
+ * Owner/Tier-2 revocation on a re-plan (P1e-F1): append REVOKED and void the record.
+ *
+ * Q162: with a candidate selector it targets that exact record; without one it
+ * targets the legacy chain record — and refuses with a uniform typed ambiguity
+ * error when the label matches MORE THAN ONE record, so an owner can never
+ * revoke a candidate they did not name.
+ */
 export function reviewConsentRevoke(ctx: OpContext, projectID: string, input: ConsentRecordInput): ConsentRecord[] {
   const labels = assertConsentLabels(input.labels);
   const note = assertConsentNote(input.note);
+  const candidate = assertConsentCandidate(input.candidate);
   const now = input.now ?? new Date();
   const at = now.toISOString();
   const day = localDayKey(now);
   const records = loadConsent(ctx, projectID);
   const touched: ConsentRecord[] = [];
   for (const label of labels) {
-    const existing = records.find((record) => record.label === label);
-    if (!existing) throw new StateError(`no consent record for "${label}" (CONSENT_UNKNOWN_LABEL)`);
+    const sameLabel = records.filter((record) => record.label === label);
+    if (sameLabel.length === 0) throw new StateError(`no consent record for "${label}" (CONSENT_UNKNOWN_LABEL)`);
+    if (candidate === undefined && sameLabel.length > 1) {
+      throw new StateError(
+        `consent label "${label}" matches ${sameLabel.length} records; name the candidate (--commit/--branch) to revoke exactly one (CONSENT_REVOKE_AMBIGUOUS)`,
+      );
+    }
+    const existing = findConsentRecord(records, label, candidate);
+    if (!existing) {
+      throw new StateError(
+        `no consent record for "${label}" for ${describeCandidate(candidate)} (CONSENT_UNKNOWN_LABEL)`,
+      );
+    }
     if (existing.revokedAt !== undefined) {
       throw new StateError(`consent for "${label}" is already revoked (CONSENT_ALREADY_REVOKED)`);
     }
     existing.revokedAt = at;
     existing.note = note;
-    existing.events.push({ event: "REVOKED", at, note, day });
+    existing.events.push({ event: "REVOKED", at, note, day, ...(candidate === undefined ? {} : { candidate }) });
     touched.push(existing);
   }
   writeConsent(ctx, projectID, records);
@@ -455,7 +927,10 @@ export function reviewConsentList(ctx: OpContext, projectID: string): { projectI
 export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput): ConsentReservation | undefined {
   const now = input.now ?? new Date();
   const records = loadConsent(ctx, input.projectID);
-  const record = records.find((candidate) => candidate.label === input.label);
+  // Q162: the chain path is LEGACY-ONLY. A candidate record must never fund a
+  // chain spend, however its label reads (findConsentRecord with `undefined`
+  // matches exactly the records that carry no candidate).
+  const record = findConsentRecord(records, input.label, undefined);
   if (!record) return undefined;
   // Spent-before check first: a burned record never funds a second chain.
   if (record.consumedAt !== undefined) return undefined;
@@ -487,6 +962,68 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
 }
 
 /**
+ * Q162 AC3 phase 1 for the DIRECT path: burn ONE active, unspent, unrevoked,
+ * unexpired CANDIDATE record matching a server-resolved identity, and append
+ * RESERVED before any start is dispatched.
+ *
+ * This is one synchronous, await-free read-check-write, exactly like the chain
+ * path, so two overlapping starts cannot both spend one arm. Identity is
+ * KIND-AWARE equality against `input.identities` — the broker's own git
+ * resolution, never a request field — so a commit record can only be funded by
+ * the commit HEAD resolves to, and a stored branch record only by the branch
+ * HEAD is on.
+ *
+ * FAIL-CLOSED, never an error (D5): no match, a spent record, an expired or
+ * revoked record, and MORE THAN ONE match all return undefined so the caller
+ * keeps today's interactive consent path. The multi-match rule is the "one
+ * statement, one start" reading of DONE MEANS: an ambiguous set is never spent
+ * by guessing which record the owner meant.
+ */
+export function reserveDirectReviewConsent(
+  ctx: OpContext,
+  input: DirectConsentReserveInput,
+): ConsentReservation | undefined {
+  if (input.identities.length === 0) return undefined;
+  const now = input.now ?? new Date();
+  const records = loadConsent(ctx, input.projectID);
+  // Candidate records only: a legacy chain record has no candidate identity, so
+  // it can never be reached from the direct path (and vice versa).
+  const matches = records.filter(
+    (record) =>
+      record.candidate !== undefined &&
+      input.identities.some((identity) => sameConsentCandidate(record.candidate, identity)) &&
+      record.consumedAt === undefined &&
+      consentActive(record, now),
+  );
+  if (matches.length !== 1) return undefined;
+  const record = matches[0]!;
+  const at = now.toISOString();
+  const day = localDayKey(now);
+  const arm = recordedArmCount(record.events);
+  const reservation: ConsentReservation = {
+    projectID: input.projectID,
+    candidate: record.candidate,
+    label: record.label,
+    at,
+    day,
+    arm,
+  };
+  record.consumedAt = at;
+  record.events.push({
+    event: "RESERVED",
+    at,
+    day,
+    ...(record.candidate === undefined ? {} : { candidate: record.candidate }),
+    projectID: input.projectID,
+    label: record.label,
+    target: "reviewStart",
+    arm,
+  });
+  writeConsent(ctx, input.projectID, records);
+  return reservation;
+}
+
+/**
  * Append one phase-2 event to the SAME record, resolving the reservation's
  * RESERVED event rather than the record's current burn.
  */
@@ -496,8 +1033,11 @@ function appendConsumptionEvent(
   event: Pick<ConsentEvent, "event"> & { lineage?: string; reason?: string },
   now: Date,
 ): boolean {
+  if ((reservation.chainID === undefined) === (reservation.candidate === undefined)) return false;
   const records = loadConsent(ctx, reservation.projectID);
-  const record = records.find((candidate) => candidate.label === reservation.label);
+  // Q162: resolve the record by its FULL identity, never the label alone: a
+  // candidate reservation's terminal event must land on the candidate record.
+  const record = findConsentRecord(records, reservation.label, reservation.candidate);
   if (!record) return false;
   // Resolve the ORIGINATING arm, never the current burn. The RESERVED event is the
   // durable identity of this spend, so an owner re-arm (or a newer reservation on
@@ -505,7 +1045,10 @@ function appendConsumptionEvent(
   // and the recorded arm count may have moved on since reserve.
   const reserved = record.events.some(
     (event) =>
-      event.event === "RESERVED" && event.arm === reservation.arm && event.chainID === reservation.chainID,
+      event.event === "RESERVED" &&
+      event.arm === reservation.arm &&
+      sameConsentCandidate(event.candidate, reservation.candidate) &&
+      event.chainID === reservation.chainID,
   );
   if (!reserved) return false;
   // Fail closed: exactly one terminal event per arm, and only after its RESERVED.
@@ -518,7 +1061,8 @@ function appendConsumptionEvent(
     ...event,
     at: now.toISOString(),
     day: reservation.day,
-    chainID: reservation.chainID,
+    ...(reservation.chainID === undefined ? {} : { chainID: reservation.chainID }),
+    ...(reservation.candidate === undefined ? {} : { candidate: reservation.candidate }),
     projectID: reservation.projectID,
     label: reservation.label,
     target: "reviewStart",
@@ -560,12 +1104,25 @@ export function recordConsentConsumptionFailure(
  * The proof payload for one request: the operation is bound separately, and the
  * project directory stays the caller's exact approved root string (the broker
  * re-checks it against the allowlist after the proof is verified).
+ *
+ * Q162: the CANONICAL candidate object is bound in when the statement names one
+ * (owner-auth.ts appends it as the 7th preimage element). The broker builds it
+ * from the validated payload — never from the raw request bytes and never by
+ * normalizing the sha — so a proof issued for one candidate cannot authorize
+ * another, a different kind, or the candidate-less legacy shape.
  */
-function consentProofFields(projectDir: unknown, labels: readonly string[], note: string): OwnerProofFields {
+function consentProofFields(
+  projectDir: unknown,
+  labels: readonly string[],
+  note: string,
+  candidate?: ConsentCandidate,
+): OwnerProofFields {
   if (typeof projectDir !== "string" || projectDir.length === 0) {
     throw new ValidationError("projectDir must be a non-empty string (PROJECT_DIR_REQUIRED)");
   }
-  return { projectDir, labels, note };
+  return candidate === undefined
+    ? { projectDir, labels, note }
+    : { projectDir, labels, note, candidate };
 }
 
 function payloadFor(operation: string, payload: unknown): Record<string, unknown> {
@@ -574,22 +1131,31 @@ function payloadFor(operation: string, payload: unknown): Record<string, unknown
 }
 
 /**
- * Record: validate the statement, PROVE ownership against the credential, and
- * only then resolve the project root. The session store is never consulted.
+ * Record: validate the statement, PROVE ownership against the credential, resolve
+ * the project root, and only then pin a branch selector to its tip. The session
+ * store is never consulted.
+ *
+ * Q162 AC1 order matters: the proof is verified against the OWNER-NAMED selector
+ * (the branch name the owner typed), so a proof issued for `--branch main` cannot
+ * be replayed as `--commit <sha>`; the tip is resolved AFTER authorization, from
+ * the one canonical root that also yields the projectID. Nothing is written when
+ * the selector cannot be pinned.
  */
 export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
   return async (req) => {
     const payload = payloadFor("reviewConsentRecord", req.payload);
     const labels = assertConsentLabels(payload.labels);
     const note = assertConsentNote(payload.note);
+    const selector = assertConsentCandidate(payload.candidate);
     assertOwnerProof(
       ctx.config.stateDir,
       "reviewConsentRecord",
-      consentProofFields(payload.projectDir, labels, note),
+      consentProofFields(payload.projectDir, labels, note, selector),
       payload.ownerProof,
     );
-    const { projectID } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
-    return { projectID, records: reviewConsentRecord(ctx, projectID, { labels, note }) };
+    const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
+    const { candidate, branchName } = await pinCandidateSelector(ctx, projectRoot, selector);
+    return { projectID, records: reviewConsentRecord(ctx, projectID, { labels, note, candidate, ...(branchName === undefined ? {} : { branchName }) }) };
   };
 }
 
@@ -607,18 +1173,27 @@ export function buildReviewConsentListOp(ctx: OpContext): OpHandler {
   };
 }
 
+/**
+ * Revoke: same authorization order as record. A branch selector is re-resolved to
+ * the CURRENT tip, so a branch that moved since recording resolves to a sha no
+ * record carries and the revoke fails closed into the typed unknown-label refusal
+ * rather than revoking a record the owner did not name. The pinned sha (as
+ * `reviewConsentList` exposes it) always targets its exact record.
+ */
 export function buildReviewConsentRevokeOp(ctx: OpContext): OpHandler {
   return async (req) => {
     const payload = payloadFor("reviewConsentRevoke", req.payload);
     const labels = assertConsentLabels(payload.labels);
     const note = assertConsentNote(payload.note);
+    const selector = assertConsentCandidate(payload.candidate);
     assertOwnerProof(
       ctx.config.stateDir,
       "reviewConsentRevoke",
-      consentProofFields(payload.projectDir, labels, note),
+      consentProofFields(payload.projectDir, labels, note, selector),
       payload.ownerProof,
     );
-    const { projectID } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
-    return { projectID, records: reviewConsentRevoke(ctx, projectID, { labels, note }) };
+    const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
+    const { candidate } = await pinCandidateSelector(ctx, projectRoot, selector);
+    return { projectID, records: reviewConsentRevoke(ctx, projectID, { labels, note, candidate }) };
   };
 }

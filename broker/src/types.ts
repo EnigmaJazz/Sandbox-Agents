@@ -715,9 +715,28 @@ export interface ReviewStatusPayload {
 }
 
 /**
+ * Q162: the host candidate a day-scoped consent record is bound to, when it is
+ * bound to one at all. Exactly two forms exist, and they are never
+ * interchangeable: a COMMIT is the full lowercase 40-hex object id, a BRANCH is
+ * a conservative branch-name allowlist entry. The `kind` discriminator is part
+ * of the identity, so a branch literally named with 40 hex characters can never
+ * satisfy a commit record (or vice versa).
+ */
+export type ConsentCandidate =
+  | { kind: "commit"; sha: string }
+  | { kind: "branch"; name: string };
+
+/**
  * P1e t2: owner-only advance-consent payloads. One owner statement may name a
  * LIST of owner-declared change labels; there is no project- or lane-level
- * blanket form and no candidate/lineage field yet (t3 supplies the consumption).
+ * blanket form.
+ *
+ * Q162: `record` and `revoke` may also name an optional `candidate`, which
+ * binds the statement to one host candidate instead of the legacy staging
+ * chain. It is part of the owner proof preimage (owner-auth.ts, v3), so a proof
+ * issued for one candidate can never authorize another — including the same 40
+ * characters under the other kind, or the candidate-less legacy shape. The
+ * list payload deliberately has no candidate: it is a full dump.
  *
  * `ownerProof` is the sandboxctl-issued request proof (owner-auth.ts). The broker
  * verifies it against the credential no agent process can read; it is the ONLY
@@ -728,6 +747,7 @@ export interface ReviewConsentRecordPayload {
   labels: string[];
   note: string;
   ownerProof: string;
+  candidate?: ConsentCandidate;
 }
 
 export interface ReviewConsentListPayload {
@@ -740,6 +760,7 @@ export interface ReviewConsentRevokePayload {
   labels: string[];
   note: string;
   ownerProof: string;
+  candidate?: ConsentCandidate;
 }
 
 /** Read-only per-lens reviewer context; the broker returns a plain-text block. */
