@@ -535,6 +535,8 @@ describe("failed release retains ownership on every path", () => {
         stderr: "",
         timedOut: false,
       });
+      // applyResult is the STRICT S16 path (Q163): no untracked listing is read,
+      // so the pre-Q163 single `ls-files` branch is the whole fixture.
       if (argv.includes("ls-files")) return ok("100644 base 0\tf.txt\n");
       if (argv.includes("ls-tree")) return ok("100644 blob base\tf.txt\n");
       if (argv.includes("--name-only")) return ok("f.txt\u0000");
@@ -844,6 +846,8 @@ describe("failed cleanup keeps identity and accounting (T11/C3)", () => {
   test("a landed apply keeps a failed-cleanup worker and its allocation", async () => {
     const spawn: OpContext["git"]["spawn"] = async (argv) => {
       const ok = (stdout = "") => ({ status: 0, stdout, stderr: "", timedOut: false });
+      // applyResult is the STRICT S16 path (Q163): answered by the single
+      // pre-Q163 `ls-files` branch (see the sibling).
       if (argv.includes("ls-files")) return ok("100644 base 0\tf.txt\n");
       if (argv.includes("ls-tree")) return ok("100644 blob base\tf.txt\n");
       if (argv.includes("--name-only")) return ok("f.txt\u0000");

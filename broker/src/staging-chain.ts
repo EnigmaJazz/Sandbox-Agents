@@ -816,9 +816,22 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
     if (approved.reviewedCandidate !== result) throw new StateError(`stage ${n}: the APPROVED event carries no reviewed candidate for the applied result; re-approve the stage`);
     // S17 / AGENTS.md: protected paths are never applied from an agent session, whatever was confirmed at approval (applyResult's rule).
     if (stage.touchesProtected) throw new StateError(`stage ${n} touches protected paths (S7/S17); the owner applies it by hand`);
-    const diverged = await hostDivergence(ctx, key, chain.projectID, stage.baseline);
+    // Q163: the S16 untracked exemption is scoped to the stage's own delta, so a missing path list must
+    // throw rather than coerce to [] (an empty scope would exempt EVERY untracked host file). Authority:
+    // chainStages (decisionTarget above) recomputes changedPaths from the pinned refs via
+    // buildChangedPathsArgv + parseNulDelimitedPaths and throws when that listing is incomplete, and
+    // assertViewComplete refused a truncated reviewer view before APPLYING was recorded.
+    //
+    // `[]` IS exemption mode, and it is sound here because of a structural invariant: a stage whose
+    // changedPaths is empty has an EMPTY pinned diff (the patch below is built from the same two pinned
+    // refs), so `git apply` writes nothing — a no-op delta that cannot land on top of an untracked file.
+    // Exempting untracked hosts for it is therefore correct, not a widening. The throw below is what keeps
+    // "unavailable" from ever masquerading as that empty list.
+    const changedPaths = stage.changedPaths;
+    if (changedPaths === undefined) throw new StateError(`stage ${n}: changed paths are unavailable; the S16 divergence check cannot be scoped`);
+    const diverged = await hostDivergence(ctx, key, chain.projectID, stage.baseline, changedPaths);
     if (diverged.length > 0) throw new StateError(`host project diverged from stage ${n}'s baseline (S16); nothing applied (${diverged.slice(0, 10).join(", ")})`);
-    const planRoot = checkProtectedPaths(stage.changedPaths ?? [], planRootPatterns(ctx.config));
+    const planRoot = checkProtectedPaths(changedPaths, planRootPatterns(ctx.config));
     if (planRoot.length > 0) throw new StateError(`stage ${n} touches plan-root paths (BROKER_PLAN_ROOT_PROTECTION): ${planRoot.join(", ")}`);
     const unsafe = (await rawChangesBetween(ctx, chain.projectID, stage.baseline, result))
       .filter((c) => c.kind === "symlink" || c.kind === "submodule")

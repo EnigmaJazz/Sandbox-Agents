@@ -11,8 +11,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { divergenceIndexPathFor } from "../src/artifacts.ts";
 import { defaultConfig } from "../src/config.ts";
+import { GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
 import { buildApplyResultOp, buildKeepResultOp, buildPrepareResultOp, type OpContext } from "../src/service.ts";
 import type { BrokerRequestEnvelope, SessionRecord, SessionState } from "../src/types.ts";
+
+/** One recorded spawn: the argv vector plus the options the broker passed. */
+interface RecordedSpawn {
+  argv: string[];
+  opts?: { env?: Record<string, string>; maxOutputBytes?: number; cwd?: string };
+}
+
+interface ApplyFixtureOptions {
+  /** `git ls-files -s` (the snapshot index) output. */
+  indexStdout?: string;
+  /** `git ls-tree -r <baseline>` output. */
+  baselineStdout?: string;
+  /** The B->C delta (`git diff --name-only -z`). */
+  deltaStdout?: string;
+  /** Make the delta listing fail closed on a byte-capped (truncated) read. */
+  deltaFailure?: "truncated";
+  /** Make the `git add -A` snapshot fail (the strict divergence read's own throw). */
+  addFailure?: boolean;
+  /** Records every spawn with its options, so env pinning can be asserted. */
+  callOpts?: RecordedSpawn[];
+}
 
 function makeApplyContext(
   rawDiff: string,
@@ -20,7 +42,11 @@ function makeApplyContext(
   patchStdout = "",
   stateDir = "/tmp/opencode-sandbox-apply-test",
   onGitAdd?: () => void,
+  options: ApplyFixtureOptions = {},
 ): OpContext {
+  const indexStdout = options.indexStdout ?? "100644 base 0\topenspec/link\n";
+  const baselineStdout = options.baselineStdout ?? "100644 blob base\topenspec/link\n";
+  const deltaStdout = options.deltaStdout ?? "openspec/link\u0000";
   let record: SessionRecord = {
     sessionID: "apply-session",
     projectID: "repo",
@@ -80,17 +106,39 @@ function makeApplyContext(
     budget: {},
     git: {
       runnerMode: "real",
-      spawn: async (argv: string[], opts?: { maxOutputBytes?: number }) => {
+      spawn: async (argv: string[], opts?: { env?: Record<string, string>; maxOutputBytes?: number; cwd?: string }) => {
         calls.push(argv);
+        options.callOpts?.push({ argv, opts });
         if (argv.includes("add")) {
           onGitAdd?.();
+          if (options.addFailure === true) {
+            return { status: 128, stdout: "", stderr: "fatal: cannot stage", timedOut: false };
+          }
           return ok("", opts);
         }
-        if (argv.includes("ls-files")) return ok("100644 base 0\topenspec/link\n", opts);
-        if (argv.includes("ls-tree")) return ok("100644 blob base\topenspec/link\n", opts);
-        if (argv.includes("--name-only")) return ok("openspec/link\u0000", opts);
+        // Q163 BINDING: applyResult is the STRICT path. It must never consult
+        // the untracked host listing, and its snapshot spawns must all carry the
+        // pinned exclude rules. An `-o` vector reaching here fails the test.
+        if (argv.includes("ls-files") && argv.includes("-o")) {
+          throw new Error(`strict apply spawns no untracked listing: ${argv.join(" ")}`);
+        }
+        if (argv.includes("ls-files") && argv.includes("-s")) return ok(indexStdout, opts);
+        if (argv.includes("ls-tree")) return ok(baselineStdout, opts);
+        if (argv.includes("--name-only")) {
+          if (options.deltaFailure === "truncated") {
+            // A byte-capped delta whose retained prefix happens to end EXACTLY
+            // on a NUL boundary: parseNulDelimitedPaths sees a well-formed,
+            // complete-looking SUBSET, so only the truncation flag can refuse it.
+            const subset = "openspec/link\u0000";
+            return { ...ok(subset, opts), outputTruncated: true };
+          }
+          return ok(deltaStdout, opts);
+        }
         if (argv.includes("--raw")) return ok(rawDiff, opts);
         if (argv.includes("diff")) return ok(patchStdout, opts);
+        // Fixture-vacuity guard: an ls-files vector this fixture does not model
+        // is a bug, never an empty success.
+        if (argv.includes("ls-files")) throw new Error(`unmocked ls-files argv: ${argv.join(" ")}`);
         return ok("", opts);
       },
     },
@@ -119,6 +167,18 @@ function capturePreviewAtApply(
     return original(argv);
   };
   return { get: () => (called ? captured : undefined) };
+}
+
+/** The delta listing the fixture actually served to the B->C read. */
+function captureDeltaListing(ctx: OpContext): { get: () => string[] } {
+  const original = ctx.git.spawn;
+  let listing: string[] = [];
+  ctx.git.spawn = async (argv, opts) => {
+    const r = await original(argv, opts);
+    if (argv.includes("--name-only")) listing = r.stdout.split("\u0000").filter(Boolean);
+    return r;
+  };
+  return { get: () => listing };
 }
 
 const applyRequest: BrokerRequestEnvelope = {
@@ -261,6 +321,266 @@ describe("hostDivergence stale temp index", () => {
       // staging index.
       expect(staleAtAdd).toBe(false);
       expect(existsSync(stale)).toBe(false);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q163: applyResult is the STRICT S16 path. It exempts nothing, reads no
+// untracked listing, and keeps pre-Q163 refusal semantics; the exemption is
+// scoped to the chained apply only (staging-stage-decisions.test.ts).
+// ---------------------------------------------------------------------------
+
+describe("S16 strict scope in applyResult (Q163)", () => {
+  test("AC5: a real-index-untracked host file STILL refuses, and no untracked listing is read", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-untracked-outside-"));
+    try {
+      const calls: string[][] = [];
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
+        // The fixture models the REAL snapshot shape, not a `-o` listing: `git
+        // add -A` stages the untracked file into the throwaway index, so the
+        // snapshot side reports it while the baseline does not. A
+        // genuinely-untracked (`-o`) listing is never read on this path — the
+        // fixture throws if one is spawned. On the STRICT path (applyResult)
+        // that is plain divergence: nothing exempts it.
+        indexStdout: "100644 base 0\topenspec/link\n100644 fresh 0\tAGENTS.md\n",
+      });
+
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(/diverged/);
+      // Refused, not applied; the record is back at RESULT_READY with the reason
+      // and the result ref intact, so the reviewer can still inspect it.
+      expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+      expect(ctx.store.get("apply-session")?.error).toMatch(/host diverged from baseline/);
+      expect(ctx.store.get("apply-session")?.resultRef).toBe(
+        "refs/opencode-sandbox/result/apply-session",
+      );
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+      // STRUCTURAL PROOF, not a value check: the fixture THROWS if any spawn
+      // carries the `-o` vector, so reaching this line proves the strict path
+      // never reads an untracked listing at all (the exemption is not merely
+      // inactive here — it is not consulted).
+      expect(calls.some((argv) => argv.includes("-o"))).toBe(false);
+      // Positive control: divergence really was compared (the snapshot ran), so
+      // the refusal above is not a fixture that failed earlier for another reason.
+      expect(calls.some((argv) => argv.includes("-s"))).toBe(true);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("AC5 clean-apply control: a clean host still applies through the strict path", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-strict-clean-"));
+    try {
+      const calls: string[][] = [];
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir);
+
+      const result = (await buildApplyResultOp(ctx)(applyRequest)) as { applied?: boolean };
+      expect(result.applied).toBe(true);
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(true);
+      expect(calls.some((argv) => argv.includes("-o"))).toBe(false);
+      expect(ctx.store.get("apply-session")?.state).toBe("APPLIED");
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("AC7: a tracked edit or deletion outside any delta still refuses, and restoring the baseline applies", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-strict-tracked-"));
+    try {
+      // The exercised delta is DISJOINT from the path under test: it names only
+      // `other/path`, so `openspec/link` is genuinely OUTSIDE it — proven below
+      // against the listing each run was served, not by this comment.
+      const outsideDelta = "other/path\u0000";
+      // (a) a TRACKED path whose snapshot blob differs from the baseline's. The
+      // strict path has no delta at all, so no exemption can reach it.
+      const edited = makeApplyContext("", [], "+added line\n", stateDir, undefined, {
+        indexStdout: "100644 edited 0\topenspec/link\n",
+        deltaStdout: outsideDelta,
+      });
+      const editedDelta = captureDeltaListing(edited);
+      await expect(buildApplyResultOp(edited)(applyRequest)).rejects.toThrow(/diverged/);
+      expect(edited.store.get("apply-session")?.state).toBe("RESULT_READY");
+      expect(editedDelta.get()).toEqual(["other/path"]);
+      expect(editedDelta.get()).not.toContain("openspec/link");
+      // Restoring the baseline bytes lets the same session apply.
+      const restored = makeApplyContext("", [], "+added line\n", stateDir);
+      expect(await buildApplyResultOp(restored)(applyRequest)).toMatchObject({ applied: true });
+
+      // (b) a TRACKED path deleted from the snapshot: baseline presence alone
+      // reports it, so again there is no delta that could exempt it.
+      const deleted = makeApplyContext("", [], "+added line\n", stateDir, undefined, {
+        indexStdout: "",
+        deltaStdout: outsideDelta,
+      });
+      const deletedDelta = captureDeltaListing(deleted);
+      await expect(buildApplyResultOp(deleted)(applyRequest)).rejects.toThrow(/diverged/);
+      expect(deleted.store.get("apply-session")?.state).toBe("RESULT_READY");
+      expect(deletedDelta.get()).toEqual(["other/path"]);
+      expect(deletedDelta.get()).not.toContain("openspec/link");
+      expect(await buildApplyResultOp(makeApplyContext("", [], "+added line\n", stateDir))(applyRequest)).toMatchObject({
+        applied: true,
+      });
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("D6: an operator-exported GIT_INDEX_FILE does not perturb the strict path", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-strict-git-index-"));
+    const saved = process.env.GIT_INDEX_FILE;
+    process.env.GIT_INDEX_FILE = "/tmp/host-index";
+    try {
+      const calls: string[][] = [];
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir);
+      // The guard lives in the EXEMPTION branch only: the strict path reads no
+      // untracked listing, so an inherited GIT_INDEX_FILE cannot scope anything
+      // and the pre-Q163 behaviour is preserved exactly.
+      const result = (await buildApplyResultOp(ctx)(applyRequest)) as { applied?: boolean };
+      expect(result.applied).toBe(true);
+      expect(calls.some((argv) => argv.includes("-o"))).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_INDEX_FILE;
+      else process.env.GIT_INDEX_FILE = saved;
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("D6: every strict-mode spawn carries GIT_INDEX_FILE, so none reads the real index", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-strict-env-pin-"));
+    try {
+      const calls: string[][] = [];
+      const callOpts: RecordedSpawn[] = [];
+      // The untracked file would be exempt on the SCOPED path; on the strict path
+      // it is divergence. This test asserts the ENV of the snapshot spawns, and
+      // the refusal is the proof they ran.
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
+        indexStdout: "100644 base 0\topenspec/link\n100644 fresh 0\tAGENTS.md\n",
+        callOpts,
+      });
+
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(/diverged/);
+
+      const snapshotSpawns = callOpts.filter((c) =>
+        ["add", "-s", "ls-tree"].some((token) => c.argv.includes(token)) &&
+        !c.argv.includes("-o"),
+      );
+      expect(snapshotSpawns.length).toBeGreaterThanOrEqual(3);
+      for (const spawn of snapshotSpawns) {
+        // The temp index is pinned on EVERY strict spawn: a spawn that dropped it
+        // would consult the host's real index and change what divergence means.
+        expect(spawn.opts?.env?.GIT_INDEX_FILE, spawn.argv.join(" ")).toBe(
+          divergenceIndexPathFor(stateDir, "apply-session"),
+        );
+        expect(spawn.opts?.env?.GIT_DIR, spawn.argv.join(" ")).toBe("/repo/.git");
+        // D7: the exclude-rule pins are UNCONDITIONAL on snapshot spawns.
+        expect(spawn.opts?.env?.GIT_CONFIG_NOSYSTEM, spawn.argv.join(" ")).toBe("1");
+        expect(spawn.opts?.env?.GIT_TERMINAL_PROMPT, spawn.argv.join(" ")).toBe("0");
+      }
+      // Positive control: outside `hostDivergence`, the only spawns without the
+      // temp index are the diff-family reads (whose env is pinned separately), so
+      // an un-pinned SNAPSHOT spawn cannot hide among them.
+      const unindexed = callOpts.filter((c) => c.opts?.env?.GIT_INDEX_FILE === undefined);
+      expect(unindexed.length).toBeGreaterThan(0);
+      for (const spawn of unindexed) {
+        expect(spawn.argv.slice(1, 2), spawn.argv.join(" ")).toEqual(["diff"]);
+      }
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("D5: a strict hostDivergence throw rolls the record back to RESULT_READY and retains it", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-strict-throw-"));
+    try {
+      const calls: string[][] = [];
+      // The snapshot's own `git add -A` fails: hostDivergence throws from the
+      // divergence call itself (not from the delta call), which is the wrap's
+      // OTHER arm — the one the delta-failure tests above do not reach.
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
+        addFailure: true,
+      });
+
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(
+        /cannot read host working tree/,
+      );
+      // The record is back at RESULT_READY with the error recorded and the result
+      // ref preserved, so the reviewer can re-inspect instead of losing it.
+      expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+      expect(ctx.store.get("apply-session")?.error).toMatch(/cannot read host working tree/);
+      expect(ctx.store.get("apply-session")?.resultRef).toBe(
+        "refs/opencode-sandbox/result/apply-session",
+      );
+      // The divergence call precedes the delta call (pre-Q163 order), so the
+      // delta never ran; nothing was mutated either.
+      expect(calls.some((argv) => argv.includes("--name-only"))).toBe(false);
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a failed delta read fails closed and retains the record at RESULT_READY", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-delta-incomplete-"));
+    try {
+      const calls: string[][] = [];
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
+        // No trailing NUL: changedPathsBetween refuses the incomplete listing.
+        // The divergence call runs FIRST (pre-Q163 order) and passes on this
+        // clean fixture, so this refusal is unambiguously the delta's.
+        deltaStdout: "openspec/link",
+      });
+
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(
+        /changed path metadata incomplete/,
+      );
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+      // The delta call is inside the rollback wrap: APPLY_PENDING ->
+      // RESULT_READY with the error, so the result stays inspectable.
+      expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+      expect(ctx.store.get("apply-session")?.error).toMatch(/changed path metadata incomplete/);
+      // Positive control for the order: the divergence snapshot DID run before
+      // the delta, and the strict path reads no untracked listing at all.
+      expect(calls.some((argv) => argv.includes("-s"))).toBe(true);
+      expect(calls.some((argv) => argv.includes("-o"))).toBe(false);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a truncated delta read fails closed even when the retained prefix ends on a NUL", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-delta-truncated-"));
+    try {
+      const calls: string[][] = [];
+      const callOpts: RecordedSpawn[] = [];
+      const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
+        // The production listing is byte-capped; a cap that lands exactly on a
+        // NUL boundary parses as a COMPLETE subset. The delta is the only
+        // exemption channel for the S16 untracked rule, so a subset silently
+        // exempts untracked files at the real delta paths: fail closed instead.
+        deltaFailure: "truncated",
+        callOpts,
+      });
+
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(
+        /cannot diff result: output truncated/,
+      );
+      // No mutation happened and the result is retained/inspectable.
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+      expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+      // The strict path reads no untracked listing, so a partial delta cannot
+      // reach exemptUntrackedOutsideDelta on this path at all.
+      expect(calls.some((argv) => argv.includes("-o"))).toBe(false);
+
+      // The delta spawn is pinned: an explicit cap (so the truncation flag is
+      // trustworthy at a known bound) and an explicit cwd (the argv carries
+      // `-- .`, which git resolves against the process cwd, so an unpinned cwd
+      // silently narrows or empties the delta).
+      const delta = callOpts.find((c) => c.argv.includes("--name-only"));
+      expect(delta).toBeDefined();
+      expect(delta?.opts?.maxOutputBytes).toBe(GIT_OUTPUT_MAX_BYTES);
+      expect(delta?.opts?.cwd).toBe("/repo");
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
