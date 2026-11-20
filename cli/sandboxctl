@@ -21,8 +21,8 @@
  *   sandboxctl apply <session>     (requires deliberate interactive confirmation)
  *
  * Apply, discard, keep and cleanup always require interactive confirmation.
- * A consent statement's note comes BEFORE its optional selector; a token
- * starting with '--' is never note text.
+ * A consent statement's note comes BEFORE its optional selector; only the exact
+ * tokens --commit and --branch are selectors, any other token is note text.
  * All requests go through the same NDJSON protocol and fail closed when the
  * broker is unreachable.
  *
@@ -156,10 +156,9 @@ export function parseConsentStatementArgs(
   command: string,
 ): { labels: string[]; note: string; candidate?: ConsentCandidate } {
   const labelToken = tokens[0];
-  if (labelToken === undefined) {
-    throw new Error(`${command} requires ${CONSENT_STATEMENT_USAGE}`);
-  }
-  if (labelToken.startsWith("--")) {
+  // Baseline (P1e t2): a missing label list is the parseLabels refusal.
+  if (labelToken === undefined) return { labels: parseLabels(undefined), note: "" };
+  if (labelToken === "--commit" || labelToken === "--branch") {
     throw new Error(
       `${command} requires <projectDir> <label[,label]> <note...> before "${labelToken}": ${CONSENT_STATEMENT_USAGE}`,
     );
@@ -170,15 +169,11 @@ export function parseConsentStatementArgs(
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) break;
-    if (!token.startsWith("--")) {
+    // Baseline (P1e t2) joined every trailing token into the note, so only the
+    // two exact selector tokens are options; any other token stays note text.
+    if (token !== "--commit" && token !== "--branch") {
       noteTokens.push(token);
       continue;
-    }
-    if (token !== "--commit" && token !== "--branch") {
-      throw new Error(
-        `unknown option "${token}": a consent statement accepts only --commit <sha40> or --branch <name>, ` +
-          "and the note must not contain a token starting with '--'",
-      );
     }
     if (candidate !== undefined) {
       throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
@@ -201,7 +196,13 @@ export function parseConsentStatementArgs(
   }
   const note = noteTokens.join(" ").trim();
   if (note.length === 0) {
-    throw new Error(`${command} requires an owner note: ${command} ${CONSENT_STATEMENT_USAGE}`);
+    // Baseline (P1e t2) wording is kept verbatim when no selector is involved.
+    const what = command === "consent-revoke" ? "a reason" : "an owner note";
+    const usage =
+      candidate === undefined
+        ? `sandboxctl ${command} <projectDir> <label[,label]> <note>`
+        : `sandboxctl ${command} ${CONSENT_STATEMENT_USAGE}`;
+    throw new Error(`${command} requires ${what}: ${usage}`);
   }
   return candidate === undefined ? { labels, note } : { labels, note, candidate };
 }
@@ -358,8 +359,8 @@ Commands:
   cleanup                Destroy all workers after confirmation
   apply <session>        APPLY: integrate the result after interactive confirmation
 
-A consent statement's note comes BEFORE its optional selector, and a token
-starting with '--' is never note text.`);
+A consent statement's note comes BEFORE its optional selector; only the exact
+tokens --commit and --branch are selectors.`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
   }
 
@@ -488,12 +489,17 @@ starting with '--' is never note text.`);
         }
         const { projectDir, labels, note, candidate } = consentStatement;
         const target = describeConsentTarget(candidate, "record");
+        // Baseline (P1e t2) banner and prompt are kept verbatim without a selector.
         console.log(
-          `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${
-            candidate === undefined ? "(none: the staging-chain consent)" : target
-          }\nNote:      ${note}`,
+          candidate === undefined
+            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`
+            : `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${target}\nNote:      ${note}`,
         );
-        if (!(await confirm(`Record native-review consent for ${target} for the rest of today?`))) {
+        const question =
+          candidate === undefined
+            ? "Record native-review consent for these changes for the rest of today?"
+            : `Record native-review consent for ${target} for the rest of today?`;
+        if (!(await confirm(question))) {
           console.log("aborted");
           break;
         }
@@ -527,12 +533,17 @@ starting with '--' is never note text.`);
         }
         const { projectDir, labels, note, candidate } = consentStatement;
         const target = describeConsentTarget(candidate, "revoke");
+        // Baseline (P1e t2) banner and prompt are kept verbatim without a selector.
         console.log(
-          `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${
-            candidate === undefined ? "(none: the staging-chain consent)" : target
-          }\nNote:      ${note}`,
+          candidate === undefined
+            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`
+            : `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${target}\nNote:      ${note}`,
         );
-        if (!(await confirm(`Revoke recorded native-review consent for ${target}?`))) {
+        const question =
+          candidate === undefined
+            ? "Revoke recorded native-review consent for these changes?"
+            : `Revoke recorded native-review consent for ${target}?`;
+        if (!(await confirm(question))) {
           console.log("aborted");
           break;
         }

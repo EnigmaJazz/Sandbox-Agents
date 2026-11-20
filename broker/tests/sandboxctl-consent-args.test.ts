@@ -59,9 +59,11 @@ describe("q162 Q4 consent statement grammar", () => {
     expect(JSON.stringify(parsed.candidate)).toBe('{"kind":"branch","name":"release/2026.11"}');
   });
 
-  test("a note token starting with -- is refused; the same note without it succeeds", () => {
-    expect(refusal(["feat/x", "note", "--oops"])).toContain("--oops");
-    expect(parseConsentStatementArgs(["feat/x", "note", "oops"], "consent-record").note).toBe("note oops");
+  test("a note token starting with -- stays note text, as in the baseline", () => {
+    expect(parseConsentStatementArgs(["feat/x", "note", "--oops"], "consent-record")).toEqual({
+      labels: ["feat/x"],
+      note: "note --oops",
+    });
   });
 
   test("both selectors are refused; each one alone succeeds", () => {
@@ -74,8 +76,10 @@ describe("q162 Q4 consent statement grammar", () => {
     ).toEqual({ kind: "branch", name: "main" });
   });
 
-  test("an unknown -- option is refused; --commit with the same value succeeds", () => {
-    expect(refusal(["feat/x", "note", "--sha", SHA])).toContain("--sha");
+  test("an unknown -- token is note text, not a selector; --commit with the same value selects", () => {
+    const parsed = parseConsentStatementArgs(["feat/x", "note", "--sha", SHA], "consent-record");
+    expect(parsed.candidate).toBeUndefined();
+    expect(parsed.note).toBe(`note --sha ${SHA}`);
     expect(
       parseConsentStatementArgs(["feat/x", "note", "--commit", SHA], "consent-record").candidate,
     ).toEqual({ kind: "commit", sha: SHA });
@@ -119,9 +123,14 @@ describe("q162 Q4 consent statement grammar", () => {
   });
 
   test("the existing empty-note and empty-label refusals are kept; valid forms succeed", () => {
-    expect(refusal(["feat/x"])).toContain("owner note");
-    expect(refusal([",", "note"])).toContain("change label");
-    expect(refusal([])).toContain("<label[,label]>");
+    expect(refusal(["feat/x"])).toBe(
+      "consent-record requires an owner note: sandboxctl consent-record <projectDir> <label[,label]> <note>",
+    );
+    expect(refusal(["feat/x"], "consent-revoke")).toBe(
+      "consent-revoke requires a reason: sandboxctl consent-revoke <projectDir> <label[,label]> <note>",
+    );
+    expect(refusal([",", "note"])).toBe("at least one change label is required");
+    expect(refusal([])).toBe("at least one change label is required");
     expect(parseConsentStatementArgs(["feat/x", "note"], "consent-record")).toEqual({
       labels: ["feat/x"],
       note: "note",
