@@ -109,6 +109,8 @@ export const OPERATION_TIMEOUT_MS: Record<string, number> = {
   sandboxResultInstall: 130_000,
   gitPush: 130_000,
   ghIssueCreate: 130_000,
+  // Q171: exceed the 15 s liveness probe + the 90 s ask kill net (105 s).
+  orcaReport: 130_000,
   planDocAppend: 30_000,
   sddAttemptGrant: 130_000,
   reviewLensContext: 130_000,
