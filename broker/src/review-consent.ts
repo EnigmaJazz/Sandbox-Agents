@@ -117,6 +117,7 @@ import {
   assertNoControlChars,
   assertPayloadKeys,
   assertProjectID,
+  isWorktreeProjectID,
   ValidationError,
 } from "./validation.ts";
 
@@ -607,7 +608,9 @@ function findConsentRecord(
 }
 
 function consentPath(ctx: OpContext, projectID: string): string {
-  assertProjectID(projectID);
+  // Q169: a D36 worktree keys its own file by its virtual id. Plain ids cannot
+  // contain `~`, so the two namespaces never collide and plain paths are unchanged.
+  if (!isWorktreeProjectID(projectID)) assertProjectID(projectID);
   return join(ctx.config.stateDir, "review-consent", `${projectID}.json`);
 }
 

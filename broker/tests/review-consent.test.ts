@@ -41,6 +41,7 @@ import {
   consentActive,
   endOfLocalDay,
   finalizeReviewConsent,
+  reserveDirectReviewConsent,
   reserveReviewConsent,
   reviewConsentList,
   reviewConsentRecord,
@@ -2199,5 +2200,50 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       [2, "review-lineageB"],
       [1, "review-lineageA"],
     ]);
+  });
+});
+
+describe("Q169: a D36 worktree virtual id keys its own consent file", () => {
+  const WT = "worktrees~agent-sandbox-integration~reaper-churn";
+  const COMMIT = { kind: "commit" as const, sha: "a".repeat(40) };
+
+  test("record, list, reserve (review start) and finalize accept the worktree id", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, WT, { labels: ["change-a"], note: "owner note", candidate: COMMIT, now: DAY });
+    expect(readdirSync(join(h.stateDir, "review-consent"))).toEqual([`${WT}.json`]);
+    expect(reviewConsentList(h.ctx, WT).records.map((r) => r.label)).toEqual(["change-a"]);
+    const reservation = reserveDirectReviewConsent(h.ctx, { projectID: WT, identities: [COMMIT], now: DAY });
+    expect(reservation?.projectID).toBe(WT);
+    expect(finalizeReviewConsent(h.ctx, reservation!, "review-lineage", DAY)).toBe(true);
+    expect(reviewConsentList(h.ctx, WT).records[0]!.events.map((e) => e.event)).toEqual([
+      "RECORDED",
+      "RESERVED",
+      "CONSUMED",
+    ]);
+    expect(reviewConsentRevoke(h.ctx, WT, { labels: ["change-a"], note: "done", candidate: COMMIT }).length).toBe(1);
+  });
+
+  test("control: a plain project id keeps its exact current path", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: "owner note", now: DAY });
+    expect(existsSync(storePath(h))).toBe(true);
+  });
+
+  test("malformed virtual ids still throw the typed projectID error", () => {
+    const h = harness();
+    for (const bad of [
+      "worktrees~..~x",
+      "worktrees~a~b~c",
+      "worktrees~a/b~c",
+      "Worktrees~a~b",
+      "worktrees~~b",
+      "worktrees~a~",
+      "~a~b",
+      "worktrees~a~b\u0000",
+    ]) {
+      expect(() => reviewConsentList(h.ctx, bad)).toThrow(/invalid projectID/);
+      expect(() => reviewConsentList(h.ctx, bad)).toThrow(ValidationError);
+    }
+    expect(existsSync(join(h.stateDir, "review-consent"))).toBe(false);
   });
 });

@@ -1452,6 +1452,18 @@ const WORKTREE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Separates `<rootID>~<project>~<name>`; broker project ids never contain it. */
 const WORKTREE_ID_SEP = "~";
 
+/**
+ * Syntax only: a worktree virtual id `<rootID>~<project>~<name>` with exactly three segments, the root id a
+ * broker project id and the other two worktree path segments (so never `.`, `..`, `/` or NUL). The id is a
+ * safe single path segment; findProject decides whether it names a live worktree.
+ */
+export function isWorktreeProjectID(id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  const parts = id.split(WORKTREE_ID_SEP);
+  return parts.length === 3 && PROJECT_ID_RE.test(parts[0]!) &&
+    WORKTREE_SEGMENT_RE.test(parts[1]!) && WORKTREE_SEGMENT_RE.test(parts[2]!);
+}
+
 /** Validate a worktree destination beneath a registered, non-checkout root. */
 export function assertWorktreeTarget(root: string, project: unknown, name: unknown): string {
   if (typeof project !== "string" || !WORKTREE_SEGMENT_RE.test(project) ||
