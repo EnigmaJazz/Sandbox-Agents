@@ -11,7 +11,9 @@ import type { SpawnFn, SpawnResult } from "../src/msb.ts";
 import {
   buildOrcaDispatchProbeArgv,
   buildOrcaReportArgv,
+  OrcaAskResultRefusal,
   ORCA_ASK_TIMEOUT_MS,
+  parseOrcaAskResult,
   parseOrcaDispatchProbe,
 } from "../src/orca.ts";
 import { PolicyError } from "../src/policy.ts";
@@ -184,6 +186,7 @@ describe("S1: one fixed binary and one fixed argv per message type", () => {
       String(ORCA_ASK_TIMEOUT_MS),
       "--options",
       "staging,production",
+      "--json",
     ]);
   });
 
@@ -196,6 +199,7 @@ describe("S1: one fixed binary and one fixed argv per message type", () => {
       body: "Status?",
     });
     expect(argv).not.toContain("--options");
+    expect(argv).toContain("--json");
   });
 
   test("the liveness probe is the fixed read-only worker-show argv and never acks", () => {
@@ -387,15 +391,22 @@ describe("S4: the liveness probe gates every send", () => {
     ).toEqual({ status: "dispatched" });
   });
 
-  test("an ask reports answered only when the CLI exited cleanly", async () => {
+  test("empty ask stdout is an unconfirmed receipt, not an answer", async () => {
+    // R1: a clean exit without a typed receipt never claims an answer. An empty
+    // stdout is a non-JSON refusal on both exit codes, so delivery is unproven.
     const ask = { terminal: TERMINAL, taskId: TASK, dispatchId: DISPATCH, type: "ask", body: "Proceed?" };
-    const { spawn } = scriptedSpawn([{ stdout: liveProbe() }, { status: 0 }]);
-    const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
-    expect(await op(request(ask))).toMatchObject({ answered: true, delivered: true });
-
-    const failed = scriptedSpawn([{ stdout: liveProbe() }, { status: 1 }]);
-    const failedOp = buildOrcaReportOp(makeCtx(failed.spawn), { binary: BINARY });
-    expect(await failedOp(request(ask))).toMatchObject({ answered: false, delivered: false });
+    for (const status of [0, 1] as const) {
+      const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe() }, { status, stdout: "" }]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      const result = (await op(request(ask))) as Record<string, unknown>;
+      expect(result).toMatchObject({
+        askState: "unconfirmed",
+        delivered: false,
+        answered: false,
+        refusalReason: "non-JSON stdout",
+      });
+      expect(calls.length).toBe(2);
+    }
   });
 
   test("a dispatch bound to another terminal is refused", async () => {
@@ -550,5 +561,578 @@ describe("S6: registration and admission", () => {
         agent,
       ).toMatchObject({ decision: "deny" });
     }
+  });
+});
+
+describe("Q171: ask receipt classification", () => {
+  const MESSAGE_ID = "msg_0123456789ab";
+
+  const ENVELOPE_ID = "rpc_01J0ABCDEF0123456789ABCDEF";
+  const RUNTIME_ID = "runtime_0123456789abcdef";
+  const THREAD_ID = "thr_0123456789ab";
+  const ANSWER_MESSAGE_ID = "msg_9876543210ba";
+  const MUTATION_REQUEST_ID = "req_0123456789ab";
+
+  /**
+   * Real producer fixtures. The sandbox cannot read `/opt/Orca`, so the shape
+   * comes from the Tier 2 producer copies of the installed tree:
+   *   - envelope `{ id, ok, result, _meta }` printed as-is:
+   *     `/opt/Orca/resources/app.asar.unpacked/out/cli/format.js:64-69` with
+   *     `json` true at `.../out/cli/handlers/orchestration/question-handler.js:46-48`;
+   *   - `_meta` is EXACTLY `{ runtimeId }`:
+   *     `/opt/Orca/resources/app.asar.unpacked/out/cli/runtime/client.js:111,184`;
+   *   - result base keys plus `mutation { requestId, replayed }` and the
+   *     answered `answerMessageId`:
+   *     `/opt/Orca/resources/app.asar.unpacked/out/main/chunks/orcad-migration-source-retention-CC5d8zdU.js:2677,2698,2712,2715`;
+   *   - ask `legacyCompatibility`
+   *     `{ resumeRequired, resumeCommand, replayed, answerAcknowledgement }`
+   *     with `answerAcknowledgement { questionId, answerMessageId }`:
+   *     `.../orcad-migration-source-retention-CC5d8zdU.js:2712,2715`, consumed
+   *     at `.../out/cli/handlers/orchestration/question-handler.js:49-68`.
+   * The producer NEVER emits a wire `outcome`; the broker derives it.
+   */
+  function mutationReceipt(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { requestId: MUTATION_REQUEST_ID, replayed: false, ...overrides };
+  }
+
+  function legacyCompatibility(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      resumeRequired: false,
+      resumeCommand: `orca orchestration ask --resume ${MESSAGE_ID} --timeout-ms 60000`,
+      replayed: false,
+      answerAcknowledgement: { questionId: MESSAGE_ID, answerMessageId: ANSWER_MESSAGE_ID },
+      ...overrides,
+    };
+  }
+
+  function askEnvelope(result: Record<string, unknown>, top: Record<string, unknown> = {}): string {
+    return JSON.stringify({
+      id: ENVELOPE_ID,
+      ok: true,
+      result,
+      _meta: { runtimeId: RUNTIME_ID },
+      ...top,
+    });
+  }
+
+  function pendingResult(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      answer: null,
+      messageId: MESSAGE_ID,
+      threadId: THREAD_ID,
+      timedOut: true,
+      cancelled: false,
+      connectionLost: false,
+      timeoutMs: 60_000,
+      mutation: mutationReceipt(),
+      ...overrides,
+    };
+  }
+
+  function answeredResult(answer: unknown, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      answer,
+      messageId: MESSAGE_ID,
+      answerMessageId: ANSWER_MESSAGE_ID,
+      threadId: THREAD_ID,
+      timedOut: false,
+      cancelled: false,
+      connectionLost: false,
+      timeoutMs: 60_000,
+      mutation: mutationReceipt(),
+      ...overrides,
+    };
+  }
+
+  function pendingReceipt(overrides: Record<string, unknown> = {}): string {
+    return askEnvelope(pendingResult(overrides));
+  }
+
+  function answeredReceipt(answer: unknown, overrides: Record<string, unknown> = {}): string {
+    return askEnvelope(answeredResult(answer, overrides));
+  }
+
+  test("fixtures are the real producer shape and carry no wire outcome", () => {
+    expect(pendingReceipt()).not.toContain('"outcome"');
+    expect(answeredReceipt("staging")).not.toContain('"outcome"');
+    expect(JSON.parse(pendingReceipt())).toMatchObject({
+      ok: true,
+      _meta: { runtimeId: RUNTIME_ID },
+      result: { cancelled: false, connectionLost: false, timeoutMs: 60_000 },
+    });
+  });
+
+  test("refuses a fabricated wire outcome or any other unknown result key", () => {
+    expect(askRefusal(pendingReceipt({ outcome: "pending" }))).toMatch(/unexpected result key 'outcome'/);
+    expect(askRefusal(pendingReceipt({ status: 1 }))).toMatch(/unexpected result key 'status'/);
+    expect(askRefusal(answeredReceipt("yes", { outcome: "answered" }))).toMatch(
+      /unexpected result key 'outcome'/,
+    );
+  });
+
+  test("refuses unknown top-level keys, a bad envelope id and any _meta key beyond runtimeId", () => {
+    expect(askRefusal(askEnvelope(pendingResult(), { warning: "x" }))).toMatch(
+      /unexpected top-level key 'warning'/,
+    );
+    for (const id of ["", "bad id", `r${"x".repeat(256)}`, "rpc\n1"]) {
+      expect(askRefusal(askEnvelope(pendingResult(), { id }))).toMatch(/invalid envelope id/);
+    }
+    // M2: `_meta` is default-deny. There is no inert-scalar escape hatch.
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: { runtimeId: RUNTIME_ID, unknownFlag: true },
+        }),
+      ),
+    ).toMatch(/unexpected _meta key 'unknownFlag'/);
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: { runtimeId: RUNTIME_ID, transport: "unix" },
+        }),
+      ),
+    ).toMatch(/unexpected _meta key 'transport'/);
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: { runtimeId: RUNTIME_ID, nested: { deep: true } },
+        }),
+      ),
+    ).toMatch(/unexpected _meta key 'nested'/);
+  });
+
+  test("refuses missing base keys and wrong field types", () => {
+    for (const key of [
+      "answer",
+      "messageId",
+      "threadId",
+      "timedOut",
+      "cancelled",
+      "connectionLost",
+      "timeoutMs",
+      "mutation",
+    ]) {
+      expect(askRefusal(askEnvelope(without(pendingResult(), key)))).toMatch(
+        new RegExp(`missing result key '${key}'`),
+      );
+    }
+    for (const messageId of ["", "a".repeat(129), "bad id", "msg;drop", "msg\n", "msg\u2028"]) {
+      expect(askRefusal(pendingReceipt({ messageId }))).toMatch(/invalid messageId/);
+    }
+    expect(askRefusal(pendingReceipt({ threadId: "bad thread" }))).toMatch(/invalid threadId/);
+    expect(askRefusal(pendingReceipt({ timedOut: "true" }))).toMatch(/timedOut is not a boolean/);
+    expect(askRefusal(pendingReceipt({ answer: 42 }))).toMatch(/answer is neither a string nor null/);
+    expect(askRefusal(pendingReceipt({ cancelled: "false" }))).toMatch(/cancelled is not a boolean/);
+    expect(askRefusal(pendingReceipt({ connectionLost: 0 }))).toMatch(/connectionLost is not a boolean/);
+    for (const timeoutMs of [-1, 1.5, "60000", null]) {
+      expect(askRefusal(pendingReceipt({ timeoutMs }))).toMatch(/invalid timeoutMs/);
+    }
+    expect(askRefusal(answeredReceipt("yes", { answerMessageId: "bad id" }))).toMatch(
+      /invalid answerMessageId/,
+    );
+    expect(askRefusal(answeredReceipt("yes", { legacyCompatibility: "resume" }))).toMatch(
+      /legacyCompatibility is not a JSON object/,
+    );
+    expect(
+      askRefusal(answeredReceipt("yes", { legacyCompatibility: legacyCompatibility({ resumeRequired: "yes" }) })),
+    ).toMatch(/legacyCompatibility\.resumeRequired is not a boolean/);
+  });
+
+  test("H1: result.mutation is required and exactly { requestId, replayed }", () => {
+    expect(askRefusal(askEnvelope(without(pendingResult(), "mutation")))).toMatch(
+      /missing result key 'mutation'/,
+    );
+    expect(askRefusal(pendingReceipt({ mutation: "req_1" }))).toMatch(
+      /result\.mutation is not a JSON object/,
+    );
+    expect(askRefusal(pendingReceipt({ mutation: null }))).toMatch(
+      /result\.mutation is not a JSON object/,
+    );
+    expect(askRefusal(pendingReceipt({ mutation: mutationReceipt({ unknown: true }) }))).toMatch(
+      /unexpected result\.mutation key 'unknown'/,
+    );
+    expect(askRefusal(pendingReceipt({ mutation: mutationReceipt({ requestId: "" }) }))).toMatch(
+      /invalid result\.mutation\.requestId/,
+    );
+    for (const requestId of [42, "req_1\n", `req_${"x".repeat(513)}`, null]) {
+      expect(askRefusal(pendingReceipt({ mutation: mutationReceipt({ requestId }) }))).toMatch(
+        /invalid result\.mutation\.requestId/,
+      );
+    }
+    expect(askRefusal(pendingReceipt({ mutation: mutationReceipt({ replayed: "false" }) }))).toMatch(
+      /result\.mutation\.replayed is not a boolean/,
+    );
+    expect(askRefusal(pendingReceipt({ mutation: without(mutationReceipt(), "replayed") }))).toMatch(
+      /missing result\.mutation key 'replayed'/,
+    );
+    expect(parseOrcaAskResult(pendingReceipt()).outcome).toBe("pending");
+    expect(
+      parseOrcaAskResult(answeredReceipt("yes", { mutation: mutationReceipt({ replayed: true }) })).outcome,
+    ).toBe("answered");
+  });
+
+  test("M2: legacyCompatibility is exactly the ask variant and default-deny", () => {
+    // Unknown nested keys are refused at every level.
+    expect(
+      askRefusal(pendingReceipt({ legacyCompatibility: legacyCompatibility({ unknownFlag: true }) })),
+    ).toMatch(/unexpected legacyCompatibility key 'unknownFlag'/);
+    for (const variantKey of ["recovery", "readOnly", "ackMessageIds", "currentDelivery", "acknowledged"]) {
+      const refused = askRefusal(pendingReceipt({ legacyCompatibility: { [variantKey]: true } }));
+      expect(refused).toMatch(/unexpected legacyCompatibility key/);
+      expect(refused).toContain(variantKey);
+    }
+    // Every member is required: a partial object is an unverified shape.
+    for (const key of ["resumeRequired", "resumeCommand", "replayed", "answerAcknowledgement"]) {
+      expect(
+        askRefusal(pendingReceipt({ legacyCompatibility: without(legacyCompatibility(), key) })),
+      ).toMatch(new RegExp(`missing legacyCompatibility key '${key}'`));
+    }
+    expect(
+      askRefusal(
+        pendingReceipt({ legacyCompatibility: legacyCompatibility({ resumeCommand: "orca\necho pwned" }) }),
+      ),
+    ).toMatch(/invalid legacyCompatibility\.resumeCommand/);
+    expect(
+      askRefusal(pendingReceipt({ legacyCompatibility: legacyCompatibility({ replayed: 1 }) })),
+    ).toMatch(/legacyCompatibility\.replayed is not a boolean/);
+    expect(
+      askRefusal(
+        pendingReceipt({
+          legacyCompatibility: legacyCompatibility({
+            answerAcknowledgement: { questionId: MESSAGE_ID, answerMessageId: ANSWER_MESSAGE_ID, extra: true },
+          }),
+        }),
+      ),
+    ).toMatch(/unexpected answerAcknowledgement key 'extra'/);
+    expect(
+      askRefusal(
+        pendingReceipt({
+          legacyCompatibility: legacyCompatibility({
+            answerAcknowledgement: { questionId: MESSAGE_ID },
+          }),
+        }),
+      ),
+    ).toMatch(/missing answerAcknowledgement key 'answerMessageId'/);
+    expect(
+      askRefusal(
+        pendingReceipt({
+          legacyCompatibility: legacyCompatibility({
+            answerAcknowledgement: { questionId: "", answerMessageId: ANSWER_MESSAGE_ID },
+          }),
+        }),
+      ),
+    ).toMatch(/invalid answerAcknowledgement\.questionId/);
+  });
+
+  function askRefusal(stdout: string): string {
+    try {
+      parseOrcaAskResult(stdout);
+    } catch (error) {
+      expect(error).toBeInstanceOf(OrcaAskResultRefusal);
+      return (error as Error).message;
+    }
+    throw new Error(`expected the ask receipt to be refused: ${stdout}`);
+  }
+
+  test("parses the real pending and answered envelopes, including an empty answer", () => {
+    expect(parseOrcaAskResult(pendingReceipt())).toEqual({
+      messageId: MESSAGE_ID,
+      timedOut: true,
+      answer: null,
+      outcome: "pending",
+    });
+    expect(parseOrcaAskResult(answeredReceipt("staging"))).toEqual({
+      messageId: MESSAGE_ID,
+      timedOut: false,
+      answer: "staging",
+      outcome: "answered",
+    });
+    expect(parseOrcaAskResult(answeredReceipt("")).answer).toBe("");
+  });
+
+  test("the answered shape requires answerMessageId and the pending shape forbids it", () => {
+    expect(askRefusal(askEnvelope(without(answeredResult("yes"), "answerMessageId")))).toMatch(
+      /answered receipt without answerMessageId/,
+    );
+    expect(askRefusal(pendingReceipt({ answerMessageId: ANSWER_MESSAGE_ID }))).toMatch(
+      /pending receipt carrying answerMessageId/,
+    );
+  });
+
+  test("cancellation, connection-loss and legacy-resume shapes are never pending or answered", () => {
+    expect(askRefusal(pendingReceipt({ cancelled: true }))).toMatch(/ask was cancelled/);
+    expect(askRefusal(answeredReceipt("yes", { cancelled: true }))).toMatch(/ask was cancelled/);
+    expect(askRefusal(pendingReceipt({ connectionLost: true }))).toMatch(/connection was lost/);
+    expect(askRefusal(answeredReceipt("yes", { connectionLost: true }))).toMatch(/connection was lost/);
+    const resume = legacyCompatibility({ resumeRequired: true });
+    expect(askRefusal(pendingReceipt({ legacyCompatibility: resume }))).toMatch(
+      /legacy resume is required/,
+    );
+    expect(askRefusal(answeredReceipt("yes", { legacyCompatibility: resume }))).toMatch(
+      /legacy resume is required/,
+    );
+  });
+
+  test("the exact legacyCompatibility ask variant keeps the derived classification", () => {
+    expect(parseOrcaAskResult(pendingReceipt({ legacyCompatibility: legacyCompatibility() })).outcome).toBe(
+      "pending",
+    );
+    expect(
+      parseOrcaAskResult(
+        answeredReceipt("staging", { legacyCompatibility: legacyCompatibility({ replayed: true }) }),
+      ).outcome,
+    ).toBe("answered");
+  });
+
+  test("refuses an incoherent deadline and answer", () => {
+    expect(askRefusal(pendingReceipt({ timedOut: false }))).toMatch(/receipt without an answer/);
+    expect(askRefusal(pendingReceipt({ answer: "yes" }))).toMatch(/pending receipt carrying an answer/);
+    expect(askRefusal(answeredReceipt("yes", { timedOut: true }))).toMatch(
+      /pending receipt carrying an answer/,
+    );
+    expect(askRefusal(answeredReceipt(null))).toMatch(/receipt without an answer/);
+  });
+
+  test("is prototype-pollution safe and documents duplicate-key last-wins", () => {
+    const base = JSON.stringify(pendingResult()).slice(0, -1);
+    const envelope = (result: string) =>
+      `{"id":"${ENVELOPE_ID}","ok":true,"_meta":{"runtimeId":"${RUNTIME_ID}"},"result":${result}}`;
+    expect(askRefusal(envelope(`${base},"__proto__":{"polluted":true}}`))).toMatch(
+      /unexpected result key '__proto__'/,
+    );
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(askRefusal(envelope(`${base},"constructor":{"prototype":{"polluted":true}}}`))).toMatch(
+      /unexpected result key 'constructor'/,
+    );
+    // JSON.parse is last-wins on duplicate keys; the producer is the broker-owned CLI.
+    const duplicate = envelope(`${base},"messageId":"${MESSAGE_ID}"}`);
+    expect(parseOrcaAskResult(duplicate).messageId).toBe(MESSAGE_ID);
+  });
+
+  test("refuses a non-JSON body, a non-object envelope, result or _meta, and a missing runtime id", () => {
+    expect(askRefusal("not json")).toMatch(/non-JSON stdout/);
+    expect(askRefusal("[]")).toMatch(/not a JSON object/);
+    expect(askRefusal("null")).toMatch(/not a JSON object/);
+    expect(askRefusal(JSON.stringify({ ok: true }))).toMatch(/missing top-level key 'id'/);
+    expect(askRefusal(askEnvelope(pendingResult(), { ok: false }))).toMatch(/ok is not true/);
+    expect(
+      askRefusal(
+        JSON.stringify({ id: ENVELOPE_ID, ok: true, result: null, _meta: { runtimeId: RUNTIME_ID } }),
+      ),
+    ).toMatch(/result is not a JSON object/);
+    expect(
+      askRefusal(
+        JSON.stringify({ id: ENVELOPE_ID, ok: true, result: pendingResult(), _meta: null }),
+      ),
+    ).toMatch(/_meta is not a JSON object/);
+    expect(
+      askRefusal(JSON.stringify({ id: ENVELOPE_ID, ok: true, result: pendingResult() })),
+    ).toMatch(/missing top-level key '_meta'/);
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: { runtimeId: RUNTIME_ID, runtimeVersion: "0.9.0" },
+        }),
+      ),
+    ).toMatch(/unexpected _meta key 'runtimeVersion'/);
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: {},
+        }),
+      ),
+    ).toMatch(/missing _meta key 'runtimeId'/);
+    expect(
+      askRefusal(
+        JSON.stringify({
+          id: ENVELOPE_ID,
+          ok: true,
+          result: pendingResult(),
+          _meta: { runtimeId: 42 },
+        }),
+      ),
+    ).toMatch(/invalid _meta\.runtimeId/);
+  });
+
+  const ask = { terminal: TERMINAL, taskId: TASK, dispatchId: DISPATCH, type: "ask", body: "Proceed?" };
+
+  async function classify(stdout: string, extra: Partial<SpawnResult> = {}) {
+    const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe() }, { status: 0, stdout, ...extra }]);
+    const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+    const result = (await op(request(ask))) as Record<string, unknown>;
+    expect(calls.length).toBe(2);
+    expect(calls[1]!.argv).toEqual(buildOrcaReportArgv(BINARY, ask));
+    expect(calls[1]!.argv).toContain("--json");
+    return result;
+  }
+
+  test("status 1 after the 60 s wait is awaiting_reply, not a lost question", async () => {
+    const result = await classify(pendingReceipt(), { status: 1 });
+    expect(result).toMatchObject({
+      type: "ask",
+      delivered: true,
+      answered: false,
+      askState: "awaiting_reply",
+      messageId: MESSAGE_ID,
+      status: 1,
+      timedOut: false,
+      dispatchState: "dispatched",
+    });
+    expect(String(result.stdout)).toContain(MESSAGE_ID);
+  });
+
+  test("status 0 with a string answer is answered, including an empty string", async () => {
+    const answered = await classify(answeredReceipt("staging"));
+    expect(answered).toMatchObject({
+      delivered: true,
+      answered: true,
+      askState: "answered",
+      messageId: MESSAGE_ID,
+      answer: "staging",
+      status: 0,
+      timedOut: false,
+    });
+    const empty = await classify(answeredReceipt(""));
+    expect(empty).toMatchObject({ delivered: true, answered: true, askState: "answered", answer: "" });
+  });
+
+  test("a delivered answer is redacted with a visible marker, never blanked", async () => {
+    const result = await classify(answeredReceipt("password=hunter2; target staging"));
+    expect(result.askState).toBe("answered");
+    expect(String(result.answer)).toContain("REDACTED");
+    expect(String(result.answer)).not.toContain("hunter2");
+    expect(String(result.answer).length).toBeGreaterThan(0);
+  });
+
+  test("the parser sees raw stdout before the presentation cap", async () => {
+    const longAnswer = "x".repeat(20 * 1024);
+    const result = await classify(answeredReceipt(longAnswer));
+    expect(result.askState).toBe("answered");
+    expect((result.stdout as string).length).toBeLessThanOrEqual(16 * 1024);
+    expect((result.answer as string).length).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  test("an envelope timeout forces unconfirmed even with a valid receipt", async () => {
+    const result = await classify(pendingReceipt(), { status: 1, timedOut: true });
+    expect(result).toMatchObject({ delivered: false, answered: false, askState: "unconfirmed", timedOut: true });
+  });
+
+  test("every contradiction is unconfirmed, names a reason and is never resent", async () => {
+    const cases: Array<[string, string, Partial<SpawnResult>]> = [
+      ["a null envelope", "null", { status: 1 }],
+      ["a missing timedOut", askEnvelope(without(pendingResult(), "timedOut")), { status: 1 }],
+      ["a missing answer", askEnvelope(without(pendingResult(), "answer")), { status: 1 }],
+      ["stderr timeout words without JSON", "", { status: 1, stderr: "ask timed out after 60000ms" }],
+      ["status 0 with a pending receipt", pendingReceipt(), { status: 0 }],
+      ["status 1 with an answered receipt", answeredReceipt("yes"), { status: 1 }],
+      ["an unexpected status", pendingReceipt(), { status: 2 }],
+      ["the CLI timeout exit 75", pendingReceipt(), { status: 75 }],
+      ["a missing status", pendingReceipt(), { status: null }],
+      ["a truncated capture", pendingReceipt(), { status: 1, outputTruncated: true }],
+      ["a non-JSON body", "", { status: 1 }],
+      [
+        "an ok:false envelope",
+        JSON.stringify({ id: ENVELOPE_ID, ok: false, result: {}, _meta: { runtimeId: RUNTIME_ID } }),
+        { status: 0 },
+      ],
+      ["a cancelled shape", pendingReceipt({ cancelled: true }), { status: 1 }],
+      ["a connection-loss shape", pendingReceipt({ connectionLost: true }), { status: 1 }],
+      [
+        "a legacy resume shape",
+        pendingReceipt({ legacyCompatibility: legacyCompatibility({ resumeRequired: true }) }),
+        { status: 1 },
+      ],
+      ["a fabricated wire outcome", pendingReceipt({ outcome: "pending" }), { status: 1 }],
+      ["a wrong field type", pendingReceipt({ timedOut: "true" }), { status: 1 }],
+      [
+        "an _meta key beyond runtimeId",
+        askEnvelope(pendingResult(), { _meta: { runtimeId: RUNTIME_ID, unknownFlag: true } }),
+        { status: 1 },
+      ],
+      [
+        "a legacyCompatibility key beyond the ask variant",
+        pendingReceipt({ legacyCompatibility: legacyCompatibility({ unknownFlag: true }) }),
+        { status: 1 },
+      ],
+      [
+        "a check-only legacyCompatibility variant",
+        pendingReceipt({ legacyCompatibility: { recovery: true } }),
+        { status: 1 },
+      ],
+      [
+        "a missing mutation receipt",
+        askEnvelope(without(pendingResult(), "mutation")),
+        { status: 1 },
+      ],
+      ["an unknown mutation key", pendingReceipt({ mutation: mutationReceipt({ unknown: 1 }) }), { status: 1 }],
+    ];
+    for (const [label, stdout, extra] of cases) {
+      const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe() }, { status: 0, stdout, ...extra }]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      const result = (await op(request(ask))) as Record<string, unknown>;
+      expect(result, label).toMatchObject({
+        delivered: false,
+        answered: false,
+        askState: "unconfirmed",
+        status: extra.status,
+      });
+      expect(typeof result.refusalReason, label).toBe("string");
+      expect((result.refusalReason as string).length, label).toBeGreaterThan(0);
+      // Exactly one probe and one send: an unconfirmed result is never resent.
+      expect(calls.length, label).toBe(2);
+    }
+  });
+
+  test("a stderr resume command is preserved but never executed", async () => {
+    const result = await classify(pendingReceipt(), {
+      status: 1,
+      stderr: "orca orchestration resume --dispatch ctx_0123456789ab --exec sh",
+    });
+    expect(result.askState).toBe("awaiting_reply");
+    expect(String(result.stderr)).toContain("resume --dispatch");
+  });
+
+  test("a delayed pending response is data, not an exception or a resend", async () => {
+    const calls: SpawnCall[] = [];
+    const spawn: SpawnFn = async (argv, opts) => {
+      calls.push({ argv, opts });
+      if (calls.length === 1) return { status: 0, stdout: liveProbe(), stderr: "", timedOut: false };
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { status: 1, stdout: pendingReceipt(), stderr: "", timedOut: false };
+    };
+    const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+    const result = (await op(request(ask))) as Record<string, unknown>;
+    expect(result.askState).toBe("awaiting_reply");
+    expect(calls.length).toBe(2);
+  });
+
+  test("only ask gains --json; worker_done and heartbeat are unchanged", () => {
+    expect(buildOrcaReportArgv(BINARY, { ...workerDone })).not.toContain("--json");
+    expect(
+      buildOrcaReportArgv(BINARY, {
+        terminal: TERMINAL,
+        taskId: TASK,
+        dispatchId: DISPATCH,
+        type: "heartbeat",
+        subject: "alive",
+        phase: "implementing",
+      }),
+    ).not.toContain("--json");
+    expect(buildOrcaReportArgv(BINARY, ask)).toContain("--json");
   });
 });

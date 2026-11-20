@@ -401,6 +401,83 @@ narrow path: the **broker** runs a fixed absolute binary with a fixed argv.
 | Admission class | `CONSULT` (`TOOL_CLASSIFICATION_INVENTORY`), the same class as `task`/`question`: allowed for general/researcher/worker/advisor/planner/pm and denied for the isolated evaluation roles (solver, challenger, judge, fresh_eyes) |
 | Payload | `terminal`, `taskId`, `dispatchId`, `type`, plus per type: `subject`+`body`+`outcome` (worker_done), `body`+optional `options` (ask), `subject`+`phase` (heartbeat) |
 
+#### Ask result semantics (`askState`)
+
+For `ask`, the broker runs the fixed argv with a broker-owned `--json` literal
+and classifies the CLI's typed receipt from the raw captured stdout (bounded by
+the spawn capture cap) before the presentation cap/redaction. The report then
+carries `askState`:
+
+| `askState` | `delivered` | `answered` | Meaning |
+|---|---|---|---|
+| `awaiting_reply` | `true` | `false` | The question was committed to Orca and the CLI's 60 s answer-wait expired (`--timeout-ms`; process `status` 1, report `timedOut` `false`): retain `messageId`, do not resend, and wait in this terminal. |
+| `answered` | `true` | `true` | An ordinary answer was returned (`status` 0); `answer` is bounded and redacted, `REDACTED` is a visible marker, and a genuinely empty answer stays `""`. |
+| `unconfirmed` | `false` | `false` | Delivery is UNPROVEN: non-JSON/malformed/incomplete/truncated stdout, `ok:false`, a missing or invalid `messageId`, a contradictory receipt, an unexpected status, a cancellation/connection-loss/legacy-resume shape, or a broker process timeout/kill. Do not resend; report the uncertainty for coordinator reconciliation. |
+
+`delivered: true` means committed to Orca, never read or answered. The report's
+`timedOut` is always the broker process deadline; a receipt's own `timedOut`
+drives only `askState`, and a killed process is never delivery. The 60 s value
+is the CLI ask answer-wait; the broker's hard kill net is 90 s
+(`ORCA_ASK_SPAWN_TIMEOUT_MS`) after a 15 s liveness probe, and the plugin client
+budget is 130 s (`OPERATION_TIMEOUT_MS.orcaReport`), which exceeds that 105 s
+bound.
+
+For ask, the broker waits at most 60 seconds. If askState is awaiting_reply, the
+question was delivered but has not been answered: retain messageId, do not call
+ask again or resend the question, and end this turn waiting for the
+coordinator's answer in this same terminal. Do not infer consent, select an
+option, or continue dependent work before an explicit answer arrives. If
+askState is unconfirmed or the tool itself times out, delivery is unknown: do
+not automatically resend; report the uncertainty in this terminal for
+coordinator reconciliation. answered is true only when an answer was actually
+returned.
+
+The receipt shape was **not** read live from `/opt/Orca` by this work unit: the
+sandbox worker cannot see that tree (`ls: cannot access '/opt/Orca': No such
+file or directory`; the host path is outside the worker's allowlist). The shape
+comes from Tier 2 read-only copies of the installed tree, and every citation
+below is a line number in the ORIGINAL file:
+
+- envelope `{ id, ok, result, _meta }`, printed as-is:
+  `/opt/Orca/resources/app.asar.unpacked/out/cli/format.js:64-69`, called with
+  `json` true from
+  `/opt/Orca/resources/app.asar.unpacked/out/cli/handlers/orchestration/question-handler.js:46-48`;
+- `_meta` is exactly `{ runtimeId }` (no other key is read):
+  `/opt/Orca/resources/app.asar.unpacked/out/cli/runtime/client.js:111,184`;
+- `result` required base: `answer` (`string|null`), `messageId` (non-empty
+  bounded string), `threadId` (bounded string), `timedOut`, `cancelled`,
+  `connectionLost` (booleans), `timeoutMs` (non-negative integer) and `mutation`
+  exactly `{ requestId: bounded string, replayed: boolean }`:
+  `/opt/Orca/resources/app.asar.unpacked/out/main/chunks/orcad-migration-source-retention-CC5d8zdU.js:2677,2698,2712`;
+- answered adds `answerMessageId` (bounded string, required when answered);
+  pending is `timedOut: true` with `answer: null` and no `answerMessageId`:
+  `.../main/chunks/orcad-migration-source-retention-CC5d8zdU.js:2698,2715`;
+- supported receipts are the ordinary (contract version 1) ask receipts above,
+  which carry no `legacyCompatibility` object
+  (`.../main/chunks/orcad-migration-source-retention-CC5d8zdU.js:2698`).
+
+Legacy receipts are intentionally unsupported. The legacy ask handler
+(`.../main/chunks/orcad-migration-source-retention-CC5d8zdU.js:2715`, function
+`iLt`) runs only for a contract-version-0 Dispatch and emits distinct
+`legacyCompatibility` variants: `{ resumeRequired, resumeCommand }` on the
+initial return, `{ replayed, answerAcknowledgement: { questionId,
+answerMessageId } }` when answered, `{ replayed, ackMessageIds: [] }` when
+pending or cancelled, and `{ replayed }` or `{ recovery, readOnly,
+ackMessageIds, currentDelivery }` on check paths. The CLI consumes them at
+`/opt/Orca/resources/app.asar.unpacked/out/cli/handlers/orchestration/question-handler.js:49-68`.
+The parser's four-key `legacyCompatibility` allowlist
+(`resumeRequired`, `resumeCommand`, `replayed`, `answerAcknowledgement`) is a
+synthetic union that the installed producer never emits, so every real legacy
+receipt is refused and reported as `unconfirmed`. This fails closed; it is not
+delivery or answer evidence. The test fixtures that use the four-key object are
+synthetic, not captured producer output.
+
+The parser enforces those key sets at every level (default deny: an unknown or
+missing key, including a `_meta` extra and any real legacy compatibility
+variant, is refused), derives the outcome from `timedOut`/`answer`/`answerMessageId`
+(the producer never emits a wire `outcome`), and an unrecognized shape fails
+closed as `unconfirmed`.
+
 Validation (fail closed with `ValidationError`): terminal
 `^term_[0-9a-f-]{36}$`, taskId `^task_[0-9a-f]{12}$`, dispatchId
 `^ctx_[0-9a-f]{12}$`, outcome in `succeeded|failed|blocked`, subject at most 120
