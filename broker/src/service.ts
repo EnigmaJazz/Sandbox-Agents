@@ -114,7 +114,10 @@ import {
   ORCA_PROBE_TIMEOUT_MS,
   ORCA_SEND_MAX_OUTPUT_BYTES,
   ORCA_SEND_TIMEOUT_MS,
+  OrcaAskResultRefusal,
+  parseOrcaAskResult,
   parseOrcaDispatchProbe,
+  type OrcaAskReceipt,
 } from "./orca.ts";
 import {
   assertCopyOutReviewLimit,
@@ -5318,6 +5321,85 @@ export function buildGhIssueCreateOp(ctx: OpContext): OpHandler {
   };
 }
 
+/** Q171: typed ask outcome; `unconfirmed` means delivery is UNPROVEN. */
+interface OrcaAskClassification {
+  delivered: boolean;
+  answered: boolean;
+  askState: "awaiting_reply" | "answered" | "unconfirmed";
+  messageId?: string;
+  answer?: string;
+  refusalReason?: string;
+}
+
+/**
+ * Classify one `ask --json` send (Q171). The spawn ENVELOPE is the
+ * process/deadline truth and the typed receipt is the Orca-side truth:
+ *
+ * - a killed/timed-out process, an unexpected exit status, or truncated
+ *   capture is never delivery, even with a perfectly valid receipt printed
+ *   before the hang;
+ * - `status 1` + a coherent pending receipt is `awaiting_reply` (the question
+ *   was committed to Orca; `delivered` does NOT mean read or answered);
+ * - `status 0` + a coherent answered receipt is `answered`, including `""`;
+ * - everything else is `unconfirmed` with diagnostics. `false` means UNPROVEN,
+ *   not proof that nothing landed: the caller must not resend.
+ *
+ * The parser's named refusal maps here; an unexpected throw is a bug and
+ * propagates. The report's `timedOut` field stays the envelope value — this
+ * function never rewrites the process deadline.
+ */
+function classifyOrcaAskResult(result: SpawnResult): OrcaAskClassification {
+  const unconfirmed = (refusalReason: string, messageId?: string): OrcaAskClassification => ({
+    delivered: false,
+    answered: false,
+    askState: "unconfirmed",
+    ...(messageId !== undefined ? { messageId } : {}),
+    refusalReason,
+  });
+  if (result.timedOut) {
+    return unconfirmed("the ask process timed out; delivery is unproven");
+  }
+  if (result.status !== 0 && result.status !== 1) {
+    return unconfirmed(`unexpected ask process status ${String(result.status)}`);
+  }
+  if (result.outputTruncated === true) {
+    return unconfirmed("ask stdout exceeded the capture cap; the receipt is incomplete");
+  }
+  let receipt: OrcaAskReceipt;
+  try {
+    receipt = parseOrcaAskResult(result.stdout);
+  } catch (err) {
+    if (err instanceof OrcaAskResultRefusal) return unconfirmed(err.reason);
+    throw err;
+  }
+  if (result.status === 1) {
+    if (receipt.outcome === "pending" && receipt.timedOut === true && receipt.answer === null) {
+      return {
+        delivered: true,
+        answered: false,
+        askState: "awaiting_reply",
+        messageId: receipt.messageId,
+      };
+    }
+    return unconfirmed("status 1 is not a coherent pending receipt", receipt.messageId);
+  }
+  if (
+    receipt.outcome === "answered" &&
+    receipt.timedOut === false &&
+    typeof receipt.answer === "string"
+  ) {
+    return {
+      delivered: true,
+      answered: true,
+      askState: "answered",
+      messageId: receipt.messageId,
+      // Bounded/redacted AFTER classification; `""` stays a genuine empty answer.
+      answer: capAndRedactWithFlag(receipt.answer, 16 * 1024).text,
+    };
+  }
+  return unconfirmed("status 0 is not a coherent answered receipt", receipt.messageId);
+}
+
 /**
  * Orca report bridge (S1–S5): a sandboxed worker has no shell, so the broker
  * runs one FIXED Orca CLI with a FIXED argv on its behalf.
@@ -5387,23 +5469,29 @@ export function buildOrcaReportOp(
     });
     const timeoutMs = type === "ask" ? ORCA_ASK_SPAWN_TIMEOUT_MS : ORCA_SEND_TIMEOUT_MS;
     const result = await spawn(argv, { timeoutMs, maxOutputBytes: ORCA_SEND_MAX_OUTPUT_BYTES });
+    // Q171: classify the ask receipt from the RAW captured stdout BEFORE the
+    // 16 KiB presentation cap/redaction; a pending/unconfirmed result is DATA,
+    // never an exception.
+    const classification = type === "ask" ? classifyOrcaAskResult(result) : undefined;
     const stdout = capAndRedactWithFlag(result.stdout, 16 * 1024);
     const stderr = capAndRedactWithFlag(result.stderr, 16 * 1024);
-    const delivered = result.status === 0 && !result.timedOut;
-    return {
+    const base = {
       type,
       terminal,
       taskId,
       dispatchId,
       dispatchState: probeState.status,
-      delivered,
-      ...(type === "ask" ? { answered: delivered } : {}),
       status: result.status,
+      // Always the process deadline, never the receipt's own timedOut.
       timedOut: result.timedOut,
       stdout: stdout.text,
       stderr: stderr.text,
-      ...(stdout.truncated || stderr.truncated ? { outputTruncated: true } : {}),
+      ...(stdout.truncated || stderr.truncated || result.outputTruncated === true
+        ? { outputTruncated: true }
+        : {}),
     };
+    if (classification) return { ...base, ...classification };
+    return { ...base, delivered: result.status === 0 && !result.timedOut };
   };
 }
 

@@ -648,3 +648,145 @@ test("host_plan_write forwards ctx.agent without requesting approval", async () 
     agent: "planner",
   }]);
 });
+
+async function runIsolatedOrcaReportProbe(): Promise<{
+  asks: number;
+  calls: Array<{ operation: string; sessionID: string; payload: Record<string, unknown>; agent: string }>;
+  output: string;
+}> {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("@opencode-ai/plugin", () => ({ tool: (definition) => definition }));
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    const calls = [];
+    const pending = {
+      type: "ask", delivered: true, answered: false, askState: "awaiting_reply",
+      messageId: "msg_0123456789ab", status: 1, timedOut: false,
+    };
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (operation, sessionID, payload, agent) => {
+          calls.push({ operation, sessionID, payload, agent });
+          return pending;
+        },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-test.sock",
+    }));
+    const { default: plugin } = await import("./opencode/plugins/sandbox-tools.ts");
+    let asks = 0;
+    const output = await plugin().tool.host_orca_report.execute({
+      terminal: "term_" + "a".repeat(36), taskId: "task_0123456789ab",
+      dispatchId: "ctx_0123456789ab", type: "ask", body: "Proceed?",
+    }, {
+      sessionID: "session-orca", directory: "/work/project", agent: "worker",
+      ask: async () => { asks += 1; throw new Error("approval must not be requested"); },
+    });
+    console.log(JSON.stringify({ asks, calls, output }));
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`isolated orca report probe failed: ${stderr}`);
+  return JSON.parse(stdout.trim());
+}
+
+test("host_orca_report documents the ask pending and unconfirmed semantics verbatim", async () => {
+  const { default: plugin } = await import("../../opencode/plugins/sandbox-tools.ts");
+  const tools = plugin().tool as Record<string, { description: string }>;
+  expect(tools.host_orca_report.description).toContain(
+    "For ask, the broker waits at most 60 seconds. If askState is awaiting_reply, the question was delivered but has not been answered: retain messageId, do not call ask again or resend the question, and end this turn waiting for the coordinator's answer in this same terminal. Do not infer consent, select an option, or continue dependent work before an explicit answer arrives. If askState is unconfirmed or the tool itself times out, delivery is unknown: do not automatically resend; report the uncertainty in this terminal for coordinator reconciliation. answered is true only when an answer was actually returned.",
+  );
+});
+
+test("host_orca_report forwards a pending receipt as JSON data without approval", async () => {
+  const result = await runIsolatedOrcaReportProbe();
+  expect(result.asks).toBe(0);
+  expect(result.calls).toHaveLength(1);
+  expect(result.calls[0]).toMatchObject({
+    operation: "orcaReport",
+    sessionID: "session-orca",
+    agent: "worker",
+  });
+  expect(JSON.parse(result.output)).toEqual({
+    type: "ask",
+    delivered: true,
+    answered: false,
+    askState: "awaiting_reply",
+    messageId: "msg_0123456789ab",
+    status: 1,
+    timedOut: false,
+  });
+});
+
+async function runV2OrcaReportProbe(): Promise<{
+  approvals: number;
+  calls: Array<{ operation: string; sessionID: string; payload: Record<string, unknown>; agent: string }>;
+  content: string;
+}> {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    const calls = [];
+    const pending = {
+      type: "ask", delivered: true, answered: false, askState: "awaiting_reply",
+      messageId: "msg_0123456789ab", status: 1, timedOut: false,
+    };
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (operation, sessionID, payload, agent) => {
+          calls.push({ operation, sessionID, payload, agent });
+          return pending;
+        },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-test.sock",
+    }));
+    const { adaptToolSpec } = await import("./opencode/plugins-v2/lib/v2-adapter.ts");
+    const { hostOpsToolSpecs } = await import("./opencode/plugins/lib/tool-specs-host-ops.ts");
+    let approvals = 0;
+    const tool = adaptToolSpec("host_orca_report", hostOpsToolSpecs.host_orca_report, {
+      toInputSchema: (args) => args,
+      bindSessionAgent: async () => {},
+      assertPermission: async () => {
+        approvals += 1;
+        throw new Error("approval must not be requested");
+      },
+      sessionDirectory: async () => "/work/project",
+    });
+    const content = await tool.execute({
+      terminal: "term_" + "a".repeat(36), taskId: "task_0123456789ab",
+      dispatchId: "ctx_0123456789ab", type: "ask", body: "Proceed?",
+    }, { sessionID: "session-orca", agent: "worker" });
+    console.log(JSON.stringify({ approvals, calls, content: content.content }));
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`isolated V2 orca report probe failed: ${stderr}`);
+  return JSON.parse(stdout.trim());
+}
+
+test("V2 adapter passes a pending ask receipt through as data with no second approval and no throw", async () => {
+  const result = await runV2OrcaReportProbe();
+  expect(result.approvals).toBe(0);
+  expect(result.calls).toHaveLength(1);
+  expect(result.calls[0]).toMatchObject({
+    operation: "orcaReport",
+    sessionID: "session-orca",
+    agent: "worker",
+  });
+  expect(JSON.parse(result.content)).toEqual({
+    type: "ask",
+    delivered: true,
+    answered: false,
+    askState: "awaiting_reply",
+    messageId: "msg_0123456789ab",
+    status: 1,
+    timedOut: false,
+  });
+});
