@@ -45,7 +45,8 @@ export const reviewCaptureToolSpecs = {
     description:
       "Start a review lifecycle run (orchestrator-only mutation; requires human " +
       "approval). Provider-issued tokens are forwarded verbatim. Typical committed-range " +
-      "call: pass contract, target, projection and expectedUntrackedInventory exactly as " +
+      "call: pass contract, target, targetEvidence, projection and " +
+      "expectedUntrackedInventory exactly as " +
       "the preflight host_review_status next_transition returned them, untrackedScope " +
       "\"exclude\", and lenses (comma list of risk|resilience|readability|reliability) " +
       "with a one-sentence lensesReason. Never look up these values elsewhere; see the " +
@@ -54,6 +55,7 @@ export const reviewCaptureToolSpecs = {
       agent: reviewAgentArg.optional(),
       contract: reviewTokenArg.optional(),
       target: reviewTokenArg.optional(),
+      targetEvidence: reviewTokenArg.optional(),
       projection: reviewProjectionArg.optional(),
       focus: reviewFocusArg.optional(),
       lenses: reviewLensesArg.optional(),
