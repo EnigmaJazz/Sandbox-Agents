@@ -1,13 +1,14 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
-import type { BrokerRequestEnvelope } from "./types.ts";
-import { assertPayloadKeys, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
+import type { BrokerRequestEnvelope, ConsentCandidate } from "./types.ts";
+import { assertExpectedUntrackedInventory, assertPayloadKeys, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
   finalizeReviewConsent,
   recordConsentConsumptionFailure,
+  reserveDirectReviewConsent,
   reserveReviewConsent,
   type ConsentReservation,
 } from "./review-consent.ts";
@@ -519,6 +520,162 @@ function reserveConsentForReviewStart(
   return reserveReviewConsent(ctx, { projectID, chainID, label: binding.label });
 }
 
+/**
+ * Q162 AC3: the review-start keys that contradict `committedOnly: true`.
+ *
+ * A committed-only direct review is bound to the COMMITTED tree at the pinned
+ * HEAD, so an enabled workspace overlay or selected untracked content would put content
+ * into the review that the owner's commit-scoped consent never covered (F2).
+ * These are refused as INPUT VALIDATION — never silently overridden and never a
+ * quiet fallback to the interactive consent path — so untracked or uncommitted
+ * bytes can never ride along with a burned commit record.
+ */
+const DIRECT_SCOPE_KEYS = ["workspaceOverlay", "untrackedScope", "expectedUntrackedInventory", "intendedUntracked"] as const;
+
+/** Reject unsafe scope values, not explicit declarations that exclude content. */
+function assertNoDirectScopeFlags(payload: SddPayload): void {
+  for (const key of DIRECT_SCOPE_KEYS) {
+    if (key === "workspaceOverlay" && payload[key] === false) continue;
+    if (payload.untrackedScope === "exclude" &&
+        (key === "untrackedScope" || key === "expectedUntrackedInventory")) continue;
+    if (payload[key] !== undefined) {
+      throw new ValidationError(
+        `${key} contradicts committedOnly: true on a direct review start; consent is bound to the committed HEAD, so no workspace or untracked content may join it (REVIEW_DIRECT_SCOPE_CONFLICT)`,
+      );
+    }
+  }
+  if (payload.untrackedScope === "exclude") {
+    assertExpectedUntrackedInventory(payload.expectedUntrackedInventory);
+  }
+}
+
+/** Bound on one git resolution argv vector's retained output. */
+const DIRECT_RESOLVE_MAX_OUTPUT_BYTES = 64 * 1024;
+/** Bound on one git resolution spawn (two `rev-parse` calls, one status scan). */
+const DIRECT_RESOLVE_TIMEOUT_MS = 30_000;
+
+/**
+ * What git reported about the canonical project root at review start.
+ *
+ * `identities` are the SERVER-RESOLVED candidate identities this start may be
+ * funded by: the HEAD commit always, plus the current branch when HEAD is
+ * attached AND the root is the repository toplevel (F5 — for a registered
+ * subdirectory the ref belongs to the enclosing repository, so a "branch of this
+ * project" would be a lie; the commit form still matches).
+ */
+export interface DirectReviewCandidate {
+  identities: ConsentCandidate[];
+  /** The commit HEAD resolved to. The review head is pinned to it. */
+  head: string;
+}
+
+/** One git argv vector against the canonical root; null on any failure. */
+async function directGitStdout(ctx: SddOpContext, projectRoot: string, args: readonly string[]): Promise<string | null> {
+  if (ctx.git === undefined || typeof ctx.git.spawn !== "function") return null;
+  let result: Awaited<ReturnType<SddOpContext["git"]["spawn"]>>;
+  try {
+    result = await ctx.git.spawn(["git", ...args], {
+      cwd: projectRoot,
+      timeoutMs: DIRECT_RESOLVE_TIMEOUT_MS,
+      maxOutputBytes: DIRECT_RESOLVE_MAX_OUTPUT_BYTES,
+    });
+  } catch {
+    return null;
+  }
+  if (result.status !== 0 || result.timedOut || result.outputTruncated) return null;
+  return result.stdout.trim();
+}
+
+const DIRECT_COMMIT_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * Resolve the DIRECT-path candidate from git, at the ONE canonical root that also
+ * yields the projectID (F5 anti-self-grant: never a second root).
+ *
+ * Returns null — "no consumption, ordinary interactive path, never a reviewStart
+ * error" (D3/D4) — when git is unavailable, HEAD does not resolve, or the tracked
+ * worktree is dirty (D4: only committed content may be reviewed under a
+ * commit-scoped consent). The provider `target` token is never consulted.
+ */
+async function resolveDirectReviewCandidate(
+  ctx: SddOpContext,
+  projectRoot: string,
+): Promise<DirectReviewCandidate | null> {
+  const head = await directGitStdout(ctx, projectRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+  if (head === null || !DIRECT_COMMIT_RE.test(head)) return null;
+  // D4: a dirty TRACKED tree means the review would include uncommitted bytes.
+  const dirty = await directGitStdout(ctx, projectRoot, ["status", "--porcelain", "--untracked-files=no"]);
+  if (dirty === null || dirty.length > 0) return null;
+  const identities: ConsentCandidate[] = [{ kind: "commit", sha: head }];
+  // Branch identity only when HEAD is attached and this root IS the toplevel.
+  const branch = await directGitStdout(ctx, projectRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (branch !== null && branch.length > 0 && branch !== "HEAD") {
+    const toplevel = await directGitStdout(ctx, projectRoot, ["rev-parse", "--show-toplevel"]);
+    if (toplevel !== null && toplevel.length > 0) {
+      let sameRoot = false;
+      try {
+        sameRoot = realpathSync(toplevel) === realpathSync(projectRoot);
+      } catch {
+        sameRoot = false;
+      }
+      if (sameRoot) identities.push({ kind: "branch", name: branch });
+    }
+  }
+  return { identities, head };
+}
+
+/**
+ * Q162 AC3 gate: TRUE only for a chainless, committed-only review start.
+ *
+ * A chain start keeps the legacy path byte-compatible; a workspace/workspace-
+ * overlay start is not commit-scoped and is never funded by a commit record.
+ */
+function isDirectConsentStart(payload: SddPayload): boolean {
+  return payload.chainID === undefined && payload.committedOnly === true;
+}
+
+/**
+ * Reserve day-scoped consent for a DIRECT (chainless) review start.
+ *
+ * Order mirrors the chain path: authorize -> canonical projectID -> git
+ * resolution -> ONE synchronous reserve. Returns the reservation plus the
+ * candidate the review head must be pinned to, or undefined on the ordinary
+ * interactive path.
+ */
+async function reserveDirectConsentForReviewStart(
+  ctx: SddOpContext,
+  payload: SddPayload,
+  projectDir: string,
+): Promise<{ reservation: ConsentReservation; head: string } | undefined> {
+  assertNoDirectScopeFlags(payload);
+  let canonical: { projectID: string; projectRoot: string };
+  try {
+    // ONE resolution: the projectID axis and the git cwd are the same root.
+    canonical = resolveCanonicalProjectRoot(ctx, projectDir);
+  } catch {
+    return undefined; // canonical refusal: no consumption, never a reviewStart error
+  }
+  const resolved = await resolveDirectReviewCandidate(ctx, canonical.projectRoot);
+  if (resolved === null) return undefined;
+  const reservation = reserveDirectReviewConsent(ctx, {
+    projectID: canonical.projectID,
+    identities: resolved.identities,
+  });
+  if (reservation === undefined) return undefined;
+  return { reservation, head: resolved.head };
+}
+
+/**
+ * Q162 AC3 pinning re-verify: immediately before the dispatch, confirm git STILL
+ * reports the pinned head. A moved tip means the review the owner consented to is
+ * not the review about to start, so the caller records CONSUME_FAILED and never
+ * passes granted consent.
+ */
+async function pinnedHeadStillCurrent(ctx: SddOpContext, projectRoot: string, pinned: string): Promise<boolean> {
+  const head = await directGitStdout(ctx, projectRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+  return head !== null && head === pinned;
+}
+
 /** The provider lineage of a successful start, or undefined when it produced none usable. */
 function startedLineage(started: SddRuntimeResult): string | undefined {
   if (started.status !== 0) return undefined;
@@ -548,11 +705,17 @@ function completeConsentConsumption(
     // A false return is a real audit gap, never a silent drop: the start already
     // happened under this arm, but its spot in the record could not be written.
     if (!recorded) {
+      // Q162: a direct reservation has no chain, so the log names its candidate
+      // instead — the identity the owner's statement actually bound.
+      const identity =
+        reservation.chainID !== undefined
+          ? `chain ${reservation.chainID}`
+          : `commit ${reservation.candidate?.kind === "commit" ? reservation.candidate.sha : JSON.stringify(reservation.candidate)}`;
       ctx.logger?.log?.({
         sessionID,
         operation: "reviewConsentConsume",
         result: "error",
-        error: `consumption event not recorded for chain ${reservation.chainID} (CONSUME_AUDIT_INCOMPLETE); the burn stands`,
+        error: `consumption event not recorded for ${identity} (CONSUME_AUDIT_INCOMPLETE); the burn stands`,
       });
     }
   } catch (error) {
@@ -586,10 +749,42 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     if (externalLenses === true && payload.agent !== undefined) {
       throw new PolicyError("externalLenses starts a review without a runtime agent; do not pass agent");
     }
-    // Order (t3): authorize -> canonical projectID -> chain resolution -> ONE
-    // synchronous reserve section -> dispatch. The reserve happens before any
+    // Order (t3/t162): authorize -> canonical projectID -> chain resolution ->
+    // ONE synchronous reserve section -> dispatch. The reserve happens before any
     // await, so the store already carries RESERVED when the runtime is invoked.
-    const reservation = reserveConsentForReviewStart(ctx, payload, projectDir);
+    //
+    // Q162 AC3: a CHAINLESS committed-only start resolves its candidate from git
+    // at the same canonical root that yields the projectID (D3, never a payload
+    // field). A chain start keeps the legacy path byte-compatible.
+    const direct = isDirectConsentStart(payload)
+      ? await reserveDirectConsentForReviewStart(ctx, payload, projectDir)
+      : undefined;
+    let reservation: ConsentReservation | undefined;
+    let pinnedHead: string | undefined;
+    if (direct !== undefined) {
+      // Pinning re-verify (F1), immediately before the dispatch: the candidate
+      // the owner's record funds must still be the candidate git reports. A moved
+      // tip is NOT granted consent — the burned arm records CONSUME_FAILED and
+      // this start continues on the ordinary interactive path.
+      let current: { projectID: string; projectRoot: string } | undefined;
+      try {
+        current = resolveCanonicalProjectRoot(ctx, projectDir);
+      } catch {
+        current = undefined;
+      }
+      const holds =
+        current !== undefined && (await pinnedHeadStillCurrent(ctx, current.projectRoot, direct.head));
+      if (holds) {
+        reservation = direct.reservation;
+        pinnedHead = direct.head;
+      } else {
+        completeConsentConsumption(ctx, req.sessionID, direct.reservation, {
+          failure: `pinned HEAD ${direct.head} is no longer the repository HEAD at dispatch`,
+        });
+      }
+    } else {
+      reservation = reserveConsentForReviewStart(ctx, payload, projectDir);
+    }
     let started: SddRuntimeResult;
     try {
       started = await ctx.sddRuntime.reviewStart({
@@ -616,8 +811,10 @@ export function buildReviewStartOp(ctx: SddOpContext) {
         ]),
         // Store-over-caller precedence: reviewOptional copies a caller `consent`
         // verbatim, so a reserved record must override it here. chainID itself is
-        // broker-side only and is never forwarded.
+        // broker-side only and is never forwarded, and the pinned head is a
+        // broker-internal argument, never a wire payload key (D3).
         ...(reservation === undefined ? {} : { consent: "granted" }),
+        ...(pinnedHead === undefined ? {} : { pinnedHead }),
       });
     } catch (error) {
       completeConsentConsumption(ctx, req.sessionID, reservation, {

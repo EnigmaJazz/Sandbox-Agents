@@ -882,8 +882,20 @@ export class SddRuntimeExecutor {
     );
   }
 
-  private async runReview(operation: string, payload: Record<string, unknown>): Promise<SddRuntimeResult> {
+  private async runReview(
+    operation: string,
+    payload: Record<string, unknown>,
+    options: { pinnedHead?: string } = {},
+  ): Promise<SddRuntimeResult> {
     const projectRoot = this.resolveProjectRoot(payload.projectDir);
+    // The probe is only an early refusal. Provider target evidence below binds
+    // content at START's own freeze, including moves AFTER this check.
+    if (options.pinnedHead !== undefined && !(await this.headMatches(projectRoot, options.pinnedHead))) {
+      throw new SddRuntimeError("pinned review head is no longer the repository HEAD");
+    }
+    if (options.pinnedHead !== undefined) {
+      payload = await this.bindPinnedReviewStart(projectRoot, payload, options.pinnedHead);
+    }
     return this.run(
       buildReviewArgv(operation, {
         binary: this.options.binary,
@@ -893,6 +905,128 @@ export class SddRuntimeExecutor {
       projectRoot,
       true,
     );
+  }
+
+  /**
+   * Bind START to provider-issued content evidence, never a reconstructed token.
+   * Equal-tree commits remain indistinguishable: this is NOT a provenance lock.
+   */
+  private async bindPinnedReviewStart(
+    projectRoot: string,
+    payload: Record<string, unknown>,
+    pinned: string,
+  ): Promise<Record<string, unknown>> {
+    // Validate before negotiation; this path must never include workspace bytes.
+    buildReviewArgv("reviewStart", { binary: this.options.binary, projectRoot, ...withoutProjectDir(payload) });
+    if (payload.committedOnly !== true || (payload.workspaceOverlay !== undefined && payload.workspaceOverlay !== false)) {
+      throw new ValidationError("pinned review requires committedOnly without a workspace overlay");
+    }
+    const tree = await this.options.spawn(
+      ["git", "rev-parse", "--verify", "--end-of-options", `${pinned}^{tree}`],
+      { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
+    );
+    if (tree.status !== 0 || tree.timedOut || tree.outputTruncated || !/^[0-9a-f]{40}$/.test(tree.stdout.trim())) {
+      throw new SddRuntimeError("cannot resolve pinned review tree");
+    }
+    const statusArgv = buildReviewStatusArgv({
+      binary: this.options.binary, projectRoot,
+      agent: payload.agent as string | undefined,
+      baseRef: payload.baseRef as string | undefined,
+      projection: payload.projection as "workspace" | "staged" | undefined,
+      committedOnly: true,
+    });
+    appendUntrackedDeclaration(statusArgv, {
+      projectRoot,
+      untrackedScope: payload.untrackedScope as "exclude" | "select" | undefined,
+      expectedUntrackedInventory: payload.expectedUntrackedInventory as string | undefined,
+      intendedUntracked: payload.intendedUntracked as string[] | undefined,
+    }, { unique: true });
+    const token = (args: unknown, name: string): string => {
+      if (!Array.isArray(args)) throw new SddRuntimeError("missing negotiated arguments");
+      const matches = args.filter((arg: unknown) => {
+        assertRecord(arg, "pinned review argument");
+        return arg.name === name;
+      });
+      if (matches.length !== 1) throw new SddRuntimeError(`missing or duplicate negotiated ${name}`);
+      const arg = matches[0] as Record<string, unknown>;
+      assertReviewToken(arg.value, name);
+      return arg.value;
+    };
+    const readStatus = async (): Promise<Record<string, unknown>> => {
+      const status = await this.options.spawn(statusArgv, {
+        cwd: projectRoot, timeoutMs: STATUS_TIMEOUT_MS, maxOutputBytes: this.outputMaxBytes, env: { NO_COLOR: "1" },
+      });
+      if (status.status !== 0 || status.timedOut || status.outputTruncated) {
+        throw new SddRuntimeError("pinned review preflight failed");
+      }
+      const json: unknown = JSON.parse(status.stdout);
+      assertRecord(json, "pinned review preflight");
+      return json;
+    };
+    let json = await readStatus();
+    assertRecord(json.next_transition, "pinned review transition");
+    if (json.next_transition.kind === "collect" &&
+        json.next_transition.reason_code === "intended_untracked_selection_required" &&
+        payload.untrackedScope === undefined) {
+      // Committed-only consent permits exclusion, never selection of new bytes.
+      assertRecord(json.next_transition.collect, "pinned review collection");
+      const inputs = json.next_transition.collect.inputs;
+      if (!Array.isArray(inputs)) throw new SddRuntimeError("missing untracked selection input");
+      const selections = inputs.filter((input: unknown) => {
+        assertRecord(input, "pinned review input");
+        return input.name === "intended_untracked_selection";
+      });
+      if (selections.length !== 1) throw new SddRuntimeError("ambiguous untracked selection input");
+      const selection = selections[0] as Record<string, unknown>;
+      const inventory = token(selection.arguments, "expected_untracked_inventory");
+      assertExpectedUntrackedInventory(inventory);
+      payload = { ...payload, untrackedScope: "exclude", expectedUntrackedInventory: inventory };
+      appendUntrackedDeclaration(statusArgv, { projectRoot, untrackedScope: "exclude", expectedUntrackedInventory: inventory });
+      json = await readStatus(); // One retry only; another collect fails closed.
+    }
+    assertRecord(json.projection, "pinned review projection");
+    assertRecord(json.next_transition, "pinned review transition");
+    const transition = json.next_transition;
+    assertRecord(transition.execute, "pinned review execute");
+    const execute = transition.execute;
+    if (transition.kind !== "execute" || execute.operation !== "review.start" ||
+        json.projection.current_candidate_tree !== tree.stdout.trim() || !Array.isArray(execute.arguments)) {
+      throw new SddRuntimeError("pinned review has no matching negotiated START");
+    }
+    const target = token(execute.arguments, "target");
+    const evidence = token(execute.arguments, "target-evidence");
+    const baseRef = token(execute.arguments, "base-ref");
+    // Check evidence against the immutable pinned tree, not mutable HEAD.
+    const fields = evidence.split(":");
+    if (target !== json.target_identity || (payload.target !== undefined && payload.target !== target) ||
+        fields.length !== 7 || fields[0] !== "v1" || fields[1] !== "base-diff" ||
+        fields[2] !== "workspace" || fields[3] !== baseRef || fields[4] !== tree.stdout.trim() ||
+        fields[5] !== "sha256" || !/^[0-9a-f]{64}$/.test(fields[6]!)) {
+      throw new SddRuntimeError("negotiated START evidence does not bind the pinned tree");
+    }
+    return { ...payload, target, targetEvidence: evidence, baseRef };
+  }
+
+  /**
+   * Resolve HEAD at the runtime's own root with an argv vector and compare it to
+   * the broker's pinned commit. Any spawn failure, timeout, truncation, non-zero
+   * status or non-object-id answer is a MISMATCH (fail closed), never a pass.
+   */
+  private async headMatches(projectRoot: string, pinned: string): Promise<boolean> {
+    if (!/^[0-9a-f]{40}$/.test(pinned)) {
+      throw new ValidationError("pinned review head must be a full lowercase 40-hex commit id");
+    }
+    let result: Awaited<ReturnType<SpawnFn>>;
+    try {
+      result = await this.options.spawn(
+        ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+        { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
+      );
+    } catch {
+      return false;
+    }
+    if (result.status !== 0 || result.timedOut || result.outputTruncated) return false;
+    return result.stdout.trim() === pinned;
   }
 
   async reviewCaptureResult(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
@@ -949,7 +1083,14 @@ export class SddRuntimeExecutor {
   }
 
   async reviewStart(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    return this.runReview("reviewStart", payload);
+    // Q162 AC3: `pinnedHead` is a BROKER-INTERNAL argument (never a reviewStart
+    // wire payload key: validation.ts's allowlist does not admit it), so it is
+    // removed before argv construction and converted to negotiated tree evidence.
+    const { pinnedHead, ...rest } = payload;
+    if (pinnedHead !== undefined && typeof pinnedHead !== "string") {
+      throw new ValidationError("pinnedHead must be a commit id string");
+    }
+    return this.runReview("reviewStart", rest, pinnedHead === undefined ? {} : { pinnedHead });
   }
   async reviewCaptureUnachievable(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
     return this.runReview("reviewCaptureUnachievable", payload);
@@ -1093,6 +1234,8 @@ const REVIEW_COMMANDS: Record<string, ReviewCommandSpec> = {
       { key: "agent", flag: "--agent", kind: "agent" },
       { key: "contract", flag: "--contract", kind: "token" },
       { key: "target", flag: "--target", kind: "token" },
+      // Broker-internal negotiated evidence; never admitted by the wire schema.
+      { key: "targetEvidence", flag: "--target-evidence", kind: "token" },
       { key: "projection", flag: "--projection", kind: "enum", values: ["workspace", "staged"] },
       { key: "focus", flag: "--focus", kind: "enum", values: ["risk", "resilience", "readability", "reliability"] },
       { key: "lenses", flag: "--lenses", kind: "lenses" },

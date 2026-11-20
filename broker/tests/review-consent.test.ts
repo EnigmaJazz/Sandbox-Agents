@@ -19,6 +19,7 @@
  * NOT enforced at review start: consumption is q102-p1e-t3.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,20 +73,89 @@ interface Harness {
   secret: Buffer;
 }
 
-function harness(): Harness {
+function harness(projectSubdir = "repo"): Harness {
   const base = mkdtempSync(join(tmpdir(), "review-consent-"));
   roots.push(base);
-  const repo = join(base, "repo");
+  const repo = join(base, projectSubdir);
   const stateDir = join(base, "state");
   for (const dir of [repo, stateDir]) mkdirSync(dir, { recursive: true });
   const store = new SessionStore(stateDir);
   const ctx = {
     config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }] }),
     store,
+    // Q162 AC1 fix cycle: recording-time branch resolution goes through the
+    // broker's own git seam (ctx.git.spawn). The harness executes it for real
+    // against the throwaway repository; nothing here builds a shell string.
+    git: { spawn: spawnRealGit, runnerMode: "real" as const },
   } as unknown as OpContext;
   // BrokerServer.start() does this before listening; a direct-handler test must too.
   ensureOwnerCredential(stateDir);
   return { base, repo, stateDir, store, ctx, secret: readOwnerCredential(stateDir) };
+}
+
+/** A git spawn result from a real `git` process (argv vector, exact cwd/env). */
+const spawnRealGit: OpContext["git"]["spawn"] = async (argv, opts) => {
+  const [binary, ...args] = argv;
+  const result = spawnSync(binary!, args, {
+    cwd: opts?.cwd ?? process.cwd(),
+    encoding: "utf8",
+    env: { ...process.env, ...(opts?.env ?? {}) },
+  });
+  return {
+    status: result.status ?? 1,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    timedOut: false,
+  };
+};
+
+/** Positive control for every git-failure refusal: a git that always fails. */
+const failingGit: OpContext["git"]["spawn"] = async () => ({
+  status: 1,
+  stdout: "",
+  stderr: "git failed",
+  timedOut: false,
+});
+
+/** Run git for the test fixture itself (never the broker seam). */
+function gitIn(dir: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "consent-test",
+      GIT_AUTHOR_EMAIL: "consent-test@example.invalid",
+      GIT_COMMITTER_NAME: "consent-test",
+      GIT_COMMITTER_EMAIL: "consent-test@example.invalid",
+    },
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+/** The repository's current HEAD commit, as git reports it. */
+function gitTip(dir: string): string {
+  const head = gitIn(dir, ["rev-parse", "--verify", "HEAD"]);
+  expect(head.status).toBe(0);
+  return head.stdout.trim();
+}
+
+/** Stage everything and commit; returns the new tip. */
+function commitAll(dir: string, message: string): string {
+  expect(gitIn(dir, ["add", "--all"]).status).toBe(0);
+  expect(gitIn(dir, ["commit", "--quiet", "-m", message]).status).toBe(0);
+  return gitTip(dir);
+}
+
+/** Turn the harness project root into a real repository with one commit on `main`. */
+function initRepo(dir: string): string {
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src", "a.txt"), "one\n");
+  expect(gitIn(dir, ["init", "--quiet"]).status).toBe(0);
+  // An explicit unborn branch name, so the fixture never depends on the host's
+  // init.defaultBranch setting.
+  expect(gitIn(dir, ["checkout", "-B", "main"]).status).toBe(0);
+  return commitAll(dir, "initial");
 }
 
 /** A proof exactly as sandboxctl builds it for one operation and payload. */
@@ -1129,5 +1199,1005 @@ describe("P1e t3: chain label — optional, validated once, immutable", () => {
     const source = readFileSync(join(import.meta.dir, "..", "src", "staging-chain.ts"), "utf8");
     expect(source.match(/writeFileAtomic\(chainPath\(/g) ?? []).toHaveLength(1);
     expect(source).toContain("// written once"); // positive control over the same source text
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q162: candidate-bound (direct-commit) consent records
+// ---------------------------------------------------------------------------
+
+/**
+ * The candidate axis of the store (Q162 Q1/Q2/Q3): one record per
+ * (projectID, label, candidate identity), where a legacy record's identity is
+ * "no candidate". Every comparison is kind-aware, so a BRANCH literally named
+ * with 40 hex characters is never the same identity as a COMMIT of that string.
+ * Consumption itself (server-resolved against HEAD) is q162-2; this unit owns
+ * the schema, the reload gate, the record/revoke ops and the proof binding.
+ */
+describe("Q162: candidate-bound records, events and the reload gate", () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  const OTHER_SHA = "89abcdef0123456789abcdef0123456789abcdef";
+  const commit = (sha: string) => ({ kind: "commit", sha });
+  const branch = (name: string) => ({ kind: "branch", name });
+  const ownerNote = "owner confirmed the direct commit";
+  const at = new Date().toISOString();
+  const day = "2026-11-16";
+
+  const writeRecords = (h: Harness, records: unknown[]) => {
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    writeFileSync(storePath(h), JSON.stringify({ records }));
+  };
+  const writeEvents = (h: Harness, record: Record<string, unknown>) => writeRecords(h, [record]);
+  const recordShell = (events: unknown[], candidate?: unknown) => ({
+    projectID: "repo",
+    label: "change-a",
+    validUntil: new Date(Date.now() + 3_600_000).toISOString(),
+    createdAt: at,
+    note: "owner note",
+    ...(candidate === undefined ? {} : { candidate }),
+    events,
+  });
+  /** A proof exactly as sandboxctl builds it, with or without the candidate axis. */
+  const candidateProofFor = (
+    h: Harness,
+    operation: string,
+    labels: string[],
+    note: string,
+    candidate?: { kind: string; sha?: string; name?: string },
+  ): string =>
+    buildOwnerProof(
+      h.secret,
+      operation,
+      candidate === undefined ? { projectDir: h.repo, labels, note } : { projectDir: h.repo, labels, note, candidate },
+    );
+
+  test("a statement records its candidate immutably; a legacy statement carries none", () => {
+    const h = harness();
+    const [record] = reviewConsentRecord(h.ctx, "repo", {
+      labels: ["change-a"],
+      note: ownerNote,
+      candidate: commit(SHA),
+      now: DAY,
+    });
+    expect(record!.candidate).toEqual(commit(SHA));
+    // The stored bytes carry exactly the two-key canonical object.
+    const stored = JSON.parse(readFileSync(storePath(h), "utf8")) as { records: ConsentRecord[] };
+    expect(stored.records[0]!.candidate).toEqual({ kind: "commit", sha: SHA });
+
+    // Positive control: the legacy shape is unchanged — no candidate key at all.
+    const [legacy] = reviewConsentRecord(h.ctx, "repo", { labels: ["change-b"], note: ownerNote, now: DAY });
+    expect(legacy).not.toHaveProperty("candidate");
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(2);
+  });
+
+  test("the candidate is validated strictly and never normalized", () => {
+    const h = harness();
+    const cases: Array<[unknown, RegExp]> = [
+      [{ kind: "commit", sha: SHA.toUpperCase() }, /CONSENT_CANDIDATE_COMMIT_INVALID/],
+      [{ kind: "commit", sha: SHA.slice(0, 39) }, /CONSENT_CANDIDATE_COMMIT_INVALID/],
+      [{ kind: "commit", sha: ` ${SHA}` }, /CONSENT_CANDIDATE_COMMIT_INVALID/],
+      [{ kind: "commit", sha: SHA, extra: 1 }, /CONSENT_CANDIDATE_SHAPE/],
+      [{ kind: "tag", sha: SHA }, /CONSENT_CANDIDATE_KIND/],
+      [{ kind: "branch" }, /CONSENT_CANDIDATE_BRANCH_REQUIRED/],
+      [{ kind: "branch", name: "" }, /CONSENT_CANDIDATE_BRANCH_REQUIRED/],
+      [{ kind: "branch", name: "a..b" }, /CONSENT_CANDIDATE_BRANCH_DOTDOT/],
+      [{ kind: "branch", name: "feat/" }, /CONSENT_CANDIDATE_BRANCH_TRAILING_SLASH/],
+      [{ kind: "branch", name: "feat.lock" }, /CONSENT_CANDIDATE_BRANCH_LOCK/],
+      [{ kind: "branch", name: "feat." }, /CONSENT_CANDIDATE_BRANCH_TRAILING_DOT/],
+      [{ kind: "branch", name: "-feat" }, /CONSENT_CANDIDATE_BRANCH_INVALID/],
+      [{ kind: "branch", name: "x".repeat(256) }, /CONSENT_CANDIDATE_BRANCH_INVALID/],
+      ["0123456789abcdef0123456789abcdef01234567", /CONSENT_CANDIDATE_REQUIRED/],
+    ];
+    for (const [candidate, pattern] of cases) {
+      expect(() => reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate, now: DAY })).toThrow(
+        pattern,
+      );
+    }
+    expect(existsSync(storePath(h))).toBe(false);
+    // Positive controls: both accepted forms, differing only by legal punctuation.
+    expect(
+      reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: branch("feat/q162-1"), now: DAY }),
+    ).toHaveLength(1);
+    expect(
+      reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY }),
+    ).toHaveLength(1);
+  });
+
+  test("duplicates are per (label, candidate): the same candidate twice is refused, another candidate is a separate record", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY });
+    const duplicate = () =>
+      reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: "again", candidate: commit(SHA), now: DAY });
+    expect(duplicate).toThrow(/CONSENT_DUPLICATE_ACTIVE/);
+    // The refusal names the candidate so the owner knows WHICH record blocks it.
+    expect(duplicate).toThrow(new RegExp(SHA));
+
+    // Positive controls: same label, different identity — a branch name and a
+    // different commit are separate records, and the legacy shape still works.
+    const [byBranch] = reviewConsentRecord(h.ctx, "repo", {
+      labels: ["change-a"],
+      note: ownerNote,
+      candidate: branch("main"),
+      now: DAY,
+    });
+    expect(byBranch!.candidate).toEqual(branch("main"));
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(OTHER_SHA), now: DAY });
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, now: DAY });
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(4);
+  });
+
+  test("a 40-hex BRANCH NAME is resolved to its tip at recording, never stored as a branch candidate of that string (AC1 fix cycle)", async () => {
+    const h = harness();
+    const tip = initRepo(h.repo);
+    // A real branch whose NAME is 40 hex characters, at the current tip.
+    expect(gitIn(h.repo, ["branch", SHA]).status).toBe(0);
+
+    // AC1: recording the branch selector resolves the name to its tip and stores
+    // the COMMIT form, so no branch candidate of that string is ever created —
+    // this is exactly what the pre-fix test pinned as admissible, and why it is
+    // restated here: the store may hold legacy branch bytes (below), but the
+    // recording path can no longer mint them.
+    const recorded = (await buildReviewConsentRecordOp(h.ctx)(
+      req("reviewConsentRecord", "owner", {
+        projectDir: h.repo,
+        labels: ["change-a"],
+        note: ownerNote,
+        candidate: branch(SHA),
+        ownerProof: candidateProofFor(h, "reviewConsentRecord", ["change-a"], ownerNote, branch(SHA)),
+      }),
+    )) as { records: ConsentRecord[] };
+    expect(recorded.records[0]!.candidate).toEqual(commit(tip));
+    expect(recorded.records[0]!.candidate).not.toEqual(branch(SHA));
+
+    // A commit record of the same 40-character string is a DIFFERENT identity,
+    // so both coexist under one label: the kind-aware identity is intact.
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY });
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(2);
+
+    // A commit selector revokes ONLY the commit record of that string ...
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "scope revised", candidate: commit(SHA), now: DAY });
+    const bySha = (sha: string) =>
+      reviewConsentList(h.ctx, "repo").records.find(
+        (record) => record.candidate?.kind === "commit" && record.candidate.sha === sha,
+      )!;
+    expect(bySha(SHA).revokedAt).toBe(DAY.toISOString());
+    expect(bySha(tip).revokedAt).toBeUndefined();
+    // ... and the pinned-tip record revokes by its own sha (the exposed identity).
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoked too", candidate: commit(tip), now: DAY });
+    expect(bySha(tip).revokedAt).toBe(DAY.toISOString());
+
+    // BYTE COMPATIBILITY: the reload gate still admits a branch candidate that
+    // the previous schema stored (written here directly, as a legacy store), and
+    // lists it unmodified — the gate is unchanged, only the recording path pins.
+    writeRecords(h, [
+      recordShell([{ event: "RECORDED", at, note: ownerNote, day, candidate: branch(SHA) }], branch(SHA)),
+    ]);
+    const loaded = reviewConsentList(h.ctx, "repo");
+    expect(loaded.records).toHaveLength(1);
+    expect(loaded.records[0]!.candidate).toEqual(branch(SHA));
+  });
+
+  test("a branch selector is resolved to its tip AT RECORDING and the tip is never re-resolved later (AC1 fix cycle)", async () => {
+    const h = harness();
+    const tipA = initRepo(h.repo);
+    expect(gitIn(h.repo, ["branch", "feat/q162-pin"]).status).toBe(0);
+    const recordViaOp = async (candidate: Record<string, unknown>) =>
+      (await buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note: ownerNote,
+          candidate,
+          ownerProof: candidateProofFor(h, "reviewConsentRecord", ["change-a"], ownerNote, candidate),
+        }),
+      )) as { records: ConsentRecord[] };
+
+    const recorded = await recordViaOp(branch("feat/q162-pin"));
+    // POSITIVE CONTROL: the stored candidate IS the tip captured at recording.
+    expect(recorded.records[0]!.candidate).toEqual(commit(tipA));
+    // The branch name survives as a NON-IDENTITY annotation, so consent-list can
+    // still tell the owner which branch the statement was made about.
+    expect(recorded.records[0]!.branchName).toBe("feat/q162-pin");
+    const listed = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(listed.candidate).toEqual({ kind: "commit", sha: tipA });
+    expect(listed.branchName).toBe("feat/q162-pin");
+
+    // The branch MOVES to a new tip.
+    writeFileSync(join(h.repo, "src", "a.txt"), "two\n");
+    const tipB = commitAll(h.repo, "second");
+    expect(tipB).not.toBe(tipA);
+    expect(gitIn(h.repo, ["branch", "-f", "feat/q162-pin", tipB]).status).toBe(0);
+    expect(gitIn(h.repo, ["rev-parse", "refs/heads/feat/q162-pin"]).stdout.trim()).toBe(tipB);
+
+    // NEGATIVE: the recorded consent still pins A and never becomes B — the tip
+    // is captured at recording and no later read re-resolves the branch name.
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.candidate).toEqual(commit(tipA));
+    // A revoke naming the MOVED tip finds no record (typed unknown) ...
+    expect(() =>
+      reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoke", candidate: commit(tipB), now: DAY }),
+    ).toThrow(/CONSENT_UNKNOWN_LABEL/);
+    // ... while the pinned tip still selects exactly that record (positive control).
+    const [revoked] = reviewConsentRevoke(h.ctx, "repo", {
+      labels: ["change-a"],
+      note: "revoke",
+      candidate: commit(tipA),
+      now: DAY,
+    });
+    expect(revoked!.candidate).toEqual(commit(tipA));
+    expect(revoked!.revokedAt).toBe(DAY.toISOString());
+  });
+
+  test("revoke by branch name re-resolves the name, so a moved tip refuses instead of revoking the wrong record", async () => {
+    const h = harness();
+    initRepo(h.repo);
+    expect(gitIn(h.repo, ["branch", "feat/q162-revoke"]).status).toBe(0);
+    const viaOp = (operation: string, candidate: Record<string, unknown>, note: string) =>
+      buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note,
+          candidate,
+          ownerProof: candidateProofFor(h, operation, ["change-a"], note, candidate),
+        }),
+      );
+    const revokeViaOp = (candidate: Record<string, unknown>, note: string) =>
+      buildReviewConsentRevokeOp(h.ctx)(
+        req("reviewConsentRevoke", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note,
+          candidate,
+          ownerProof: candidateProofFor(h, "reviewConsentRevoke", ["change-a"], note, candidate),
+        }),
+      );
+    await viaOp("reviewConsentRecord", branch("feat/q162-revoke"), ownerNote);
+
+    // The branch moves. A revoke that names the branch now resolves to a tip no
+    // record carries: it must refuse (typed) rather than revoke the pinned record
+    // the owner did not name.
+    writeFileSync(join(h.repo, "src", "a.txt"), "two\n");
+    const moved = commitAll(h.repo, "second");
+    expect(gitIn(h.repo, ["branch", "-f", "feat/q162-revoke", moved]).status).toBe(0);
+    await expect(revokeViaOp(branch("feat/q162-revoke"), "revoke")).rejects.toThrow(/CONSENT_UNKNOWN_LABEL/);
+    // Fail closed: nothing was revoked.
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.revokedAt).toBeUndefined();
+
+    // POSITIVE CONTROL: the name still revokes while the tip is unmoved.
+    const other = harness();
+    initRepo(other.repo);
+    expect(gitIn(other.repo, ["branch", "feat/q162-revoke"]).status).toBe(0);
+    const recordOther = (await buildReviewConsentRecordOp(other.ctx)(
+      req("reviewConsentRecord", "owner", {
+        projectDir: other.repo,
+        labels: ["change-a"],
+        note: ownerNote,
+        candidate: branch("feat/q162-revoke"),
+        ownerProof: candidateProofFor(other, "reviewConsentRecord", ["change-a"], ownerNote, branch("feat/q162-revoke")),
+      }),
+    )) as { records: ConsentRecord[] };
+    const revokedByName = (await buildReviewConsentRevokeOp(other.ctx)(
+      req("reviewConsentRevoke", "owner", {
+        projectDir: other.repo,
+        labels: ["change-a"],
+        note: "revoke",
+        candidate: branch("feat/q162-revoke"),
+        ownerProof: candidateProofFor(other, "reviewConsentRevoke", ["change-a"], "revoke", branch("feat/q162-revoke")),
+      }),
+    )) as { records: ConsentRecord[] };
+    expect(revokedByName.records[0]!.candidate).toEqual(recordOther.records[0]!.candidate);
+    expect(revokedByName.records[0]!.revokedAt).toBeDefined();
+  });
+
+  test("an unresolvable branch is a TYPED refusal at recording, never a stored guess or an empty record", async () => {
+    const recordViaOp = async (h: Harness, name: string) =>
+      (await buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note: ownerNote,
+          candidate: branch(name),
+          ownerProof: candidateProofFor(h, "reviewConsentRecord", ["change-a"], ownerNote, branch(name)),
+        }),
+      )) as { records: ConsentRecord[] };
+
+    const h = harness();
+    initRepo(h.repo);
+    // Unknown branch.
+    await expect(recordViaOp(h, "feat/nope")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
+    expect(existsSync(storePath(h))).toBe(false);
+
+    // A project root that is not a repository at all.
+    const notARepo = harness();
+    await expect(recordViaOp(notARepo, "main")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
+    expect(existsSync(storePath(notARepo))).toBe(false);
+
+    // A git failure (spawn error / non-zero) is the same typed refusal.
+    const broken = harness();
+    initRepo(broken.repo);
+    (broken.ctx as unknown as { git: { spawn: OpContext["git"]["spawn"] } }).git = { ...broken.ctx.git, spawn: failingGit };
+    await expect(recordViaOp(broken, "main")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
+    expect(existsSync(storePath(broken))).toBe(false);
+
+    // A DETACHED HEAD cannot confirm which branch the owner is asserting about.
+    const detached = harness();
+    const tip = initRepo(detached.repo);
+    expect(gitIn(detached.repo, ["checkout", "--quiet", "--detach", tip]).status).toBe(0);
+    await expect(recordViaOp(detached, "main")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
+    expect(existsSync(storePath(detached))).toBe(false);
+
+    // A project root that is a SUBDIRECTORY of a larger repository cannot pin a
+    // branch: the ref would belong to the enclosing repo (F5 toplevel rule).
+    const nested = harness("repo/sub");
+    initRepo(join(nested.base, "repo"));
+    await expect(recordViaOp(nested, "main")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
+    expect(existsSync(storePath(nested))).toBe(false);
+
+    // POSITIVE CONTROL: the same op, a branch that DOES resolve, records.
+    const recorded = await recordViaOp(h, "main");
+    expect(recorded.records[0]!.candidate).toEqual(commit(tip));
+    expect(recorded.records[0]!.branchName).toBe("main");
+  });
+
+  test("an expired or revoked candidate record re-arms in place and keeps its candidate", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: "first", candidate: commit(SHA), now: DAY });
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "scope revised", candidate: commit(SHA), now: DAY });
+    const [rearmed] = reviewConsentRecord(h.ctx, "repo", {
+      labels: ["change-a"],
+      note: "re-confirmed",
+      candidate: commit(SHA),
+      now: NEXT_DAY,
+    });
+    expect(rearmed!.candidate).toEqual(commit(SHA)); // never rewritten
+    expect(rearmed!.createdAt).toBe(DAY.toISOString());
+    expect(rearmed!.events.map((event) => event.event)).toEqual(["RECORDED", "REVOKED", "RECORDED"]);
+    // The candidate is echoed on the owner's statements of a candidate record.
+    expect(rearmed!.events.filter((event) => event.event !== "REVOKED").map((event) => event.candidate)).toEqual([
+      commit(SHA),
+      commit(SHA),
+    ]);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(1);
+  });
+
+  test("revoke without a selector refuses a label with more than one record; one record revokes as before", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY });
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: branch("main"), now: DAY });
+
+    const ambiguous = () => reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoke", now: DAY });
+    expect(ambiguous).toThrow(/CONSENT_REVOKE_AMBIGUOUS/);
+    // Fail closed: the refusal revoked nothing.
+    expect(reviewConsentList(h.ctx, "repo").records.every((record) => record.revokedAt === undefined)).toBe(true);
+
+    // Positive control 1: a label with exactly one record still revokes without a selector.
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-b"], note: ownerNote, now: DAY });
+    const [revokedLegacy] = reviewConsentRevoke(h.ctx, "repo", { labels: ["change-b"], note: "revoke", now: DAY });
+    expect(revokedLegacy!.revokedAt).toBe(DAY.toISOString());
+
+    // Positive control 2: a selector revokes exactly the record it names.
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoke", candidate: branch("main"), now: DAY });
+    const records = reviewConsentList(h.ctx, "repo").records.filter((record) => record.label === "change-a");
+    expect(records.find((record) => record.candidate?.kind === "branch")!.revokedAt).toBe(DAY.toISOString());
+    expect(records.find((record) => record.candidate?.kind === "commit")!.revokedAt).toBeUndefined();
+  });
+
+  test("a mixed legacy + candidate store loads; every other identity shape is corruption", () => {
+    const h = harness();
+    const recorded = { event: "RECORDED", at, note: "owner note", day };
+    const chainReserved = { event: "RESERVED", at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart", arm: 1 };
+    const chainConsumed = { event: "CONSUMED", at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart", lineage: "review-lineage1", arm: 1 };
+    const candidateRecorded = { event: "RECORDED", at, note: "owner note", day, candidate: commit(SHA) };
+    const candidateReserved = { event: "RESERVED", at, day, candidate: commit(SHA), projectID: "repo", label: "change-a", target: "reviewStart", arm: 1 };
+    const candidateConsumed = { event: "CONSUMED", at, day, candidate: commit(SHA), projectID: "repo", label: "change-a", target: "reviewStart", lineage: "review-lineage2", arm: 1 };
+
+    // Positive control: both eras of bytes load side by side.
+    writeRecords(h, [
+      recordShell([recorded, chainReserved, chainConsumed]),
+      recordShell([candidateRecorded, candidateReserved, candidateConsumed], commit(SHA)),
+    ]);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(2);
+
+    // Each case is [description, record candidate, events]: the RECORD's own
+    // candidate matters, so a candidate event inside a record with no candidate
+    // is exercised as such rather than as a candidate record.
+    const corrupt: Array<[string, { kind: "commit"; sha: string } | undefined, unknown[]]> = [
+      // Neither identity on a consumption event.
+      ["neither identity", commit(SHA), [candidateRecorded, { ...candidateConsumed, candidate: undefined }]],
+      // Both identities on a consumption event.
+      ["both identities", commit(SHA), [candidateRecorded, { ...candidateConsumed, chainID: "c0123456789ab" }]],
+      // A consumption event whose candidate is not the record's candidate.
+      ["record/event candidate mismatch", commit(SHA), [candidateRecorded, { ...candidateConsumed, candidate: commit(OTHER_SHA) }]],
+      // A candidate consumption event inside a LEGACY record.
+      ["candidate event in a legacy record", undefined, [recorded, { ...candidateConsumed }]],
+      // A legacy consumption event inside a CANDIDATE record.
+      ["chain event in a candidate record", commit(SHA), [candidateRecorded, chainConsumed]],
+      // A RECORDED echo that is not the record's candidate.
+      ["recorded echo mismatch", commit(SHA), [{ ...recorded, candidate: branch("main") }, candidateConsumed]],
+      // A terminal event that does not echo its OWN arm's RESERVED identity. For
+      // a CANDIDATE record the record-level pin already forbids two identities,
+      // so the reachable leaf is the legacy chain identity: arm 1 reserved chain
+      // c012…, arm 1 consumed under a DIFFERENT chain.
+      [
+        "terminal echoes another arm identity",
+        undefined,
+        [
+          recorded,
+          { ...chainReserved, arm: 1 },
+          { ...chainConsumed, arm: 1, chainID: "c99999999999" },
+        ],
+      ],
+      // An invalid candidate shape is corruption, never a silent drop.
+      [
+        "invalid candidate",
+        commit(SHA),
+        [candidateRecorded, { ...candidateConsumed, candidate: { kind: "commit", sha: SHA.toUpperCase() } }],
+      ],
+    ];
+    for (const [label, recordCandidate, events] of corrupt) {
+      writeEvents(h, recordShell(events, recordCandidate));
+      expect(() => reviewConsentList(h.ctx, "repo"), label).toThrow(StateError);
+    }
+  });
+
+  test("a candidate reservation's terminal event echoes its candidate and no chainID", () => {
+    const h = harness();
+    writeEvents(
+      h,
+      recordShell(
+        [
+          { event: "RECORDED", at, note: "owner note", day, candidate: commit(SHA) },
+          { event: "RESERVED", at, day, candidate: commit(SHA), projectID: "repo", label: "change-a", target: "reviewStart", arm: 1 },
+        ],
+        commit(SHA),
+      ),
+    );
+    expect(
+      finalizeReviewConsent(
+        h.ctx,
+        { projectID: "repo", label: "change-a", at, day, arm: 1, candidate: commit(SHA) },
+        "review-lineage9",
+      ),
+    ).toBe(true);
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    const terminal = record.events.at(-1)!;
+    expect(terminal).toMatchObject({ event: "CONSUMED", candidate: commit(SHA), lineage: "review-lineage9", arm: 1 });
+    expect(terminal).not.toHaveProperty("chainID");
+    // A different candidate is not this arm: the identity is kind-aware and exact.
+    expect(
+      finalizeReviewConsent(
+        h.ctx,
+        { projectID: "repo", label: "change-a", at, day, arm: 1, candidate: branch(SHA) },
+        "review-lineage10",
+      ),
+    ).toBe(false);
+  });
+
+  test("the owner proof is bound to the candidate: X never authorizes Y, another kind, or the legacy shape", async () => {
+    const h = harness();
+    const labels = ["change-a"];
+    const boundToX = candidateProofFor(h, "reviewConsentRecord", labels, ownerNote, commit(SHA));
+    const dispatch = (payload: Record<string, unknown>) =>
+      buildReviewConsentRecordOp(h.ctx)(req("reviewConsentRecord", "owner", { projectDir: h.repo, labels, note: ownerNote, ...payload }));
+
+    // Bound to commit X, presented for a different commit.
+    await expect(dispatch({ candidate: commit(OTHER_SHA), ownerProof: boundToX })).rejects.toThrow(/OWNER_PROOF_INVALID/);
+    // Bound to commit X, presented for a BRANCH of the same 40 characters (kind confusion).
+    await expect(dispatch({ candidate: branch(SHA), ownerProof: boundToX })).rejects.toThrow(/OWNER_PROOF_INVALID/);
+    // Bound to commit X, presented for the legacy (candidate-less) shape.
+    await expect(dispatch({ ownerProof: boundToX })).rejects.toThrow(/OWNER_PROOF_INVALID/);
+
+    // Positive control 1: the exact candidate-bearing payload is accepted.
+    const accepted = (await dispatch({ candidate: commit(SHA), ownerProof: boundToX })) as { records: ConsentRecord[] };
+    expect(accepted.records[0]!.candidate).toEqual(commit(SHA));
+
+    // Positive control 2: a legacy 6-element proof still verifies under v3.
+    const legacyProof = candidateProofFor(h, "reviewConsentRecord", ["change-b"], ownerNote);
+    const legacy = (await buildReviewConsentRecordOp(h.ctx)(
+      req("reviewConsentRecord", "owner", {
+        projectDir: h.repo,
+        labels: ["change-b"],
+        note: ownerNote,
+        ownerProof: legacyProof,
+      }),
+    )) as { records: ConsentRecord[] };
+    expect(legacy.records[0]!.label).toBe("change-b");
+
+    // ... and a legacy proof does NOT authorize a candidate-bound statement.
+    await expect(
+      buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", {
+          projectDir: h.repo,
+          labels: ["change-b"],
+          note: ownerNote,
+          candidate: commit(SHA),
+          ownerProof: legacyProof,
+        }),
+      ),
+    ).rejects.toThrow(/OWNER_PROOF_INVALID/);
+  });
+
+  test("the revoke proof binds the candidate too, and list stays candidate-free", async () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY });
+    const boundToX = candidateProofFor(h, "reviewConsentRevoke", ["change-a"], "scope revised", commit(SHA));
+    // A selector the proof did not name is refused.
+    await expect(
+      buildReviewConsentRevokeOp(h.ctx)(
+        req("reviewConsentRevoke", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note: "scope revised",
+          candidate: commit(OTHER_SHA),
+          ownerProof: boundToX,
+        }),
+      ),
+    ).rejects.toThrow(/OWNER_PROOF_INVALID/);
+    // Positive control: the named selector is accepted.
+    const revoked = (await buildReviewConsentRevokeOp(h.ctx)(
+      req("reviewConsentRevoke", "owner", {
+        projectDir: h.repo,
+        labels: ["change-a"],
+        note: "scope revised",
+        candidate: commit(SHA),
+        ownerProof: boundToX,
+      }),
+    )) as { records: ConsentRecord[] };
+    expect(revoked.records[0]!.revokedAt).toBeDefined();
+  });
+
+  test("the payload allowlists admit the candidate on record/revoke and refuse it on list", () => {
+    expect(() =>
+      assertPayloadKeys("reviewConsentRecord", {
+        projectDir: "/p",
+        labels: ["change-a"],
+        note: "n",
+        ownerProof: "1.a",
+        candidate: commit(SHA),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertPayloadKeys("reviewConsentRevoke", {
+        projectDir: "/p",
+        labels: ["change-a"],
+        note: "n",
+        ownerProof: "1.a",
+        candidate: branch("main"),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertPayloadKeys("reviewConsentList", { projectDir: "/p", ownerProof: "1.a", candidate: commit(SHA) }),
+    ).toThrow(ValidationError);
+    // Positive control: the unchanged list payload is still accepted.
+    expect(() => assertPayloadKeys("reviewConsentList", { projectDir: "/p", ownerProof: "1.a" })).not.toThrow();
+  });
+
+  test("legacy records still record, list and revoke exactly as before", () => {
+    const h = harness();
+    const records = reviewConsentRecord(h.ctx, "repo", { labels: ["change-a", "change-b"], note: ownerNote, now: DAY });
+    expect(records.map((record) => record.label)).toEqual(["change-a", "change-b"]);
+    expect(records.every((record) => !Object.hasOwn(record, "candidate"))).toBe(true);
+    expect(records[0]!.events).toEqual([{ event: "RECORDED", at: DAY.toISOString(), note: ownerNote, day: "2026-11-16" }]);
+    expect(reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoke", now: DAY })[0]!.revokedAt).toBe(
+      DAY.toISOString(),
+    );
+    // The store bytes are the legacy shape: no candidate key anywhere.
+    const raw = readFileSync(storePath(h), "utf8");
+    expect(raw.includes("candidate")).toBe(false);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q162 AC3/AC5: consuming a candidate-bound record at the review-start boundary
+// ---------------------------------------------------------------------------
+
+/**
+ * The direct-commit path (D40 commits have no staging chain). A `reviewStart`
+ * with no `chainID` and `committedOnly: true` resolves its candidate SERVER-SIDE
+ * from the SAME canonical root that yields the projectID: HEAD, the current
+ * branch and tracked-tree cleanliness. The provider `target` token is opaque and
+ * is never compared — the identity comes from git, never from the request.
+ *
+ * Every negative here carries its own positive control over the same fixture.
+ */
+describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
+  const OTHER_SHA = "89abcdef0123456789abcdef0123456789abcdef";
+  const NOTE = "owner confirmed the direct commit";
+  const commitOf = (sha: string) => ({ kind: "commit" as const, sha });
+  const branchOf = (name: string) => ({ kind: "branch" as const, name });
+
+  interface DirectHarness {
+    base: string;
+    repo: string;
+    other: string;
+    stateDir: string;
+    ctx: OpContext;
+    calls: Record<string, unknown>[];
+    /** HEAD of the throwaway repository at harness creation. */
+    tip: string;
+    dispatch: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
+  }
+
+  /**
+   * A review-start handler over a REAL git repository (`repo`) and a second
+   * approved project (`other`). The git seam is the broker's own `ctx.git.spawn`,
+   * so the resolution under test runs the argv vectors it really would.
+   */
+  function directHarness(
+    start: (payload: Record<string, unknown>) => Promise<SddRuntimeResult> = async () => OK_START,
+  ): DirectHarness {
+    const base = mkdtempSync(join(tmpdir(), "review-consent-direct-"));
+    roots.push(base);
+    const repo = join(base, "repo");
+    const other = join(base, "other");
+    const stateDir = join(base, "state");
+    for (const dir of [repo, other, stateDir]) mkdirSync(dir, { recursive: true });
+    const tip = initRepo(repo);
+    const store = new SessionStore(stateDir);
+    const ctx = {
+      config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }, { id: "other", path: other }] }),
+      store,
+      git: { spawn: spawnRealGit, runnerMode: "real" as const },
+    } as unknown as OpContext;
+    store.touch("orch", { agent: "gentle-orchestrator" });
+    const calls: Record<string, unknown>[] = [];
+    const sddCtx = {
+      ...ctx,
+      sddRuntime: {
+        reviewStart: async (payload: Record<string, unknown>) => {
+          calls.push(payload);
+          return start(payload);
+        },
+      },
+    } as unknown as SddOpContext;
+    const dispatch = (payload: Record<string, unknown>) =>
+      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<SddRuntimeResult>;
+    return { base, repo, other, stateDir, ctx, calls, tip, dispatch };
+  }
+
+  /** Record the day's consent for one commit under the project's own namespace. */
+  const directRecord = (ctx: OpContext, sha: string, now?: Date, labels: string[] = ["change-a"]) =>
+    reviewConsentRecord(ctx, "repo", {
+      labels,
+      note: NOTE,
+      candidate: commitOf(sha),
+      ...(now === undefined ? {} : { now }),
+    });
+
+  test("POSITIVE CONTROL: the recorded commit grants once, with RESERVED + CONSUMED and no chainID", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    const started = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(started.status).toBe(0);
+    expect(h.calls).toHaveLength(1);
+    // Store-over-caller precedence, exactly as the chain path: consent is granted
+    // by the reservation, and the resolved candidate is threaded broker-internally.
+    expect(h.calls[0]).toMatchObject({
+      projectDir: h.repo,
+      committedOnly: true,
+      consent: "granted",
+      pinnedHead: h.tip,
+    });
+    expect(h.calls[0]).not.toHaveProperty("chainID");
+
+    const [record] = reviewConsentList(h.ctx, "repo").records;
+    expect(record!.candidate).toEqual(commitOf(h.tip));
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+    const [reserved, consumed] = record!.events.slice(1) as [ConsentEvent, ConsentEvent];
+    expect(reserved).toMatchObject({
+      event: "RESERVED",
+      candidate: commitOf(h.tip),
+      projectID: "repo",
+      label: "change-a",
+      target: "reviewStart",
+      arm: 1,
+    });
+    expect(reserved).not.toHaveProperty("chainID");
+    expect(consumed).toMatchObject({ event: "CONSUMED", candidate: commitOf(h.tip), lineage: "review-lineage1", arm: 1 });
+    expect(consumed).not.toHaveProperty("chainID");
+    expect(record!.consumedAt).toBeDefined();
+    expect(consentActive(record!, new Date())).toBe(false);
+  });
+
+  test("a DIFFERENT commit is not consumed, and the positive control on the same fixture is", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, OTHER_SHA);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
+
+    // Positive control: the same request, one record added for the commit git
+    // actually reports, consumes exactly that record (the other stays untouched).
+    directRecord(h.ctx, h.tip, undefined, ["change-b"]);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
+    const records = reviewConsentList(h.ctx, "repo").records;
+    expect(records.find((record) => record.label === "change-b")!.consumedAt).toBeDefined();
+    expect(records.find((record) => record.label === "change-a")!.consumedAt).toBeUndefined();
+  });
+
+  test("a record in ANOTHER project never funds this start, and the same record in this one does", async () => {
+    const h = directHarness();
+    reviewConsentRecord(h.ctx, "other", { labels: ["change-a"], note: NOTE, candidate: commitOf(h.tip) });
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(reviewConsentList(h.ctx, "other").records[0]!.events).toHaveLength(1);
+
+    // Positive control: the identical statement under this project's namespace.
+    directRecord(h.ctx, h.tip);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).toMatchObject({ consent: "granted" });
+  });
+
+  test("a REVOKED record is not consumed; an active one on the same fixture is", async () => {
+    const revoked = directHarness();
+    directRecord(revoked.ctx, revoked.tip);
+    reviewConsentRevoke(revoked.ctx, "repo", { labels: ["change-a"], note: "scope revised", candidate: commitOf(revoked.tip) });
+    await revoked.dispatch({ projectDir: revoked.repo, committedOnly: true });
+    expect(revoked.calls[0]).not.toHaveProperty("consent");
+    expect(reviewConsentList(revoked.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
+      "RECORDED",
+      "REVOKED",
+    ]);
+
+    // Positive control: the same fixture without the revocation.
+    const live = directHarness();
+    directRecord(live.ctx, live.tip);
+    await live.dispatch({ projectDir: live.repo, committedOnly: true });
+    expect(live.calls[0]).toMatchObject({ consent: "granted" });
+  });
+
+  test("an EXPIRED day is not consumed; a record made today is", async () => {
+    const expired = directHarness();
+    directRecord(expired.ctx, expired.tip, new Date(Date.now() - 24 * 60 * 60 * 1000));
+    await expired.dispatch({ projectDir: expired.repo, committedOnly: true });
+    expect(expired.calls[0]).not.toHaveProperty("consent");
+
+    // Positive control: today's statement for the same commit consumes.
+    const today = directHarness();
+    directRecord(today.ctx, today.tip);
+    await today.dispatch({ projectDir: today.repo, committedOnly: true });
+    expect(today.calls[0]).toMatchObject({ consent: "granted" });
+  });
+
+  test("REPLAY: a second start spends nothing, including across a broker restart", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
+    // Positive control for the replay negative: the first start really did spend it.
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.consumedAt).toBeDefined();
+
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).not.toHaveProperty("consent");
+    expect(
+      reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
+    ).toHaveLength(1);
+
+    // A restart re-reads the store from disk: the burn is durable, so a fresh
+    // handler over the same state directory still cannot spend it again.
+    const restartCalls: Record<string, unknown>[] = [];
+    const restarted = {
+      ...h.ctx,
+      sddRuntime: {
+        reviewStart: async (payload: Record<string, unknown>) => {
+          restartCalls.push(payload);
+          return OK_START;
+        },
+      },
+    } as unknown as SddOpContext;
+    await buildReviewStartOp(restarted)(req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true }));
+    expect(restartCalls[0]).not.toHaveProperty("consent");
+    expect(
+      reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
+    ).toHaveLength(1);
+  });
+
+  test("a DIRTY tracked tree consumes nothing; the same tree when clean does", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    writeFileSync(join(h.repo, "src", "a.txt"), "uncommitted work\n");
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
+
+    // Positive control: the identical request once the tracked tree is clean again.
+    expect(gitIn(h.repo, ["checkout", "--", "src/a.txt"]).status).toBe(0);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).toMatchObject({ consent: "granted" });
+  });
+
+  test("safe explicit committed-only scope declarations succeed and consume consent", async () => {
+    for (const flags of [
+      { workspaceOverlay: false },
+      { untrackedScope: "exclude", expectedUntrackedInventory: `sha256:${"c".repeat(64)}` },
+    ]) {
+      const h = directHarness();
+      directRecord(h.ctx, h.tip);
+      const started = await h.dispatch({ projectDir: h.repo, committedOnly: true, ...flags });
+      expect(started.status).toBe(0);
+      expect(h.calls[0]).toMatchObject({ ...flags, consent: "granted", pinnedHead: h.tip });
+      expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event))
+        .toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+    }
+  });
+
+  test("SCOPE-FLAG FORCING: unsafe workspace/untracked declarations are typed refusals", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    const digest = `sha256:${"c".repeat(64)}`;
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["workspaceOverlay", { workspaceOverlay: true }],
+      ["untrackedScope", { untrackedScope: "select", expectedUntrackedInventory: digest, intendedUntracked: ["src/a.txt"] }],
+      ["expectedUntrackedInventory", { untrackedScope: "exclude", expectedUntrackedInventory: "invalid" }],
+      ["expectedUntrackedInventory", { expectedUntrackedInventory: digest }],
+      ["intendedUntracked", { intendedUntracked: ["src/a.txt"] }],
+    ];
+    for (const [key, flags] of cases) {
+      await expect(h.dispatch({ projectDir: h.repo, committedOnly: true, ...flags }), key).rejects.toThrow(ValidationError);
+      await expect(h.dispatch({ projectDir: h.repo, committedOnly: true, ...flags }), key).rejects.toThrow(
+        new RegExp(key),
+      );
+    }
+    // Input validation, not a consent fallback: nothing was reserved or spent.
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.consumedAt).toBeUndefined();
+
+    // Positive control: the same request with no workspace/untracked declaration.
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
+  });
+
+  test("PINNING: a head that moves between the reserve and the dispatch is CONSUME_FAILED, never granted", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    const original = h.ctx.git.spawn;
+    let heads = 0;
+    // The resolution reads HEAD once; the pre-dispatch re-verify reads it again.
+    // Move the tip just before that second read, exactly the race F1 describes.
+    h.ctx.git.spawn = async (argv, opts) => {
+      if (argv[0] === "git" && argv.includes("HEAD^{commit}")) {
+        heads += 1;
+        if (heads === 2) commitAll(h.repo, "moved after the reserve");
+      }
+      return original(argv, opts);
+    };
+    const started = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(started.status).toBe(0);
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    const [record] = reviewConsentList(h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    expect(record!.events[2]!.reason).toMatch(/HEAD/);
+    // The burn stands: a failed/moved candidate never hands the consent back.
+    expect(record!.consumedAt).toBeDefined();
+
+    // Positive control: the same seam that does NOT move the tip grants.
+    const steady = directHarness();
+    directRecord(steady.ctx, steady.tip);
+    const steadyOriginal = steady.ctx.git.spawn;
+    let steadyHeads = 0;
+    steady.ctx.git.spawn = async (argv, opts) => {
+      if (argv[0] === "git" && argv.includes("HEAD^{commit}")) steadyHeads += 1;
+      return steadyOriginal(argv, opts);
+    };
+    await steady.dispatch({ projectDir: steady.repo, committedOnly: true });
+    expect(steadyHeads).toBe(2); // premise: the pin really was re-verified
+    expect(steady.calls[0]).toMatchObject({ consent: "granted", pinnedHead: steady.tip });
+  });
+
+  test("MULTI-MATCH: a commit record and a matching branch record fail closed; one record consumes", async () => {
+    const ambiguous = directHarness();
+    directRecord(ambiguous.ctx, ambiguous.tip);
+    // A legacy branch-form record whose name IS the current branch (q162-1 only
+    // stops the RECORDING path minting these; stored bytes still load and match).
+    reviewConsentRecord(ambiguous.ctx, "repo", {
+      labels: ["change-b"],
+      note: NOTE,
+      candidate: branchOf("main"),
+    });
+    await ambiguous.dispatch({ projectDir: ambiguous.repo, committedOnly: true });
+    expect(ambiguous.calls[0]).not.toHaveProperty("consent");
+    const untouched = reviewConsentList(ambiguous.ctx, "repo").records;
+    expect(untouched).toHaveLength(2);
+    expect(untouched.every((record) => record.consumedAt === undefined)).toBe(true);
+
+    // Positive control: drop the ambiguity and the commit record consumes.
+    const single = directHarness();
+    directRecord(single.ctx, single.tip);
+    await single.dispatch({ projectDir: single.repo, committedOnly: true });
+    expect(single.calls[0]).toMatchObject({ consent: "granted" });
+  });
+
+  test("a DETACHED head still matches the commit and can never match a branch", async () => {
+    const h = directHarness();
+    expect(gitIn(h.repo, ["checkout", "--quiet", "--detach", h.tip]).status).toBe(0);
+    // Negative: no branch can qualify while detached ...
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-b"], note: NOTE, candidate: branchOf("main") });
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[0]).not.toHaveProperty("consent");
+    // ... positive control: the commit identity still does.
+    directRecord(h.ctx, h.tip);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
+  });
+
+  test("the reviewStart wire allowlist is unchanged: no candidate, commit or label key exists", () => {
+    // D3 is a wire invariant, not just an implementation detail: a caller can
+    // never NAME the candidate it wants funded, so identity stays server-resolved.
+    for (const key of ["candidate", "commit", "sha", "label", "pinnedHead", "consentCandidate"]) {
+      expect(
+        () => assertPayloadKeys("reviewStart", { projectDir: "/p", committedOnly: true, [key]: "x" }),
+        key,
+      ).toThrow(ValidationError);
+    }
+    // Positive control: the real direct-path payload is accepted as-is.
+    expect(() =>
+      assertPayloadKeys("reviewStart", { projectDir: "/p", committedOnly: true, consent: "granted" }),
+    ).not.toThrow();
+  });
+
+  test("AC5: overlapping starts spend one arm, and a re-arm funds exactly one more", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered: () => void = () => {};
+    const insideRuntime = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let starts = 0;
+    const h = directHarness(async () => {
+      starts += 1;
+      if (starts === 1) {
+        entered();
+        await gate;
+        return { status: 0, json: { lineage_id: "review-lineageA" }, stderr: "" };
+      }
+      return { status: 0, json: { lineage_id: "review-lineageB" }, stderr: "" };
+    });
+    directRecord(h.ctx, h.tip);
+
+    // A resolves, reserves and is inside the runtime when the second starts.
+    const pendingA = h.dispatch({ projectDir: h.repo, committedOnly: true });
+    await insideRuntime;
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
+      "RECORDED",
+      "RESERVED",
+    ]);
+
+    // B overlaps A: the arm is already burned, so B starts on the ordinary path.
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[1]).not.toHaveProperty("consent");
+    expect(
+      reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
+    ).toHaveLength(1);
+
+    // The owner re-arms while A is still in flight; B (a new start) spends arm 2.
+    directRecord(h.ctx, h.tip);
+    await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(h.calls[2]).toMatchObject({ consent: "granted" });
+
+    // A's late completion lands on ITS OWN arm, never the newer one.
+    release();
+    await pendingA;
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(record.events.map((event) => event.event)).toEqual([
+      "RECORDED",
+      "RESERVED",
+      "RECORDED",
+      "RESERVED",
+      "CONSUMED",
+      "CONSUMED",
+    ]);
+    expect(
+      record.events.filter((event) => event.event === "CONSUMED").map((event) => [event.arm, event.lineage]),
+    ).toEqual([
+      [2, "review-lineageB"],
+      [1, "review-lineageA"],
+    ]);
   });
 });

@@ -1586,3 +1586,216 @@ describe("review-clone project roots", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Q162 AC3: the review head is pinned at the runtime boundary
+// ---------------------------------------------------------------------------
+
+/**
+ * The broker resolves HEAD for a committed-only direct review before it grants
+ * consent. The executor binds provider START to negotiated target evidence.
+ * This binds content, not commit provenance when two commits have equal trees.
+ */
+describe("Q162 AC3: reviewStart pins the committed review head", () => {
+  const PINNED = "b".repeat(40);
+  const TARGET = `sha256:${"d".repeat(64)}`;
+  const BASE = "a".repeat(40);
+  const EVIDENCE = `v1:base-diff:workspace:${BASE}:${PINNED}:sha256:${"e".repeat(64)}`;
+  const preflight = {
+    target_identity: TARGET,
+    projection: { current_candidate_tree: PINNED },
+    next_transition: {
+      kind: "execute",
+      execute: {
+        operation: "review.start",
+        arguments: [
+          { name: "target", value: TARGET },
+          { name: "target-evidence", value: EVIDENCE },
+          { name: "base-ref", value: BASE },
+        ],
+      },
+    },
+  };
+
+  /** Routes each spawn by argv so the pin probe and the start are distinguishable. */
+  function pinningSpawn(head: string | null, calls: SpawnCall[]): SpawnFn {
+    return async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git") {
+        return head === null
+          ? { status: 128, stdout: "", stderr: "fatal: ambiguous argument", timedOut: false }
+          : { status: 0, stdout: `${head}\n`, stderr: "", timedOut: false };
+      }
+      if (argv[2] === "status") {
+        return { status: 0, stdout: JSON.stringify(preflight), stderr: "", timedOut: false };
+      }
+      return { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false };
+    };
+  }
+
+  function pinExecutor(spawn: SpawnFn): SddRuntimeExecutor {
+    return new SddRuntimeExecutor({
+      binary: "gentle-ai",
+      projects: [{ id: "repo", path: configuredProjectRoot }],
+      spawn,
+    });
+  }
+
+  test("a matching HEAD forwards negotiated target evidence, not the internal pinnedHead field", async () => {
+    const calls: SpawnCall[] = [];
+    const result = await pinExecutor(pinningSpawn(PINNED, calls)).reviewStart({
+      projectDir: configuredProjectRoot,
+      committedOnly: true,
+      consent: "granted",
+      pinnedHead: PINNED,
+    });
+    expect(result.status).toBe(0);
+    // HEAD probe, immutable tree resolution, preflight, then bound START.
+    expect(calls[0]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+    expect(calls[0]!.cwd).toBe(projectRoot);
+    expect(calls).toHaveLength(4);
+    expect(calls[1]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", `${PINNED}^{tree}`]);
+    expect(calls[3]!.argv).toEqual([
+      "gentle-ai", "review", "start", "--cwd", projectRoot,
+      "--target", TARGET, "--target-evidence", EVIDENCE,
+      "--base-ref", BASE, "--committed-only", "--consent", "granted",
+    ]);
+    expect(calls[3]!.argv).not.toContain("--pinned-head");
+  });
+
+  test("a HEAD move after the final probe refuses review and history; the unbound control records the moved HEAD", async () => {
+    const moved = "c".repeat(40);
+    let head = PINNED;
+    const reviewed: string[] = [];
+    const history: string[] = [];
+    const calls: SpawnCall[] = [];
+    const ordinary = pinningSpawn(PINNED, calls);
+    const spawn: SpawnFn = async (argv, opts) => {
+      if (argv[0] === "git" || argv[2] === "status") return ordinary(argv, opts);
+      // The final broker check already returned A. B lands at provider entry.
+      head = moved;
+      const evidenceIndex = argv.indexOf("--target-evidence");
+      const expectedTree = evidenceIndex < 0 ? undefined : argv[evidenceIndex + 1]!.split(":")[4];
+      if (expectedTree !== undefined && expectedTree !== head) {
+        return { status: 1, stdout: JSON.stringify({ action: "refused" }), stderr: "", timedOut: false };
+      }
+      reviewed.push(head);
+      history.push(head);
+      return { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1", commit: head }), stderr: "", timedOut: false };
+    };
+    const executor = pinExecutor(spawn);
+    const result = await executor.reviewStart({
+      projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED,
+    });
+    expect(head).toBe(moved);
+    expect(head).not.toBe(PINNED);
+    expect(result.status).toBe(1);
+    expect(reviewed).toEqual([]);
+    expect(history).toEqual([]);
+    // Same provider seam without binding: this MUST review and record B.
+    const unbound = await executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true });
+    expect(unbound.status).toBe(0);
+    expect(reviewed).toEqual([moved]);
+    expect(history).toEqual([moved]);
+  });
+
+  test("collect renegotiates exclusion once; missing inventory or a second collect refuses", async () => {
+    const inventory = `sha256:${"f".repeat(64)}`;
+    const selection = (value?: string) => ({
+      target_identity: TARGET,
+      next_transition: {
+        kind: "collect", reason_code: "intended_untracked_selection_required",
+        collect: { inputs: [{
+          name: "intended_untracked_selection",
+          arguments: value === undefined ? [] : [{ name: "expected_untracked_inventory", value }],
+        }] },
+      },
+    });
+    for (const mode of ["success", "missing", "repeat"]) {
+      const calls: SpawnCall[] = [];
+      let statuses = 0;
+      const ordinary = pinningSpawn(PINNED, calls);
+      const spawn: SpawnFn = async (argv, opts) => {
+        if (argv[2] !== "status") return ordinary(argv, opts);
+        statuses += 1;
+        if (statuses === 2) {
+          expect(argv.slice(-4)).toEqual(["--untracked-scope", "exclude", "--expected-untracked-inventory", inventory]);
+        }
+        const json = mode === "success" && statuses === 2
+          ? preflight : selection(mode === "missing" ? undefined : inventory);
+        return { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false };
+      };
+      const started = pinExecutor(spawn).reviewStart({
+        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED,
+      });
+      if (mode === "success") {
+        expect((await started).status).toBe(0);
+        expect(statuses).toBe(2);
+        const argv = calls.at(-1)!.argv;
+        expect(argv).toContain("--target-evidence");
+        expect(argv).toContain(inventory);
+        expect(argv).not.toContain("--intended-untracked");
+      } else {
+        await expect(started).rejects.toThrow();
+        expect(statuses).toBe(mode === "missing" ? 1 : 2);
+        expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+      }
+    }
+  });
+
+  test("missing negotiated evidence or a different candidate tree refuses before START", async () => {
+    for (const json of [
+      { ...preflight, next_transition: { kind: "collect" } },
+      { ...preflight, projection: { current_candidate_tree: "c".repeat(40) } },
+    ]) {
+      const calls: SpawnCall[] = [];
+      const ordinary = pinningSpawn(PINNED, calls);
+      const spawn: SpawnFn = async (argv, opts) => argv[2] === "status"
+        ? { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false }
+        : ordinary(argv, opts);
+      await expect(pinExecutor(spawn).reviewStart({
+        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED,
+      })).rejects.toThrow();
+      expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+    }
+  });
+
+  test("a MOVED head is a typed refusal and the provider is never spawned", async () => {
+    const calls: SpawnCall[] = [];
+    const executor = pinExecutor(pinningSpawn("c".repeat(40), calls));
+    await expect(
+      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED }),
+    ).rejects.toThrow(/pinned review head is no longer the repository HEAD/);
+    expect(calls).toHaveLength(1); // the probe only
+    expect(calls.some((call) => call.argv[0] === "gentle-ai")).toBe(false);
+  });
+
+  test("any HEAD resolution failure is a refusal, never a pass", async () => {
+    const calls: SpawnCall[] = [];
+    const executor = pinExecutor(pinningSpawn(null, calls));
+    await expect(
+      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED }),
+    ).rejects.toThrow(/pinned review head is no longer the repository HEAD/);
+    expect(calls.some((call) => call.argv[0] === "gentle-ai")).toBe(false);
+  });
+
+  test("a malformed pinned id is refused before any spawn", async () => {
+    const calls: SpawnCall[] = [];
+    const executor = pinExecutor(pinningSpawn(PINNED, calls));
+    for (const bad of [PINNED.toUpperCase(), PINNED.slice(0, 39), "", 7]) {
+      await expect(
+        executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: bad as never }),
+      ).rejects.toThrow(ValidationError);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("positive control: without pinnedHead no probe runs and the argv is unchanged", async () => {
+    const calls: SpawnCall[] = [];
+    await pinExecutor(pinningSpawn(PINNED, calls)).reviewStart({ projectDir: configuredProjectRoot, committedOnly: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.argv).toEqual([
+      "gentle-ai", "review", "start", "--cwd", projectRoot, "--committed-only",
+    ]);
+  });
+});
