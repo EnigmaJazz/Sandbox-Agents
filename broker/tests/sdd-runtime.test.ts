@@ -6,6 +6,7 @@ import type { SpawnFn } from "../src/msb.ts";
 import { REVIEW_CLONE_DIR_NAME, reviewClonePathFor } from "../src/review-clone.ts";
 import { ValidationError } from "../src/validation.ts";
 import {
+  SddRuntimeError,
   SddRuntimeExecutor,
   buildReviewAssessArgv,
   buildReviewAcknowledgeApprovedArgv,
@@ -1757,6 +1758,76 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED,
       })).rejects.toThrow();
       expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+    }
+  });
+
+  /** Q168: resolves `<rev>^{commit}` from a table; any other git call answers with the pinned tree. */
+  function baseSpawn(commits: Record<string, string>, calls: SpawnCall[]): SpawnFn {
+    const ordinary = pinningSpawn(PINNED, calls);
+    return async (argv, opts) => {
+      const rev = argv[0] === "git" ? argv.at(-1)! : "";
+      if (rev.endsWith("^{commit}") && rev !== "HEAD^{commit}") {
+        calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+        const sha = commits[rev.slice(0, -"^{commit}".length)];
+        return sha === undefined
+          ? { status: 128, stdout: "", stderr: "fatal: bad revision", timedOut: false }
+          : { status: 0, stdout: `${sha}\n`, stderr: "", timedOut: false };
+      }
+      return ordinary(argv, opts);
+    };
+  }
+
+  test("Q168: a negotiated base different from the requested base refuses before START", async () => {
+    const other = "9".repeat(40);
+    const calls: SpawnCall[] = [];
+    const started = pinExecutor(baseSpawn({ main: other, [BASE]: BASE }, calls)).reviewStart({
+      projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef: "main",
+    });
+    await expect(started).rejects.toThrow(SddRuntimeError);
+    await expect(started).rejects.toThrow(/negotiated START base does not match the requested base/);
+    expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+  });
+
+  test("Q168: an unresolvable requested or negotiated base refuses before START", async () => {
+    for (const commits of [{ [BASE]: BASE }, { main: BASE }]) {
+      const calls: SpawnCall[] = [];
+      await expect(pinExecutor(baseSpawn(commits, calls)).reviewStart({
+        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED, baseRef: "main",
+      })).rejects.toThrow(SddRuntimeError);
+      expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+    }
+  });
+
+  test("Q168: a base resolver that rejects becomes a typed refusal before START", async () => {
+    const calls: SpawnCall[] = [];
+    const table = baseSpawn({ main: BASE, [BASE]: BASE }, calls);
+    const rejecting: SpawnFn = async (argv, opts) => {
+      const rev = argv[0] === "git" ? argv.at(-1)! : "";
+      if (rev === "main^{commit}") throw new Error("resolver unavailable");
+      return table(argv, opts);
+    };
+    const started = pinExecutor(rejecting).reviewStart({
+      projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED, baseRef: "main",
+    });
+    await expect(started).rejects.toThrow(SddRuntimeError);
+    await expect(started).rejects.toThrow(/cannot resolve review base/);
+    expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
+  });
+
+  test("Q168 positive control: a requested base equal to, or resolving to, the negotiated base starts", async () => {
+    for (const baseRef of [BASE, "main"]) {
+      const calls: SpawnCall[] = [];
+      const result = await pinExecutor(baseSpawn({ main: BASE, [BASE]: BASE }, calls)).reviewStart({
+        projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef,
+      });
+      expect(result.status).toBe(0);
+      const start = calls.at(-1)!.argv;
+      expect(start[2]).toBe("start");
+      expect(start[start.indexOf("--base-ref") + 1]).toBe(BASE);
+      // Identical strings need no resolution; differing forms are resolved at the pinned root.
+      const resolutions = calls.filter((call) => call.argv.at(-1)!.endsWith("^{commit}") && call.argv.at(-1) !== "HEAD^{commit}");
+      expect(resolutions.length).toBe(baseRef === BASE ? 0 : 2);
+      for (const call of resolutions) expect(call.cwd).toBe(projectRoot);
     }
   });
 
