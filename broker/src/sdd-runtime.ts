@@ -1004,6 +1004,29 @@ export class SddRuntimeExecutor {
         fields[5] !== "sha256" || !/^[0-9a-f]{64}$/.test(fields[6]!)) {
       throw new SddRuntimeError("negotiated START evidence does not bind the pinned tree");
     }
+    // Q168: the provider may not substitute the caller's base. Differing forms
+    // (ref name vs commit id) are compared as commits at the pinned root.
+    if (payload.baseRef !== undefined && payload.baseRef !== baseRef) {
+      const commitOf = async (rev: string): Promise<string> => {
+        let resolved: Awaited<ReturnType<SpawnFn>>;
+        try {
+          resolved = await this.options.spawn(
+            ["git", "rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`],
+            { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
+          );
+        } catch {
+          throw new SddRuntimeError("cannot resolve review base");
+        }
+        const sha = resolved.stdout.trim();
+        if (resolved.status !== 0 || resolved.timedOut || resolved.outputTruncated || !/^[0-9a-f]{40}$/.test(sha)) {
+          throw new SddRuntimeError("cannot resolve review base");
+        }
+        return sha;
+      };
+      if ((await commitOf(payload.baseRef as string)) !== (await commitOf(baseRef))) {
+        throw new SddRuntimeError("negotiated START base does not match the requested base");
+      }
+    }
     return { ...payload, target, targetEvidence: evidence, baseRef };
   }
 
