@@ -238,6 +238,108 @@ describe("sandboxResultInstall — fixed argv and install", () => {
   });
 });
 
+describe("sandboxResultInstall — release promotion boundary (AC4)", () => {
+  test("refuses a live SANDBOX_ACTIVE record that already holds the exported pair", async () => {
+    const { calls, spawn } = spawnStub([]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR }),
+      // Exactly what a release proves before its cleanup is written: the durable
+      // pair exists, but the session is not a readable result state yet.
+      "worker-7": readableRecord("worker-7", { state: "SANDBOX_ACTIVE", workerName: "worker-7", workerState: "ACTIVE", resultBaseline: COMMIT_7 }),
+    });
+    await expect(buildSandboxResultInstallOp(ctx)(installRequest())).rejects.toThrow(/no B→C result/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("installs the same pair once the release promoted the state to RESULT_READY", async () => {
+    const { spawn } = spawnStub([
+      { match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) },
+      { match: isNameOnly, result: ok({ stdout: "a.ts\u0000" }) },
+      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\ta.ts\n" }) },
+    ]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR }),
+      // The ONLY difference from the refusal above: the release wrote the state.
+      "worker-7": readableRecord("worker-7", { resultBaseline: COMMIT_7 }),
+    });
+    expect(await buildSandboxResultInstallOp(ctx)(installRequest())).toMatchObject({
+      installed: true,
+      resultCommit: COMMIT_7,
+    });
+  });
+
+  test("refuses when the exported pair is present but its baseline is malformed", async () => {
+    const { calls, spawn } = spawnStub([{ match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) }]);
+    const ctx = makeCtx(spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR }),
+      "worker-7": readableRecord("worker-7", { resultBaseline: "not-a-commit" }),
+    });
+    await expect(buildSandboxResultInstallOp(ctx)(installRequest())).rejects.toThrow(/baseline is malformed/);
+    expect(calls.some(isRestore)).toBe(false);
+  });
+
+  test("refuses a readable result that belongs to another project, before any git mutation", async () => {
+    // The caller's project is `test`; the result belongs to `other`.
+    const refused = spawnStub([]);
+    const refusedCtx = makeCtx(refused.spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR, projectID: "test" }),
+      "worker-7": readableRecord("worker-7", { projectID: "other" }),
+    });
+    await expect(buildSandboxResultInstallOp(refusedCtx)(installRequest())).rejects.toThrow(
+      /not bound to this project/,
+    );
+    // Refused before any host step: no rev-parse, no restore.
+    expect(refused.calls).toHaveLength(0);
+
+    // Positive control, ONE field different: the SAME fixture bound to the
+    // caller's project installs the result.
+    const bound = spawnStub([
+      { match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) },
+      { match: isNameOnly, result: ok({ stdout: "a.ts\u0000" }) },
+      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\ta.ts\n" }) },
+    ]);
+    const boundCtx = makeCtx(bound.spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR, projectID: "test" }),
+      "worker-7": readableRecord("worker-7", { projectID: "test" }),
+    });
+    expect(await buildSandboxResultInstallOp(boundCtx)(installRequest())).toMatchObject({
+      installed: true,
+      resultCommit: COMMIT_7,
+    });
+    expect(bound.calls.some(isRestore)).toBe(true);
+  });
+
+  test("refuses a result ref outside the sandbox result namespace, before any git mutation", async () => {
+    const refused = spawnStub([]);
+    const refusedCtx = makeCtx(refused.spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR }),
+      // A readable state and a bound project, but the ref names a foreign namespace.
+      "worker-7": readableRecord("worker-7", { resultBaseline: COMMIT_7, resultRef: "refs/heads/main" }),
+    });
+    await expect(buildSandboxResultInstallOp(refusedCtx)(installRequest())).rejects.toThrow(
+      /outside the sandbox result namespace/,
+    );
+    expect(refused.calls).toHaveLength(0);
+
+    // Positive control, ONE field different: the same record with a sandbox
+    // result ref installs.
+    const bound = spawnStub([
+      { match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) },
+      { match: isNameOnly, result: ok({ stdout: "a.ts\u0000" }) },
+      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\ta.ts\n" }) },
+    ]);
+    const boundCtx = makeCtx(bound.spawn, {
+      "session-1": readableRecord("session-1", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR }),
+      "worker-7": readableRecord("worker-7", { resultBaseline: COMMIT_7, resultRef: RESULT_7 }),
+    });
+    expect(await buildSandboxResultInstallOp(boundCtx)(installRequest())).toMatchObject({
+      installed: true,
+      resultCommit: COMMIT_7,
+    });
+    expect(bound.calls.some(isRestore)).toBe(true);
+  });
+});
+
 describe("sandboxResultInstall — baseline divergence", () => {
   test("refuses a divergent restore path and names it before mutation", async () => {
     const { calls, spawn } = spawnStub([

@@ -48,7 +48,7 @@
  * only copy (planned mode / not-yet-imported result). See artifacts.ts.
  */
 import { existsSync, statSync } from "node:fs";
-import { bundlePathFor } from "./gitops.ts";
+import { bundlePathFor, RESULT_REF_PREFIX } from "./gitops.ts";
 import {
   durableHostRefResolves,
   listOrphanArtifactCandidates,
@@ -60,7 +60,7 @@ import {
 } from "./artifacts.ts";
 import type { LogEntry } from "./logging.ts";
 import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot } from "./service.ts";
-import { isTerminalState, StateError } from "./state.ts";
+import { isTerminalState, StateCorruptionError, StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
 
 export interface ReaperLogEntry {
@@ -74,6 +74,7 @@ export interface ReaperLogEntry {
     | "auto_finished_retained"
     | "release_skipped_dirty"
     | "release_skipped_busy"
+    | "release_promotion_skipped"
     | "swept_artifact"
     | "error";
   detail?: string;
@@ -517,6 +518,9 @@ async function guardedRelease(
   } catch (err) {
     // The claim is synchronous, so a StateError here is a rejected claim (or
     // the finish deadline): the session is owned elsewhere, so skip quietly.
+    // A corrupt state file is NOT a claim rejection: it extends StateError, so
+    // exclude it explicitly and let it propagate (fail closed, S14).
+    if (err instanceof StateCorruptionError) throw err;
     if (err instanceof StateError) {
       return skippedBusy(sessionID, err.message);
     }
@@ -697,11 +701,7 @@ async function finishOrReleaseGuarded(
   // The sweep-only guard above opts only a clean-at-exported-tip worker out of that export.
   const removal = await removeWorkerVerified(ctx, fresh, { exportFirst, prepare });
   if (removal.released) {
-    ctx.store.touch(sessionID, {
-      workerName: undefined,
-      workerState: "DESTROYED",
-      reapedAt: new Date().toISOString(),
-    });
+    writeReleaseCleanup(ctx, sessionID, fresh, fromState);
     if (removal.exported) {
       const ref = ctx.store.get(sessionID)?.resultRef ?? removal.proof.exportedCommit ?? "";
       return { sessionID, action: "auto_finished", detail: ref };
@@ -739,6 +739,69 @@ async function finishOrReleaseGuarded(
     action: "release_skipped_dirty",
     detail: `worker ${fresh.workerName} is not provably exported (${removal.proof.reason}); not released`,
   };
+}
+
+/**
+ * Write the release cleanup after a CONFIRMED release. A SANDBOX_ACTIVE worker
+ * whose export is already durable (`resultRef` and `resultBaseline` present, in
+ * the sandbox result namespace) is promoted to RESULT_READY in ONE atomic
+ * compare-and-set, so the result it proved stays installable after its worker is
+ * gone (AC4: sweep -> install end to end). The promotion rewrites NO ref: it
+ * only records the cleanup and the state the export earned. Every other case
+ * takes the verbatim touch and leaves the state alone. A rejected CAS logs
+ * `release_promotion_skipped` and never falls through to the touch (the record
+ * is owned elsewhere, so writing it would fight the owner); any other error
+ * propagates.
+ */
+function writeReleaseCleanup(
+  ctx: OpContext,
+  sessionID: string,
+  fresh: SessionRecord,
+  fromState: ReleaseFromState,
+): "promoted" | "touched" | "skipped" {
+  // Re-read at write time: the removal may itself have exported, which already
+  // transitioned this record to RESULT_READY (and pinned the result pair).
+  const current = ctx.store.get(sessionID) ?? fresh;
+  const promotable =
+    fromState === "SANDBOX_ACTIVE" &&
+    current.state === "SANDBOX_ACTIVE" &&
+    !!current.resultRef &&
+    !!current.resultBaseline &&
+    current.resultRef.startsWith(`${RESULT_REF_PREFIX}/`);
+  const cleanup: Partial<SessionRecord> = {
+    workerName: undefined,
+    workerState: "DESTROYED",
+    reapedAt: new Date().toISOString(),
+  };
+  if (promotable) {
+    try {
+      ctx.store.transition(sessionID, "SANDBOX_ACTIVE", "RESULT_READY", cleanup);
+      return "promoted";
+    } catch (err) {
+      // Only a rejected CAS is a quiet skip: another operation moved the record
+      // while this release held the claim, so it owns the write from here.
+      // A corrupt state file is NOT a race: it extends StateError, so exclude it
+      // explicitly and let it propagate (fail closed, S14) instead of silently
+      // treating unreadable state as an owned record.
+      if (err instanceof StateCorruptionError) throw err;
+      if (!(err instanceof StateError)) throw err;
+      try {
+        ctx.logger?.log?.({
+          sessionID,
+          operation: "reaper",
+          action: "release_promotion_skipped",
+          result: "error",
+          error: err.message,
+          detail: "release cleanup not written; the record is owned elsewhere",
+        });
+      } catch {
+        // Telemetry must never turn a skipped promotion into a failed release.
+      }
+      return "skipped";
+    }
+  }
+  ctx.store.touch(sessionID, cleanup);
+  return "touched";
 }
 
 /**
