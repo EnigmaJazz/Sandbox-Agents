@@ -145,8 +145,9 @@ describe("store: day-stamped records and append-only audit events", () => {
   test("a duplicate active label is refused; the next day re-arms it and keeps the audit trail", () => {
     const h = harness();
     reviewConsentRecord(h.ctx, "repo", { labels: ["same-change"], note: "first", now: DAY });
+    // R3-002: the legacy (candidate-less) refusal keeps its baseline wording exactly.
     expect(() => reviewConsentRecord(h.ctx, "repo", { labels: ["same-change"], note: "second", now: DAY })).toThrow(
-      /CONSENT_DUPLICATE_ACTIVE/,
+      `consent for "same-change" is already active until ${endOfLocalDay(DAY)} (CONSENT_DUPLICATE_ACTIVE)`,
     );
 
     const [rearmed] = reviewConsentRecord(h.ctx, "repo", { labels: ["same-change"], note: "next day", now: NEXT_DAY });

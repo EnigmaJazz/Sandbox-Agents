@@ -827,7 +827,7 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
     const existing = findConsentRecord(records, label, candidate);
     if (existing && consentActive(existing, now)) {
       throw new StateError(
-        `consent for "${label}" is already active until ${existing.validUntil} for ${describeCandidate(candidate)} (CONSENT_DUPLICATE_ACTIVE)`,
+        `consent for "${label}" is already active until ${existing.validUntil}${candidate === undefined ? "" : ` for ${describeCandidate(candidate)}`} (CONSENT_DUPLICATE_ACTIVE)`,
       );
     }
     if (existing) {
