@@ -22,9 +22,9 @@ interface RecordedSpawn {
 }
 
 interface ApplyFixtureOptions {
-  /** `git ls-files -s` (the snapshot index) output. */
+  /** `git ls-files -s -z` (the snapshot index) output. */
   indexStdout?: string;
-  /** `git ls-tree -r <baseline>` output. */
+  /** `git ls-tree -r -z <baseline>` output. */
   baselineStdout?: string;
   /** The B->C delta (`git diff --name-only -z`). */
   deltaStdout?: string;
@@ -44,8 +44,8 @@ function makeApplyContext(
   onGitAdd?: () => void,
   options: ApplyFixtureOptions = {},
 ): OpContext {
-  const indexStdout = options.indexStdout ?? "100644 base 0\topenspec/link\n";
-  const baselineStdout = options.baselineStdout ?? "100644 blob base\topenspec/link\n";
+  const indexStdout = options.indexStdout ?? "100644 base 0\topenspec/link\u0000";
+  const baselineStdout = options.baselineStdout ?? "100644 blob base\topenspec/link\u0000";
   const deltaStdout = options.deltaStdout ?? "openspec/link\u0000";
   let record: SessionRecord = {
     sessionID: "apply-session",
@@ -345,7 +345,7 @@ describe("S16 strict scope in applyResult (Q163)", () => {
         // genuinely-untracked (`-o`) listing is never read on this path — the
         // fixture throws if one is spawned. On the STRICT path (applyResult)
         // that is plain divergence: nothing exempts it.
-        indexStdout: "100644 base 0\topenspec/link\n100644 fresh 0\tAGENTS.md\n",
+        indexStdout: "100644 base 0\topenspec/link\u0000100644 fresh 0\tAGENTS.md\u0000",
       });
 
       await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(/diverged/);
@@ -396,7 +396,7 @@ describe("S16 strict scope in applyResult (Q163)", () => {
       // (a) a TRACKED path whose snapshot blob differs from the baseline's. The
       // strict path has no delta at all, so no exemption can reach it.
       const edited = makeApplyContext("", [], "+added line\n", stateDir, undefined, {
-        indexStdout: "100644 edited 0\topenspec/link\n",
+        indexStdout: "100644 edited 0\topenspec/link\u0000",
         deltaStdout: outsideDelta,
       });
       const editedDelta = captureDeltaListing(edited);
@@ -456,7 +456,7 @@ describe("S16 strict scope in applyResult (Q163)", () => {
       // it is divergence. This test asserts the ENV of the snapshot spawns, and
       // the refusal is the proof they ran.
       const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, {
-        indexStdout: "100644 base 0\topenspec/link\n100644 fresh 0\tAGENTS.md\n",
+        indexStdout: "100644 base 0\topenspec/link\u0000100644 fresh 0\tAGENTS.md\u0000",
         callOpts,
       });
 

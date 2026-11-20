@@ -78,8 +78,8 @@ function makeApplyContext(changedPath: string | string[], planRootProtection?: b
         if (argv.includes("ls-files") && argv.includes("-o")) {
           throw new Error(`strict apply spawns no untracked listing: ${argv.join(" ")}`);
         }
-        if (argv.includes("ls-files")) return ok("100644 base 0\topenspec/link\n");
-        if (argv.includes("ls-tree")) return ok("100644 blob base\topenspec/link\n");
+        if (argv.includes("ls-files")) return ok("100644 base 0\topenspec/link\u0000");
+        if (argv.includes("ls-tree")) return ok("100644 blob base\topenspec/link\u0000");
         if (argv.includes("--name-only")) return ok(`${(typeof changedPath === "string" ? [changedPath] : changedPath).join("\0")}\0`);
         return ok("");
       },

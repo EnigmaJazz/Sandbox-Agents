@@ -886,7 +886,7 @@ describe("Q163: S16 untracked exemption against a real repository", () => {
       "ls-files -s",
       "ls-tree -r",
     ]);
-    expect(strictCalls[2]).toEqual(["git", "ls-tree", "-r", e.base]);
+    expect(strictCalls[2]).toEqual(["git", "ls-tree", "-r", "-z", e.base]);
     expect(strictCalls.some((argv) => argv.includes("-o"))).toBe(false);
 
     // Positive control for the vector being asserted: the SCOPED path on the
@@ -1087,6 +1087,53 @@ describe("Q163: S16 untracked exemption against a real repository", () => {
     // A delta that does not write it (the fix's normal case): excused.
     expect(await divergence(e, ["a.txt"])).toEqual([]);
     expect(await divergence(e, [])).toEqual([]);
+  });
+
+  /** Q166: pin Git's default C-quoting so the test does not depend on the machine's global config. */
+  const quotePaths = (e: Env): void => {
+    git(e.repo, "config", "core.quotePath", "true");
+  };
+
+  test("Q166: an unrelated untracked non-ASCII scratch file applies and is preserved byte-for-byte", async () => {
+    const e = fixture();
+    quotePaths(e);
+    const scratch = "café.md";
+    const bytes = Buffer.from("owner notes é\n", "utf8");
+    writeFileSync(join(e.repo, scratch), bytes);
+    // Positive control for the condition under test: line-oriented Git output
+    // C-quotes this name, while the NUL-delimited listing keeps it raw.
+    expect(git(e.repo, "ls-files", "-o", "--exclude-standard")).toBe('"caf\\303\\251.md"');
+    expect(git(e.repo, "ls-files", "-o", "--exclude-standard", "-z")).toBe(`${scratch}\u0000`);
+    await e.decide("stageApprove", 1);
+    expect((await e.decide("stageApply", 1)).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+    expect(readFileSync(join(e.repo, scratch)).equals(bytes)).toBe(true);
+  });
+
+  test("Q166: a non-ASCII path the stage's delta writes still refuses (S16)", async () => {
+    const e = fixture();
+    quotePaths(e);
+    const target = "ñandú.txt";
+    // A stage whose B->C delta writes the non-ASCII path.
+    git(e.repo, "checkout", "-q", "-b", "nonascii", e.base);
+    writeFileSync(join(e.repo, target), "n\n");
+    git(e.repo, "add", "-A");
+    git(e.repo, "commit", "-q", "-m", "non-ASCII stage");
+    const c = git(e.repo, "rev-parse", "HEAD");
+    git(e.repo, "checkout", "-q", "main");
+    git(e.repo, "update-ref", `${REF(e.chain)}/stage/1`, c);
+    await e.decide("stageApprove", 1, { result: c });
+    // The identical bytes the stage writes, untracked at that path.
+    writeFileSync(join(e.repo, target), "n\n");
+    expect(await divergence(e, [target])).toEqual([target]);
+    const before = hostFingerprint(e.repo);
+    await expect(e.decide("stageApply", 1, { result: c })).rejects.toThrow(/diverged/);
+    expect((await history(e, 1)).map((x) => x.event)).toEqual(["APPROVED", "APPLYING", "APPLY_REFUSED"]);
+    expect(hostFingerprint(e.repo)).toBe(before);
+    // Removing ONLY the obstruction lets the same approval apply.
+    rmSync(join(e.repo, target));
+    expect((await e.decide("stageApply", 1, { result: c })).state).toBe("APPLIED");
+    expect(readFileSync(join(e.repo, target), "utf8")).toBe("n\n");
   });
 
   test("a real `git rm --cached` plus a worktree edit is divergence, never exempt", async () => {
