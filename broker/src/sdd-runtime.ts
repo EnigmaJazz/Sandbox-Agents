@@ -1257,7 +1257,7 @@ const REVIEW_COMMANDS: Record<string, ReviewCommandSpec> = {
       { key: "agent", flag: "--agent", kind: "agent" },
       { key: "contract", flag: "--contract", kind: "token" },
       { key: "target", flag: "--target", kind: "token" },
-      // Broker-internal negotiated evidence; never admitted by the wire schema.
+      // Provider-issued evidence, admitted by the wire schema; the pinned path re-derives it.
       { key: "targetEvidence", flag: "--target-evidence", kind: "token" },
       { key: "projection", flag: "--projection", kind: "enum", values: ["workspace", "staged"] },
       { key: "focus", flag: "--focus", kind: "enum", values: ["risk", "resilience", "readability", "reliability"] },
