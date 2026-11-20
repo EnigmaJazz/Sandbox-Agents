@@ -12,13 +12,17 @@
  *   sandboxctl stop <session>
  *   sandboxctl inspect-unexported <session>   (read-only report, Q145)
  *   sandboxctl force-release <session>        (owner only: TTY + typed session ID, Q145)
- *   sandboxctl consent-record <projectDir> <label[,label]> <note>  (owner only, P1e t2)
+ *   sandboxctl consent-record <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]
+ *                                             (owner only, P1e t2 + Q162)
  *   sandboxctl consent-list <projectDir>      (owner only, P1e t2)
- *   sandboxctl consent-revoke <projectDir> <label[,label]> <note>  (owner only, P1e t2)
+ *   sandboxctl consent-revoke <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]
+ *                                             (owner only, P1e t2 + Q162)
  *   sandboxctl cleanup
  *   sandboxctl apply <session>     (requires deliberate interactive confirmation)
  *
  * Apply, discard, keep and cleanup always require interactive confirmation.
+ * A consent statement's note comes BEFORE its optional selector; a token
+ * starting with '--' is never note text.
  * All requests go through the same NDJSON protocol and fail closed when the
  * broker is unreachable.
  *
@@ -88,6 +92,173 @@ function parseLabels(value: string | undefined): string[] {
   return labels;
 }
 
+// ---------------------------------------------------------------------------
+// Q162: optional host candidate on a consent statement.
+//
+// The CLI builds exactly the canonical two-key candidate object the broker
+// validates and binds into the owner proof: same keys, same ORDER, and never a
+// normalized value — an uppercase or short commit id is refused, not repaired.
+// The preimage is JSON.stringify of an ARRAY of field VALUES (owner-auth.ts
+// ownerProofBinding), not of the fields themselves, with the candidate appended
+// as the 7th element only when present — so the key order INSIDE the nested
+// candidate object is part of the signed bytes. A branch selector is sent as the
+// owner named it; the BROKER pins it to its current tip while recording, so the
+// CLI must never invent a sha for it.
+// ---------------------------------------------------------------------------
+
+type ConsentCandidate = { kind: "commit"; sha: string } | { kind: "branch"; name: string };
+
+/** Q162: the full lowercase commit id, never normalized (the broker refuses anything else). */
+const COMMIT_SELECTOR_RE = /^[0-9a-f]{40}$/;
+/**
+ * Q162: local mirror of the broker's conservative branch allowlist
+ * (broker/src/review-consent.ts BRANCH_CANDIDATE_RE). Narrower than git's full
+ * refname alphabet on purpose: every mismatch direction is fail-closed. The
+ * broker still re-validates authoritatively.
+ */
+const BRANCH_SELECTOR_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
+
+const CONSENT_STATEMENT_USAGE = "<projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]";
+
+function assertCommitSelector(value: string): ConsentCandidate {
+  if (!COMMIT_SELECTOR_RE.test(value)) {
+    throw new Error(
+      `--commit requires the full lowercase 40-hex commit id (case is never normalized): "${value}"`,
+    );
+  }
+  return { kind: "commit", sha: value };
+}
+
+function assertBranchSelector(value: string): ConsentCandidate {
+  // The same typed reasoning as the broker: name what is wrong before the
+  // allowlist can only say "invalid".
+  if (value.includes("..")) throw new Error(`--branch must not contain '..': "${value}"`);
+  if (value.endsWith("/")) throw new Error(`--branch must not end with '/': "${value}"`);
+  if (value.endsWith(".lock")) throw new Error(`--branch must not end with '.lock': "${value}"`);
+  if (value.endsWith(".")) throw new Error(`--branch must not end with '.': "${value}"`);
+  if (!BRANCH_SELECTOR_RE.test(value)) {
+    throw new Error(`--branch must match ${String(BRANCH_SELECTOR_RE)}: "${value}"`);
+  }
+  return { kind: "branch", name: value };
+}
+
+/**
+ * Q162 Q4 deterministic grammar: the tokens are the arguments AFTER
+ * `<projectDir>` — `token[0]` is the label list, then note tokens, then at most
+ * one selector. A `--commit`/`--branch` token consumes exactly the NEXT token as
+ * its value; the note is every token BEFORE the first selector. Anything that
+ * follows a selector value, a second selector, an unknown `--` option and a
+ * selector without a value are typed refusals. This runs BEFORE any broker
+ * contact, so a malformed statement never opens a socket.
+ */
+export function parseConsentStatementArgs(
+  tokens: readonly string[],
+  command: string,
+): { labels: string[]; note: string; candidate?: ConsentCandidate } {
+  const labelToken = tokens[0];
+  if (labelToken === undefined) {
+    throw new Error(`${command} requires ${CONSENT_STATEMENT_USAGE}`);
+  }
+  if (labelToken.startsWith("--")) {
+    throw new Error(
+      `${command} requires <projectDir> <label[,label]> <note...> before "${labelToken}": ${CONSENT_STATEMENT_USAGE}`,
+    );
+  }
+  const labels = parseLabels(labelToken);
+  const noteTokens: string[] = [];
+  let candidate: ConsentCandidate | undefined;
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === undefined) break;
+    if (!token.startsWith("--")) {
+      noteTokens.push(token);
+      continue;
+    }
+    if (token !== "--commit" && token !== "--branch") {
+      throw new Error(
+        `unknown option "${token}": a consent statement accepts only --commit <sha40> or --branch <name>, ` +
+          "and the note must not contain a token starting with '--'",
+      );
+    }
+    if (candidate !== undefined) {
+      throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
+    }
+    const value = tokens[index + 1];
+    if (value === undefined || value.startsWith("--")) {
+      throw new Error(`${token} requires a value: ${CONSENT_STATEMENT_USAGE}`);
+    }
+    candidate = token === "--commit" ? assertCommitSelector(value) : assertBranchSelector(value);
+    index += 1;
+    const extra = tokens[index + 1];
+    if (extra === "--commit" || extra === "--branch") {
+      throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
+    }
+    if (extra !== undefined) {
+      throw new Error(
+        `unexpected token "${extra}" after the ${token} selector: the note comes before the selector`,
+      );
+    }
+  }
+  const note = noteTokens.join(" ").trim();
+  if (note.length === 0) {
+    throw new Error(`${command} requires an owner note: ${command} ${CONSENT_STATEMENT_USAGE}`);
+  }
+  return candidate === undefined ? { labels, note } : { labels, note, candidate };
+}
+
+/** A prompt-safe name for what the owner is about to authorize. */
+function describeConsentTarget(candidate: ConsentCandidate | undefined, action: "record" | "revoke"): string {
+  if (candidate === undefined) return "these changes (the staging-chain consent)";
+  if (candidate.kind === "commit") return `commit ${candidate.sha}`;
+  return action === "record"
+    ? `branch ${candidate.name} (pinned to its current tip at recording)`
+    : `branch ${candidate.name} (resolved to its current tip)`;
+}
+
+/** The subset of a broker consent record this CLI renders; the broker returns more. */
+interface ConsentRecordView {
+  label: string;
+  candidate?: ConsentCandidate;
+  /** Q162 AC1: display/audit text only — the identity is the pinned commit. */
+  branchName?: string;
+  validUntil: string;
+  revokedAt?: string;
+  consumedAt?: string;
+}
+
+/**
+ * Q162 Q4: the owner must be able to tell two records apart before revoking,
+ * so every record prints its identity and status in one line. The full JSON
+ * dump still follows this summary.
+ */
+export function formatConsentList(result: {
+  projectID: string;
+  records: readonly ConsentRecordView[];
+}): string[] {
+  if (result.records.length === 0) return [`project ${result.projectID}`, "(no consent records)"];
+  const lines = [`project ${result.projectID}`];
+  for (const record of result.records) {
+    const candidate =
+      record.candidate === undefined
+        ? "chain consent (no candidate)"
+        : record.candidate.kind === "commit"
+          ? `commit ${record.candidate.sha}${
+              record.branchName === undefined
+                ? ""
+                : ` (recorded from branch ${record.branchName}, pinned to that tip)`
+            }`
+          : `branch ${record.candidate.name}`;
+    const status =
+      record.revokedAt !== undefined
+        ? `revoked ${record.revokedAt}`
+        : record.consumedAt !== undefined
+          ? `consumed ${record.consumedAt}`
+          : `active until ${record.validUntil}`;
+    lines.push(`  ${record.label}\t${candidate}\t${status}`);
+  }
+  return lines;
+}
+
 /**
  * P1e t2 (F1): the broker authorizes consent operations by POSITIVE proof, not
  * by the absence of a session record. Read the broker-provisioned credential
@@ -99,9 +270,17 @@ function ownerProofFor(
   projectDir: string,
   labels: string[],
   note: string,
+  candidate?: ConsentCandidate,
 ): string {
   const secret = readOwnerCredential(resolveBrokerStateDir());
-  return buildOwnerProof(secret, operation, { projectDir, labels, note });
+  // Q162: the candidate is appended to the signed fields as the 7th preimage
+  // element only when the owner named one, matching ownerProofBinding exactly.
+  return buildOwnerProof(secret, operation, {
+    projectDir,
+    labels,
+    note,
+    ...(candidate === undefined ? {} : { candidate }),
+  });
 }
 
 async function doctor(): Promise<void> {
@@ -159,15 +338,28 @@ Commands:
   force-release <session>
                          Owner only: release a worker whose export cannot be
                          proven clean; the exported result is kept (TTY only)
-  consent-record <projectDir> <label[,label]> <note>
+  consent-record <projectDir> <label[,label]> <note...>
+                 [--commit <sha40> | --branch <name>]
                          Owner only: record native-review consent for the named
-                         changes for the rest of today
+                         changes for the rest of today. With no selector the
+                         consent covers the staging chain (P1e t2). --commit
+                         binds one full lowercase commit id; --branch names a
+                         branch whose CURRENT tip is resolved and pinned at
+                         recording, so a later moved tip can never consume it
   consent-list <projectDir>
-                         Owner only: read the project's consent records + audit
-  consent-revoke <projectDir> <label[,label]> <note>
-                         Owner only: revoke recorded consent (e.g. a re-plan)
+                         Owner only: read the project's consent records + audit;
+                         every record shows its candidate (or chain) and status
+  consent-revoke <projectDir> <label[,label]> <note...>
+                 [--commit <sha40> | --branch <name>]
+                         Owner only: revoke recorded consent (e.g. a re-plan).
+                         Without a selector it targets the staging-chain record
+                         and refuses an ambiguous label; --commit/--branch name
+                         the exact record (--branch re-resolves its tip)
   cleanup                Destroy all workers after confirmation
-  apply <session>        APPLY: integrate the result after interactive confirmation`);
+  apply <session>        APPLY: integrate the result after interactive confirmation
+
+A consent statement's note comes BEFORE its optional selector, and a token
+starting with '--' is never note text.`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
   }
 
@@ -176,6 +368,21 @@ Commands:
     console.error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
     process.exit(2);
   }
+  // Q162: parse (and refuse) a consent statement BEFORE any broker contact, so
+  // a malformed selector never opens a socket and never depends on a live broker.
+  let consentStatement:
+    | { projectDir: string; labels: string[]; note: string; candidate?: ConsentCandidate }
+    | undefined;
+  let consentListDir: string | undefined;
+  if (command === "consent-record" || command === "consent-revoke") {
+    consentStatement = {
+      projectDir: requireProjectDir(args[0]),
+      ...parseConsentStatementArgs(args.slice(1), command),
+    };
+  } else if (command === "consent-list") {
+    consentListDir = requireProjectDir(args[0]);
+  }
+
   const client: BrokerClient = await createBrokerClient({ socketPath: brokerSocketPath() });
 
   // The client is connected eagerly above, so a refused command throws with the
@@ -276,16 +483,17 @@ Commands:
       }
 
       case "consent-record": {
-        const projectDir = requireProjectDir(args[0]);
-        const labels = parseLabels(args[1]);
-        const note = args.slice(2).join(" ").trim();
-        if (note.length === 0) {
-          throw new Error(
-            "consent-record requires an owner note: sandboxctl consent-record <projectDir> <label[,label]> <note>",
-          );
+        if (consentStatement === undefined) {
+          throw new Error(`consent-record requires ${CONSENT_STATEMENT_USAGE}`);
         }
-        console.log(`Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`);
-        if (!(await confirm("Record native-review consent for these changes for the rest of today?"))) {
+        const { projectDir, labels, note, candidate } = consentStatement;
+        const target = describeConsentTarget(candidate, "record");
+        console.log(
+          `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${
+            candidate === undefined ? "(none: the staging-chain consent)" : target
+          }\nNote:      ${note}`,
+        );
+        if (!(await confirm(`Record native-review consent for ${target} for the rest of today?`))) {
           console.log("aborted");
           break;
         }
@@ -293,33 +501,38 @@ Commands:
           projectDir,
           labels,
           note,
-          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note),
+          ...(candidate === undefined ? {} : { candidate }),
+          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate),
         });
         console.log(JSON.stringify(result, null, 2));
         break;
       }
 
       case "consent-list": {
-        const projectDir = requireProjectDir(args[0]);
-        const result = await client.request("reviewConsentList", "sandboxctl", {
-          projectDir,
-          ownerProof: ownerProofFor("reviewConsentList", projectDir, [], ""),
-        });
+        if (consentListDir === undefined) {
+          throw new Error("consent-list requires <projectDir>");
+        }
+        const result = (await client.request("reviewConsentList", "sandboxctl", {
+          projectDir: consentListDir,
+          ownerProof: ownerProofFor("reviewConsentList", consentListDir, [], ""),
+        })) as { projectID: string; records: ConsentRecordView[] };
+        for (const line of formatConsentList(result)) console.log(line);
         console.log(JSON.stringify(result, null, 2));
         break;
       }
 
       case "consent-revoke": {
-        const projectDir = requireProjectDir(args[0]);
-        const labels = parseLabels(args[1]);
-        const note = args.slice(2).join(" ").trim();
-        if (note.length === 0) {
-          throw new Error(
-            "consent-revoke requires a reason: sandboxctl consent-revoke <projectDir> <label[,label]> <note>",
-          );
+        if (consentStatement === undefined) {
+          throw new Error(`consent-revoke requires ${CONSENT_STATEMENT_USAGE}`);
         }
-        console.log(`Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`);
-        if (!(await confirm("Revoke recorded native-review consent for these changes?"))) {
+        const { projectDir, labels, note, candidate } = consentStatement;
+        const target = describeConsentTarget(candidate, "revoke");
+        console.log(
+          `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${
+            candidate === undefined ? "(none: the staging-chain consent)" : target
+          }\nNote:      ${note}`,
+        );
+        if (!(await confirm(`Revoke recorded native-review consent for ${target}?`))) {
           console.log("aborted");
           break;
         }
@@ -327,7 +540,8 @@ Commands:
           projectDir,
           labels,
           note,
-          ownerProof: ownerProofFor("reviewConsentRevoke", projectDir, labels, note),
+          ...(candidate === undefined ? {} : { candidate }),
+          ownerProof: ownerProofFor("reviewConsentRevoke", projectDir, labels, note, candidate),
         });
         console.log(JSON.stringify(result, null, 2));
         break;
@@ -376,7 +590,10 @@ Commands:
   }
 }
 
-await main().catch((err) => {
-  console.error(`sandboxctl: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
-});
+// Q162: importing this module (the CLI grammar tests) must never run the CLI.
+if (import.meta.main) {
+  await main().catch((err) => {
+    console.error(`sandboxctl: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  });
+}
