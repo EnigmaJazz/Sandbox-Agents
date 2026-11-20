@@ -823,6 +823,41 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       throw error;
     }
     const lineage = startedLineage(started);
+    // Q158: ownership is recorded for EVERY supported start that yields a
+    // lineage, external-lens or internal, BEFORE any marker is written.
+    // Q160: and BEFORE the consent's terminal outcome is chosen. A start whose
+    // ownership cannot be recorded is refused, so its arm records CONSUME_FAILED
+    // exactly once (the burn stands, never re-funded) instead of a CONSUMED for a
+    // lineage nobody can use. Untyped failures (fs errors) become a typed refusal.
+    let projectId: string | undefined;
+    if (started.status === 0) {
+      try {
+        projectId = recordEstablishedLineage(ctx, req, projectDir, "reviewStart", started);
+      } catch (error) {
+        completeConsentConsumption(ctx, req.sessionID, reservation, {
+          failure: "review start succeeded but its lineage ownership record could not be written",
+        });
+        if (error instanceof CaptureBindingError || error instanceof PolicyError || error instanceof ValidationError) {
+          throw error;
+        }
+        try {
+          ctx.logger?.log?.({
+            sessionID: req.sessionID,
+            operation: "reviewStart",
+            result: "error",
+            error: redact(error instanceof Error ? error.message : String(error)).slice(0, 500),
+          });
+        } catch {
+          // Logging must not replace the typed refusal below.
+        }
+        throw bindingRefusal(
+          "reviewStart",
+          lineage !== undefined && CAPTURE_LINEAGE_RE.test(lineage) ? lineage : undefined,
+          CAPTURE_LINEAGE_UNKNOWN,
+          "the lineage ownership record could not be written",
+        );
+      }
+    }
     completeConsentConsumption(
       ctx,
       req.sessionID,
@@ -833,17 +868,12 @@ export function buildReviewStartOp(ctx: SddOpContext) {
             failure: `review start ${started.status === null ? "returned no exit status" : `exited ${started.status}`} without a usable lineage_id`,
           },
     );
-    // Q158: ownership is recorded for EVERY supported start that yields a
-    // lineage, external-lens or internal, BEFORE any marker is written. The
-    // marker is then applied only to the external-lens start kind, keyed by the
-    // projectId that ownership call resolved (never a second resolution).
-    if (started.status === 0) {
-      const projectId = recordEstablishedLineage(ctx, req, projectDir, "reviewStart", started);
-      const markerLineage =
-        lineage !== undefined && CAPTURE_LINEAGE_RE.test(lineage) ? lineage : undefined;
-      if (externalLenses === true && projectId !== undefined && markerLineage !== undefined) {
-        markExternalLensLineage(ctx, projectId, markerLineage);
-      }
+    // The marker is applied only to the external-lens start kind, keyed by the
+    // projectId the ownership call above resolved (never a second resolution).
+    const markerLineage =
+      lineage !== undefined && CAPTURE_LINEAGE_RE.test(lineage) ? lineage : undefined;
+    if (externalLenses === true && projectId !== undefined && markerLineage !== undefined) {
+      markExternalLensLineage(ctx, projectId, markerLineage);
     }
     return started;
   };
