@@ -3233,7 +3233,12 @@ export async function hostDivergence(
         `cannot read host working tree: ${currentTree.stderr.trim()}`,
       );
     }
-    const lsFiles = await ctx.git.spawn(["git", "ls-files", "-s"], {
+    // Q166: both sides of the comparison are read NUL-delimited (`-z`), so every
+    // path is the raw name Git stores, byte-for-byte the representation the
+    // untracked listing and the B->C delta use. Line output C-quotes non-ASCII
+    // names under the default core.quotePath, and a quoted key never matches
+    // its raw twin.
+    const lsFiles = await ctx.git.spawn(["git", "ls-files", "-s", "-z"], {
       env,
       cwd: project.path,
       timeoutMs: 60_000,
@@ -3245,13 +3250,13 @@ export async function hostDivergence(
       ? await untrackedHostPaths(ctx, gitDir, project.path)
       : undefined;
     const baseline = await ctx.git.spawn(
-      ["git", "ls-tree", "-r", baselineRefName],
+      ["git", "ls-tree", "-r", "-z", baselineRefName],
       { env, timeoutMs: 60_000 },
     );
-    const baselineEntries = parseLsTreeLines(baseline.stdout.split("\n"));
+    const baselineEntries = parseLsTreeLines(baseline.stdout.split("\u0000"));
     const diverged = computeDivergence(
       baselineEntries,
-      parseLsFilesLines(lsFiles.stdout.split("\n")),
+      parseLsFilesLines(lsFiles.stdout.split("\u0000")),
     );
     if (!scoped) return diverged;
     return exemptUntrackedOutsideDelta(diverged, {
