@@ -6,11 +6,14 @@
  */
 import { describe, expect, jest, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reapOnDisconnect, releaseUnderPressure, runReaperSweeps, startReaper, sweepIdle, sweepUnfinished, toReaperLogEntry } from "../src/reaper.ts";
-import { buildEnsureWorkerOp, withFinishGuard } from "../src/service.ts";
+import { buildEnsureWorkerOp, buildSandboxResultInstallOp, withFinishGuard } from "../src/service.ts";
+import { defaultConfig } from "../src/config.ts";
+import { StateCorruptionError, StateError } from "../src/state.ts";
 import { Logger } from "../src/logging.ts";
 import type { OpContext } from "../src/service.ts";
 import type { SessionRecord } from "../src/types.ts";
@@ -1411,5 +1414,335 @@ describe("toReaperLogEntry", () => {
     expect(entry.result).toBe("ok");
     expect(entry.detail).toBe("bundle 12 bytes /state/s-swept.bundle");
     expect(entry.error).toBeUndefined();
+  });
+});
+
+/** A pinned export-time baseline: a full lowercase commit id, as q152 writes it. */
+const PINNED_BASELINE = "a".repeat(40);
+
+/** A durable, installable release pair on a still-ACTIVE record. */
+const durableActive = (sessionID: string) =>
+  record({ sessionID, state: "SANDBOX_ACTIVE", resultRef: `refs/opencode-sandbox/result/${sessionID}`, resultBaseline: PINNED_BASELINE, updatedAt: iso(3_700_000) });
+
+/** Record every transition the store is asked for (the CAS under test). */
+function spyTransitions(h: Harness): Array<{ from: string; to: string; patch: Partial<SessionRecord> }> {
+  const seen: Array<{ from: string; to: string; patch: Partial<SessionRecord> }> = [];
+  const transition = h.ctx.store.transition.bind(h.ctx.store);
+  h.ctx.store.transition = ((id, from, to, patch = {}) => {
+    seen.push({ from, to, patch });
+    return transition(id, from, to, patch);
+  }) as typeof h.ctx.store.transition;
+  return seen;
+}
+
+/** Run one sweep and return its reaped count: the assertion each test starts with. */
+async function sweepOnce(h: Harness): Promise<number> {
+  return (await sweepIdle(h.ctx, 3_600_000, (e) => h.logs.push(e))).reaped;
+}
+
+describe("release cleanup promotes a durable ACTIVE release (AC4 precondition)", () => {
+  test("N1: an ACTIVE record with a durable pinned pair is promoted to RESULT_READY and keeps the same pair", async () => {
+    const sessionID = "promote-durable";
+    const h = makeHarness([durableActive(sessionID)]);
+    const before = { ...h.records.get(sessionID)! };
+    const transitions = spyTransitions(h);
+
+    expect(await sweepOnce(h)).toBe(1);
+    expect(h.removed).toEqual([`worker-${sessionID}`]);
+    const rec = h.records.get(sessionID)!;
+    // The release the export already earned is recorded: install requires it.
+    expect(rec).toMatchObject({ state: "RESULT_READY", workerState: "DESTROYED" });
+    expect(rec.workerName).toBeUndefined();
+    expect(rec.reapedAt).toBeDefined();
+    // ONE CAS from ACTIVE that rewrites NO ref: the pair is what the export proved.
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]).toMatchObject({ from: "SANDBOX_ACTIVE", to: "RESULT_READY" });
+    expect(transitions[0]!.patch).not.toHaveProperty("resultRef");
+    expect(transitions[0]!.patch).not.toHaveProperty("resultBaseline");
+    expect([rec.resultRef, rec.resultBaseline]).toEqual([before.resultRef, before.resultBaseline]);
+    expect(h.logs.map((e) => e.action)).toEqual(["reaped_active"]);
+  });
+
+  test("N2: an ACTIVE release without a pinned baseline is never promoted (verbatim touch)", async () => {
+    const sessionID = "promote-unpinned";
+    const h = makeHarness([
+      record({ sessionID, state: "SANDBOX_ACTIVE", resultRef: `refs/opencode-sandbox/result/${sessionID}`, updatedAt: iso(3_700_000) }),
+    ]);
+    const transitions = spyTransitions(h);
+
+    expect(await sweepOnce(h)).toBe(1);
+    // An unpinned result is not installable (q152 refuses it), so the release
+    // must not claim RESULT_READY for it: the old touch is preserved.
+    expect(h.records.get(sessionID)).toMatchObject({ state: "SANDBOX_ACTIVE", workerState: "DESTROYED" });
+    expect(h.records.get(sessionID)!.workerName).toBeUndefined();
+    expect(h.records.get(sessionID)!.reapedAt).toBeDefined();
+    expect(transitions).toEqual([]);
+  });
+
+  test("N3: an ACTIVE release whose result ref is outside the result namespace is never promoted", async () => {
+    const sessionID = "promote-outside";
+    const h = makeHarness([
+      record({ sessionID, state: "SANDBOX_ACTIVE", resultRef: "refs/heads/main", resultBaseline: PINNED_BASELINE, updatedAt: iso(3_700_000) }),
+    ]);
+    // The proof resolves this ref, so the ONLY reason it is not promoted is the
+    // namespace guard, never a failed proof.
+    const head = h.exported.get(sessionID);
+    h.ctx.git.spawn = (async (argv: string[]) => {
+      const sha = head && argv[argv.length - 1]?.includes("refs/heads/main");
+      return sha ? { status: 0, stdout: `${head}\n`, stderr: "", timedOut: false } : { status: 1, stdout: "", stderr: "", timedOut: false };
+    }) as OpContext["git"]["spawn"];
+    const transitions = spyTransitions(h);
+
+    expect(await sweepOnce(h)).toBe(1);
+    // Install would refuse this ref, so promoting it would only move the
+    // refusal onto a state that claims a durable result.
+    expect(h.records.get(sessionID)).toMatchObject({
+      state: "SANDBOX_ACTIVE",
+      resultRef: "refs/heads/main",
+      workerState: "DESTROYED",
+    });
+    expect(transitions).toEqual([]);
+  });
+
+  test("N4: a RESULT_READY release takes the plain touch and never a promotion", async () => {
+    const sessionID = "promote-ready";
+    const h = makeHarness([
+      record({ sessionID, resultRef: `refs/opencode-sandbox/result/${sessionID}`, resultBaseline: PINNED_BASELINE }),
+    ]);
+    const transitions = spyTransitions(h);
+
+    expect(await sweepOnce(h)).toBe(1);
+    const rec = h.records.get(sessionID)!;
+    expect(rec).toMatchObject({ state: "RESULT_READY", resultBaseline: PINNED_BASELINE });
+    expect(rec.workerName).toBeUndefined();
+    expect(transitions).toEqual([]);
+    expect(h.logs.map((e) => e.action)).toEqual(["reaped_result_ready"]);
+  });
+
+  test("N5: a rejected promotion CAS logs release_promotion_skipped and never falls through to the touch", async () => {
+    const sessionID = "promote-race";
+    const h = makeHarness([durableActive(sessionID)]);
+    h.ctx.store.transition = (() => {
+      throw new StateError(`session ${sessionID} is in state RESULT_READY, expected SANDBOX_ACTIVE`);
+    }) as typeof h.ctx.store.transition;
+    const touch = h.ctx.store.touch.bind(h.ctx.store);
+    let touches = 0;
+    h.ctx.store.touch = ((id, patch = {}) => { touches++; return touch(id, patch); }) as typeof h.ctx.store.touch;
+
+    // The release itself succeeded; only the cleanup write lost the race.
+    expect(await sweepOnce(h)).toBe(1);
+    expect(h.removed).toEqual([`worker-${sessionID}`]);
+    expect(h.pressureLogs.find((e) => e.action === "release_promotion_skipped")).toMatchObject({ sessionID, result: "error" });
+    // No touch fall-through: the record is owned elsewhere, so writing it would
+    // fight the owner; the cleanup is simply not written here.
+    expect(touches).toBe(0);
+    expect(h.records.get(sessionID)).toMatchObject({ state: "SANDBOX_ACTIVE", workerName: `worker-${sessionID}` });
+    expect(h.records.get(sessionID)!.reapedAt).toBeUndefined();
+  });
+
+  test("N5b: a StateCorruptionError from the promotion CAS propagates instead of being swallowed as a race", async () => {
+    const sessionID = "promote-corrupt";
+    const h = makeHarness([durableActive(sessionID)]);
+    h.ctx.store.transition = (() => {
+      throw new StateCorruptionError(sessionID, "truncated JSON");
+    }) as typeof h.ctx.store.transition;
+    const touch = h.ctx.store.touch.bind(h.ctx.store);
+    let touches = 0;
+    h.ctx.store.touch = ((id, patch = {}) => { touches++; return touch(id, patch); }) as typeof h.ctx.store.touch;
+
+    // Corruption extends StateError but is NOT a rejected CAS: it must fail
+    // closed (surface as an error), never be logged as release_promotion_skipped
+    // and never fall through to the touch.
+    expect(await sweepOnce(h)).toBe(0);
+    expect(h.pressureLogs.some((e) => e.action === "release_promotion_skipped")).toBe(false);
+    expect(h.logs.map((e) => e.action)).toEqual(["error"]);
+    expect(h.logs[0]!.detail).toMatch(/corrupt state file/);
+    expect(touches).toBe(0);
+  });
+
+  test("N6: a non-StateError promotion failure is rethrown, logged as an error, and never swallowed", async () => {
+    const h = makeHarness([durableActive("promote-crash"), durableActive("crash-control")]);
+    const transition = h.ctx.store.transition.bind(h.ctx.store);
+    h.ctx.store.transition = ((id, from, to, patch = {}) => {
+      if (id === "promote-crash") throw new TypeError("persist exploded");
+      return transition(id, from, to, patch);
+    }) as typeof h.ctx.store.transition;
+
+    // Only the healthy record is promoted; the crash is reported, not hidden.
+    expect(await sweepOnce(h)).toBe(1);
+    expect(h.records.get("promote-crash")!.state).toBe("SANDBOX_ACTIVE");
+    expect(h.records.get("crash-control")).toMatchObject({ state: "RESULT_READY", resultBaseline: PINNED_BASELINE });
+    const failed = h.logs.find((e) => e.sessionID === "promote-crash")!;
+    expect(failed).toMatchObject({ action: "error" });
+    expect(failed.detail).toMatch(/persist exploded/);
+    expect(h.pressureLogs.some((e) => e.action === "release_promotion_skipped")).toBe(false);
+  });
+
+  test("N7: the promotion CAS starts from SANDBOX_ACTIVE only and keeps the pinned pair", async () => {
+    const sessionID = "promote-cas";
+    const h = makeHarness([durableActive(sessionID)]);
+    const seen = spyTransitions(h);
+
+    await sweepOnce(h);
+    expect(seen.map(({ from, to }) => ({ from, to }))).toEqual([{ from: "SANDBOX_ACTIVE", to: "RESULT_READY" }]);
+    expect(h.records.get(sessionID)).toMatchObject({ state: "RESULT_READY", resultBaseline: PINNED_BASELINE });
+  });
+});
+
+/** Run one git subcommand in the isolated temp repository (argv only). */
+const ac4Git = (repo: string, args: string[]) => {
+  const res = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  return { status: res.status ?? -1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+};
+/** A store with the REAL transition CAS semantics (StateError on a mismatch). */
+function ac4Store(records: Map<string, SessionRecord>) {
+  const write = (id: string, patch: Partial<SessionRecord>, state?: SessionRecord["state"]) => {
+    const next = { ...records.get(id), ...patch, updatedAt: new Date().toISOString() } as SessionRecord;
+    if (state) next.state = state;
+    records.set(id, next);
+    return next;
+  };
+  return {
+    list: () => [...records.values()],
+    get: (id: string) => records.get(id),
+    // The real store refuses a from-state mismatch; the promotion must respect it.
+    transition: (id: string, from: SessionRecord["state"], to: SessionRecord["state"], patch: Partial<SessionRecord> = {}) => {
+      if (records.get(id)?.state !== from) throw new StateError(`session ${id} is not in state ${from}`);
+      return write(id, patch, to);
+    },
+    touch: (id: string, patch: Partial<SessionRecord> = {}) => write(id, patch),
+  };
+}
+
+describe("AC4: a swept release stays installable end to end", () => {
+  test("sweepIdle promotes the released RESULT_READY and sandboxResultInstall then lands the result", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "q164-ac4-")));
+    try {
+      expect(ac4Git(repo, ["init", "-q", "-b", "main"]).status).toBe(0);
+      for (const [key, value] of [["user.name", "AC4"], ["user.email", "ac4@example.invalid"], ["commit.gpgsign", "false"]] as const) {
+        expect(ac4Git(repo, ["config", key, value]).status).toBe(0);
+      }
+      // Baseline B, then the exported result C on top of it.
+      writeFileSync(join(repo, "notes.txt"), "baseline\n");
+      // An unrelated tracked file that no result diff touches: the install must
+      // leave it byte-identical.
+      writeFileSync(join(repo, "unrelated.txt"), "untouched\n");
+      expect(ac4Git(repo, ["add", "--", "notes.txt", "unrelated.txt"]).status).toBe(0);
+      expect(ac4Git(repo, ["commit", "-q", "-m", "baseline"]).status).toBe(0);
+      const baselineCommit = ac4Git(repo, ["rev-parse", "HEAD"]).stdout.trim();
+      writeFileSync(join(repo, "notes.txt"), "exported\n");
+      expect(ac4Git(repo, ["add", "--", "notes.txt"]).status).toBe(0);
+      expect(ac4Git(repo, ["commit", "-q", "-m", "result"]).status).toBe(0);
+      const resultCommit = ac4Git(repo, ["rev-parse", "HEAD"]).stdout.trim();
+      const BASELINE_REF = "refs/opencode-sandbox/baseline/ac4";
+      const RESULT_REF = "refs/opencode-sandbox/result/ac4";
+      for (const [ref, commit] of [[BASELINE_REF, baselineCommit], [RESULT_REF, resultCommit]]) {
+        expect(ac4Git(repo, ["update-ref", ref!, commit!]).status).toBe(0);
+      }
+      // The host worktree sits exactly at the baseline, as a fresh clone would.
+      expect(ac4Git(repo, ["reset", "-q", "--hard", baselineCommit]).status).toBe(0);
+
+      const seed = (): Map<string, SessionRecord> => new Map([
+        ["ac4", {
+          sessionID: "ac4", state: "SANDBOX_ACTIVE", projectID: "ac4-project",
+          workerName: "worker-ac4", workerState: "ACTIVE",
+          resultRef: RESULT_REF, resultBaseline: baselineCommit, baselineRef: BASELINE_REF,
+          createdAt: iso(10_000), updatedAt: iso(3_700_000),
+        }],
+        ["ac4-caller", {
+          sessionID: "ac4-caller", state: "HOST_READ_ONLY", projectID: "ac4-project",
+          agent: "gentle-orchestrator", createdAt: iso(10_000), updatedAt: iso(10_000),
+        }],
+      ] as [string, SessionRecord][]);
+      const config = defaultConfig({ projects: [{ id: "ac4-project", path: repo }], readOnlyAgents: ["gentle-orchestrator"], protectedSecurityFiles: [], planRootProtection: false });
+      const spawn = async (argv: string[], opts: { cwd?: string; env?: Record<string, string> }) => {
+        const res = spawnSync(argv[0]!, argv.slice(1), {
+          cwd: opts.cwd ?? repo,
+          env: opts.env ? { ...process.env, ...opts.env } : process.env,
+          encoding: "utf8",
+        });
+        return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "", timedOut: false };
+      };
+      const stops: string[] = [];
+      const removes: string[] = [];
+      const buildCtx = (records: Map<string, SessionRecord>): OpContext => ({
+        config,
+        store: ac4Store(records),
+        adapter: {
+          stop: async (worker: string) => { stops.push(worker); },
+          remove: async (worker: string) => { removes.push(worker); },
+          // The worker HEAD is exactly the exported commit; the tree is clean.
+          exec: async (_worker: string, argv: string[] = []) => ({
+            status: 0, timedOut: false, stderr: "",
+            stdout: argv[0] === "git" && argv[1] === "rev-parse" ? `${resultCommit}\n` : "",
+          }),
+        },
+        budget: { perWorkerCpu: 2, perWorkerMemBytes: 2 * GiB, maxWorkers: 4 },
+        resources: {},
+        pool: { allocations: [{ cpu: 2, memBytes: 2 * GiB, sessionID: "ac4" }] },
+        hostRead: { has: () => false },
+        logger: {},
+        git: { runnerMode: "real", spawn },
+      } as unknown as OpContext);
+      const install = (ctx: OpContext) =>
+        buildSandboxResultInstallOp(ctx)({
+          version: 1, id: "req-ac4-install", operation: "sandboxResultInstall",
+          sessionID: "ac4-caller", agent: "gentle-orchestrator",
+          payload: { projectDir: repo, sandboxSessionID: "ac4", expectedResultCommit: resultCommit },
+        });
+
+      // CONTROL: before the sweep the same record is refused, because a live
+      // SANDBOX_ACTIVE record is not a readable result state. That is the gap
+      // the promotion closes.
+      const before = seed();
+      await expect(install(buildCtx(before))).rejects.toThrow(/no B→C result/);
+      expect(before.get("ac4")!.state).toBe("SANDBOX_ACTIVE");
+
+      // AC4: sweep the stale ACTIVE session, then install.
+      const records = seed();
+      const swept = buildCtx(records);
+      const prepared: string[] = [];
+      expect(
+        (await sweepIdle(swept, 3_600_000, (e) => expect(e.action).toBe("reaped_active"), undefined, async (_ctx, id) => {
+          prepared.push(id);
+          return RESULT_REF;
+        })).reaped,
+      ).toBe(1);
+      expect(records.get("ac4")).toMatchObject({ state: "RESULT_READY", resultRef: RESULT_REF, resultBaseline: baselineCommit });
+      expect(records.get("ac4")!.workerName).toBeUndefined();
+      // The release used the already-durable pair: no export ran at all.
+      expect(prepared).toEqual([]);
+      // The sweep released the worker exactly once; hidden state before install.
+      expect(stops).toEqual(["worker-ac4"]);
+      expect(removes).toEqual(["worker-ac4"]);
+      const unrelatedBefore = readFileSync(join(repo, "unrelated.txt"));
+      const stagedBefore = ac4Git(repo, ["diff", "--cached", "--name-only"]).stdout;
+      const headBefore = ac4Git(repo, ["rev-parse", "HEAD"]).stdout.trim();
+
+      // The install resolves the SAME pair and lands the result on the host.
+      expect(await install(swept)).toMatchObject({
+        installed: true, alreadyInstalled: false, resultCommit, restoredPaths: ["notes.txt"],
+      });
+      expect(readFileSync(join(repo, "notes.txt"), "utf8")).toBe("exported\n");
+      // The pair that was promoted is the pair that landed.
+      expect(records.get("ac4")!.installedCommit).toBe(resultCommit);
+
+      // Files outside the result diff are byte-identical: the install writes
+      // exactly the derived paths, never the whole tree.
+      expect(readFileSync(join(repo, "unrelated.txt"))).toEqual(unrelatedBefore);
+      expect(readFileSync(join(repo, "unrelated.txt"), "utf8")).toBe("untouched\n");
+      // The install never stages the index and never moves HEAD: `git restore
+      // --worktree` only. Both are compared against their pre-install values.
+      expect(ac4Git(repo, ["diff", "--cached", "--name-only"]).stdout).toBe(stagedBefore);
+      expect(stagedBefore).toBe("");
+      expect(ac4Git(repo, ["rev-parse", "HEAD"]).stdout.trim()).toBe(headBefore);
+      expect(headBefore).toBe(baselineCommit);
+      // No worker activation: the install never stops or removes anything.
+      expect(stops).toEqual(["worker-ac4"]);
+      expect(removes).toEqual(["worker-ac4"]);
+      expect(prepared).toEqual([]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
