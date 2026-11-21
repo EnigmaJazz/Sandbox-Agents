@@ -322,6 +322,22 @@ optional and unchanged — they are not themselves START. For the intended
 committed range, callers should pass their chosen base to assess/status as well;
 an omitted base there is not a new break.
 
+**Q167 — pinned START checks the frozen commit (mitigation).** On the
+advance-granted, committed-only pinned path, after the provider's `review start`
+returns exit status 0, the runtime re-resolves `HEAD^{commit}` at the canonical
+project root and requires it to equal the consented commit A. A different commit
+is a typed refusal (`SddRuntimeError`, code `internal`, message exactly `frozen
+review commit does not match the consented commit`); a failed or unreadable read
+is `cannot establish frozen review commit identity`. Both run before lineage
+ownership, the external-lens marker and `CONSUMED`, so the existing ordering
+records exactly one `CONSUME_FAILED` for the burned arm, with no refund and no
+ownership. Unpinned and chain starts are unchanged, and no HEAD check is added to
+capture, materialize or acknowledge. **Residual:** this is a mitigation, not
+commit provenance: a provider that freezes B (with A's tree) and an independent
+writer that restores A before the post-read (`A → B → A`) is still accepted.
+Full refusal needs a gentle-ai contract that freezes or reports the commit
+object; that provider prerequisite is parked under Q167.
+
 ### 5c. Dormant since gentle-ai 4 — host SDD entries
 
 These 13 permission entries are retained for history and rollback reference, but

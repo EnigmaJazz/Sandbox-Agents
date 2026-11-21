@@ -1642,6 +1642,13 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     });
   }
 
+  /** The START call's argv; the Q167 post-START HEAD read follows it. */
+  function startArgv(calls: Array<{ argv: string[] }>): string[] {
+    const call = calls.find((entry) => entry.argv[2] === "start");
+    expect(call).toBeDefined();
+    return call!.argv;
+  }
+
   test("a matching HEAD forwards negotiated target evidence, not the internal pinnedHead field", async () => {
     const calls: SpawnCall[] = [];
     const result = await pinExecutor(pinningSpawn(PINNED, calls)).reviewStart({
@@ -1652,10 +1659,11 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       baseRef: BASE,
     });
     expect(result.status).toBe(0);
-    // HEAD probe, immutable tree resolution, preflight, then bound START.
+    // HEAD probe, immutable tree resolution, preflight, bound START, then the
+    // Q167 post-START probe that confirms the consented commit is still HEAD.
     expect(calls[0]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
     expect(calls[0]!.cwd).toBe(projectRoot);
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
     expect(calls[1]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", `${PINNED}^{tree}`]);
     expect(calls[3]!.argv).toEqual([
       "gentle-ai", "review", "start", "--cwd", projectRoot,
@@ -1663,6 +1671,8 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       "--base-ref", BASE, "--committed-only", "--consent", "granted",
     ]);
     expect(calls[3]!.argv).not.toContain("--pinned-head");
+    expect(calls[4]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+    expect(calls[4]!.cwd).toBe(projectRoot);
   });
 
   test("Q172: reviewStart refuses an omitted baseRef before any spawn", async () => {
@@ -1709,7 +1719,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef,
       });
       expect(result.status).toBe(0);
-      const pinned = calls.at(-1)!.argv;
+      const pinned = startArgv(calls);
       expect(pinned.filter((arg) => arg === "--base-ref")).toHaveLength(1);
       expect(pinned[pinned.indexOf("--base-ref") + 1]).toBe(BASE);
     }
@@ -1783,7 +1793,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       if (mode === "success") {
         expect((await started).status).toBe(0);
         expect(statuses).toBe(2);
-        const argv = calls.at(-1)!.argv;
+        const argv = startArgv(calls);
         expect(argv).toContain("--target-evidence");
         expect(argv).toContain(inventory);
         expect(argv).not.toContain("--intended-untracked");
@@ -1872,7 +1882,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef,
       });
       expect(result.status).toBe(0);
-      const start = calls.at(-1)!.argv;
+      const start = startArgv(calls);
       expect(start[2]).toBe("start");
       expect(start[start.indexOf("--base-ref") + 1]).toBe(BASE);
       // Identical strings need no resolution; differing forms are resolved at the pinned root.
@@ -1921,5 +1931,205 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     expect(calls[0]!.argv).toEqual([
       "gentle-ai", "review", "start", "--cwd", projectRoot, "--base-ref", BASE, "--committed-only",
     ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // Q167: after a pinned START, HEAD must still be the consented commit
+  // -------------------------------------------------------------------------
+
+  interface Q167Call {
+    argv: string[];
+    cwd?: string;
+  }
+
+  const Q167_TREE = "d".repeat(40);
+  const Q167_EVIDENCE = `v1:base-diff:workspace:${BASE}:${Q167_TREE}:sha256:${"e".repeat(64)}`;
+  const Q167_HEAD = ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"];
+  const Q167_PREFLIGHT = {
+    target_identity: TARGET,
+    projection: { current_candidate_tree: Q167_TREE },
+    next_transition: {
+      kind: "execute",
+      execute: {
+        operation: "review.start",
+        arguments: [
+          { name: "target", value: TARGET },
+          { name: "target-evidence", value: Q167_EVIDENCE },
+          { name: "base-ref", value: BASE },
+        ],
+      },
+    },
+  };
+
+  type Q167PostRead = "ok" | "throw" | "nonzero" | "truncated" | "timeout" | "short";
+
+  /**
+   * Emulates the provider seam. Every pre-START HEAD read reports `preHead`; the
+   * provider START then succeeds and `postRead` selects what the post-START read
+   * reports. `^{tree}` answers the same Q167_TREE for either commit, so the
+   * preflight and target-evidence checks cannot distinguish committed content.
+   */
+  function frozenSpawn(
+    preHead: string,
+    postHead: string,
+    postRead: Q167PostRead,
+    calls: Q167Call[],
+    startStatus = 0,
+  ): SpawnFn {
+    let started = false;
+    return async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git") {
+        const rev = argv.at(-1)!;
+        if (rev === "HEAD^{commit}") {
+          if (started) {
+            if (postRead === "throw") throw new Error("git disappeared");
+            if (postRead === "nonzero") return { status: 128, stdout: "", stderr: "fatal", timedOut: false };
+            if (postRead === "truncated") {
+              return { status: 0, stdout: postHead.slice(0, 20), stderr: "", timedOut: false, outputTruncated: true };
+            }
+            if (postRead === "timeout") return { status: null, stdout: "", stderr: "", timedOut: true };
+            if (postRead === "short") return { status: 0, stdout: "not-a-commit\n", stderr: "", timedOut: false };
+          }
+          return { status: 0, stdout: `${started ? postHead : preHead}\n`, stderr: "", timedOut: false };
+        }
+        if (rev === `${preHead}^{tree}`) {
+          return { status: 0, stdout: `${Q167_TREE}\n`, stderr: "", timedOut: false };
+        }
+        return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
+      }
+      if (argv[2] === "status") {
+        return { status: 0, stdout: JSON.stringify(Q167_PREFLIGHT), stderr: "", timedOut: false };
+      }
+      started = true;
+      return startStatus === 0
+        ? { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false }
+        : { status: startStatus, stdout: JSON.stringify({ action: "refused" }), stderr: "", timedOut: false };
+    };
+  }
+
+  const pinnedStartPayload = (head: string) => ({
+    projectDir: configuredProjectRoot,
+    committedOnly: true,
+    consent: "granted" as const,
+    pinnedHead: head,
+    baseRef: BASE,
+  });
+  const headReads = (calls: Q167Call[]) =>
+    calls.filter((call) => call.argv[0] === "git" && call.argv.at(-1) === "HEAD^{commit}");
+  const startCalls = (calls: Q167Call[]) => calls.filter((call) => call.argv[2] === "start");
+
+  test("Q167 Test 1: a persistent A to B move with identical trees refuses after START", async () => {
+    const commitA = "b".repeat(40);
+    const commitB = "c".repeat(40);
+    expect(commitA).not.toBe(commitB);
+    // Both commits resolve to Q167_TREE; the preflight and evidence checks below
+    // passed (START ran), so only a commit-object check can refuse this move.
+    const trees = new Map([
+      [commitA, Q167_TREE],
+      [commitB, Q167_TREE],
+    ]);
+    expect(trees.get(commitA)).toBe(trees.get(commitB));
+    const calls: Q167Call[] = [];
+    const started = pinExecutor(frozenSpawn(commitA, commitB, "ok", calls)).reviewStart(pinnedStartPayload(commitA));
+    await expect(started).rejects.toThrow(SddRuntimeError);
+    await expect(started).rejects.toThrow("frozen review commit does not match the consented commit");
+    // The provider froze B and exited 0; the broker refused after that.
+    expect(startCalls(calls)).toHaveLength(1);
+    expect(headReads(calls)).toHaveLength(2);
+  });
+
+  test("Q167 Test 2: freezing the consented commit starts once with unchanged negotiated values", async () => {
+    const commitA = "b".repeat(40);
+    const calls: Q167Call[] = [];
+    const result = await pinExecutor(frozenSpawn(commitA, commitA, "ok", calls)).reviewStart(pinnedStartPayload(commitA));
+    expect(result.status).toBe(0);
+    expect(startCalls(calls)).toHaveLength(1);
+    expect(startCalls(calls)[0]!.argv).toEqual([
+      "gentle-ai", "review", "start", "--cwd", projectRoot,
+      "--target", TARGET, "--target-evidence", Q167_EVIDENCE,
+      "--base-ref", BASE, "--committed-only", "--consent", "granted",
+    ]);
+    expect(headReads(calls)).toHaveLength(2);
+    expect(headReads(calls)[1]!.cwd).toBe(projectRoot);
+  });
+
+  test("Q167 Test 4: an unreadable post-START HEAD refuses fail-closed", async () => {
+    for (const postRead of ["throw", "nonzero", "truncated", "timeout", "short"] as const) {
+      const commitA = "b".repeat(40);
+      const calls: Q167Call[] = [];
+      const started = pinExecutor(frozenSpawn(commitA, commitA, postRead, calls)).reviewStart(pinnedStartPayload(commitA));
+      await expect(started, postRead).rejects.toThrow(SddRuntimeError);
+      await expect(started, postRead).rejects.toThrow("cannot establish frozen review commit identity");
+      // Never a duplicate provider START while deciding the frozen identity.
+      expect(startCalls(calls), postRead).toHaveLength(1);
+    }
+  });
+
+  test("Q167: a non-zero provider START is returned as-is and performs no post-check", async () => {
+    const commitA = "b".repeat(40);
+    const calls: Q167Call[] = [];
+    const result = await pinExecutor(
+      frozenSpawn(commitA, "c".repeat(40), "ok", calls, 1),
+    ).reviewStart(pinnedStartPayload(commitA));
+    expect(result.status).toBe(1);
+    expect(headReads(calls)).toHaveLength(1); // the pre-dispatch probe only
+  });
+
+  test("Q167 Test 3 RESIDUAL: A to B to A is accepted by this mitigation", async () => {
+    // Parked provider prerequisite: only a gentle-ai contract that freezes or
+    // reports the commit object can reject this sequence; the post-START HEAD
+    // read sees A again and passes. A future provider fix flips this test.
+    const commitA = "b".repeat(40);
+    const commitB = "c".repeat(40);
+    let frozen = "";
+    let started = false;
+    const calls: Q167Call[] = [];
+    const spawn: SpawnFn = async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git") {
+        if (argv.at(-1) === "HEAD^{commit}") {
+          return { status: 0, stdout: `${commitA}\n`, stderr: "", timedOut: false };
+        }
+        if (argv.at(-1) === `${commitA}^{tree}`) {
+          return { status: 0, stdout: `${Q167_TREE}\n`, stderr: "", timedOut: false };
+        }
+        return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
+      }
+      if (argv[2] === "status") {
+        return { status: 0, stdout: JSON.stringify(Q167_PREFLIGHT), stderr: "", timedOut: false };
+      }
+      started = true;
+      frozen = commitB; // the provider froze B, then an independent writer restored A
+      return { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false };
+    };
+    const result = await pinExecutor(spawn).reviewStart(pinnedStartPayload(commitA));
+    expect(started).toBe(true);
+    expect(frozen).toBe(commitB);
+    expect(frozen).not.toBe(commitA);
+    expect(result.status).toBe(0);
+    expect(headReads(calls)).toHaveLength(2); // both reads reported A
+  });
+
+  test("Q167 Test 5: capture, materialize and acknowledge never resolve HEAD", async () => {
+    const calls: Q167Call[] = [];
+    const spawn: SpawnFn = async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      return { status: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    const executor = pinExecutor(spawn);
+    const revision = `sha256:${"a".repeat(64)}`;
+    await executor.reviewCaptureResult({
+      projectDir: configuredProjectRoot, input: "-", lineage: "review-lineage1", expectedRevision: revision,
+    });
+    await executor.reviewCaptureRefuter({
+      projectDir: configuredProjectRoot, lineage: "review-lineage1", expectedRevision: revision, materialize: true,
+    });
+    await executor.reviewAcknowledgeApproved({
+      projectDir: configuredProjectRoot, lineage: "review-lineage1",
+      target: TARGET, expectedRevision: revision, token: "Approved-TOKEN",
+    });
+    expect(calls.every((call) => call.argv[0] === "gentle-ai")).toBe(true);
+    expect(calls.some((call) => call.argv.includes("HEAD^{commit}"))).toBe(false);
   });
 });

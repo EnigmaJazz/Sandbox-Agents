@@ -896,7 +896,7 @@ export class SddRuntimeExecutor {
     if (options.pinnedHead !== undefined) {
       payload = await this.bindPinnedReviewStart(projectRoot, payload, options.pinnedHead);
     }
-    return this.run(
+    const result = await this.run(
       buildReviewArgv(operation, {
         binary: this.options.binary,
         projectRoot,
@@ -905,6 +905,22 @@ export class SddRuntimeExecutor {
       projectRoot,
       true,
     );
+    // Q167 (mitigation): on the advance-granted pinned path, a provider START
+    // that succeeded must still see the consented commit at HEAD once it has
+    // frozen its candidate. This runs BEFORE the service records ownership,
+    // applies the external-lens marker or appends CONSUMED, so a refusal yields
+    // exactly one CONSUME_FAILED for the burned arm, with no refund.
+    //
+    // It is NOT provenance: an A->B->A sequence across the provider freeze passes
+    // both reads. Full refusal needs a provider contract that freezes or reports
+    // the commit object (Q167 parked prerequisite).
+    if (options.pinnedHead !== undefined && result.status === 0) {
+      const frozen = await this.resolveHeadCommit(projectRoot);
+      if (frozen !== options.pinnedHead) {
+        throw new SddRuntimeError("frozen review commit does not match the consented commit");
+      }
+    }
+    return result;
   }
 
   /**
@@ -1031,25 +1047,48 @@ export class SddRuntimeExecutor {
   }
 
   /**
-   * Resolve HEAD at the runtime's own root with an argv vector and compare it to
-   * the broker's pinned commit. Any spawn failure, timeout, truncation, non-zero
-   * status or non-object-id answer is a MISMATCH (fail closed), never a pass.
+   * The ONE argv source for resolving HEAD to its commit object. Both the early
+   * pinned-head probe and the Q167 post-START check use it.
+   */
+  private headCommitArgv(): string[] {
+    return ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"];
+  }
+
+  /**
+   * Resolve HEAD^{commit}. The Q167 post-START read is fail-closed: any spawn
+   * failure, timeout, truncation, non-zero status or non-object-id answer throws
+   * the frozen-identity refusal instead of passing.
+   */
+  private async resolveHeadCommit(projectRoot: string): Promise<string> {
+    let result: Awaited<ReturnType<SpawnFn>>;
+    try {
+      result = await this.options.spawn(this.headCommitArgv(), {
+        cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096,
+      });
+    } catch {
+      throw new SddRuntimeError("cannot establish frozen review commit identity");
+    }
+    const sha = result.stdout.trim();
+    if (result.status !== 0 || result.timedOut || result.outputTruncated || !/^[0-9a-f]{40}$/.test(sha)) {
+      throw new SddRuntimeError("cannot establish frozen review commit identity");
+    }
+    return sha;
+  }
+
+  /**
+   * Resolve HEAD at the runtime's own root with the shared argv vector and
+   * compare it to the broker's pinned commit. Any read failure is a MISMATCH
+   * (fail closed), never a pass.
    */
   private async headMatches(projectRoot: string, pinned: string): Promise<boolean> {
     if (!/^[0-9a-f]{40}$/.test(pinned)) {
       throw new ValidationError("pinned review head must be a full lowercase 40-hex commit id");
     }
-    let result: Awaited<ReturnType<SpawnFn>>;
     try {
-      result = await this.options.spawn(
-        ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
-        { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
-      );
+      return (await this.resolveHeadCommit(projectRoot)) === pinned;
     } catch {
       return false;
     }
-    if (result.status !== 0 || result.timedOut || result.outputTruncated) return false;
-    return result.stdout.trim() === pinned;
   }
 
   async reviewCaptureResult(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
