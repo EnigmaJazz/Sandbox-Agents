@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
+import { reviewConsentRecord } from "../src/review-consent.ts";
 import { recordLineageOwner } from "../src/advisor-lineages.ts";
 import { PolicyError } from "../src/policy.ts";
 import { authorizeHostDispatch, reviewStageAtClone } from "../src/service.ts";
@@ -9,6 +10,7 @@ import type { SpawnFn } from "../src/msb.ts";
 import { SddRuntimeExecutor } from "../src/sdd-runtime.ts";
 import type { ChainRecord, StageStatus } from "../src/staging-chain.ts";
 import { StateError } from "../src/state.ts";
+import { chainCreate } from "../src/staging-chain.ts";
 import { GitGuardError, gitSubcommand } from "../src/gitguard.ts";
 import {
   existsSync,
@@ -121,6 +123,18 @@ function makeCtx(options: { recordAgent?: string; readOnlyAgents?: string[] } = 
   } as unknown as SddOpContext;
 }
 
+/**
+ * Q173: a review start dispatches only when Q162 consent funds it or the owner
+ * button approved it. These forwarding tests assert the provider argv, so the
+ * start is funded by one STORED chain label the broker resolves server-side and
+ * burns exactly once — never an unfunded start forwarded verbatim.
+ */
+function fundStart(ctx: SddOpContext, projectID: string): string {
+  const label = "change-a";
+  reviewConsentRecord(ctx, projectID, { labels: [label], note: "owner confirmed the review day" });
+  return chainCreate(ctx, { projectID, lane: "feature", label }).id;
+}
+
 function request(
   operation: BrokerRequestEnvelope["operation"],
   payload: Record<string, unknown>,
@@ -230,6 +244,8 @@ describe("review trace path guard", () => {
     mkdirSync(projectRoot);
     const ctx = makeCtx();
     ctx.config.projects = [{ id: "repo", path: projectRoot }];
+    // Q173: the funded start writes the real consent store under a temp state dir.
+    ctx.config.stateDir = join(root, "state");
     return { root, projectRoot, ctx };
   }
 
@@ -255,6 +271,7 @@ describe("review trace path guard", () => {
       await buildReviewStartOp(ctx)(request("reviewStart", {
         projectDir: projectRoot,
         baseRef: "origin/main",
+        chainID: fundStart(ctx, "repo"),
         trace,
         focus: "risk",
       }));
@@ -1616,32 +1633,44 @@ describe("host plan-document append", () => {
 
 describe("host review lifecycle routing", () => {
   test("review start forwards provider tokens verbatim to the executor", async () => {
-    const ctx = makeCtx();
-    await buildReviewStartOp(ctx)(
-      request(
-        "reviewStart",
-        {
-          projectDir: process.cwd(),
-          baseRef: "origin/main",
-          contract: "Contract-TOKEN.:v2",
-          target: "Target-TOKEN",
-          focus: "risk",
-          lineage: "Lineage-TOKEN",
-          trace: join(tmpdir(), "Trace-TOKEN"),
-        },
-        ORCHESTRATOR,
-      ),
-    );
-    const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls[0]!;
-    expect(call.method).toBe("reviewStart");
-    expect(call.payload).toMatchObject({
-      projectDir: process.cwd(),
-      contract: "Contract-TOKEN.:v2",
-      target: "Target-TOKEN",
-      focus: "risk",
-      lineage: "Lineage-TOKEN",
-      trace: join(tmpdir(), "Trace-TOKEN"),
-    });
+    // Q173: the start must be funded (Q162 chain statement) or owner-approved;
+    // an unfunded start now returns a typed continuation instead of dispatching.
+    // Register the working tree as an approved project and fund the start so the
+    // provider argv forwarded to the executor is the real one.
+    const root = mkdtempSync(join(tmpdir(), "review-start-forward-"));
+    try {
+      const ctx = makeCtx();
+      ctx.config.projects = [{ id: "repo", path: process.cwd() }];
+      ctx.config.stateDir = join(root, "state");
+      await buildReviewStartOp(ctx)(
+        request(
+          "reviewStart",
+          {
+            projectDir: process.cwd(),
+            baseRef: "origin/main",
+            chainID: fundStart(ctx, "repo"),
+            contract: "Contract-TOKEN.:v2",
+            target: "Target-TOKEN",
+            focus: "risk",
+            lineage: "Lineage-TOKEN",
+            trace: join(tmpdir(), "Trace-TOKEN"),
+          },
+          ORCHESTRATOR,
+        ),
+      );
+      const call = (ctx.sddRuntime as unknown as { calls: RuntimeCall[] }).calls[0]!;
+      expect(call.method).toBe("reviewStart");
+      expect(call.payload).toMatchObject({
+        projectDir: process.cwd(),
+        contract: "Contract-TOKEN.:v2",
+        target: "Target-TOKEN",
+        focus: "risk",
+        lineage: "Lineage-TOKEN",
+        trace: join(tmpdir(), "Trace-TOKEN"),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("review capture-result forwards the project-relative input path", async () => {

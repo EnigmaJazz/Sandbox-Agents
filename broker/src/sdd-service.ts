@@ -1,7 +1,15 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
-import type { BrokerRequestEnvelope, ConsentCandidate } from "./types.ts";
+import type { ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
+import type {
+  ApprovalContext,
+  BrokerRequestEnvelope,
+  ConsentCandidate,
+  ConsentDecisionCode,
+  OwnerConsentRequired,
+  PendingApproval,
+} from "./types.ts";
 import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
@@ -491,7 +499,9 @@ function assertTraceOutsideProject(projectDir: string, trace: unknown): void {
  * project or a non-canonical projectDir all reserve nothing, so the interactive
  * path runs exactly as before and never becomes a reviewStart error. Only a
  * corrupt or unwritable consent store fails closed (it propagates) instead of
- * silently degrading the audit trail.
+ * silently degrading the audit trail. The one exception is a chainID that is not
+ * even a non-empty string: that is a typed CONSENT_START_REFUSED at the broker op,
+ * not a silent fallback to the interactive path.
  */
 function reserveConsentForReviewStart(
   ctx: SddOpContext,
@@ -501,7 +511,10 @@ function reserveConsentForReviewStart(
   const chainID = payload.chainID;
   if (chainID === undefined) return undefined;
   if (typeof chainID !== "string" || chainID.length === 0) {
-    throw new ValidationError("chainID must be a non-empty string");
+    // A chainID this malformed is still an attempted CHAIN start, so it gets the
+    // same typed CONSENT_START_REFUSED as every other unusable chain — never a
+    // generic validator error and never the owner-prompt branch.
+    throw consentRefusal("CONSENT_START_REFUSED", "chainID must be a non-empty string");
   }
   let projectID: string;
   try {
@@ -732,18 +745,394 @@ function completeConsentConsumption(
   }
 }
 
+/**
+ * Q173: the exact public START arguments the broker forwards to the runtime.
+ * `consent` and `hostApproval` are deliberately absent — caller consent has no
+ * authority, and the internal evidence is validated separately — and no arbitrary
+ * execute key is ever spread through. This list is ARGV-EXACT: it is the set
+ * `buildReviewArgv` accepts, so it also drives dispatch.
+ */
+const REVIEW_START_FORWARD_KEYS = [
+  "agent",
+  "contract",
+  "target",
+  "targetEvidence",
+  "projection",
+  "focus",
+  "lenses",
+  "lensesReason",
+  "untrackedScope",
+  "expectedUntrackedInventory",
+  "intendedUntracked",
+  "baseRef",
+  "committedOnly",
+  "workspaceOverlay",
+  "lineage",
+  "locale",
+  "policy",
+  "trace",
+] as const;
+
+/**
+ * Q173 F01: what an owner approval BINDS. `externalLenses` selects the broker's
+ * agentless advisor flow and is NOT a provider START argument (the frozen command
+ * fields are the only argv keys, so the provider argv stays unchanged), but it
+ * changes WHICH review the owner is authorizing. It is therefore part of the
+ * approval snapshot and fingerprint while the dispatch allowlist above stays
+ * argv-exact: an approval given for one start kind can never fund the other.
+ */
+const REVIEW_START_BOUND_KEYS = [...REVIEW_START_FORWARD_KEYS, "externalLenses"] as const;
+
+/** S2 E: a pending owner approval is useful for ten minutes and never persisted. */
+const OWNER_APPROVAL_TTL_MS = 10 * 60 * 1000;
+/** S2 E: bounded process memory; overflow is a typed refusal, never an eviction. */
+const OWNER_APPROVAL_MAX = 256;
+const OWNER_APPROVAL_ID_RE = /^[0-9a-f]{32}$/;
+
+/** Lazy expiry: an entry past its TTL can never be used, so it stops occupying a slot. */
+function pruneExpiredApprovals(now: number): void {
+  for (const [approvalID, entry] of pendingApprovals) {
+    if (now - entry.createdAt > OWNER_APPROVAL_TTL_MS) pendingApprovals.delete(approvalID);
+  }
+}
+
+/**
+ * Process-memory only. A broker restart constructs no entries, so every ID minted
+ * before the restart becomes unusable. The entry is immutable after creation.
+ */
+const pendingApprovals = new Map<string, PendingApproval>();
+
+/** Test seam: clear the in-memory store exactly as a restart would. Never a request field. */
+export function resetOwnerApprovalStore(): void {
+  pendingApprovals.clear();
+}
+
+/** Test seam: age pending approvals for the expiry test without sleeping. Never a request field. */
+export function ageOwnerApprovalStore(ms: number): void {
+  for (const entry of pendingApprovals.values()) entry.createdAt -= ms;
+}
+
+function consentRefusal(code: ConsentDecisionCode, detail: string): ValidationError {
+  return new ValidationError(`${code}: ${detail}`);
+}
+
+/** Canonical fingerprint from broker-built values: sorted keys, never a caller digest. */
+function startArgsFingerprint(args: SddPayload): string {
+  const keys = Object.keys(args).sort();
+  return JSON.stringify(keys.map((key) => [key, args[key]]));
+}
+
+/**
+ * The exact sanitized START binding an owner approval covers: every forwarded
+ * START argument plus the broker-side selectors (`chainID`, `externalLenses`)
+ * that decide WHICH review the owner is authorizing. Both selectors stay
+ * broker-side: neither is ever forwarded to the provider argv.
+ */
+function startArgsSnapshot(projectDir: string, payload: SddPayload): SddPayload {
+  return {
+    projectDir,
+    ...reviewOptional(payload, REVIEW_START_BOUND_KEYS),
+    ...(payload.chainID === undefined ? {} : { chainID: payload.chainID }),
+  };
+}
+
+interface StartIdentity {
+  projectID: string;
+  projectRoot: string;
+  head: string;
+  baseCommit: string;
+}
+
+/**
+ * Broker-resolved identity for one START: the canonical project, the explicit base
+ * resolved to a full commit, and the exact HEAD candidate. Read-only git identity
+ * only — no provider START/STATUS and no lineage write happens before the owner
+ * assertion completes.
+ */
+async function resolveStartIdentity(
+  ctx: SddOpContext,
+  projectDir: string,
+  baseRef: string,
+): Promise<StartIdentity> {
+  const canonical = resolveCanonicalProjectRoot(ctx, projectDir);
+  const head = await directGitStdout(ctx, canonical.projectRoot, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    "HEAD^{commit}",
+  ]);
+  if (head === null || !DIRECT_COMMIT_RE.test(head)) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review candidate HEAD cannot be established");
+  }
+  const baseCommit = await directGitStdout(ctx, canonical.projectRoot, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    `${baseRef}^{commit}`,
+  ]);
+  if (baseCommit === null || !DIRECT_COMMIT_RE.test(baseCommit)) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review base ref cannot be resolved to a commit");
+  }
+  return { projectID: canonical.projectID, projectRoot: canonical.projectRoot, head, baseCommit };
+}
+
+/**
+ * S2 D: the immutable, broker-resolved context the owner prompt must show.
+ * It carries the chain identity when one is present (broker-side only) and the
+ * broker-side start kind, so the prompt names exactly one review scope. There is
+ * no stage axis: `reviewStart` accepts no stage field, and stage selection belongs
+ * to the staging-chain decision operations, never to this approval.
+ *
+ * Q173 F1: `target`, `targetEvidence` and `candidateTree` are the
+ * provider-negotiated candidate content, not a HEAD guess, so a workspace/staged
+ * prompt names the exact bytes the approval covers.
+ */
+function buildApprovalContext(
+  payload: SddPayload,
+  identity: StartIdentity,
+  candidate: ReviewStartCandidateEvidence,
+  args: SddPayload,
+  sessionID: string,
+  agent: string | undefined,
+): ApprovalContext {
+  const stringField = (key: string): string | undefined =>
+    typeof payload[key] === "string" ? (payload[key] as string) : undefined;
+  const expectedUntrackedInventory = stringField("expectedUntrackedInventory");
+  const lenses = stringField("lenses");
+  const lensesReason = stringField("lensesReason");
+  return {
+    projectID: identity.projectID,
+    projectRoot: identity.projectRoot,
+    ...(typeof payload.chainID === "string" ? { chainID: payload.chainID } : {}),
+    baseRef: payload.baseRef as string,
+    baseCommit: identity.baseCommit,
+    candidate: { kind: "commit", sha: identity.head },
+    candidateTree: candidate.candidateTree,
+    target: candidate.target,
+    targetEvidence: candidate.targetEvidence,
+    ...(payload.projection === undefined
+      ? {}
+      : { projection: payload.projection as ApprovalContext["projection"] }),
+    committedOnly: payload.committedOnly === true,
+    workspaceOverlay: payload.workspaceOverlay === true,
+    // Q173 F01: the broker-side start kind is part of the approved scope.
+    externalLenses: payload.externalLenses === true,
+    ...(payload.untrackedScope === undefined
+      ? {}
+      : { untrackedScope: payload.untrackedScope as "exclude" | "select" }),
+    ...(expectedUntrackedInventory === undefined ? {} : { expectedUntrackedInventory }),
+    ...(Array.isArray(payload.intendedUntracked)
+      ? { intendedUntracked: [...(payload.intendedUntracked as string[])] }
+      : {}),
+    ...(lenses === undefined ? {} : { lenses }),
+    ...(lensesReason === undefined ? {} : { lensesReason }),
+    sessionID,
+    ...(agent === undefined ? {} : { agent }),
+    startArgs: args,
+  };
+}
+
+/** S2 C/E: mint one correlation ID and the bounded pending entry behind it. */
+function createPendingApproval(
+  ctx: SddOpContext,
+  req: BrokerRequestEnvelope,
+  payload: SddPayload,
+  projectDir: string,
+  identity: StartIdentity,
+  candidate: ReviewStartCandidateEvidence,
+): OwnerConsentRequired {
+  const now = Date.now();
+  pruneExpiredApprovals(now);
+  if (pendingApprovals.size >= OWNER_APPROVAL_MAX) {
+    throw consentRefusal(
+      "CONSENT_APPROVAL_OVERFLOW",
+      `at most ${OWNER_APPROVAL_MAX} owner approvals may be pending`,
+    );
+  }
+  const args = startArgsSnapshot(projectDir, payload);
+  const agent = ctx.store.get(req.sessionID)?.agent;
+  let approvalID: string;
+  do {
+    approvalID = randomBytes(16).toString("hex");
+  } while (pendingApprovals.has(approvalID));
+  const context = buildApprovalContext(payload, identity, candidate, args, req.sessionID, agent);
+  pendingApprovals.set(approvalID, {
+    approvalID,
+    sessionID: req.sessionID,
+    ...(agent === undefined ? {} : { agent }),
+    argsFingerprint: startArgsFingerprint(args),
+    identity: {
+      head: identity.head,
+      baseCommit: identity.baseCommit,
+      target: candidate.target,
+      targetEvidence: candidate.targetEvidence,
+      candidateTree: candidate.candidateTree,
+    },
+    context,
+    createdAt: Date.now(),
+  });
+  return {
+    kind: "owner_consent_required",
+    code: "CONSENT_OWNER_REQUIRED",
+    approvalID,
+    approvalContext: context,
+  };
+}
+
+/**
+ * Q173 F2 residual: extract the bounded correlation ID from an arbitrary value
+ * WITHOUT admitting the value's shape. Recognition and exact-shape admission are
+ * separate so a recognizable same-origin ID submitted with an extra field can
+ * still be invalidated before the shape refusal.
+ */
+function recognizeApprovalID(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const approvalID = (value as { approvalID?: unknown }).approvalID;
+  return typeof approvalID === "string" && OWNER_APPROVAL_ID_RE.test(approvalID) ? approvalID : undefined;
+}
+
+/** Exact `{ approvalID }` shape: no extra field, no truthiness, no bearer token. */
+function isExactHostApprovalShape(value: unknown, approvalID: string): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 1 &&
+    keys[0] === "approvalID" &&
+    (value as { approvalID?: unknown }).approvalID === approvalID
+  );
+}
+
+/**
+ * Q173 F2: resolve and BURN a recognizable same-origin pending ID in ONE
+ * synchronous section, immediately after authorization and BEFORE any request
+ * validation, consent reservation or await that can fail. A changed or refused
+ * request therefore ends the approval's utility instead of leaving the ID
+ * replayable with the original arguments.
+ *
+ * Q173 F2 residual: the ID is RECOGNIZED first (a bounded value, not an exact
+ * shape) so a malformed `hostApproval` carrying a live same-origin ID is still
+ * burned before the shape refusal. The order is fixed:
+ *   1. no recognizable ID -> INVALID, nothing to locate;
+ *   2. unknown ID -> INVALID, nothing to burn;
+ *   3. expired -> deleted and STALE (already unusable);
+ *   4. foreign session/agent -> INVALID WITHOUT deleting the owner's entry;
+ *   5. same-origin -> burned exactly once here, then:
+ *        - malformed shape -> INVALID (burn stands, no double-burn),
+ *        - well-formed -> the burned entry is returned.
+ *
+ * Correlation only, never a bearer credential.
+ */
+function burnHostApproval(
+  ctx: SddOpContext,
+  req: BrokerRequestEnvelope,
+  hostApproval: unknown,
+): PendingApproval {
+  const approvalID = recognizeApprovalID(hostApproval);
+  if (approvalID === undefined) {
+    throw consentRefusal("CONSENT_APPROVAL_INVALID", "hostApproval must be exactly { approvalID }");
+  }
+  const entry = pendingApprovals.get(approvalID);
+  if (entry === undefined) {
+    throw consentRefusal("CONSENT_APPROVAL_INVALID", "no pending owner approval for this ID");
+  }
+  if (Date.now() - entry.createdAt > OWNER_APPROVAL_TTL_MS) {
+    pendingApprovals.delete(approvalID);
+    throw consentRefusal("CONSENT_APPROVAL_STALE", "the owner approval expired");
+  }
+  if (entry.sessionID !== req.sessionID || entry.agent !== ctx.store.get(req.sessionID)?.agent) {
+    throw consentRefusal("CONSENT_APPROVAL_INVALID", "the owner approval belongs to another session/agent");
+  }
+  // The single-use burn, BEFORE shape admission: a recognizable same-origin ID
+  // is spent even when the submitted shape is malformed. No await occurs
+  // anywhere in this function, so nothing after this line can restore the ID.
+  pendingApprovals.delete(approvalID);
+  if (!isExactHostApprovalShape(hostApproval, approvalID)) {
+    throw consentRefusal("CONSENT_APPROVAL_INVALID", "hostApproval must carry exactly the approvalID key");
+  }
+  return entry;
+}
+
+/**
+ * Q173 F1: establish the EXACT candidate content for a start that has no pinned
+ * commit, through the contract's own read-only STATUS/next-transition
+ * negotiation. HEAD+base is not the candidate of a workspace or staged review,
+ * so a scope the provider cannot negotiate into one `review.start` transition is
+ * refused instead of prompting the owner for a HEAD-only approval.
+ *
+ * The provider-issued target/evidence pair and the candidate tree it names are
+ * bound into the pending record; the same negotiation runs immediately before
+ * dispatch. Tokens are preserved byte-for-byte, and the negotiated base token
+ * must resolve to the approved base commit, so evidence for another base can
+ * never be bound. The remaining window is the parked Q167 provenance residual:
+ * an A -> B -> A content change across the provider's own freeze is not
+ * distinguishable by any read-only broker read.
+ */
+async function negotiateStartCandidate(
+  ctx: SddOpContext,
+  payload: SddPayload,
+  projectDir: string,
+  identity: StartIdentity,
+): Promise<ReviewStartCandidateEvidence> {
+  const candidate = await ctx.sddRuntime.reviewStartCandidate({
+    projectDir,
+    ...(payload.agent === undefined ? {} : { agent: payload.agent }),
+    ...(payload.baseRef === undefined ? {} : { baseRef: payload.baseRef }),
+    ...(payload.projection === undefined ? {} : { projection: payload.projection }),
+    ...(payload.committedOnly === undefined ? {} : { committedOnly: payload.committedOnly }),
+    ...(payload.untrackedScope === undefined ? {} : { untrackedScope: payload.untrackedScope }),
+    ...(payload.expectedUntrackedInventory === undefined
+      ? {}
+      : { expectedUntrackedInventory: payload.expectedUntrackedInventory }),
+    ...(payload.intendedUntracked === undefined ? {} : { intendedUntracked: payload.intendedUntracked }),
+    ...(payload.lenses === undefined ? {} : { lenses: payload.lenses }),
+    ...(payload.lensesReason === undefined ? {} : { lensesReason: payload.lensesReason }),
+    ...(payload.target === undefined ? {} : { target: payload.target }),
+    ...(payload.targetEvidence === undefined ? {} : { targetEvidence: payload.targetEvidence }),
+  });
+  const negotiatedBase = await directGitStdout(ctx, identity.projectRoot, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    `${candidate.baseToken}^{commit}`,
+  ]);
+  if (negotiatedBase === null || negotiatedBase !== identity.baseCommit) {
+    throw consentRefusal(
+      "CONSENT_START_REFUSED",
+      "the provider-negotiated candidate does not bind the approved base commit",
+    );
+  }
+  return candidate;
+}
+
+/** A start either dispatches the normal provider result or returns a typed continuation. */
+export type ReviewStartResult = SddRuntimeResult | OwnerConsentRequired;
+
 /** Review start validates trace at the broker boundary, then preserves the provider token verbatim. */
 export function buildReviewStartOp(ctx: SddOpContext) {
-  return async (req: BrokerRequestEnvelope): Promise<unknown> => {
-    const payload = payloadOf(req);
+  return async (req: BrokerRequestEnvelope): Promise<ReviewStartResult> => {
+    // Q173 F2: authorization comes first; then a recognizable same-origin pending
+    // ID is invalidated in ONE synchronous section BEFORE payload-key validation,
+    // any other request validation, consent reservation or await that can fail, so
+    // a changed or refused request can never leave the ID replayable with the
+    // original arguments. A foreign session/agent refuses without burning the
+    // owner's entry; expired entries are already unusable.
     authorizeHostDispatch(ctx, "reviewStart", req.sessionID, req.agent);
+    const rawPayload = req.payload;
+    const rawHostApproval =
+      typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>).hostApproval
+        : undefined;
+    const burned =
+      rawHostApproval === undefined ? undefined : burnHostApproval(ctx, req, rawHostApproval);
+    const payload = payloadOf(req);
     const projectDir = requireProjectDir(payload);
     // Q172: START must name its base explicitly — never derived from session state,
     // HEAD, a parent, target evidence, stored consent, or provider output. The guard
     // sits here so an omission is refused BEFORE the trace assert, the consent
     // reservation (chain or direct), git candidate work, the runtime dispatch, and
     // any lineage write.
-    assertReviewBaseRef(payload.baseRef);
+    const baseRef = payload.baseRef;
+    assertReviewBaseRef(baseRef);
     if (payload.trace !== undefined) assertTraceOutsideProject(projectDir, payload.trace);
     // External advisors (A4): an external-lens lineage starts WITHOUT a runtime
     // agent, so gentle-ai asks for reviewer results as files; the broker then
@@ -755,13 +1144,10 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     if (externalLenses === true && payload.agent !== undefined) {
       throw new PolicyError("externalLenses starts a review without a runtime agent; do not pass agent");
     }
-    // Order (t3/t162): authorize -> canonical projectID -> chain resolution ->
-    // ONE synchronous reserve section -> dispatch. The reserve happens before any
-    // await, so the store already carries RESERVED when the runtime is invoked.
-    //
-    // Q162 AC3: a CHAINLESS committed-only start resolves its candidate from git
-    // at the same canonical root that yields the projectID (D3, never a payload
-    // field). A chain start keeps the legacy path byte-compatible.
+    // Q173 authority selection. The order is fixed: existing authorization ->
+    // canonical identity/base checks -> Q162 pre-approval FIRST -> validated
+    // one-call owner evidence -> typed refusal. Raw caller consent is never an
+    // authority, and nothing below dispatches without a legitimate funder.
     const direct = isDirectConsentStart(payload)
       ? await reserveDirectConsentForReviewStart(ctx, payload, projectDir)
       : undefined;
@@ -769,9 +1155,7 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     let pinnedHead: string | undefined;
     if (direct !== undefined) {
       // Pinning re-verify (F1), immediately before the dispatch: the candidate
-      // the owner's record funds must still be the candidate git reports. A moved
-      // tip is NOT granted consent — the burned arm records CONSUME_FAILED and
-      // this start continues on the ordinary interactive path.
+      // the owner's record funds must still be the candidate git reports.
       let current: { projectID: string; projectRoot: string } | undefined;
       try {
         current = resolveCanonicalProjectRoot(ctx, projectDir);
@@ -780,46 +1164,113 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       }
       const holds =
         current !== undefined && (await pinnedHeadStillCurrent(ctx, current.projectRoot, direct.head));
-      if (holds) {
-        reservation = direct.reservation;
-        pinnedHead = direct.head;
-      } else {
+      if (!holds) {
+        // Q173 S1.5: the burned candidate moved. It never becomes an interactive
+        // fallback and never prompts; the reservation stays burned (no refund).
         completeConsentConsumption(ctx, req.sessionID, direct.reservation, {
           failure: `pinned HEAD ${direct.head} is no longer the repository HEAD at dispatch`,
         });
+        throw consentRefusal("CONSENT_START_REFUSED", "the consented review candidate moved before dispatch");
       }
-    } else {
+      reservation = direct.reservation;
+      pinnedHead = direct.head;
+    } else if (payload.chainID !== undefined) {
+      // Q173 S1.5 / S2 C: a chain start is funded only by its STORED label. A bad
+      // binding, unknown/unlabelled/foreign chain, or an expired/revoked/exhausted
+      // record is a terminal typed refusal — never the owner-prompt branch, and
+      // never an interactive fallback.
       reservation = reserveConsentForReviewStart(ctx, payload, projectDir);
+      if (reservation === undefined) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "the chain's stored consent cannot fund this start (unknown, unlabelled, foreign, expired, revoked, or exhausted)",
+        );
+      }
+    }
+    let ownerApproved = false;
+    let approvedCandidate: ReviewStartCandidateEvidence | undefined;
+    if (burned !== undefined) {
+      try {
+        // The burn happened above, before the awaited identity and preflight work,
+        // so no failure here can restore the ID. The bound arguments, the fresh
+        // base/HEAD identity and the exact provider-negotiated candidate content
+        // are all re-verified before either authority may dispatch.
+        if (burned.argsFingerprint !== startArgsFingerprint(startArgsSnapshot(projectDir, payload))) {
+          throw consentRefusal("CONSENT_APPROVAL_STALE", "the review arguments changed since approval");
+        }
+        const identity = await resolveStartIdentity(ctx, projectDir, baseRef);
+        if (burned.identity.head !== identity.head || burned.identity.baseCommit !== identity.baseCommit) {
+          throw consentRefusal("CONSENT_APPROVAL_STALE", "the review base or candidate changed since approval");
+        }
+        const candidate = await negotiateStartCandidate(ctx, payload, projectDir, identity);
+        if (
+          burned.identity.target !== candidate.target ||
+          burned.identity.targetEvidence !== candidate.targetEvidence ||
+          burned.identity.candidateTree !== candidate.candidateTree
+        ) {
+          throw consentRefusal("CONSENT_APPROVAL_STALE", "the review candidate content changed since approval");
+        }
+        approvedCandidate = candidate;
+        ownerApproved = true;
+      } catch (error) {
+        // F02: a reservation made for this attempt is already burned (no refund),
+        // so it gets its terminal audit event before the typed refusal leaves.
+        // A CONSUME_FAILED here is complete: never a dangling RESERVED record.
+        completeConsentConsumption(ctx, req.sessionID, reservation, {
+          failure: `owner approval did not fund this start: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        throw error;
+      }
+    }
+    if (reservation === undefined && externalLenses === true) {
+      // F01: the trusted plugin channel cannot bind an agentless external-lens
+      // start, and this refusal no longer sits behind `ownerApproved`, so a
+      // consumed approval can never be the way past it. The flag is also bound in
+      // the approval fingerprint: it cannot be added after the owner answered.
+      throw consentRefusal("CONSENT_START_REFUSED", "an external-lens start has no owner-button consent channel");
+    }
+    if (reservation === undefined && !ownerApproved) {
+      // S2 C/D: no authority to start. Return the broker-owned continuation with a
+      // broker-resolved immutable context; no provider START/grant/ack, no audit
+      // write and no lineage ownership happens here.
+      //
+      // Q173 F1: the prompt may only be minted for a candidate the contract can
+      // negotiate exactly. A workspace-overlay start has no STATUS flag that names
+      // its content, and any scope whose negotiation yields no matching
+      // `review.start` transition is refused instead of being described as HEAD.
+      if (payload.workspaceOverlay === true) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "a workspace-overlay start has no exact provider-negotiated candidate",
+        );
+      }
+      const identity = await resolveStartIdentity(ctx, projectDir, baseRef);
+      let candidate: ReviewStartCandidateEvidence;
+      try {
+        candidate = await negotiateStartCandidate(ctx, payload, projectDir, identity);
+      } catch (error) {
+        if (error instanceof ValidationError) throw error;
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "the requested review scope has no exact provider-negotiated candidate",
+        );
+      }
+      return createPendingApproval(ctx, req, payload, projectDir, identity, candidate);
     }
     let started: SddRuntimeResult;
     try {
       started = await ctx.sddRuntime.reviewStart({
         projectDir,
-        ...reviewOptional(payload, [
-          "agent",
-          "contract",
-          "target",
-          "projection",
-          "focus",
-          "lenses",
-          "lensesReason",
-          "untrackedScope",
-          "expectedUntrackedInventory",
-          "intendedUntracked",
-          "baseRef",
-          "committedOnly",
-          "workspaceOverlay",
-          "lineage",
-          "consent",
-          "locale",
-          "policy",
-          "trace",
-        ]),
-        // Store-over-caller precedence: reviewOptional copies a caller `consent`
-        // verbatim, so a reserved record must override it here. chainID itself is
-        // broker-side only and is never forwarded, and the pinned head is a
-        // broker-internal argument, never a wire payload key (D3).
-        ...(reservation === undefined ? {} : { consent: "granted" }),
+        ...reviewOptional(payload, REVIEW_START_FORWARD_KEYS),
+        // Q173 F1: the owner-approved arm dispatches the exact provider-negotiated
+        // candidate evidence, never a bare HEAD identity or an unchecked caller
+        // token. The negotiated pair is byte-equal to a caller-supplied one.
+        ...(approvedCandidate === undefined
+          ? {}
+          : { target: approvedCandidate.target, targetEvidence: approvedCandidate.targetEvidence }),
+        // Broker-selected authority only. A caller `consent` is never copied, and
+        // chainID itself stays broker-side (never forwarded).
+        consent: "granted",
         ...(pinnedHead === undefined ? {} : { pinnedHead }),
       });
     } catch (error) {

@@ -22,6 +22,8 @@ import {
   recordLineageOwner,
 } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
+import { reviewConsentRecord } from "../src/review-consent.ts";
+import { chainCreate } from "../src/staging-chain.ts";
 import { resolveProjectID } from "../src/validation.ts";
 import {
   assertCaptureOwner,
@@ -125,6 +127,17 @@ function setup() {
     adapter: {},
     git: { runnerMode: "planned", spawn: async () => ({ status: 0, stdout: "", stderr: "", timedOut: false }) },
   } as unknown as SddOpContext;
+  /**
+   * Q173: a review start dispatches only when Q162 consent funds it or the owner
+   * button approved it. An agentless external-lens start has NO owner-button
+   * channel (F01), so the harness funds every start with one STORED chain label
+   * that the broker resolves server-side and burns exactly once.
+   */
+  const fund = (projectID = "repo"): string => {
+    const label = "change-a";
+    reviewConsentRecord(ctx, projectID, { labels: [label], note: "owner confirmed the review day" });
+    return chainCreate(ctx, { projectID, lane: "feature", label }).id;
+  };
   const mark = (owner = OWNER) => {
     recordLineageOwner(ctx, "repo", LINEAGE, owner, ORCH);
     markExternalLensLineage(ctx, "repo", LINEAGE);
@@ -133,7 +146,9 @@ function setup() {
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
   /** An ordinary (internal) start: no external-lens marker, ownership recorded. */
   const startInternal = async () => {
-    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: "origin/main" }));
+    await buildReviewStartOp(ctx)(
+      req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: "origin/main", chainID: fund() }),
+    );
   };
   /**
    * A linked worktree under the registered root: <root>/<project>/<name> with a
@@ -150,7 +165,7 @@ function setup() {
     writeFileSync(join(gitEntry, "gitdir"), `${join(worktreePath, ".git")}\n`);
     return worktreePath;
   };
-  return { ctx, projectPath, stateDir, unregistered, calls, provider, mark, req, startInternal, linkedWorktree };
+  return { ctx, projectPath, stateDir, unregistered, calls, provider, mark, req, startInternal, linkedWorktree, fund };
 }
 
 const PAYLOADS: Record<string, Record<string, unknown>> = {
@@ -460,9 +475,9 @@ describe("a materialize route that establishes a lineage records its owner", () 
 
 describe("the owner record is written at lineage creation", () => {
   test("a successful start records the envelope session exclusively, mode 0600", async () => {
-    const { ctx, projectPath, stateDir, req } = setup();
+    const { ctx, projectPath, stateDir, req, fund } = setup();
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main" }),
+      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main", chainID: fund() }),
     );
     const path = ownerPath(stateDir);
     expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -471,10 +486,10 @@ describe("the owner record is written at lineage creation", () => {
   });
 
   test("a repeated start by the owner is idempotent; another session cannot take over", async () => {
-    const { ctx, projectPath, stateDir, req } = setup();
+    const { ctx, projectPath, stateDir, req, fund } = setup();
     const start = (sessionID: string) =>
       buildReviewStartOp(ctx)(
-        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main" }),
+        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main", chainID: fund() }),
       );
     await start(OWNER);
     const before = readFileSync(ownerPath(stateDir), "utf8");
@@ -487,10 +502,17 @@ describe("the owner record is written at lineage creation", () => {
 
 describe("a linked worktree keys capture binding by the base project id", () => {
   test("reviewStart records the owner under the base id, never the virtual worktree id", async () => {
-    const { ctx, linkedWorktree, req } = setup();
+    const { ctx, linkedWorktree, req, fund } = setup();
     const projectDir = linkedWorktree();
     expect(resolveProjectID(projectDir, ctx.config.projects)).toContain("~");
-    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir, target: TARGET, baseRef: "origin/main" }));
+    await buildReviewStartOp(ctx)(
+      req("reviewStart", OWNER, {
+        projectDir,
+        target: TARGET,
+        baseRef: "origin/main",
+        chainID: fund(resolveProjectID(projectDir, ctx.config.projects)),
+      }),
+    );
     expect(readLineageOwner(ctx, "repo", LINEAGE)).toMatchObject({ sessionID: OWNER, projectId: "repo" });
   });
 

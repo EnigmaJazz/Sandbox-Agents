@@ -539,7 +539,7 @@ const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-line
  * Q172: an explicit review base. Every start that must reach the runtime names
  * one; omission is refused before consent, spawn, or lineage.
  */
-const START_BASE = "origin/main";
+const START_BASE = "main";
 
 /** A review-start handler wired to a stub runtime, over two approved projects. */
 function startHarness(
@@ -650,12 +650,14 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     ]);
   });
 
-  test("no record: the caller's own consent is forwarded unchanged and nothing is consumed or created", async () => {
+  test("no record: the caller's own consent is a typed refusal and nothing is dispatched or created", async () => {
     const h = startHarness();
     const chain = chainOf(h.ctx, "change-a");
-    await h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "granted" });
-    // The pre-existing interactive path is neither widened nor narrowed by t3.
-    expect(h.calls[0]).toMatchObject({ consent: "granted" });
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "granted" }));
+    // Q173: raw caller consent has no authority; a chain that cannot be funded
+    // by its stored label is a terminal refusal, never an owner prompt.
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     expect(existsSync(join(h.stateDir, "review-consent", "repo.json"))).toBe(false);
   });
 });
@@ -680,11 +682,20 @@ describe("Q158 ownership at review start", () => {
     expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
   });
 
-  test("positive control: an external-lens start without a reservation still records ownership and marks the lineage", async () => {
+  test("an external-lens start without a reservation is a hard refusal; a funded one still records ownership", async () => {
+    const refused = startHarness();
+    const error = await refusalOf(refused.dispatch({ projectDir: refused.repo, externalLenses: true }));
+    // Q173: the owner-button channel cannot bind an agentless external-lens start.
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(refused.calls).toHaveLength(0);
+
+    // Positive control: the same start funded by its chain record is unchanged.
     const h = startHarness();
-    const started = await h.dispatch({ projectDir: h.repo, externalLenses: true });
+    recordFor(h.ctx, ["change-a"]);
+    const chain = chainOf(h.ctx, "change-a");
+    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
     expect(started.status).toBe(0);
-    expect(h.calls[0]).not.toHaveProperty("consent");
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
     expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
   });
@@ -701,25 +712,27 @@ describe("P1e t3: the label comes from the stored chain, never from the payload"
     expect(h.calls[0]).toMatchObject({ consent: "granted" });
   });
 
-  test("an UNLABELED chain consumes nothing even when a record for that label exists", async () => {
+  test("an UNLABELED chain is a typed refusal even when a record for that label exists", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
     const chain = chainOf(h.ctx);
     expect(chain).not.toHaveProperty("label");
     expect(chainConsentBinding(h.ctx, chain.id)).toEqual({ projectID: "repo" });
-    await h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay" });
-    expect(h.calls[0]).toMatchObject({ consent: "relay" });
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
   });
 });
 
 describe("P1e t3: expiry and revocation", () => {
-  test("a record past validUntil is not consumed; the same clock at validUntil still reserves", async () => {
+  test("a record past validUntil is a typed refusal; the same clock at validUntil still reserves", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["old-change"], new Date(Date.now() - 24 * 60 * 60 * 1000));
     const chain = chainOf(h.ctx, "old-change");
-    await h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay" });
-    expect(h.calls[0]).toMatchObject({ consent: "relay" });
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
 
     // Positive control: the boundary itself (inclusive) is still active.
@@ -734,16 +747,17 @@ describe("P1e t3: expiry and revocation", () => {
     ).toBeDefined();
   });
 
-  test("a revoked record is not consumed; a live one on the same call still is", async () => {
+  test("a revoked record is a typed refusal; a live one on the same call still is", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["void-change", "live-change"]);
     reviewConsentRevoke(h.ctx, "repo", { labels: ["void-change"], note: "scope revised before review" });
     const voided = chainOf(h.ctx, "void-change");
-    await h.dispatch({ projectDir: h.repo, chainID: voided.id, consent: "relay" });
-    expect(h.calls[0]).toMatchObject({ consent: "relay" });
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: voided.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     const live = chainOf(h.ctx, "live-change");
     await h.dispatch({ projectDir: h.repo, chainID: live.id });
-    expect(h.calls[1]).toMatchObject({ consent: "granted" });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
     const events = reviewConsentList(h.ctx, "repo").records.map((record) => [record.label, record.events.map((e) => e.event)]);
     expect(events).toContainEqual(["void-change", ["RECORDED", "REVOKED"]]);
     expect(events).toContainEqual(["live-change", ["RECORDED", "RESERVED", "CONSUMED"]]);
@@ -751,14 +765,15 @@ describe("P1e t3: expiry and revocation", () => {
 });
 
 describe("P1e t3: single-shot consumption and revoke ordering", () => {
-  test("a second chain with the same label spends nothing; an owner re-arm funds exactly one new start", async () => {
+  test("a second chain with the same label is a typed refusal; an owner re-arm funds exactly one new start", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
     const first = chainOf(h.ctx, "change-a");
     const second = chainOf(h.ctx, "change-a");
     await h.dispatch({ projectDir: h.repo, chainID: first.id });
-    await h.dispatch({ projectDir: h.repo, chainID: second.id, consent: "relay" });
-    expect(h.calls[1]).toMatchObject({ consent: "relay" });
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: second.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(1);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((e) => e.event === "RESERVED")).toHaveLength(1);
 
     // t2 duplicate semantics unchanged: a consumed record is re-armable and the new statement clears the burn.
@@ -766,7 +781,7 @@ describe("P1e t3: single-shot consumption and revoke ordering", () => {
     expect(rearmed!.consumedAt).toBeUndefined();
     expect(consentActive(rearmed!, new Date())).toBe(true);
     await h.dispatch({ projectDir: h.repo, chainID: second.id });
-    expect(h.calls[2]).toMatchObject({ consent: "granted" });
+    expect(h.calls[1]).toMatchObject({ consent: "granted" });
   });
 
   test("revoke before the reservation wins; a revoke AFTER it cannot retract the in-flight start", async () => {
@@ -938,8 +953,9 @@ describe("P1e t3: the reservation is written before dispatch, and a failed start
     expect(record!.events[2]!.reason).toMatch(/exited 1/);
     expect(consentActive(record!, new Date())).toBe(false);
     const second = chainOf(fail.ctx, "change-a");
-    await fail.dispatch({ projectDir: fail.repo, chainID: second.id, consent: "relay" });
-    expect(fail.calls[1]).toMatchObject({ consent: "relay" });
+    const error = await refusalOf(fail.dispatch({ projectDir: fail.repo, chainID: second.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(fail.calls).toHaveLength(1);
   });
 
   test("a start that throws still leaves the burn and the compensating event", async () => {
@@ -1002,8 +1018,11 @@ describe("Q160: ownership is recorded before the consent's terminal outcome", ()
     expect(consentActive(record!, new Date())).toBe(false);
 
     // Replay: the burned arm never funds the same chain again, and gains no event.
-    await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay", externalLenses: true }));
-    expect(h.calls[1]).toMatchObject({ consent: "relay" });
+    const replay = await refusalOf(
+      h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay", externalLenses: true }),
+    );
+    expect((replay as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(1);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(3);
 
     // Nothing half-recorded: with the block lifted, no owner record and no marker exist.
@@ -1015,7 +1034,7 @@ describe("Q160: ownership is recorded before the consent's terminal outcome", ()
     recordFor(h.ctx, ["change-a"]);
     const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
     expect(started.status).toBe(0);
-    expect(h.calls[2]).toMatchObject({ consent: "granted" });
+    expect(h.calls[1]).toMatchObject({ consent: "granted" });
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
       "RECORDED",
       "RESERVED",
@@ -1051,21 +1070,22 @@ describe("P1e t3: project namespace (cross-project, canonical key, unknown chain
     recordFor(h.ctx, ["change-a"]);
     const chain = chainOf(h.ctx, "change-a");
     // Another approved project: its projectID is not the chain's.
-    await h.dispatch({ projectDir: h.other, chainID: chain.id, consent: "relay" });
-    expect(h.calls[0]).toMatchObject({ consent: "relay" });
-    // A non-canonical projectDir is a canonical refusal: no consumption AND no reviewStart error.
+    let error = await refusalOf(h.dispatch({ projectDir: h.other, chainID: chain.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    // A non-canonical projectDir is a canonical refusal: no consumption, no prompt, no START.
     const sub = join(h.repo, "sub");
     mkdirSync(sub, { recursive: true });
-    await h.dispatch({ projectDir: sub, chainID: chain.id, consent: "relay" });
-    expect(h.calls[1]).toMatchObject({ consent: "relay" });
-    // An unknown chain resolves to nothing (interactive path), never an error.
-    await h.dispatch({ projectDir: h.repo, chainID: "c000000000000", consent: "relay" });
-    expect(h.calls[2]).toMatchObject({ consent: "relay" });
+    error = await refusalOf(h.dispatch({ projectDir: sub, chainID: chain.id, consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    // An unknown chain is a typed refusal, never an interactive fallback.
+    error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: "c000000000000", consent: "relay" }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
 
     // Positive control: the canonical project with the real chain still consumes.
     await h.dispatch({ projectDir: h.repo, chainID: chain.id });
-    expect(h.calls[3]).toMatchObject({ consent: "granted" });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
     expect(reviewConsentList(h.ctx, "repo").records[0]!.consumedAt).toBeDefined();
   });
 });
@@ -1988,6 +2008,18 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     } as unknown as OpContext;
     store.touch("orch", { agent: "gentle-orchestrator" });
     const calls: Record<string, unknown>[] = [];
+    // Q173 F1: the pending prompt binds a provider-negotiated candidate. This
+    // harness only answers that read-only preflight; it never dispatches the
+    // approval, so a stable candidate derived from git is enough here.
+    const candidateEvidence = async () => {
+      const tree = gitIn(repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
+      return {
+        target: `target-${tree}`,
+        targetEvidence: `v1:base-diff:workspace:${START_BASE}:${tree}:sha256:${"d".repeat(64)}`,
+        candidateTree: tree,
+        baseToken: START_BASE,
+      };
+    };
     const sddCtx = {
       ...ctx,
       sddRuntime: {
@@ -1995,6 +2027,7 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
           calls.push(payload);
           return start(payload);
         },
+        reviewStartCandidate: candidateEvidence,
       },
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
@@ -2083,19 +2116,20 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     ]);
   });
 
-  test("a DIFFERENT commit is not consumed, and the positive control on the same fixture is", async () => {
+  test("a DIFFERENT commit does not fund the request, and the positive control on the same fixture is", async () => {
     const h = directHarness();
     directRecord(h.ctx, OTHER_SHA);
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[0]).not.toHaveProperty("consent");
-    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    const first = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    // Q173: no matching pre-approval returns the owner continuation, never a START.
+    expect(first.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
 
     // Positive control: the same request, one record added for the commit git
     // actually reports, consumes exactly that record (the other stays untouched).
     directRecord(h.ctx, h.tip, undefined, ["change-b"]);
     await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
+    expect(h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
     const records = reviewConsentList(h.ctx, "repo").records;
     expect(records.find((record) => record.label === "change-b")!.consumedAt).toBeDefined();
     expect(records.find((record) => record.label === "change-a")!.consumedAt).toBeUndefined();
@@ -2104,22 +2138,24 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
   test("a record in ANOTHER project never funds this start, and the same record in this one does", async () => {
     const h = directHarness();
     reviewConsentRecord(h.ctx, "other", { labels: ["change-a"], note: NOTE, candidate: commitOf(h.tip) });
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[0]).not.toHaveProperty("consent");
+    const first = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(first.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "other").records[0]!.events).toHaveLength(1);
 
     // Positive control: the identical statement under this project's namespace.
     directRecord(h.ctx, h.tip);
     await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).toMatchObject({ consent: "granted" });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
   });
 
-  test("a REVOKED record is not consumed; an active one on the same fixture is", async () => {
+  test("a REVOKED record does not fund the request; an active one on the same fixture does", async () => {
     const revoked = directHarness();
     directRecord(revoked.ctx, revoked.tip);
     reviewConsentRevoke(revoked.ctx, "repo", { labels: ["change-a"], note: "scope revised", candidate: commitOf(revoked.tip) });
-    await revoked.dispatch({ projectDir: revoked.repo, committedOnly: true });
-    expect(revoked.calls[0]).not.toHaveProperty("consent");
+    const first = await revoked.dispatch({ projectDir: revoked.repo, committedOnly: true });
+    expect(first.kind).toBe("owner_consent_required");
+    expect(revoked.calls).toHaveLength(0);
     expect(reviewConsentList(revoked.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
       "RECORDED",
       "REVOKED",
@@ -2132,11 +2168,12 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     expect(live.calls[0]).toMatchObject({ consent: "granted" });
   });
 
-  test("an EXPIRED day is not consumed; a record made today is", async () => {
+  test("an EXPIRED day does not fund the request; a record made today does", async () => {
     const expired = directHarness();
     directRecord(expired.ctx, expired.tip, new Date(Date.now() - 24 * 60 * 60 * 1000));
-    await expired.dispatch({ projectDir: expired.repo, committedOnly: true });
-    expect(expired.calls[0]).not.toHaveProperty("consent");
+    const first = await expired.dispatch({ projectDir: expired.repo, committedOnly: true });
+    expect(first.kind).toBe("owner_consent_required");
+    expect(expired.calls).toHaveLength(0);
 
     // Positive control: today's statement for the same commit consumes.
     const today = directHarness();
@@ -2153,14 +2190,16 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     // Positive control for the replay negative: the first start really did spend it.
     expect(reviewConsentList(h.ctx, "repo").records[0]!.consumedAt).toBeDefined();
 
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).not.toHaveProperty("consent");
+    const replay = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(replay.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(1);
     expect(
       reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
     ).toHaveLength(1);
 
     // A restart re-reads the store from disk: the burn is durable, so a fresh
-    // handler over the same state directory still cannot spend it again.
+    // handler over the same state directory still cannot spend it, and a fresh
+    // process has no pending owner approval either.
     const restartCalls: Record<string, unknown>[] = [];
     const restarted = {
       ...h.ctx,
@@ -2169,30 +2208,40 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
           restartCalls.push(payload);
           return OK_START;
         },
+        reviewStartCandidate: async () => {
+          const tree = gitIn(h.repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
+          return {
+            target: `target-${tree}`,
+            targetEvidence: `v1:base-diff:workspace:${START_BASE}:${tree}:sha256:${"d".repeat(64)}`,
+            candidateTree: tree,
+            baseToken: START_BASE,
+          };
+        },
       },
     } as unknown as SddOpContext;
-    await buildReviewStartOp(restarted)(
+    const restartedResult = (await buildReviewStartOp(restarted)(
       req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true, baseRef: START_BASE }),
-    );
-    expect(restartCalls[0]).not.toHaveProperty("consent");
+    )) as { kind?: string };
+    expect(restartedResult.kind).toBe("owner_consent_required");
+    expect(restartCalls).toHaveLength(0);
     expect(
       reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
     ).toHaveLength(1);
   });
 
-  test("a DIRTY tracked tree consumes nothing; the same tree when clean does", async () => {
+  test("a DIRTY tracked tree has no matching record; the same tree when clean consumes", async () => {
     const h = directHarness();
     directRecord(h.ctx, h.tip);
     writeFileSync(join(h.repo, "src", "a.txt"), "uncommitted work\n");
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[0]).not.toHaveProperty("consent");
-    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    const dirty = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(dirty.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(0);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(1);
 
     // Positive control: the identical request once the tracked tree is clean again.
     expect(gitIn(h.repo, ["checkout", "--", "src/a.txt"]).status).toBe(0);
     await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).toMatchObject({ consent: "granted" });
+    expect(h.calls[0]).toMatchObject({ consent: "granted" });
   });
 
   test("safe explicit committed-only scope declarations succeed and consume consent", async () => {
@@ -2250,14 +2299,14 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       }
       return original(argv, opts);
     };
-    const started = await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(started.status).toBe(0);
-    expect(h.calls[0]).not.toHaveProperty("consent");
-    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, committedOnly: true }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
     const [record] = reviewConsentList(h.ctx, "repo").records;
     expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
     expect(record!.events[2]!.reason).toMatch(/HEAD/);
-    // The burn stands: a failed/moved candidate never hands the consent back.
+    // The burn stands: a failed/moved candidate never hands the consent back and
+    // never turns into an owner prompt.
     expect(record!.consumedAt).toBeDefined();
 
     // Positive control: the same seam that does NOT move the tip grants.
@@ -2284,8 +2333,9 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       note: NOTE,
       candidate: branchOf("main"),
     });
-    await ambiguous.dispatch({ projectDir: ambiguous.repo, committedOnly: true });
-    expect(ambiguous.calls[0]).not.toHaveProperty("consent");
+    const ambiguousResult = await ambiguous.dispatch({ projectDir: ambiguous.repo, committedOnly: true });
+    expect(ambiguousResult.kind).toBe("owner_consent_required");
+    expect(ambiguous.calls).toHaveLength(0);
     const untouched = reviewConsentList(ambiguous.ctx, "repo").records;
     expect(untouched).toHaveLength(2);
     expect(untouched.every((record) => record.consumedAt === undefined)).toBe(true);
@@ -2302,12 +2352,13 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     expect(gitIn(h.repo, ["checkout", "--quiet", "--detach", h.tip]).status).toBe(0);
     // Negative: no branch can qualify while detached ...
     reviewConsentRecord(h.ctx, "repo", { labels: ["change-b"], note: NOTE, candidate: branchOf("main") });
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[0]).not.toHaveProperty("consent");
+    const branchOnly = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(branchOnly.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(0);
     // ... positive control: the commit identity still does.
     directRecord(h.ctx, h.tip);
     await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
+    expect(h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
   });
 
   test("the reviewStart wire allowlist is unchanged: no candidate, commit or label key exists", () => {
@@ -2354,17 +2405,18 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       "RESERVED",
     ]);
 
-    // B overlaps A: the arm is already burned, so B starts on the ordinary path.
-    await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[1]).not.toHaveProperty("consent");
+    // B overlaps A: the arm is already burned, so B is a typed owner continuation.
+    const overlapping = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(overlapping.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(1);
     expect(
       reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),
     ).toHaveLength(1);
 
-    // The owner re-arms while A is still in flight; B (a new start) spends arm 2.
+    // The owner re-arms while A is still in flight; the next start spends arm 2.
     directRecord(h.ctx, h.tip);
     await h.dispatch({ projectDir: h.repo, committedOnly: true });
-    expect(h.calls[2]).toMatchObject({ consent: "granted" });
+    expect(h.calls[1]).toMatchObject({ consent: "granted" });
 
     // A's late completion lands on ITS OWN arm, never the newer one.
     release();
@@ -2403,9 +2455,9 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     expect(readFileSync(ownerPath, "utf8")).toBe("{corrupt");
 
     // Replay: the same commit is not granted again and the record gains no event.
-    await refusalOf(h.dispatch({ projectDir: h.repo, committedOnly: true }));
-    expect(h.calls[1]).not.toHaveProperty("consent");
-    expect(h.calls[1]).not.toHaveProperty("pinnedHead");
+    const replay = await h.dispatch({ projectDir: h.repo, committedOnly: true });
+    expect(replay.kind).toBe("owner_consent_required");
+    expect(h.calls).toHaveLength(1);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(3);
 
     // Positive control on the same fixture: with the record removed, a re-arm consumes and records ownership.
@@ -2413,7 +2465,7 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     directRecord(h.ctx, h.tip);
     const started = await h.dispatch({ projectDir: h.repo, committedOnly: true });
     expect(started.status).toBe(0);
-    expect(h.calls[2]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
+    expect(h.calls[1]).toMatchObject({ consent: "granted", pinnedHead: h.tip });
     const after = reviewConsentList(h.ctx, "repo").records[0]!;
     expect(after.events.map((event) => event.event)).toEqual([
       "RECORDED",
@@ -2590,10 +2642,12 @@ describe("Q167: the consented commit must survive the provider START", () => {
     expect(record!.consumedAt).toBeDefined();
     expect(record!.events[1]).toMatchObject({ candidate: { kind: "commit", sha: f.h.tip }, arm: 1 });
 
-    // No second spend and no CONSUMED: the arm stays burned and uncredited.
-    await directStart(f.h);
-    expect(f.h.calls).toHaveLength(2);
-    expect(f.h.calls[1]).not.toHaveProperty("pinnedHead");
+    // No second spend and no CONSUMED: the arm stays burned and uncredited. The
+    // next invocation has no pre-approval and cannot start; the unresolvable base
+    // is a typed Q173 refusal, never an interactive fallback.
+    const replay = await refusalOf(directStart(f.h));
+    expect((replay as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(f.h.calls).toHaveLength(1);
     const after = reviewConsentList(f.h.ctx, "repo").records[0]!;
     expect(after.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
     expect(after.events.filter((event) => event.event === "RESERVED")).toHaveLength(1);

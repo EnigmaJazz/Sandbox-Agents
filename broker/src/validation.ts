@@ -794,7 +794,9 @@ export function assertGitCommitMessage(value: unknown): asserts value is string 
     throw new ValidationError("message must be a non-empty string");
   }
   assertMaxBytes(value, GIT_COMMIT_MESSAGE_MAX_BYTES, "message");
-  const subject = value.split(/\r?\n/, 1)[0];
+  // `noUncheckedIndexedAccess` makes the first line `string | undefined`; the
+  // explicit fallback keeps the emptiness check honest without widening the type.
+  const subject = value.split(/\r?\n/, 1)[0] ?? "";
   if (subject.length === 0) {
     throw new ValidationError("message subject must be a non-empty single line");
   }
@@ -1219,6 +1221,10 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
     "projectDir", "agent", "contract", "target", "targetEvidence", "projection", "focus", "lenses", "lensesReason",
     "untrackedScope", "expectedUntrackedInventory", "intendedUntracked",
     "baseRef", "committedOnly", "workspaceOverlay", "lineage", "consent",
+    // Q173: plugin-only internal approval evidence, assembled after the trusted
+    // host handler awaited the owner assertion. Never a model-schema key; the
+    // broker validates its exact shape and one-call correlation itself.
+    "hostApproval",
     "locale", "policy", "trace",
     // External advisors (A4): start without a runtime agent and register the lineage.
     "externalLenses",

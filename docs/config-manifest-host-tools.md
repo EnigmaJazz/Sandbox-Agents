@@ -338,6 +338,72 @@ writer that restores A before the post-read (`A → B → A`) is still accepted.
 Full refusal needs a gentle-ai contract that freezes or reports the commit
 object; that provider prerequisite is parked under Q167.
 
+**Q173 — owner-button consent (broker slice).** Starting an ordinary review now
+requires one of exactly two legitimate funders: a valid Q162 broker-resolved
+pre-approval (checked FIRST, and it dispatches `consent: "granted"` with no host
+prompt), or the plugin-only internal `hostApproval: { approvalID }` evidence that
+the trusted host handler attaches only after the OWNER's `host_review_start`
+assertion succeeded. An agent-supplied `consent` value — `granted`, `relay` or
+`declined` — has no authority and is never copied into the decision. With no
+valid funder the broker returns a typed continuation
+`{ kind: "owner_consent_required", code: "CONSENT_OWNER_REQUIRED", approvalID,
+approvalContext }`; it does not fabricate a provider envelope, dispatch START,
+grant, acknowledge, or write lineage ownership. Chain/staged starts stay funded
+only by their STORED label: an unknown, unlabelled, foreign, expired, revoked or
+exhausted chain and a moved pinned candidate are terminal typed refusals
+(`CONSENT_START_REFUSED`), never an interactive fallback and never an owner
+prompt. Store corruption remains a hard failure.
+
+The pending approval is a process-memory-only correlation record (10-minute
+expiry, at most 256, never persisted; a restart invalidates every ID). It is NOT
+a bearer credential: a foreign session/agent cannot spend it, and the exact
+sanitized START arguments — including the broker-side `externalLenses` start kind,
+which is never forwarded to the provider argv — plus the freshly resolved base
+commit and HEAD commit must match.
+
+The record also binds the EXACT candidate content, not just HEAD. Before a prompt
+is minted, the broker runs the contract's read-only STATUS/next-transition
+negotiation for the requested selectors and stores the provider-issued `target`,
+`targetEvidence` and reported candidate tree. The same negotiation is re-run
+immediately before dispatch, and any changed token is `CONSENT_APPROVAL_STALE`;
+the negotiated base token must resolve to the approved base commit. The
+owner-approved dispatch therefore carries that exact pair, never a bare HEAD
+identity. A scope the contract cannot negotiate into one matching `review.start`
+transition — including a workspace overlay, whose content no STATUS flag names —
+is a typed `CONSENT_START_REFUSED`, never a HEAD-only prompt. Tokens are
+preserved byte-for-byte, and the parked Q167 provenance residual (an A→B→A
+change across the provider's own freeze) is unchanged.
+
+The ID is burned in one synchronous check-and-delete section immediately after
+authorization and BEFORE any request validation, consent reservation or awaited
+identity/preflight work, so a changed or refused request (missing/invalid base,
+invalid trace, contradictory direct scope, unknown chain, validation failure)
+cannot leave the ID replayable with the original arguments. Recognition is
+separate from admission: a recognizable same-origin `approvalID` presented with
+any extra field or otherwise malformed approval shape is invalidated in that
+same synchronous section before `CONSENT_APPROVAL_INVALID` is returned, so a
+malformed submission also ends the approval's utility. A foreign session or
+agent is refused without consuming the owner's entry, and a malformed value from
+that origin never touches it. A reservation already made
+for a failing attempt is never refunded: it receives its terminal
+`CONSUME_FAILED` event before the typed refusal leaves, while an unrecognized ID
+is refused before a reservation is made. Any changed base/candidate/target/
+evidence/projection/untracked scope/start kind, provider failure, timeout, lost
+result or retry ends that approval's utility; nothing is auto-resent and no
+approved boolean is cached. An agentless external-lens start has no owner-button
+channel: with no Q162 reservation it is a typed `CONSENT_START_REFUSED`, and that
+refusal does not depend on whether an approval was consumed.
+
+Trust boundary (S17: these broker files are protected paths the owner reviews and
+installs by hand). The broker does NOT cryptographically verify the owner button.
+The plugin-only field distinguishes the trusted tool path at this interface; it
+is not authentication against an arbitrary same-user socket client and a
+compromised plugin or host process could forge it. Schema omission of
+`hostApproval` from a model tool is not cryptographic proof, and the ID is not a
+nonce. The sandbox socket isolation, tool admission and `codemode: false` are
+retained; there is no raw broker-payload tool, and `host_review_start` stays on
+`ask`.
+
 ### 5c. Dormant since gentle-ai 4 — host SDD entries
 
 These 13 permission entries are retained for history and rollback reference, but
