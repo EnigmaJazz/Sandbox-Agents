@@ -522,9 +522,17 @@ interface StartHarness {
   ctx: OpContext;
   calls: Record<string, unknown>[];
   dispatch: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
+  /** Q172: the same handler without the harness's default `baseRef`. */
+  dispatchRaw: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
 }
 
 const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-lineage1" }, stderr: "" };
+
+/**
+ * Q172: an explicit review base. Every start that must reach the runtime names
+ * one; omission is refused before consent, spawn, or lineage.
+ */
+const START_BASE = "origin/main";
 
 /** A review-start handler wired to a stub runtime, over two approved projects. */
 function startHarness(
@@ -553,8 +561,13 @@ function startHarness(
     },
   } as unknown as SddOpContext;
   const dispatch = (payload: Record<string, unknown>) =>
+    buildReviewStartOp(sddCtx)(
+      req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+    ) as Promise<SddRuntimeResult>;
+  /** Q172: the same handler with NO default base, so omission can be exercised. */
+  const dispatchRaw = (payload: Record<string, unknown>) =>
     buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<SddRuntimeResult>;
-  return { base, repo, other, stateDir, store, ctx, calls, dispatch };
+  return { base, repo, other, stateDir, store, ctx, calls, dispatch, dispatchRaw };
 }
 
 const chainOf = (ctx: OpContext, label?: string) =>
@@ -594,6 +607,38 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     expect(reserved.day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(consumed).toMatchObject({ event: "CONSUMED", chainID: chain.id, lineage: "review-lineage1", day: reserved.day });
     expect(consentActive(record!, new Date())).toBe(false);
+  });
+
+  // Q172: START must name its base. The refusal happens at the broker operation,
+  // after projectDir validation and BEFORE the trace assert, the consent
+  // reservation, any git work, the runtime dispatch, or a lineage write.
+  test("Q172: an omitted baseRef is refused before the armed record is burned", async () => {
+    const h = startHarness();
+    recordFor(h.ctx, ["change-a"]);
+    const chain = chainOf(h.ctx, "change-a");
+    const storeFile = join(h.stateDir, "review-consent", "repo.json");
+    const before = readFileSync(storeFile, "utf8");
+
+    const error = await refusalOf(h.dispatchRaw({ projectDir: h.repo, chainID: chain.id }));
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).code).toBe("validation");
+    expect((error as Error).message).toBe("baseRef must be a non-empty string");
+
+    // Fail closed BEFORE anything observable happened.
+    expect(h.calls).toHaveLength(0);
+    expect(readFileSync(storeFile, "utf8")).toBe(before);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual(["RECORDED"]);
+    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeUndefined();
+
+    // Positive control on the same fixture: an explicit base still starts and burns once.
+    await h.dispatchRaw({ projectDir: h.repo, chainID: chain.id, baseRef: "origin/main" });
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({ consent: "granted", baseRef: "origin/main" });
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
+      "RECORDED",
+      "RESERVED",
+      "CONSUMED",
+    ]);
   });
 
   test("no record: the caller's own consent is forwarded unchanged and nothing is consumed or created", async () => {
@@ -1904,6 +1949,8 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     stateDir: string;
     ctx: OpContext;
     calls: Record<string, unknown>[];
+    /** Q172: the same handler without the harness's default `baseRef`. */
+    dispatchRaw: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
     /** HEAD of the throwaway repository at harness creation. */
     tip: string;
     dispatch: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
@@ -1942,8 +1989,13 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       },
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
+      buildReviewStartOp(sddCtx)(
+        req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+      ) as Promise<SddRuntimeResult>;
+    /** Q172: the same handler with NO default base, so omission can be exercised. */
+    const dispatchRaw = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<SddRuntimeResult>;
-    return { base, repo, other, stateDir, ctx, calls, tip, dispatch };
+    return { base, repo, other, stateDir, ctx, calls, tip, dispatch, dispatchRaw };
   }
 
   /** Record the day's consent for one commit under the project's own namespace. */
@@ -1988,6 +2040,38 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     expect(consumed).not.toHaveProperty("chainID");
     expect(record!.consumedAt).toBeDefined();
     expect(consentActive(record!, new Date())).toBe(false);
+  });
+
+  // Q172: the DIRECT (chainless, committed-only) reservation path is the second
+  // funder of START. Omission must be refused before git candidate work, the
+  // reservation, the pinning re-verify, the dispatch, or any lineage write.
+  test("Q172: a direct start omitting baseRef is refused before the commit record is spent", async () => {
+    const h = directHarness();
+    directRecord(h.ctx, h.tip);
+    const storeFile = join(h.stateDir, "review-consent", "repo.json");
+    const before = readFileSync(storeFile, "utf8");
+
+    const error = await refusalOf(h.dispatchRaw({ projectDir: h.repo, committedOnly: true }));
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).code).toBe("validation");
+    expect((error as Error).message).toBe("baseRef must be a non-empty string");
+
+    // Fail closed: no runtime call, no consent event, no lineage ownership.
+    expect(h.calls).toHaveLength(0);
+    expect(readFileSync(storeFile, "utf8")).toBe(before);
+    const [record] = reviewConsentList(h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED"]);
+    expect(record!.consumedAt).toBeUndefined();
+    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeUndefined();
+
+    // Positive control on the same fixture: an explicit base consumes it once.
+    await h.dispatchRaw({ projectDir: h.repo, committedOnly: true, baseRef: START_BASE });
+    expect(h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: h.tip, baseRef: START_BASE });
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
+      "RECORDED",
+      "RESERVED",
+      "CONSUMED",
+    ]);
   });
 
   test("a DIFFERENT commit is not consumed, and the positive control on the same fixture is", async () => {
@@ -2078,7 +2162,9 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
         },
       },
     } as unknown as SddOpContext;
-    await buildReviewStartOp(restarted)(req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true }));
+    await buildReviewStartOp(restarted)(
+      req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true, baseRef: START_BASE }),
+    );
     expect(restartCalls[0]).not.toHaveProperty("consent");
     expect(
       reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED"),

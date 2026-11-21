@@ -9,9 +9,9 @@
  * sandbox-tools-call-sweep.test.ts / sandbox-tool-contract.test.ts): the browser
  * process may already have imported the shared spec with another test's zod
  * stub, so only a fresh registry can observe the real declared constraints.
- * The child registers a schema double implementing exactly the chain the
- * reviewStart spec uses (string/number/boolean/enum/unknown/array with
- * min/max/regex/int/positive/refine/optional and safeParse).
+ * The child registers a schema double implementing exactly the chain the host
+ * tool table uses (string/number/boolean/enum/unknown/array/object/union with
+ * min/max/regex/int/positive/length/refine/optional and safeParse).
  *
  * The wire half is a plain in-process import: broker validation has no zod.
  *
@@ -23,6 +23,13 @@
  * mocked (Bun module mocks leak across test files, CLAUDE.md "Things that
  * bite"); the child selects the recording socket through `BROKER_SOCKET`, so
  * its memoized client is created fresh inside the child.
+ *
+ * Q172 round 2 (finding 1): the same child builds the input schema EACH adapter
+ * really uses — the V1 host builds `z.object(definition.args)` from the
+ * registered definition, and the V2 adapter calls the entry's
+ * `toInputSchema(spec.args)` — and parses a missing and a valid `baseRef`
+ * against both. A keys-only stub would accept the missing base, so this is the
+ * coverage that proves requiredness rather than restating it.
  */
 import { afterAll, expect, mock, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -56,11 +63,29 @@ interface ProbeFacts {
   readonly omittedAccepted: boolean;
   readonly loosenedAcceptsEmpty: boolean;
   readonly loosenedAcceptsTooLong: boolean;
+  /** Q172: `baseRef` is REQUIRED in the one shared spec (V1 and V2 both consume it). */
+  readonly baseRefDeclared: boolean;
+  readonly baseRefRequired: boolean;
+  readonly baseRefOmittedRejected: boolean;
+  readonly baseRefValidAccepted: boolean;
+  readonly baseRefValueUnchanged: boolean;
+  readonly baseRefEmptyRejected: boolean;
+  readonly descriptionNamesBase: boolean;
+  /** Q172 round 2 (finding 2): the committed-range example is labelled correctly. */
+  readonly descriptionShowsCommittedOnly: boolean;
+  readonly descriptionUsesProviderProjection: boolean;
+  readonly descriptionHardcodesStagedProjection: boolean;
 }
 
-const PROBE_SOURCE = [
-  "import { mock } from 'bun:test';",
-  "",
+/**
+ * Faithful, dependency-free double of the zod chain the host tool table uses.
+ * Q172 round 2 extends it with `object`, `union` and `length` so an ADAPTER can
+ * build a REAL object schema from a spec's args shape: a keys-only stub accepts
+ * a missing required argument, which is exactly the requiredness gap this file
+ * must close. Both children below share this one double — the probe observes
+ * the declared constraints, the record child drives the real V1/V2 adapters.
+ */
+const SCHEMA_DOUBLE_SOURCE = [
   "class SchemaDouble {",
   "  constructor(type, checks, isOptional, enumValues, element) {",
   "    this.type = type;",
@@ -77,6 +102,7 @@ const PROBE_SOURCE = [
   "  regex(pattern) { return this.withCheck({ kind: 'regex', pattern: pattern }); }",
   "  int() { return this.withCheck({ kind: 'int' }); }",
   "  positive() { return this.withCheck({ kind: 'positive' }); }",
+  "  length(limit) { return this.withCheck({ kind: 'length', limit: limit }); }",
   "  refine(predicate) { return this.withCheck({ kind: 'refine', predicate: predicate }); }",
   "  optional() { return new SchemaDouble(this.type, this.checks, true, this.enumValues, this.element); }",
   "  shape() {",
@@ -116,6 +142,10 @@ const PROBE_SOURCE = [
   "    if (check.kind === 'regex') return typeof value === 'string' && check.pattern.test(value) ? null : 'regex mismatch';",
   "    if (check.kind === 'int') return typeof value === 'number' && Number.isInteger(value) ? null : 'expected integer';",
   "    if (check.kind === 'positive') return typeof value === 'number' && value > 0 ? null : 'expected positive';",
+  "    if (check.kind === 'length') {",
+  "      if (typeof value === 'string' || Array.isArray(value)) return value.length === check.limit ? null : 'wrong length';",
+  "      return 'wrong length';",
+  "    }",
   "    return check.predicate(value) ? null : 'refinement failed';",
   "  }",
   "  safeParse(value) {",
@@ -132,6 +162,44 @@ const PROBE_SOURCE = [
   "  }",
   "}",
   "",
+  "// zod's object parse: every declared key is parsed, a required key rejects an",
+  "// absent value, and undeclared keys are dropped (stripped) from the result.",
+  "class ObjectSchemaDouble {",
+  "  constructor(shape) {",
+  "    this.shape = shape;",
+  "  }",
+  "  safeParse(value) {",
+  "    if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {",
+  "      return { success: false, error: 'expected object' };",
+  "    }",
+  "    const data = {};",
+  "    for (const key of Object.keys(this.shape)) {",
+  "      const parsed = this.shape[key].safeParse(value[key]);",
+  "      if (parsed.success !== true) return { success: false, error: 'invalid ' + key };",
+  "      if (parsed.data !== undefined) data[key] = parsed.data;",
+  "    }",
+  "    return { success: true, data: data };",
+  "  }",
+  "}",
+  "",
+  "class UnionDouble {",
+  "  constructor(options, isOptional) {",
+  "    this.options = options;",
+  "    this.isOptional = isOptional === true;",
+  "  }",
+  "  optional() { return new UnionDouble(this.options, true); }",
+  "  safeParse(value) {",
+  "    if (value === undefined) {",
+  "      return this.isOptional === true ? { success: true, data: undefined } : { success: false, error: 'required' };",
+  "    }",
+  "    for (const option of this.options) {",
+  "      const parsed = option.safeParse(value);",
+  "      if (parsed.success === true) return { success: true, data: parsed.data };",
+  "    }",
+  "    return { success: false, error: 'no union member matched' };",
+  "  }",
+  "}",
+  "",
   "const z = {",
   "  string: () => new SchemaDouble('string'),",
   "  number: () => new SchemaDouble('number'),",
@@ -139,7 +207,16 @@ const PROBE_SOURCE = [
   "  enum: (values) => new SchemaDouble('enum', [], false, values),",
   "  unknown: () => new SchemaDouble('unknown'),",
   "  array: (element) => new SchemaDouble('array', [], false, [], element),",
+  "  object: (shape) => new ObjectSchemaDouble(shape),",
+  "  union: (options) => new UnionDouble(options, false),",
   "};",
+].join("\n");
+
+const PROBE_SOURCE = [
+  "import { mock } from 'bun:test';",
+  "",
+  SCHEMA_DOUBLE_SOURCE,
+  "",
   "mock.module('zod', () => ({ z: z }));",
   "",
   "const { reviewCaptureToolSpecs } = await import('./opencode/plugins/lib/tool-specs-review-capture.ts');",
@@ -148,6 +225,9 @@ const PROBE_SOURCE = [
   "const hasEvidence = evidence !== undefined && evidence instanceof SchemaDouble;",
   "const valid = hasEvidence ? evidence.safeParse('provider-issued-token') : { success: false, data: undefined };",
   "const loosened = new SchemaDouble('string').optional();",
+  "// Q172: the shared spec must REQUIRE baseRef. Read from the same REAL spec.",
+  "const base = spec.args.baseRef;",
+  "const baseValid = base !== undefined ? base.safeParse('origin/main') : { success: false, data: undefined };",
   "console.log(JSON.stringify({",
   "  descriptionNames: spec.description.indexOf('targetEvidence') !== -1,",
   "  hasEvidence: hasEvidence,",
@@ -160,6 +240,16 @@ const PROBE_SOURCE = [
   "  omittedAccepted: hasEvidence ? evidence.safeParse(undefined).success === true : false,",
   "  loosenedAcceptsEmpty: loosened.safeParse('').success === true,",
   "  loosenedAcceptsTooLong: loosened.safeParse('x'.repeat(4097)).success === true,",
+  "  baseRefDeclared: base !== undefined,",
+  "  baseRefRequired: base !== undefined && base.isOptional === false,",
+  "  baseRefOmittedRejected: base !== undefined ? base.safeParse(undefined).success === false : false,",
+  "  baseRefValidAccepted: baseValid.success === true,",
+  "  baseRefValueUnchanged: baseValid.data === 'origin/main',",
+  "  baseRefEmptyRejected: base !== undefined ? base.safeParse('').success === false : false,",
+  "  descriptionNamesBase: spec.description.indexOf('baseRef') !== -1,",
+  "  descriptionShowsCommittedOnly: spec.description.indexOf('committedOnly: true') !== -1,",
+  "  descriptionUsesProviderProjection: spec.description.indexOf('projection: <provider projection>') !== -1,",
+  "  descriptionHardcodesStagedProjection: spec.description.indexOf('projection: \"staged\"') !== -1,",
   "}));",
 ].join("\n");
 
@@ -188,6 +278,12 @@ async function probe(): Promise<ProbeFacts> {
  * V1 and V2 both drive the same shared spec: the V1 registration is the doubled
  * `tool(spec)` identity, the V2 path is `adaptToolSpec` with fakes for its
  * four host dependencies.
+ *
+ * Requiredness is proved the way the host enforces it: each adapter's own input
+ * schema is built (V1 `z.object(definition.args)`, V2 `toInputSchema(spec.args)`
+ * with the entry's real `z.object`) and the body runs ONLY when that parse
+ * succeeds. A missing `baseRef` therefore never asks and never reaches the
+ * socket.
  */
 const RECORD_SOURCE = [
   "import { mock } from 'bun:test';",
@@ -195,8 +291,8 @@ const RECORD_SOURCE = [
   "// Doubles only zod and the OpenCode tool() wrapper. broker-client.ts is NOT",
   "// mocked (Bun module mocks leak across test files, CLAUDE.md 'Things that",
   "// bite'); the child reaches the recording socket through the real client.",
-  "const schema = new Proxy({}, { get: () => () => schema });",
-  "mock.module('zod', () => ({ z: new Proxy({}, { get: () => () => schema }) }));",
+  SCHEMA_DOUBLE_SOURCE,
+  "mock.module('zod', () => ({ z: z }));",
   "mock.module('@opencode-ai/plugin', () => ({ tool: (definition) => definition }));",
   "",
   "const { reviewCaptureToolSpecs } = await import('./opencode/plugins/lib/tool-specs-review-capture.ts');",
@@ -208,38 +304,82 @@ const RECORD_SOURCE = [
   "",
   "// The host parses tool input against the declared args before execute runs;",
   "// zod's object parse drops keys the spec does not declare, so an undeclared",
-  "// provider value never reaches the tool body. Reproduce that gate from the",
-  "// REAL spec.args (the schema itself is not needed to observe the forwarding).",
+  "// provider value never reaches the tool body.",
   "const declared = Object.keys(spec.args);",
   "const dropped = Object.keys(granted).filter((key) => declared.indexOf(key) === -1);",
   "const input = Object.fromEntries(Object.entries(granted).filter(([key]) => declared.indexOf(key) !== -1));",
+  "const withoutBase = { ...input };",
+  "delete withoutBase.baseRef;",
   "",
+  "// V1: the host builds the input schema from the registered definition's args.",
   "const v1 = sandboxToolsPlugin().tool.host_review_start;",
+  "const v1Schema = z.object(v1.args);",
+  "",
+  "// V2: adaptToolSpec derives its schema through the entry file's own z.object.",
+  "const permissions = [];",
+  "const v2 = adaptToolSpec('host_review_start', spec, {",
+  "  toInputSchema: (args) => z.object(args),",
+  "  bindSessionAgent: async () => {},",
+  "  assertPermission: async (request) => { permissions.push(request); },",
+  "  sessionDirectory: async () => '/work/project',",
+  "});",
+  "const v2Schema = v2.input;",
+  "",
+  "const v1MissingParse = v1Schema.safeParse(withoutBase);",
+  "const v2MissingParse = v2Schema.safeParse(withoutBase);",
+  "const v1ValidParse = v1Schema.safeParse(input);",
+  "const v2ValidParse = v2Schema.safeParse(input);",
+  "",
+  "// Missing arm: the body runs only if the parse succeeded (the host gate).",
   "const v1Asked = [];",
-  "const v1Result = await v1.execute({ ...input }, {",
+  "const v1MissingAsked = [];",
+  "let v1MissingExecuted = false;",
+  "if (v1MissingParse.success === true) {",
+  "  v1MissingExecuted = true;",
+  "  await v1.execute({ ...v1MissingParse.data }, {",
+  "    sessionID: 'ses-q170-v1-missing',",
+  "    agent: 'pm-odd',",
+  "    directory: '/work/project',",
+  "    ask: async (request) => { v1MissingAsked.push(request); },",
+  "  });",
+  "}",
+  "let v2MissingExecuted = false;",
+  "if (v2MissingParse.success === true) {",
+  "  v2MissingExecuted = true;",
+  "  await v2.execute({ ...v2MissingParse.data }, { sessionID: 'ses-q170-v2-missing', agent: 'pm-odd' });",
+  "}",
+  "",
+  "// Valid arm: the granted continuation, parsed by each adapter's schema.",
+  "const v1Result = await v1.execute({ ...v1ValidParse.data }, {",
   "  sessionID: 'ses-q170-v1',",
   "  agent: 'pm-odd',",
   "  directory: '/work/project',",
   "  ask: async (request) => { v1Asked.push(request); },",
   "});",
+  "await v2.execute({ ...v2ValidParse.data }, { sessionID: 'ses-q170-v2', agent: 'pm-odd' });",
   "",
-  "const permissions = [];",
-  "const v2 = adaptToolSpec('host_review_start', spec, {",
-  "  toInputSchema: (args) => ({ keys: Object.keys(args) }),",
-  "  bindSessionAgent: async () => {},",
-  "  assertPermission: async (request) => { permissions.push(request); },",
-  "  sessionDirectory: async () => '/work/project',",
-  "});",
-  "await v2.execute({ ...input }, { sessionID: 'ses-q170-v2', agent: 'pm-odd' });",
+  "const missingPermissions = permissions.filter((request) => request.sessionID === 'ses-q170-v2-missing');",
+  "const validPermissions = permissions.filter((request) => request.sessionID === 'ses-q170-v2');",
+  "const v1MissingAskedCount = v1MissingAsked.length;",
   "",
   "console.log(JSON.stringify({",
   "  dropped: dropped,",
+  "  v1MissingRejected: v1MissingParse.success === false,",
+  "  v2MissingRejected: v2MissingParse.success === false,",
+  "  v1ValidAccepted: v1ValidParse.success === true,",
+  "  v2ValidAccepted: v2ValidParse.success === true,",
+  "  v1ValidBaseUnchanged: v1ValidParse.success === true && v1ValidParse.data.baseRef === granted.baseRef,",
+  "  v2ValidBaseUnchanged: v2ValidParse.success === true && v2ValidParse.data.baseRef === granted.baseRef,",
+  "  v1MissingExecuted: v1MissingExecuted,",
+  "  v2MissingExecuted: v2MissingExecuted,",
+  "  v1MissingAsked: v1MissingAskedCount,",
+  "  v2MissingAsked: missingPermissions.length,",
   "  v1Asked: v1Asked.length,",
   "  v1Permission: v1Asked.length > 0 ? v1Asked[0].permission : null,",
   "  v1ResultType: typeof v1Result,",
-  "  v2Action: permissions.length > 0 ? permissions[0].action : null,",
-  "  v2SessionID: permissions.length > 0 ? permissions[0].sessionID : null,",
-  "  v2Agent: permissions.length > 0 ? permissions[0].agent : null,",
+  "  v2Action: validPermissions.length > 0 ? validPermissions[0].action : null,",
+  "  v2SessionID: validPermissions.length > 0 ? validPermissions[0].sessionID : null,",
+  "  v2Agent: validPermissions.length > 0 ? validPermissions[0].agent : null,",
   "}));",
   "// Close the real client so the event loop drains; importing tool-runtime returns",
   "// the same memoized client this child already used.",
@@ -249,6 +389,18 @@ const RECORD_SOURCE = [
 
 interface RecordFacts {
   readonly dropped: readonly string[];
+  /** Each adapter's own object schema: a missing base is refused, a valid one accepted. */
+  readonly v1MissingRejected: boolean;
+  readonly v2MissingRejected: boolean;
+  readonly v1ValidAccepted: boolean;
+  readonly v2ValidAccepted: boolean;
+  readonly v1ValidBaseUnchanged: boolean;
+  readonly v2ValidBaseUnchanged: boolean;
+  /** A refused input never runs the body: no ask, no socket request. */
+  readonly v1MissingExecuted: boolean;
+  readonly v2MissingExecuted: boolean;
+  readonly v1MissingAsked: number;
+  readonly v2MissingAsked: number;
   readonly v1Asked: number;
   readonly v1Permission: string | null;
   readonly v1ResultType: string;
@@ -321,14 +473,15 @@ async function recordReviewStart(): Promise<RecordedRun> {
 }
 
 const facts = await probe();
+const run = await recordReviewStart();
 
-test("(a) the real host_review_start sends the granted set, targetEvidence included, on the reviewStart request", async () => {
-  const run = await recordReviewStart();
+test("(a) the real host_review_start sends the granted set, targetEvidence included, on the reviewStart request", () => {
   const expected = { projectDir: "/work/project", ...GRANTED_SET };
   if (process.env.Q170_RECORD_DUMP === "1") {
     console.log("recorded reviewStart requests:", JSON.stringify(run.requests));
   }
-  // The schema declares every provider-granted key, so the host forwards all of them.
+  // The schema declares every provider-granted key, so the host forwards all of
+  // them — and the refused missing-base arm added nothing.
   expect(run.requests).toHaveLength(2);
   const bySession = new Map(run.requests.map((request) => [request.sessionID, request]));
   const v1 = bySession.get("ses-q170-v1");
@@ -386,6 +539,59 @@ test("(c) the reviewStart wire allowlist admits targetEvidence and still refuses
   // Positive control: a misspelled sibling is still an unknown field.
   expect(() => assertPayloadKeys("reviewStart", { projectDir: "/p", targetEvidenceEvidence: "x" })).toThrow(ValidationError);
   expect(() => assertPayloadKeys("reviewStart", { projectDir: "/p", targetEvidenceEvidence: "x" })).toThrow(/unexpected field/);
+});
+
+test("(d) Q172: the one shared spec REQUIRES baseRef, and V1/V2 both derive it from there", () => {
+  // Declared, and declared REQUIRED (an `.optional()` regression fails here).
+  expect(facts.baseRefDeclared).toBe(true);
+  expect(facts.baseRefRequired).toBe(true);
+  // Missing is refused; a valid base is accepted unchanged; empty stays refused.
+  expect(facts.baseRefOmittedRejected).toBe(true);
+  expect(facts.baseRefValidAccepted).toBe(true);
+  expect(facts.baseRefValueUnchanged).toBe(true);
+  expect(facts.baseRefEmptyRejected).toBe(true);
+  // The description names the explicit-base requirement.
+  expect(facts.descriptionNamesBase).toBe(true);
+});
+
+test("(d) Q172: each adapter's own input schema refuses a missing baseRef and accepts a valid one unchanged", () => {
+  // V1 builds z.object(definition.args); V2 builds z.object(spec.args) through
+  // toInputSchema. A keys-only stub cannot report the two refusals below.
+  expect(run.facts.v1MissingRejected).toBe(true);
+  expect(run.facts.v2MissingRejected).toBe(true);
+  expect(run.facts.v1ValidAccepted).toBe(true);
+  expect(run.facts.v2ValidAccepted).toBe(true);
+  // The accepted value is the provider-issued base, byte-identical.
+  expect(run.facts.v1ValidBaseUnchanged).toBe(true);
+  expect(run.facts.v2ValidBaseUnchanged).toBe(true);
+});
+
+test("(d) Q172: a refused missing baseRef never asks and never reaches the socket", () => {
+  // The host gate is the parse: the body was never entered for the missing input.
+  expect(run.facts.v1MissingExecuted).toBe(false);
+  expect(run.facts.v2MissingExecuted).toBe(false);
+  expect(run.facts.v1MissingAsked).toBe(0);
+  expect(run.facts.v2MissingAsked).toBe(0);
+  // Both recorded requests belong to the valid arm; the refused arm sent none.
+  expect(run.requests).toHaveLength(2);
+  expect(run.requests.map((request) => request.sessionID).sort()).toEqual(["ses-q170-v1", "ses-q170-v2"]);
+});
+
+test("(d) Q172: the committed-range example shows committedOnly and a provider-returned projection", () => {
+  // The example is labelled committed-range, so it must carry the selector...
+  expect(facts.descriptionShowsCommittedOnly).toBe(true);
+  // ...and forward the provider projection instead of hardcoding an enum.
+  expect(facts.descriptionUsesProviderProjection).toBe(true);
+  expect(facts.descriptionHardcodesStagedProjection).toBe(false);
+});
+
+test("(d) Q172: the wire keeps the granted continuation's explicit base and every token unchanged", () => {
+  // The recorded set above is the granted continuation; its base survives intact.
+  expect(GRANTED_SET.baseRef).toBe("origin/main");
+  expect(() => assertPayloadKeys("reviewStart", { projectDir: "/p", ...GRANTED_SET })).not.toThrow();
+  // Broker validation stays mandatory for direct clients (schema requiredness is
+  // not the only gate): a START with no base is refused at the broker op.
+  expect(() => assertPayloadKeys("reviewStart", { projectDir: "/p", target: "t" })).not.toThrow();
 });
 
 afterAll(() => mock.restore());

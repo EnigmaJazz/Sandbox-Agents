@@ -181,7 +181,7 @@ const MUTATION_REQUESTS: Array<[BrokerRequestEnvelope["operation"], Record<strin
   ["ghIssueCreate", { projectDir: "/repo", repo: "owner/repo", title: "Bug", body: "body" }],
   ["sddAttemptGrant", { projectDir: "/repo", change: "agent-host-tools", roots: ["/home/james/a"], changeInstance: "instance-token", requestId: "grant-request", actor: "gentle-orchestrator", reason: "widen" }],
   ["planDocAppend", { projectDir: "/repo", doc: "todo", content: "hello" }],
-  ["reviewStart", { projectDir: "/repo", focus: "risk" }],
+  ["reviewStart", { projectDir: "/repo", focus: "risk", baseRef: "origin/main" }],
   ["reviewCaptureResult", { projectDir: "/repo", input: "-" }],
   ["reviewCaptureUnachievable", { projectDir: "/repo", reason: "cannot" }],
   ["reviewAcknowledgeApproved", { projectDir: "/repo" }],
@@ -238,7 +238,7 @@ describe("review trace path guard", () => {
     try {
       const handler = buildReviewStartOp(ctx);
       await expect(
-        handler(request("reviewStart", { projectDir: projectRoot, trace: join(projectRoot, "trace.json") })),
+        handler(request("reviewStart", { projectDir: projectRoot, baseRef: "origin/main", trace: join(projectRoot, "trace.json") })),
       ).rejects.toThrow(
         "reviewStart trace must resolve unambiguously outside the project root",
       );
@@ -254,6 +254,7 @@ describe("review trace path guard", () => {
       const trace = join(root, "outside-trace.json");
       await buildReviewStartOp(ctx)(request("reviewStart", {
         projectDir: projectRoot,
+        baseRef: "origin/main",
         trace,
         focus: "risk",
       }));
@@ -270,7 +271,7 @@ describe("review trace path guard", () => {
     const { root, projectRoot, ctx } = traceContext();
     try {
       await expect(
-        buildReviewStartOp(ctx)(request("reviewStart", { projectDir: projectRoot, trace: String.fromCharCode(0) })),
+        buildReviewStartOp(ctx)(request("reviewStart", { projectDir: projectRoot, baseRef: "origin/main", trace: String.fromCharCode(0) })),
       ).rejects.toThrow(
         "reviewStart trace must resolve unambiguously outside the project root",
       );
@@ -1621,6 +1622,7 @@ describe("host review lifecycle routing", () => {
         "reviewStart",
         {
           projectDir: process.cwd(),
+          baseRef: "origin/main",
           contract: "Contract-TOKEN.:v2",
           target: "Target-TOKEN",
           focus: "risk",

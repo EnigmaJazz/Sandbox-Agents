@@ -1106,6 +1106,11 @@ export class SddRuntimeExecutor {
   }
 
   async reviewStart(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
+    // Q172: the base is a REQUIRED, caller-supplied input. Validated at the entry so
+    // neither the pinned-head probe, bindPinnedReviewStart (git/preflight spawn), nor
+    // any consent-envelope construction can run without one. Reuses the one
+    // assertReviewBaseRef validator; no new error class, code, or validator.
+    assertReviewBaseRef(payload.baseRef);
     // Q162 AC3: `pinnedHead` is a BROKER-INTERNAL argument (never a reviewStart
     // wire payload key: validation.ts's allowlist does not admit it), so it is
     // removed before argv construction and converted to negotiated tree evidence.
@@ -1550,7 +1555,12 @@ function buildReviewArgv(operation: string, input: Record<string, unknown>): str
   assertRecord(input, `${operation} input`);
   assertExactKeys(input, allowedKeys);
   assertBinary(input.binary);
-  if (operation === "reviewStart") assertReviewLensSelection(input.lenses, input.lensesReason, input.focus);
+  if (operation === "reviewStart") {
+    // Q172: the exported argv builder must refuse an omitted base too, so no caller
+    // path can reach the provider without naming its explicit base.
+    assertReviewBaseRef(input.baseRef);
+    assertReviewLensSelection(input.lenses, input.lensesReason, input.focus);
+  }
   const argv = [input.binary as string, ...spec.command];
   if (spec.needsRoot) {
     assertProjectRootInput(input.projectRoot);
