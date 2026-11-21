@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CaptureBindingError, isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
+import { CAPTURE_LINEAGE_UNKNOWN, CaptureBindingError, isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   assertOwnerProof,
@@ -49,8 +49,15 @@ import {
   type ConsentEvent,
   type ConsentRecord,
 } from "../src/review-consent.ts";
-import { buildReviewStartOp, type SddOpContext } from "../src/sdd-service.ts";
-import type { SddRuntimeResult } from "../src/sdd-runtime.ts";
+import {
+  buildReviewAcknowledgeApprovedOp,
+  buildReviewCaptureRefuterOp,
+  buildReviewCaptureResultOp,
+  buildReviewStartOp,
+  type SddOpContext,
+} from "../src/sdd-service.ts";
+import { SddRuntimeError, SddRuntimeExecutor, type SddRuntimeResult } from "../src/sdd-runtime.ts";
+import type { SpawnFn } from "../src/msb.ts";
 import { chainConsentBinding, chainCreate } from "../src/staging-chain.ts";
 import type { OpContext } from "../src/service.ts";
 import { SessionStore, StateError } from "../src/state.ts";
@@ -590,6 +597,8 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]).toMatchObject({ projectDir: h.repo, consent: "granted" });
     expect(h.calls[0]).not.toHaveProperty("chainID"); // broker-side only, never forwarded
+    // Chain consent never pins a commit, so Q167's post-START check cannot run.
+    expect(h.calls[0]).not.toHaveProperty("pinnedHead");
     const [record] = reviewConsentList(h.ctx, "repo").records;
     expect(record!.consumedAt).toBeDefined();
     expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
@@ -2416,6 +2425,289 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     ]);
     expect(after.events[5]).toMatchObject({ lineage: "review-lineage1", arm: 2 });
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q167: the provider must freeze the consented commit, not only its tree
+// ---------------------------------------------------------------------------
+
+/**
+ * The runtime seam for Q167. A is reported by every pre-START HEAD read; the
+ * provider START then exits 0 (freezing whatever it froze), and the post-START
+ * read reports B for the mismatch or A for the control. `^{tree}` is the real
+ * tree shared by A and B, so the preflight/evidence checks pass either way.
+ */
+describe("Q167: the consented commit must survive the provider START", () => {
+  const NOTE = "owner confirmed the direct commit";
+  const BASE_COMMIT = "a".repeat(40);
+  const TARGET_ID = `sha256:${"1".repeat(64)}`;
+  const TREE_NAME = "3".repeat(64);
+
+  interface FrozenHarness {
+    repo: string;
+    stateDir: string;
+    ctx: OpContext;
+    sddCtx: SddOpContext;
+    calls: Record<string, unknown>[];
+    tip: string;
+    dispatch: (payload: Record<string, unknown>) => Promise<SddRuntimeResult>;
+  }
+
+  interface Frozen {
+    h: FrozenHarness;
+    commitB: string;
+    tree: string;
+    evidence: string;
+    runtimeCalls: Array<{ argv: string[] }>;
+  }
+
+  /**
+   * Build A, an amended B with the SAME tree, restore HEAD to A, and wire a real
+   * SddRuntimeExecutor over the scripted provider seam. `post` is what the
+   * provider-frozen post-START read reports; `postRead` can make that read fail.
+   */
+  function frozenFixture(
+    post: (state: { commitA: string; commitB: string }) => string,
+    postRead: "ok" | "throw" = "ok",
+    startStatus = 0,
+  ): Frozen {
+    const base = mkdtempSync(join(tmpdir(), "review-consent-q167-"));
+    roots.push(base);
+    const repo = join(base, "repo");
+    const stateDir = join(base, "state");
+    for (const dir of [repo, stateDir]) mkdirSync(dir, { recursive: true });
+    const commitA = initRepo(repo);
+    const store = new SessionStore(stateDir);
+    const ctx = {
+      config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }] }),
+      store,
+      git: { spawn: spawnRealGit, runnerMode: "real" as const },
+    } as unknown as OpContext;
+    store.touch("orch", { agent: "gentle-orchestrator" });
+
+    // B is an amended commit: distinct object, identical tree.
+    expect(gitIn(repo, ["commit", "--amend", "--quiet", "-m", "amended message"]).status).toBe(0);
+    const commitB = gitTip(repo);
+    const tree = gitIn(repo, ["rev-parse", "--verify", `${commitA}^{tree}`]).stdout.trim();
+    expect(gitIn(repo, ["rev-parse", "--verify", `${commitB}^{tree}`]).stdout.trim()).toBe(tree);
+    expect(commitB).not.toBe(commitA);
+    expect(gitIn(repo, ["reset", "--hard", "--quiet", commitA]).status).toBe(0);
+
+    const evidence = `v1:base-diff:workspace:${BASE_COMMIT}:${tree}:sha256:${TREE_NAME}`;
+    const preflight = {
+      target_identity: TARGET_ID,
+      projection: { current_candidate_tree: tree },
+      next_transition: {
+        kind: "execute",
+        execute: {
+          operation: "review.start",
+          arguments: [
+            { name: "target", value: TARGET_ID },
+            { name: "target-evidence", value: evidence },
+            { name: "base-ref", value: BASE_COMMIT },
+          ],
+        },
+      },
+    };
+    const runtimeCalls: Array<{ argv: string[] }> = [];
+    let started = false;
+    const spawn: SpawnFn = async (argv) => {
+      runtimeCalls.push({ argv });
+      if (argv[0] === "git") {
+        const rev = argv.at(-1)!;
+        if (rev === "HEAD^{commit}") {
+          if (started && postRead === "throw") throw new Error("git unavailable");
+          const frozen = started ? post({ commitA, commitB }) : commitA;
+          return { status: 0, stdout: `${frozen}\n`, stderr: "", timedOut: false };
+        }
+        if (rev === `${commitA}^{tree}`) {
+          return { status: 0, stdout: `${tree}\n`, stderr: "", timedOut: false };
+        }
+        return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
+      }
+      if (argv[2] === "status") {
+        return { status: 0, stdout: JSON.stringify(preflight), stderr: "", timedOut: false };
+      }
+      started = true;
+      return startStatus === 0
+        ? { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false }
+        : { status: startStatus, stdout: JSON.stringify({ action: "refused" }), stderr: "", timedOut: false };
+    };
+    const runtime = new SddRuntimeExecutor({
+      binary: "gentle-ai",
+      projects: [{ id: "repo", path: repo }],
+      spawn,
+    });
+    const calls: Record<string, unknown>[] = [];
+    const sddCtx = {
+      ...ctx,
+      sddRuntime: {
+        reviewStart: async (payload: Record<string, unknown>) => {
+          calls.push(payload);
+          return runtime.reviewStart(payload);
+        },
+        reviewStatus: (payload: Record<string, unknown>) => runtime.reviewStatus(payload),
+      },
+    } as unknown as SddOpContext;
+    const dispatch = (payload: Record<string, unknown>) =>
+      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { baseRef: BASE_COMMIT, ...payload })) as Promise<SddRuntimeResult>;
+    return { h: { repo, stateDir, ctx, sddCtx, calls, tip: commitA, dispatch }, commitB, tree, evidence, runtimeCalls };
+  }
+
+  /** Record the day's consent for the frozen fixture's candidate A. */
+  function recordCandidate(f: Frozen): void {
+    reviewConsentRecord(f.h.ctx, "repo", {
+      labels: ["change-a"],
+      note: NOTE,
+      candidate: { kind: "commit", sha: f.h.tip },
+    });
+  }
+
+  const directStart = (h: FrozenHarness, extra: Record<string, unknown> = {}) =>
+    h.dispatch({ projectDir: h.repo, committedOnly: true, baseRef: BASE_COMMIT, ...extra });
+  const revision = `sha256:${"a".repeat(64)}`;
+
+  test("Q167 Test 1: a persistent A to B freeze refuses after exactly one START and one CONSUME_FAILED", async () => {
+    const f = frozenFixture(({ commitB }) => commitB);
+    const treeOfB = gitIn(f.h.repo, ["rev-parse", "--verify", `${f.commitB}^{tree}`]).stdout.trim();
+    expect(f.commitB).not.toBe(f.h.tip); // distinct commits
+    expect(f.tree).toBe(treeOfB); // identical trees
+    recordCandidate(f);
+
+    const error = await refusalOf(directStart(f.h));
+    expect(error).toBeInstanceOf(SddRuntimeError);
+    expect((error as Error).message).toBe("frozen review commit does not match the consented commit");
+
+    // The provider ran once and exited 0; the broker stopped before ownership.
+    expect(f.h.calls).toHaveLength(1);
+    expect(f.runtimeCalls.filter((call) => call.argv[2] === "start")).toHaveLength(1);
+    expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
+    expect(isExternalLensLineage(f.h.ctx, "repo", "review-lineage1")).toBe(false);
+
+    const [record] = reviewConsentList(f.h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    expect(record!.consumedAt).toBeDefined();
+    expect(record!.events[1]).toMatchObject({ candidate: { kind: "commit", sha: f.h.tip }, arm: 1 });
+
+    // No second spend and no CONSUMED: the arm stays burned and uncredited.
+    await directStart(f.h);
+    expect(f.h.calls).toHaveLength(2);
+    expect(f.h.calls[1]).not.toHaveProperty("pinnedHead");
+    const after = reviewConsentList(f.h.ctx, "repo").records[0]!;
+    expect(after.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    expect(after.events.filter((event) => event.event === "RESERVED")).toHaveLength(1);
+    expect(after.events.filter((event) => event.event === "CONSUMED")).toHaveLength(0);
+  });
+
+  test("Q167 Test 2: freezing the consented commit starts once, records ownership and one CONSUMED", async () => {
+    const f = frozenFixture(({ commitA }) => commitA);
+    recordCandidate(f);
+
+    const started = await directStart(f.h);
+    expect(started.status).toBe(0);
+    expect(f.h.calls).toHaveLength(1);
+    expect(f.h.calls[0]).toMatchObject({
+      consent: "granted",
+      pinnedHead: f.h.tip,
+      baseRef: BASE_COMMIT,
+    });
+    const starts = f.runtimeCalls.filter((call) => call.argv[2] === "start");
+    expect(starts).toHaveLength(1);
+    const argv = starts[0]!.argv;
+    expect(argv.filter((arg) => arg === "--target")).toHaveLength(1);
+    expect(argv[argv.indexOf("--target") + 1]).toBe(TARGET_ID);
+    expect(argv[argv.indexOf("--target-evidence") + 1]).toBe(f.evidence);
+    expect(argv[argv.indexOf("--base-ref") + 1]).toBe(BASE_COMMIT);
+
+    const [record] = reviewConsentList(f.h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+    expect(record!.events[2]).toMatchObject({
+      event: "CONSUMED",
+      lineage: "review-lineage1",
+      candidate: { kind: "commit", sha: f.h.tip },
+      arm: 1,
+    });
+    expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toMatchObject({
+      projectId: "repo",
+      sessionID: "orch",
+    });
+  });
+
+  test("Q167 Test 4: a failing post-START HEAD read is fail-closed with one terminal event", async () => {
+    const f = frozenFixture(({ commitA }) => commitA, "throw");
+    recordCandidate(f);
+
+    const error = await refusalOf(directStart(f.h));
+    expect(error).toBeInstanceOf(SddRuntimeError);
+    expect((error as Error).message).toBe("cannot establish frozen review commit identity");
+    expect(f.runtimeCalls.filter((call) => call.argv[2] === "start")).toHaveLength(1);
+    expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
+
+    const [record] = reviewConsentList(f.h.ctx, "repo").records;
+    expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    expect(record!.events.filter((event) => event.event === "CONSUME_FAILED")).toHaveLength(1);
+    expect(record!.consumedAt).toBeDefined();
+  });
+
+  test("Q167 Test 6: a refused external-lens start leaves no owner or marker and captures stay refused", async () => {
+    const f = frozenFixture(({ commitB }) => commitB);
+    recordCandidate(f);
+
+    const error = await refusalOf(directStart(f.h, { externalLenses: true }));
+    expect((error as Error).message).toBe("frozen review commit does not match the consented commit");
+    expect(f.h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: f.h.tip });
+    expect(f.h.calls[0]).not.toHaveProperty("agent"); // external-lens starts are agentless
+    expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
+    expect(isExternalLensLineage(f.h.ctx, "repo", "review-lineage1")).toBe(false);
+
+    const lineageDir = join(f.h.stateDir, "advisor", "repo", "external-lineages");
+    const listing = () => (existsSync(lineageDir) ? readdirSync(lineageDir) : []);
+    expect(listing()).toEqual([]);
+
+    const capture = (operation: string, payload: Record<string, unknown>) =>
+      req(operation, "orch", { projectDir: f.h.repo, lineage: "review-lineage1", ...payload });
+    const attempts = [
+      buildReviewCaptureResultOp(f.h.sddCtx)(
+        capture("reviewCaptureResult", { expectedRevision: revision, inputJson: '{"findings":[]}' }),
+      ),
+      buildReviewCaptureResultOp(f.h.sddCtx)(
+        capture("reviewCaptureResult", { expectedRevision: revision, inputJson: '{"findings":[]}', materialize: true }),
+      ),
+      buildReviewCaptureRefuterOp(f.h.sddCtx)(
+        capture("reviewCaptureRefuter", { expectedRevision: revision, materialize: true }),
+      ),
+      buildReviewAcknowledgeApprovedOp(f.h.sddCtx)(
+        req("reviewAcknowledgeApproved", "orch", {
+          projectDir: f.h.repo,
+          lineage: "review-lineage1",
+          target: TARGET_ID,
+          expectedRevision: revision,
+          token: "Approved-TOKEN",
+        }),
+      ),
+    ];
+    for (const attempt of attempts) {
+      const refused = await refusalOf(attempt);
+      expect(refused).toBeInstanceOf(CaptureBindingError);
+      expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_UNKNOWN);
+    }
+
+    // The relay refuses before any capture: the refused start wrote no
+    // external-lens marker, so no relayable advisory response for this lineage
+    // can exist. Nothing is created and then revoked.
+    const relay = await refusalOf(
+      buildReviewCaptureResultOp(f.h.sddCtx)(
+        req("reviewCaptureResult", "orch", {
+          projectDir: f.h.repo,
+          inputFromAdvisorResponse: "adv-0123456789abcdef",
+        }),
+      ),
+    );
+    expect(relay).toBeInstanceOf(ValidationError);
+    expect((relay as Error).message).toMatch(/advisory request not found/);
+    expect(listing()).toEqual([]);
+    expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
   });
 });
 
