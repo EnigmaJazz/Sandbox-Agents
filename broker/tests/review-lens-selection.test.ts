@@ -9,11 +9,13 @@ import { buildReviewStartAsk } from "../../opencode/plugins/lib/host-tool-approv
 
 const projectRoot = realpathSync(resolve(import.meta.dir, "../.."));
 const base = { binary: "gentle-ai", projectRoot };
+/** Q172: START requires an explicit base; the status builder is unchanged. */
+const startBase = { ...base, baseRef: "origin/main" };
 const REASON = "484ccfd rewires verifier section 0 behind a subprocess; failure paths matter";
 
 describe("review start with a lens selection", () => {
   test("emits --lenses and --lenses-reason verbatim", () => {
-    const argv = buildReviewStartArgv({ ...base, lenses: "reliability,resilience", lensesReason: REASON });
+    const argv = buildReviewStartArgv({ ...startBase, lenses: "reliability,resilience", lensesReason: REASON });
     expect(argv).toContain("--lenses");
     expect(argv[argv.indexOf("--lenses") + 1]).toBe("reliability,resilience");
     expect(argv[argv.indexOf("--lenses-reason") + 1]).toBe(REASON);
@@ -21,15 +23,17 @@ describe("review start with a lens selection", () => {
   });
 
   test("a single lens and all four are accepted", () => {
-    expect(buildReviewStartArgv({ ...base, lenses: "risk", lensesReason: REASON })).toContain("risk");
-    expect(buildReviewStartArgv({ ...base, lenses: "risk,resilience,readability,reliability", lensesReason: REASON })).toContain("--lenses");
+    expect(buildReviewStartArgv({ ...startBase, lenses: "risk", lensesReason: REASON })).toContain("risk");
+    expect(buildReviewStartArgv({ ...startBase, lenses: "risk,resilience,readability,reliability", lensesReason: REASON })).toContain("--lenses");
   });
 
-  test("without lens fields the argv is unchanged and focus still works", () => {
-    expect(buildReviewStartArgv({ ...base })).not.toContain("--lenses");
-    expect(buildReviewStartArgv({ ...base })).not.toContain("--lenses-reason");
-    const focused = buildReviewStartArgv({ ...base, focus: "risk" });
+  test("without lens fields the argv is unchanged and focus still works, and omission is refused", () => {
+    expect(buildReviewStartArgv({ ...startBase })).not.toContain("--lenses");
+    expect(buildReviewStartArgv({ ...startBase })).not.toContain("--lenses-reason");
+    const focused = buildReviewStartArgv({ ...startBase, focus: "risk" });
     expect(focused[focused.indexOf("--focus") + 1]).toBe("risk");
+    // Q172: the start builder itself refuses an omitted base.
+    expect(() => buildReviewStartArgv({ ...base })).toThrow("baseRef must be a non-empty string");
   });
 
   test.each([
@@ -45,7 +49,7 @@ describe("review start with a lens selection", () => {
     ["a reason with a newline", { lenses: "risk", lensesReason: "a\nb" }],
     ["an oversized reason", { lenses: "risk", lensesReason: "x".repeat(513) }],
   ])("refuses %s", (_name, extra) => {
-    expect(() => buildReviewStartArgv({ ...base, ...extra } as never)).toThrow(ValidationError);
+    expect(() => buildReviewStartArgv({ ...startBase, ...extra } as never)).toThrow(ValidationError);
   });
 });
 

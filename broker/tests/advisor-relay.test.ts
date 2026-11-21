@@ -21,6 +21,8 @@ const ADVISOR = "advisor-repo-aaaaaaaaaaaaaaaa";
 const LINEAGE = "review-d6d1312c5655c0de";
 const SUBJECT = `sha256:${"a".repeat(64)}`;
 const TARGET = `sha256:${"b".repeat(64)}`;
+/** Q172: every start names its base explicitly; the harness supplies one. */
+const BASE_REF = "origin/main";
 const REVISION = `sha256:${"c".repeat(64)}`;
 
 interface Provider {
@@ -109,7 +111,7 @@ function setup() {
   } as unknown as SddOpContext;
   const req = (operation: string, sessionID: string, payload: Record<string, unknown>) =>
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
-  const start = (payload: Record<string, unknown>) => buildReviewStartOp(ctx)(req("reviewStart", ORCH_SESSION, { projectDir: projectPath, ...payload }));
+  const start = (payload: Record<string, unknown>) => buildReviewStartOp(ctx)(req("reviewStart", ORCH_SESSION, { projectDir: projectPath, baseRef: BASE_REF, ...payload }));
   const captureAs = (sessionID: string, payload: Record<string, unknown>) =>
     buildReviewCaptureResultOp(ctx)(req("reviewCaptureResult", sessionID, { projectDir: projectPath, ...payload })) as Promise<any>;
   const capture = (payload: Record<string, unknown>) => captureAs(ORCH_SESSION, payload);

@@ -302,6 +302,26 @@ independently gates their operations.
 | `host_review_recover` | mutation | ask | `gentle-orchestrator` only | plugin `sandbox-tools.ts:1245`; `sdd-service.ts:566`; `validation.ts:785`; fragment `:103` |
 | `host_review_acknowledge_approved` | mutation | ask | `gentle-orchestrator` only | plugin `sandbox-tools.ts:1127`; `sdd-service.ts:473`; `validation.ts:780`; fragment `:98` |
 
+**Q172 — every START names its base.** `host_review_start` requires an explicit
+`baseRef` (the single shared tool spec marks it required; V1 and V2 both consume
+that spec). Brokers refuse a START with a missing/empty/non-string base
+BEFORE consent reservation, provider spawn, git candidate work, or any lineage
+write, as a typed refusal: `ValidationError` with code `validation` and message
+exactly `baseRef must be a non-empty string` (the existing `assertReviewBaseRef`
+validator; no new error class or code). The guard applies at the broker op, at
+`SddRuntimeExecutor.reviewStart`, and in the `reviewStart` branch of the exported
+argv builder, so no path can derive a base from HEAD, a parent, target evidence,
+stored consent, an export baseline, or provider output. Re-entry into START
+(grant/decline re-entry, or a START named by a provider continuation) must supply
+`baseRef` too; a continuation that omits it is refused rather than filled in from
+`targetEvidence` or a provider default.
+
+Distinction: only START is gated. `host_review_assess`, `host_review_status`
+(selectorless), and the bound status/capture/acknowledgement/recover calls remain
+optional and unchanged — they are not themselves START. For the intended
+committed range, callers should pass their chosen base to assess/status as well;
+an omitted base there is not a new break.
+
 ### 5c. Dormant since gentle-ai 4 — host SDD entries
 
 These 13 permission entries are retained for history and rollback reference, but

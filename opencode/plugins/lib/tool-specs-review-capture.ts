@@ -44,13 +44,20 @@ export const reviewCaptureToolSpecs = {
   host_review_start: defineTool({
     description:
       "Start a review lifecycle run (orchestrator-only mutation; requires human " +
-      "approval). Provider-issued tokens are forwarded verbatim. Typical committed-range " +
-      "call: pass contract, target, targetEvidence, projection and " +
+      "approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: " +
+      "every start must name the commit or ref the review is based on explicitly (it is " +
+      "never derived from HEAD, a parent, target evidence, stored consent, or provider " +
+      "output). Typical committed-range call: pass baseRef, contract, target, " +
+      "targetEvidence, projection and " +
       "expectedUntrackedInventory exactly as " +
       "the preflight host_review_status next_transition returned them, untrackedScope " +
       "\"exclude\", and lenses (comma list of risk|resilience|readability|reliability) " +
-      "with a one-sentence lensesReason. Never look up these values elsewhere; see the " +
-      "native review call card in odd-and-review.md. Returns JSON.",
+      "with a one-sentence lensesReason. Example: { baseRef: \"origin/main\", " +
+      "committedOnly: true, contract: ... , target: ..., targetEvidence: ..., " +
+      "projection: <provider projection>, " +
+      "expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: " +
+      "\"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; " +
+      "see the native review call card in odd-and-review.md. Returns JSON.",
     args: {
       agent: reviewAgentArg.optional(),
       contract: reviewTokenArg.optional(),
@@ -63,7 +70,7 @@ export const reviewCaptureToolSpecs = {
       untrackedScope: z.enum(["exclude", "select"]).optional(),
       expectedUntrackedInventory: untrackedInventoryArg.optional(),
       intendedUntracked: z.array(z.string().min(1).max(4096)).max(256).optional(),
-      baseRef: reviewBaseRefArg.optional(),
+      baseRef: reviewBaseRefArg,
       committedOnly: z.boolean().optional(),
       workspaceOverlay: z.boolean().optional(),
       lineage: reviewTokenArg.optional(),

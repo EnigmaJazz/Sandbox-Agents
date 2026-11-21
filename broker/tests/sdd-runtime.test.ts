@@ -1556,7 +1556,7 @@ describe("review-clone project roots", () => {
       () => executor.archiveCompose({ projectDir: leaf, canonical: "canonical.md", delta: "delta.md", output: "out" }),
       () => executor.taskResult({ projectDir: leaf, phase: "apply", input: "task.json" }),
       () => executor.reviewModeStatus({ projectDir: leaf }),
-      () => executor.reviewStart({ projectDir: leaf }),
+      () => executor.reviewStart({ projectDir: leaf, baseRef: baseline }),
       () => executor.reviewCaptureUnachievable({ projectDir: leaf }),
       () => executor.reviewCaptureCorrectionPlan({ projectDir: leaf }),
       () => executor.reviewCaptureRefuter({ projectDir: leaf }),
@@ -1649,6 +1649,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       committedOnly: true,
       consent: "granted",
       pinnedHead: PINNED,
+      baseRef: BASE,
     });
     expect(result.status).toBe(0);
     // HEAD probe, immutable tree resolution, preflight, then bound START.
@@ -1662,6 +1663,56 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       "--base-ref", BASE, "--committed-only", "--consent", "granted",
     ]);
     expect(calls[3]!.argv).not.toContain("--pinned-head");
+  });
+
+  test("Q172: reviewStart refuses an omitted baseRef before any spawn", async () => {
+    const calls: SpawnCall[] = [];
+    const executor = pinExecutor(pinningSpawn(PINNED, calls));
+    // Ordinary start, pinned start, and the exported argv builder all refuse.
+    for (const payload of [
+      { projectDir: configuredProjectRoot, committedOnly: true },
+      { projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED },
+    ]) {
+      await expect(executor.reviewStart(payload)).rejects.toThrow(ValidationError);
+      await expect(executor.reviewStart(payload)).rejects.toThrow("baseRef must be a non-empty string");
+    }
+    expect(() =>
+      buildReviewStartArgv({ binary: "gentle-ai", projectRoot }),
+    ).toThrow("baseRef must be a non-empty string");
+    // Zero provider spawns: no preflight, no HEAD probe, no consent envelope.
+    expect(calls).toHaveLength(0);
+
+    // Empty / non-string bases keep the existing validator rejection.
+    for (const baseRef of ["", 7, null, true]) {
+      await expect(
+        executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, baseRef: baseRef as never }),
+      ).rejects.toThrow("baseRef must be a non-empty string");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("Q172 positive control: an explicit base is forwarded verbatim on both starts", async () => {
+    // Ordinary start: exactly one --base-ref, unchanged value.
+    const ordinaryCalls: SpawnCall[] = [];
+    const ordinary = await pinExecutor(pinningSpawn(PINNED, ordinaryCalls)).reviewStart({
+      projectDir: configuredProjectRoot, committedOnly: true, baseRef: "origin/main",
+    });
+    expect(ordinary.status).toBe(0);
+    const start = ordinaryCalls.at(-1)!.argv;
+    expect(start.filter((arg) => arg === "--base-ref")).toHaveLength(1);
+    expect(start[start.indexOf("--base-ref") + 1]).toBe("origin/main");
+
+    // Pinned start: identical and alias-equal bases both forward the negotiated base.
+    for (const baseRef of [BASE, "main"]) {
+      const calls: SpawnCall[] = [];
+      const result = await pinExecutor(baseSpawn({ main: BASE, [BASE]: BASE }, calls)).reviewStart({
+        projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef,
+      });
+      expect(result.status).toBe(0);
+      const pinned = calls.at(-1)!.argv;
+      expect(pinned.filter((arg) => arg === "--base-ref")).toHaveLength(1);
+      expect(pinned[pinned.indexOf("--base-ref") + 1]).toBe(BASE);
+    }
   });
 
   test("a HEAD move after the final probe refuses review and history; the unbound control records the moved HEAD", async () => {
@@ -1686,7 +1737,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     };
     const executor = pinExecutor(spawn);
     const result = await executor.reviewStart({
-      projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED,
+      projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef: BASE,
     });
     expect(head).toBe(moved);
     expect(head).not.toBe(PINNED);
@@ -1694,7 +1745,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     expect(reviewed).toEqual([]);
     expect(history).toEqual([]);
     // Same provider seam without binding: this MUST review and record B.
-    const unbound = await executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true });
+    const unbound = await executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, baseRef: BASE });
     expect(unbound.status).toBe(0);
     expect(reviewed).toEqual([moved]);
     expect(history).toEqual([moved]);
@@ -1727,7 +1778,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         return { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false };
       };
       const started = pinExecutor(spawn).reviewStart({
-        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED,
+        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED, baseRef: BASE,
       });
       if (mode === "success") {
         expect((await started).status).toBe(0);
@@ -1755,7 +1806,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         ? { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false }
         : ordinary(argv, opts);
       await expect(pinExecutor(spawn).reviewStart({
-        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED,
+        projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED, baseRef: BASE,
       })).rejects.toThrow();
       expect(calls.some((call) => call.argv[2] === "start")).toBe(false);
     }
@@ -1835,7 +1886,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     const calls: SpawnCall[] = [];
     const executor = pinExecutor(pinningSpawn("c".repeat(40), calls));
     await expect(
-      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED }),
+      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef: BASE }),
     ).rejects.toThrow(/pinned review head is no longer the repository HEAD/);
     expect(calls).toHaveLength(1); // the probe only
     expect(calls.some((call) => call.argv[0] === "gentle-ai")).toBe(false);
@@ -1845,7 +1896,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     const calls: SpawnCall[] = [];
     const executor = pinExecutor(pinningSpawn(null, calls));
     await expect(
-      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED }),
+      executor.reviewStart({ projectDir: configuredProjectRoot, committedOnly: true, pinnedHead: PINNED, baseRef: BASE }),
     ).rejects.toThrow(/pinned review head is no longer the repository HEAD/);
     expect(calls.some((call) => call.argv[0] === "gentle-ai")).toBe(false);
   });
@@ -1863,10 +1914,12 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
 
   test("positive control: without pinnedHead no probe runs and the argv is unchanged", async () => {
     const calls: SpawnCall[] = [];
-    await pinExecutor(pinningSpawn(PINNED, calls)).reviewStart({ projectDir: configuredProjectRoot, committedOnly: true });
+    await pinExecutor(pinningSpawn(PINNED, calls)).reviewStart({
+      projectDir: configuredProjectRoot, committedOnly: true, baseRef: BASE,
+    });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.argv).toEqual([
-      "gentle-ai", "review", "start", "--cwd", projectRoot, "--committed-only",
+      "gentle-ai", "review", "start", "--cwd", projectRoot, "--base-ref", BASE, "--committed-only",
     ]);
   });
 });

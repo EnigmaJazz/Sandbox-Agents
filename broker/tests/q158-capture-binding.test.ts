@@ -133,7 +133,7 @@ function setup() {
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
   /** An ordinary (internal) start: no external-lens marker, ownership recorded. */
   const startInternal = async () => {
-    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode" }));
+    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: "origin/main" }));
   };
   /**
    * A linked worktree under the registered root: <root>/<project>/<name> with a
@@ -462,7 +462,7 @@ describe("the owner record is written at lineage creation", () => {
   test("a successful start records the envelope session exclusively, mode 0600", async () => {
     const { ctx, projectPath, stateDir, req } = setup();
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET }),
+      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main" }),
     );
     const path = ownerPath(stateDir);
     expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -474,7 +474,7 @@ describe("the owner record is written at lineage creation", () => {
     const { ctx, projectPath, stateDir, req } = setup();
     const start = (sessionID: string) =>
       buildReviewStartOp(ctx)(
-        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET }),
+        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main" }),
       );
     await start(OWNER);
     const before = readFileSync(ownerPath(stateDir), "utf8");
@@ -490,7 +490,7 @@ describe("a linked worktree keys capture binding by the base project id", () => 
     const { ctx, linkedWorktree, req } = setup();
     const projectDir = linkedWorktree();
     expect(resolveProjectID(projectDir, ctx.config.projects)).toContain("~");
-    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir, target: TARGET }));
+    await buildReviewStartOp(ctx)(req("reviewStart", OWNER, { projectDir, target: TARGET, baseRef: "origin/main" }));
     expect(readLineageOwner(ctx, "repo", LINEAGE)).toMatchObject({ sessionID: OWNER, projectId: "repo" });
   });
 

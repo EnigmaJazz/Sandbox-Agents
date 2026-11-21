@@ -562,7 +562,8 @@ export interface ReviewStartPayload {
   untrackedScope?: "exclude" | "select";
   expectedUntrackedInventory?: string;
   intendedUntracked?: string[];
-  baseRef?: string;
+  /** Q172: START must name its base explicitly; never derived or omitted. */
+  baseRef: string;
   committedOnly?: boolean;
   workspaceOverlay?: boolean;
   lineage?: string;

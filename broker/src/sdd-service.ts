@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
 import type { BrokerRequestEnvelope, ConsentCandidate } from "./types.ts";
-import { assertExpectedUntrackedInventory, assertPayloadKeys, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
+import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
@@ -738,6 +738,12 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewStart", req.sessionID, req.agent);
     const projectDir = requireProjectDir(payload);
+    // Q172: START must name its base explicitly — never derived from session state,
+    // HEAD, a parent, target evidence, stored consent, or provider output. The guard
+    // sits here so an omission is refused BEFORE the trace assert, the consent
+    // reservation (chain or direct), git candidate work, the runtime dispatch, and
+    // any lineage write.
+    assertReviewBaseRef(payload.baseRef);
     if (payload.trace !== undefined) assertTraceOutsideProject(projectDir, payload.trace);
     // External advisors (A4): an external-lens lineage starts WITHOUT a runtime
     // agent, so gentle-ai asks for reviewer results as files; the broker then
