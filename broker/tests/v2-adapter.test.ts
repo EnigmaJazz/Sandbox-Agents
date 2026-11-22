@@ -1,11 +1,20 @@
-import { describe, expect, test } from "bun:test";
-import {
-  adaptToolSpec,
-  askToPermission,
-  resultToV2,
-  type HostToolSpecLike,
-  type V2AdapterDeps,
-} from "../../opencode/plugins-v2/lib/v2-adapter.ts";
+import { afterAll, describe, expect, mock, test } from "bun:test";
+import { OWNER_ASSERTION_APPROVED } from "../../opencode/plugins/lib/host-tool-approval.ts";
+
+// Q173-B: the V2 adapter now imports the shared owner-consent helper from
+// tool-runtime.ts, which also declares zod argument schemas. The broker has no
+// zod dependency, so this file supplies a chainable no-op double BEFORE the
+// dynamic import. No behaviour under test reads a schema: `toInputSchema` is
+// injected by the fakes below.
+const schemaNode: any = new Proxy({}, { get: () => () => schemaNode });
+mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schemaNode }) }));
+
+const { adaptToolSpec, askToPermission, resultToV2 } = await import(
+  "../../opencode/plugins-v2/lib/v2-adapter.ts"
+);
+import type { HostToolSpecLike, V2AdapterDeps } from "../../opencode/plugins-v2/lib/v2-adapter.ts";
+
+afterAll(() => mock.restore());
 
 const SESSION = "ses_abc123";
 const toolCtx = { sessionID: SESSION, agent: "pm-odd", messageID: "msg_1", id: "call_1", progress: async () => {} };
@@ -143,5 +152,39 @@ describe("adaptToolSpec", () => {
     const { deps: d } = deps();
     const tool = adaptToolSpec("t", spec(async () => { throw new Error("broker said no"); }), d);
     await expect(tool.execute({}, toolCtx)).rejects.toThrow("broker said no");
+  });
+
+  test("Q173-B: a marked owner ask normalizes a void assertion to the internal sentinel", async () => {
+    const { deps: d } = deps();
+    let seen: unknown;
+    const tool = adaptToolSpec("host_review_start", spec(async (_a, ctx) => {
+      seen = await ctx.ask({ permission: "host_review_start", metadata: { ownerConsent: "yes", summary: "s" } });
+      return "done";
+    }), d);
+    await tool.execute({}, toolCtx);
+    expect(seen).toBe(OWNER_ASSERTION_APPROVED);
+  });
+
+  test("Q173-B: every other ask keeps the host's raw answer (no unrelated-tool change)", async () => {
+    const { deps: d } = deps({ assertPermission: async () => "raw-answer" });
+    let seen: unknown;
+    const tool = adaptToolSpec("host_git_commit", spec(async (_a, ctx) => {
+      seen = await ctx.ask({ permission: "host_git_commit", metadata: { summary: "s" } });
+      return "done";
+    }), d);
+    await tool.execute({}, toolCtx);
+    expect(seen).toBe("raw-answer");
+  });
+
+  test("Q173-B: a rejected owner assertion propagates unchanged, never a sentinel", async () => {
+    const { deps: d } = deps({ assertPermission: async () => { throw new Error("permission.rejected"); } });
+    let after = false;
+    const tool = adaptToolSpec("host_review_start", spec(async (_a, ctx) => {
+      await ctx.ask({ permission: "host_review_start", metadata: { ownerConsent: "yes" } });
+      after = true;
+      return "done";
+    }), d);
+    await expect(tool.execute({}, toolCtx)).rejects.toThrow(/permission\.rejected/);
+    expect(after).toBe(false);
   });
 });

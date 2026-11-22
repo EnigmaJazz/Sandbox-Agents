@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { REVIEW_OWNER_CONSENT_HEADLINE, REVIEW_OWNER_CONSENT_TEXT } from "../../opencode/plugins/lib/host-tool-approval.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const BIN = process.env.OPENCODE_V2_BIN ?? "";
@@ -68,7 +69,7 @@ function startProvider(script: Step[]) {
 interface BrokerCall { operation: string; sessionID: string; agent?: string; payload?: any }
 const ALLOWED_TOOLS = new Set(["read", "grep", "glob", "webfetch", "question", "skill", "task"]);
 
-function startBroker(socketPath: string, state: { worker: string }) {
+function startBroker(socketPath: string, state: { worker: string; review?: string }) {
   const calls: BrokerCall[] = [];
   const reply = (operation: string, envelope: any): unknown => {
     switch (operation) {
@@ -81,6 +82,33 @@ function startBroker(socketPath: string, state: { worker: string }) {
       case "diff":
         return { stat: "1 file changed", diff: "+x", applyPreview: { files: 1, addedLines: 1, removedLines: 0, totalLines: 1, preview: "+x", previewTruncated: false } };
       case "applyResult": return { status: "APPLIED" };
+      case "reviewStart": {
+        // Q173-C: the fake broker is the real host fixture's broker boundary. It
+        // emits either the broker's typed owner continuation (no funder) or the
+        // Q162/pinned approval result (funded before any prompt).
+        if (envelope.payload?.hostApproval) return { ok: true, provider: "owner-approved" };
+        if (state.review === "preapproved") return { ok: true, provider: "preapproved" };
+        return {
+          kind: "owner_consent_required",
+          code: "CONSENT_OWNER_REQUIRED",
+          approvalID: "a".repeat(32),
+          approvalContext: {
+            projectID: "probe-project",
+            projectRoot: "/probe/project",
+            baseRef: "main",
+            baseCommit: "b".repeat(40),
+            candidate: { kind: "commit", sha: "c".repeat(40) },
+            candidateTree: `sha256:${"d".repeat(64)}`,
+            target: "probe-target",
+            targetEvidence: "probe-target-evidence",
+            committedOnly: true,
+            workspaceOverlay: false,
+            externalLenses: false,
+            sessionID: envelope.sessionID,
+            agent: envelope.agent ?? "build",
+          },
+        };
+      }
       case "toolAdmission": {
         const tool = envelope.payload.tool;
         const allowed = ALLOWED_TOOLS.has(tool);
@@ -123,13 +151,19 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), "v2-host-test-")));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 let counter = 0;
-interface RunOptions { script: Step[]; worker?: string; agent?: string; auto?: boolean; brokerUp?: boolean }
+interface RunOptions { script: Step[]; worker?: string; agent?: string; auto?: boolean; brokerUp?: boolean; review?: "ask" | "preapproved" }
 
-async function runV2(options: RunOptions) {
+interface Prepared {
+  project: string; env: Record<string, string>; provider: ReturnType<typeof startProvider>;
+  broker: ReturnType<typeof startBroker>;
+}
+
+function prepare(options: RunOptions): Prepared {
   const home = join(scratch, `env-${++counter}`);
   mkdirSync(home, { recursive: true });
   const project = join(home, "project");
   mkdirSync(project);
+  mkdirSync(join(home, "tmp"), { recursive: true });
   writeFileSync(join(project, "notes.txt"), "project file\n");
   const env = { HOME: home, BROKER_STATE_DIR: join(home, "state"), PATH: process.env.PATH ?? "" };
 
@@ -142,7 +176,7 @@ async function runV2(options: RunOptions) {
   cpSync(ZOD, join(configDir, "node_modules/zod"), { recursive: true });
 
   const provider = startProvider(options.script);
-  const state = { worker: options.worker ?? "HOST_READ_ONLY" };
+  const state = { worker: options.worker ?? "HOST_READ_ONLY", review: options.review };
   const socketPath = join(home, "broker.sock");
   const broker = options.brokerUp === false ? { calls: [] as BrokerCall[], stop: () => {} } : startBroker(socketPath, state);
 
@@ -156,26 +190,332 @@ async function runV2(options: RunOptions) {
     model: "probe/probe-model", autoupdate: false, share: "disabled", permission, agent: roles,
   }));
 
-  const args = ["run", "--standalone", ...(options.auto === false ? [] : ["--auto"]), "--format", "json", ...(options.agent ? ["--agent", options.agent] : []), "go"];
-  const proc = Bun.spawn([BIN, ...args], {
-    cwd: project, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  return {
+    project, provider, broker,
     env: {
       HOME: home, PATH: process.env.PATH ?? "", NO_COLOR: "1", TMPDIR: join(home, "tmp"),
       XDG_CONFIG_HOME: join(v2root, "config"), XDG_DATA_HOME: join(v2root, "data"), XDG_STATE_HOME: join(v2root, "state"), XDG_CACHE_HOME: join(v2root, "cache"),
       OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", BROKER_SOCKET: socketPath,
     },
-  });
-  mkdirSync(join(home, "tmp"), { recursive: true });
+  };
+}
+
+async function runV2(options: RunOptions) {
+  const p = prepare(options);
+  const args = ["run", "--standalone", ...(options.auto === false ? [] : ["--auto"]), "--format", "json", ...(options.agent ? ["--agent", options.agent] : []), "go"];
+  const proc = Bun.spawn([BIN, ...args], { cwd: p.project, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: p.env });
   const timeout = setTimeout(() => proc.kill(), 90_000);
   const exitCode = await proc.exited;
   clearTimeout(timeout);
-  provider.stop();
-  broker.stop();
-  const toolResults = provider.log.flatMap((entry) => entry.messages.filter((m) => m.role === "tool").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))));
-  return { exitCode, calls: broker.calls, provider: provider.log, toolResults, stderr: await new Response(proc.stderr).text() };
+  p.provider.stop();
+  p.broker.stop();
+  const toolResults = p.provider.log.flatMap((entry) => entry.messages.filter((m) => m.role === "tool").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))));
+  return { exitCode, calls: p.broker.calls, provider: p.provider.log, toolResults, stderr: await new Response(proc.stderr).text() };
+}
+
+// --- Q173-C: real permission-button transport ---------------------------------------------------------------
+// The genuine-answer proof must not inject a fake `ctx.ask`/permission answer. These helpers run a real V2
+// server and act as an external client: they read the pending permission the plugin's own deferred
+// ctx.permission.assert created and answer it through the same HTTP API the TUI/OpenChamber use
+// (`once`, `always` or `reject`). `reject` is the explicit negative answer this harness can express.
+// PENDING owner verification: the public reply API exposes no dismiss/cancel value, and a failed prompt
+// transport cannot be induced without killing the session (which would lose the typed tool result). Those
+// two channels are NOT proven here and must not be described as equivalent to `reject`.
+async function freePort(): Promise<number> {
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+  const port = probe.port;
+  probe.stop(true);
+  return port;
+}
+
+async function api(base: string, method: string, path: string, body?: unknown): Promise<any> {
+  const response = await fetch(base + path, {
+    method,
+    headers: { "content-type": "application/json", authorization: "Bearer probe-not-a-secret" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${method} ${path} -> ${response.status}: ${text.slice(0, 200)}`);
+  return text === "" ? undefined : JSON.parse(text);
+}
+
+async function waitForServer(base: string): Promise<void> {
+  const deadline = Date.now() + 45_000;
+  for (;;) {
+    try { await api(base, "GET", "/api/info"); return; } catch (error) {
+      if (Date.now() > deadline) throw error;
+      await Bun.sleep(200);
+    }
+  }
+}
+
+interface PendingPermission { id: string; requestID?: string; metadata?: Record<string, any> }
+
+/** ALL pending permission requests, unfiltered: a zero-prompt assertion must see the full list. */
+async function listPendingPermissions(base: string, sessionID: string): Promise<PendingPermission[]> {
+  const response = await api(base, "GET", `/api/session/${sessionID}/permission`);
+  const list: any[] = Array.isArray(response) ? response : (response?.data ?? []);
+  return list
+    .map((entry) => ({ ...entry, id: entry?.id ?? entry?.requestID }))
+    .filter((entry): entry is PendingPermission => typeof entry.id === "string");
+}
+
+/**
+ * F4 residual: whether the turn-completion wait actually returned. "completed"
+ * is the ONLY value that may close the observation window early; a rejected,
+ * failed or deadline-bound wait is "unavailable" and must never be read as "the
+ * turn ended". This helper exists so the swallow can be tested without a host.
+ */
+type TurnProof = { status: "completed" | "unavailable"; detail: string };
+
+async function proveTurnCompletion(wait: () => Promise<unknown>): Promise<TurnProof> {
+  try {
+    await wait();
+    return { status: "completed", detail: "host turn wait returned" };
+  } catch (error) {
+    // A failed, rejected or timed-out wait proves nothing about the turn. It is
+    // reported as unavailable and never closes collection as if the turn ended.
+    return { status: "unavailable", detail: `host turn wait failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+function isOwnerConsentPermission(entry: PendingPermission): boolean {
+  return entry.metadata?.ownerConsent === "yes";
+}
+
+interface PermissionWindow {
+  seen: Map<string, PendingPermission>;
+  poll: () => Promise<PendingPermission[]>;
+  shouldStop: () => boolean;
+  answer: (permission: PendingPermission) => Promise<void>;
+  onFirstPermission?: () => void;
+  sleep?: (ms: number) => Promise<void>;
+  intervalMs?: number;
+}
+
+/**
+ * F4/R4-void: collect every pending permission for the WHOLE observation window
+ * and answer the first owner-consent request exactly once. Collection must not
+ * stop when that request is answered: a later prompt (a void continuation, a
+ * re-prompt, or a dismissed request) has to reach `seen`, or a zero/one-prompt
+ * assertion cannot see it. `shouldStop` is the turn-completion signal, never the
+ * presence of the first prompt.
+ */
+async function collectPermissionWindow(options: PermissionWindow): Promise<PendingPermission | undefined> {
+  let permission: PendingPermission | undefined;
+  let answered = false;
+  while (!options.shouldStop()) {
+    const current = await options.poll();
+    // Unfiltered: record EVERY pending entry before deciding what to answer.
+    for (const entry of current) options.seen.set(entry.id, entry);
+    if (!answered) {
+      const answerable = current.find(isOwnerConsentPermission);
+      if (answerable !== undefined) {
+        permission = answerable;
+        answered = true;
+        options.onFirstPermission?.();
+        await options.answer(answerable);
+        // F4: do NOT stop at the first prompt. Keep observing until `shouldStop`
+        // (the turn-completion signal) so a later prompt is still recorded.
+        continue;
+      }
+    }
+    await (options.sleep ?? Bun.sleep)(options.intervalMs ?? 100);
+  }
+  return permission;
+}
+
+interface ServerResult {
+  calls: BrokerCall[]; permission?: PendingPermission; permissions: PendingPermission[]; context: string;
+  /** "completed" only when the host's turn wait returned; otherwise the trace proof is unavailable. */
+  turnProof: TurnProof;
+}
+
+async function runV2Server(options: RunOptions & { reply?: "once" | "always" | "reject" }): Promise<ServerResult> {
+  const p = prepare(options);
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const proc = Bun.spawn([BIN, "serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    cwd: p.project, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    env: { ...p.env, OPENCODE_SERVER_PASSWORD: "probe-not-a-secret" },
+  });
+  const timeout = setTimeout(() => proc.kill(), 90_000);
+  let context = "";
+  let permission: PendingPermission | undefined;
+  // F4 residual: the completion proof is kept outside the try so the return value
+  // can carry "unavailable"; a failed wait never becomes "settled".
+  let turnProof: TurnProof | undefined;
+  // F4: every permission request observed, unfiltered and deduplicated by id.
+  // `permission` is only the owner-consent entry we answer; `permissions` is every
+  // entry observed pending at a poll (a snapshot list, not an event history).
+  const seenPermissions = new Map<string, PendingPermission>();
+  try {
+    await waitForServer(base);
+    const created = await api(base, "POST", "/api/session", { location: { directory: p.project } });
+    const sessionID: string = created.data.id;
+    await api(base, "POST", `/api/session/${sessionID}/prompt`, { text: "go" });
+    // F4 residual: the completion signal is independent of the first prompt and
+    // is never synthesized. The wait starts only once a pending prompt proves the
+    // turn is active, so a fast `wait` cannot terminate collection before the turn
+    // has run (that would recreate the false-zero defect). Only a RETURNED wait
+    // closes the window early; a failed wait leaves the proof unavailable and the
+    // window runs to its polling deadline. A zero-prompt turn has no host
+    // completion signal at all: its deadline is reported as unavailable, never as
+    // an ended turn.
+    let settleWait: Promise<void> | undefined;
+    const deadline = Date.now() + 45_000;
+    permission = await collectPermissionWindow({
+      seen: seenPermissions,
+      shouldStop: () => turnProof?.status === "completed" || Date.now() >= deadline,
+      onFirstPermission: () => {
+        settleWait ??= (async () => {
+          turnProof = await proveTurnCompletion(() => api(base, "POST", `/api/experimental/session/${sessionID}/wait`, {}));
+        })();
+      },
+      poll: () => listPendingPermissions(base, sessionID),
+      answer: async (entry) => {
+        try {
+          await api(base, "POST", `/api/session/${sessionID}/permission/${entry.id}/reply`, { decision: options.reply ?? "once" });
+        } catch {
+          // The host may dismiss the prompt between the poll and the reply; the
+          // entry is already recorded, but the turn is NOT assumed settled.
+        }
+      },
+    });
+    if (settleWait !== undefined) await Promise.race([settleWait, Bun.sleep(1_000)]);
+    if (turnProof === undefined) {
+      turnProof = {
+        status: "unavailable",
+        detail: settleWait === undefined
+          ? "no pending permission reached the turn-wait start; the polling deadline is not a turn-completion proof"
+          : "the turn wait did not return before the observation window closed",
+      };
+    }
+    // Final unfiltered snapshot at the observation boundary: it can catch a
+    // prompt still pending, not one created and dismissed between polls.
+    for (const entry of await listPendingPermissions(base, sessionID)) seenPermissions.set(entry.id, entry);
+    context = JSON.stringify(await api(base, "GET", `/api/session/${sessionID}/context`));
+  } finally {
+    clearTimeout(timeout);
+    proc.kill();
+    p.provider.stop();
+    p.broker.stop();
+  }
+  const proof: TurnProof = turnProof ?? { status: "unavailable", detail: "turn completion was not proven before the fixture stopped" };
+  return { calls: p.broker.calls, permission, permissions: [...seenPermissions.values()], context, turnProof: proof };
 }
 
 const used = (calls: BrokerCall[], operation: string) => calls.filter((call) => call.operation === operation);
+
+/**
+ * Q173-C trace classifier. A "probe" is every reviewStart call that carries no
+ * owner grant; a granting call always carries `consent: "granted"` and the
+ * internal `hostApproval`. The deferred-gate ordering is proved by EXACTLY ONE
+ * probe: a pre-handler rejection sends zero, and a rejection path must never
+ * send a granting call.
+ */
+function startTrace(calls: BrokerCall[]): { probes: BrokerCall[]; granting: BrokerCall[] } {
+  const starts = used(calls, "reviewStart");
+  const granting = starts.filter((call) => call.payload?.consent === "granted" || call.payload?.hostApproval !== undefined);
+  return { probes: starts.filter((call) => !granting.includes(call)), granting };
+}
+
+// Static guard for the trace assertion below (NOT host evidence). The gated
+// suite proves the host behaviour; this block only proves the assertion itself
+// still distinguishes the correct deferred-gate trace from the forbidden
+// pre-handler ordering.
+describe("Q173-C START trace classification (static assertion guard, not host evidence)", () => {
+  const call = (payload: any): BrokerCall => ({ operation: "reviewStart", sessionID: "probe", payload });
+  const probe = call({ projectDir: "/probe/project", baseRef: "main" });
+  const grant = call({ projectDir: "/probe/project", baseRef: "main", consent: "granted", hostApproval: { approvalID: "a".repeat(32) } });
+
+  test("the correct deferred-gate trace has exactly one sanitized non-granting probe", () => {
+    const trace = startTrace([probe]);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.probes[0]!.payload.consent).toBeUndefined();
+    expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
+    expect(trace.granting).toHaveLength(0);
+  });
+
+  test("a zero-probe trace fails the deferred-gate assertion (pre-handler rejection is not evidence)", () => {
+    expect(() => expect(startTrace([]).probes).toHaveLength(1)).toThrow();
+  });
+
+  test("a granting call is never counted as a probe", () => {
+    const trace = startTrace([probe, grant]);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.granting).toHaveLength(1);
+  });
+
+  // S3 ordering shape: the count alone does not prove order. The deferred-gate
+  // evidence is a non-granting probe that PRECEDES the granting call; a
+  // pre-handler rejection (grant-first, or zero probes) must fail this check.
+  test("the deferred-gate shape orders the non-granting probe BEFORE the granting call (S3)", () => {
+    const calls = [probe, grant];
+    const trace = startTrace(calls);
+    expect(calls.indexOf(trace.probes[0]!)).toBeLessThan(calls.indexOf(trace.granting[0]!));
+  });
+
+  test("a grant-first trace fails the S3 ordering assertion (not evidence)", () => {
+    const calls = [grant, probe];
+    const trace = startTrace(calls);
+    expect(() => expect(calls.indexOf(trace.probes[0]!)).toBeLessThan(calls.indexOf(trace.granting[0]!))).toThrow();
+  });
+});
+
+describe("Q173-C F4 permission collection (static guard, not host evidence)", () => {
+  const owner = (id: string): PendingPermission => ({ id, metadata: { ownerConsent: "yes" } });
+  const plain = (id: string): PendingPermission => ({ id, metadata: {} });
+
+  async function run(polls: PendingPermission[][]) {
+    let index = 0;
+    const seen = new Map<string, PendingPermission>();
+    const answered: string[] = [];
+    const permission = await collectPermissionWindow({
+      seen,
+      poll: async () => polls[Math.min(index++, polls.length - 1)] ?? [],
+      shouldStop: () => index >= polls.length,
+      answer: async (entry) => { answered.push(entry.id); },
+      sleep: async () => {},
+      intervalMs: 0,
+    });
+    return { seen: [...seen.keys()], answered, permission };
+  }
+
+  test("a prompt after the answered owner prompt is recorded (R4 void-continuation)", async () => {
+    const result = await run([[owner("p1")], [owner("p1"), plain("p2")], [owner("p1"), plain("p2")]]);
+    expect(result.answered).toEqual(["p1"]);
+    expect(result.permission?.id).toBe("p1");
+    // The early-break defect records only ["p1"]; the later request escapes
+    // both `permission` and the unfiltered `permissions` list.
+    expect(result.seen).toEqual(["p1", "p2"]);
+  });
+
+  test("a dismissed prompt after the answered owner prompt still reaches the record", async () => {
+    // The later prompt is never answerable (dismissed before an answer); it
+    // still has to be recorded so it cannot vanish behind the owner prompt.
+    const result = await run([[owner("p1")], [plain("p2")], []]);
+    expect(result.answered).toEqual(["p1"]);
+    expect(result.seen).toEqual(["p1", "p2"]);
+  });
+});
+
+describe("Q173-C F4 turn-completion proof (static guard, not host evidence)", () => {
+  test("a failed turn-completion wait is never reported as a completed turn", async () => {
+    const proof = await proveTurnCompletion(async () => {
+      throw new Error("wait failed");
+    });
+    // RED before the fix: the swallow returned "completed", which let a failed
+    // wait close collection as if the turn had ended.
+    expect(proof.status).toBe("unavailable");
+    expect(proof.detail).toContain("wait failed");
+  });
+
+  test("a returned turn-completion wait is the only completed proof", async () => {
+    const proof = await proveTurnCompletion(async () => undefined);
+    expect(proof.status).toBe("completed");
+  });
+});
 
 suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () => {
   beforeAll(() => {
@@ -247,5 +587,134 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     for (const tool of ["sandbox_write", "sandbox_edit", "sandbox_bash", "sandbox_apply", "host_git_commit", "shell", "edit"]) {
       expect([tool, offered.has(tool)]).toEqual([tool, false]);
     }
+  });
+
+  // Q173-C: owner-button consent through the real V2 host. The broker is the fake host fixture; the permission
+  // transport is OpenCode's real server API and the plugin's real ctx.permission.assert (no ctx.ask/makeAsk stub).
+  // `--auto` is never evidence for a grant; the BL-1 differential below uses it only as a control.
+  test("no owner answer: exactly one sanitized non-granting probe, zero granting START and a typed local refusal", async () => {
+    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }], auto: false });
+    const trace = startTrace(r.calls);
+    // Exactly ONE probe is the ordering evidence: the plugin reached its own
+    // deferred assertion. A pre-handler config rejection sends ZERO probes and
+    // fails here (S3-forbidden ordering), so this is deliberately not "at least one".
+    expect(trace.probes).toHaveLength(1);
+    expect(Object.keys(trace.probes[0]!.payload).sort()).toEqual(["baseRef", "projectDir"]);
+    expect(trace.probes[0]!.payload.consent).toBeUndefined();
+    expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
+    expect(trace.granting).toHaveLength(0);
+    const out = r.toolResults.join("\n");
+    expect(out).toContain("owner_consent_local");
+    expect(out).toMatch(/CONSENT_OWNER_(DECLINED|UNAVAILABLE)/);
+    expect(out).not.toContain("owner-approved");
+  });
+
+  // BL-1 (void-continue differential): `--auto` answers the config `ask` with no
+  // owner. The safe invariant is that a void continuation is NEVER read as owner
+  // consent: either the deferred assertion never runs (zero probes -> channel
+  // unavailable, fail closed) or it resolves to a plugin-local refusal. Gated
+  // with the rest of this suite; without a V2 binary it is skipped and stays
+  // PENDING owner verification, never fabricated as a pass.
+  test("BL-1 void-continue differential: an active --auto run with no owner answer sends no granting START", async () => {
+    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }], auto: true });
+    const trace = startTrace(r.calls);
+    const out = r.toolResults.join("\n");
+    expect(trace.granting).toHaveLength(0);
+    expect(out).not.toContain("owner-approved");
+    if (trace.probes.length > 0) {
+      expect(out).toMatch(/CONSENT_OWNER_(DECLINED|UNAVAILABLE)/);
+    }
+  });
+
+  // BL-3: NOT a live owner-button proof. The harness is an external API client:
+  // it answers the pending request the plugin's real deferred assertion created,
+  // through the same permission API the TUI/OpenChamber use. It never injects a
+  // `ctx.ask`/`makeAsk` stub and never fabricates an answer, but it also does not
+  // render or click the TUI. Owner rendering/interaction is a Tier 2 PENDING
+  // finding (docs/config-manifest-host-tools.md, checklist §5a), never claimed
+  // from this fixture; when the gated suite cannot run it stays unavailable and
+  // fails closed as pending owner verification.
+  test("an owner 'once' answer through the real permission API carries the exact S3 metadata and is the only granting path", async () => {
+    const r = await runV2Server({
+      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      review: "ask", reply: "once",
+    });
+    // F4 residual: inspect every observed pending entry, not only ownerConsent
+    // entries. The window was closed by a RETURNED turn wait; a failed wait fails
+    // here instead of passing on a partial snapshot. The count is still an
+    // observed snapshot list: a request created and dismissed between polls is
+    // not seen (PENDING event history), so it means "observed pending", not
+    // "ever created".
+    expect(r.turnProof.status).toBe("completed");
+    expect(r.permissions).toHaveLength(1);
+    expect(r.permission?.metadata?.headline).toBe(REVIEW_OWNER_CONSENT_HEADLINE);
+    expect(r.permission?.metadata?.consentText).toBe(REVIEW_OWNER_CONSENT_TEXT);
+    // PENDING owner rendering gate (BL-3, Tier 2): these are transport metadata
+    // fields. This harness answers through the permission API but does not render
+    // the TUI prompt, so exact on-screen rendering and the real owner click are
+    // owner-verified in the install checklist, not claimed here.
+    const trace = startTrace(r.calls);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.granting).toHaveLength(1);
+    expect(trace.probes[0]!.payload.consent).toBeUndefined();
+    expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
+    expect(trace.granting[0]!.payload.consent).toBe("granted");
+    expect(trace.granting[0]!.payload.hostApproval).toEqual({ approvalID: "a".repeat(32) });
+    // S3: the deferred non-granting probe must come BEFORE the granting call.
+    const starts = used(r.calls, "reviewStart");
+    expect(starts.indexOf(trace.probes[0]!)).toBeLessThan(starts.indexOf(trace.granting[0]!));
+    expect(r.context).toContain("owner-approved");
+  });
+
+  test("a rejected owner answer sends exactly one non-granting probe, no granting START, and a typed local refusal", async () => {
+    const r = await runV2Server({
+      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      review: "ask", reply: "reject",
+    });
+    expect(r.turnProof.status).toBe("completed");
+    expect(r.permissions).toHaveLength(1);
+    const trace = startTrace(r.calls);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.probes[0]!.payload.consent).toBeUndefined();
+    expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
+    expect(trace.granting).toHaveLength(0);
+    expect(r.context).toContain("CONSENT_OWNER_DECLINED");
+    expect(r.context).not.toContain("owner-approved");
+  });
+
+  // F3/R4-void: these two channels are asserted equivalent to reject nowhere.
+  // The non-interactive no-owner case above is real host evidence for a prompt
+  // path that cannot be answered (permission.rejected -> typed local refusal).
+  // F4's unfiltered collector keeps observing across the observation window, so
+  // a later prompt still PENDING at a poll reaches `permissions` rather than
+  // vanishing behind the answered owner prompt; the two F4 guard tests above pin
+  // that shape. A prompt created and dismissed entirely between polls remains
+  // unobservable (snapshot, not event history; PENDING). The harness still cannot
+  // EXPRESS a dismiss or a transport
+  // failure (no reply value; killing the session loses the typed tool result), so
+  // these stay todos rather than fabricated passes.
+  test.todo("cancelled/dismissed owner prompt becomes a typed local refusal, never a void approval (PENDING owner verification: harness cannot express)");
+  test.todo("failed owner prompt transport becomes a typed local refusal with no granting START (PENDING owner verification: harness cannot express)");
+
+  test("a real Q162 pre-approval leaves no permission request pending at any poll (full-turn completeness PENDING)", async () => {
+    const r = await runV2Server({
+      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      review: "preapproved",
+    });
+    // F4 residual: this asserts only what a snapshot poller can prove — no
+    // request of any kind was pending at any poll. It does NOT prove no request
+    // was ever shown: a prompt created and dismissed entirely between two polls
+    // is invisible to this list. A zero-prompt turn has no host completion signal
+    // in this fixture, so the turn proof is explicitly UNAVAILABLE and
+    // event-backed full-turn completeness is PENDING owner deployment
+    // verification, not claimed here.
+    expect(r.turnProof.status).toBe("unavailable");
+    expect(r.permissions).toHaveLength(0);
+    const trace = startTrace(r.calls);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.probes[0]!.payload.consent).toBeUndefined();
+    expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
+    expect(trace.granting).toHaveLength(0);
+    expect(r.context).toContain("preapproved");
   });
 });

@@ -568,6 +568,13 @@ export interface ReviewStartPayload {
   workspaceOverlay?: boolean;
   lineage?: string;
   consent?: ReviewConsent;
+  /**
+   * Q173: the plugin-only internal approval evidence assembled AFTER the trusted
+   * host handler awaited the OWNER's `host_review_start` assertion. Admitted on
+   * the broker wire only; never declared in a model schema. Raw `consent` has no
+   * authority without a valid reservation or this field.
+   */
+  hostApproval?: HostApproval;
   locale?: ReviewLocale;
   policy?: string;
   trace?: string;
@@ -726,6 +733,135 @@ export interface ReviewStatusPayload {
 export type ConsentCandidate =
   | { kind: "commit"; sha: string }
   | { kind: "branch"; name: string };
+
+/**
+ * Q173: owner-button consent decisions.
+ *
+ * Only CONSENT_OWNER_REQUIRED is a RETURN (`OwnerConsentRequired`); every other
+ * broker-terminal code is a typed throw. CONSENT_OWNER_DECLINED and
+ * CONSENT_OWNER_UNAVAILABLE are DEFINED here but have no broker producer: this
+ * broker slice never returns them, throws them, makes a provider call for them,
+ * or claims any ownership over them. They are reserved for the host-approval
+ * slice (slice B), whose trusted plugin handler produces one when a rejected or
+ * unavailable host assertion must not send a granting request. The broker accepts
+ * neither value as authority: approval evidence arrives only as the exact
+ * `{ approvalID }` shape, and every other shape is CONSENT_APPROVAL_INVALID.
+ *
+ * CONSENT_START_REFUSED is the broker's hard refusal for a start that cannot be
+ * funded by a valid Q162 reservation and must NOT become an owner prompt:
+ * unknown/unlabelled/foreign/exhausted chain records, a moved pinned candidate,
+ * and any channel the trusted plugin cannot bind. Store corruption stays a
+ * StateError (hard failure), never a prompt.
+ */
+export type ConsentDecisionCode =
+  | "CONSENT_OWNER_REQUIRED"
+  | "CONSENT_OWNER_DECLINED"
+  | "CONSENT_OWNER_UNAVAILABLE"
+  | "CONSENT_APPROVAL_INVALID"
+  | "CONSENT_APPROVAL_STALE"
+  | "CONSENT_APPROVAL_OVERFLOW"
+  | "CONSENT_START_REFUSED";
+
+/**
+ * Q173: the plugin-only internal approval evidence for ONE owner assertion.
+ * Absent from every model schema and assembled by the trusted host handler after
+ * the real `host_review_start` assertion completes. It distinguishes the trusted
+ * tool path at this interface; it is NOT a bearer credential and the broker does
+ * not cryptographically verify the button.
+ */
+export interface HostApproval {
+  approvalID: string;
+}
+
+/**
+ * Q173: the immutable, broker-resolved context one owner approval covers. It is
+ * returned only as part of `OwnerConsentRequired` and is never copied into tool
+ * output from a caller-supplied field. `startArgs` is the exact sanitized public
+ * START binding the broker will dispatch; provider-issued opaque values are
+ * preserved byte-for-byte.
+ */
+export interface ApprovalContext {
+  projectID: string;
+  projectRoot: string;
+  /**
+   * Q173: the staging chain whose STORED label would fund a chain start. A chain
+   * start is never prompted for owner consent (an unfunded one is a typed
+   * refusal), so this is defense-in-depth for any future prompting path. It is
+   * broker-side only and never forwarded to the provider.
+   */
+  chainID?: string;
+  /** The caller's explicit base ref, exactly as supplied. */
+  baseRef: string;
+  /** The base ref resolved to its full commit id at approval time. */
+  baseCommit: string;
+  /** The broker-resolved HEAD commit identity at approval time. */
+  candidate: ConsentCandidate;
+  /**
+   * Q173 F1: the provider-reported candidate tree at approval time. Together
+   * with `target`/`targetEvidence` it is the EXACT candidate content the owner
+   * approved; a HEAD-only description is not a workspace/staged identity.
+   */
+  candidateTree?: string;
+  /** Q173 F1: the provider-negotiated START target token for that candidate. */
+  target?: string;
+  /** Q173 F1: the provider-negotiated `--target-evidence` token, byte-for-byte. */
+  targetEvidence?: string;
+  projection?: ReviewProjection;
+  committedOnly: boolean;
+  workspaceOverlay: boolean;
+  /**
+   * Q173 F01: the broker-side start kind. `externalLenses` is never a provider
+   * START argument (the frozen argv carries no such flag), but it decides WHICH
+   * review the owner is authorizing, so it is bound here and in `startArgs`.
+   */
+  externalLenses: boolean;
+  untrackedScope?: "exclude" | "select";
+  expectedUntrackedInventory?: string;
+  intendedUntracked?: string[];
+  lenses?: string;
+  lensesReason?: string;
+  /** The originating broker-resolved host session/agent. */
+  sessionID: string;
+  agent?: string;
+  /**
+   * The complete sanitized START binding (public wire allowlist) plus the
+   * broker-side selectors that decide the authorized review (`chainID`,
+   * `externalLenses`). Those selectors are never forwarded to the provider argv.
+   */
+  startArgs: Record<string, unknown>;
+}
+
+/** Q173: a typed refusal to start until the OWNER answers the host prompt. */
+export interface OwnerConsentRequired {
+  kind: "owner_consent_required";
+  code: "CONSENT_OWNER_REQUIRED";
+  /** Correlation only; never a bearer credential, never reusable. */
+  approvalID: string;
+  approvalContext: ApprovalContext;
+}
+
+/** Q173: one bounded in-memory pending approval (sdd-service.ts owns the map). */
+export interface PendingApproval {
+  approvalID: string;
+  sessionID: string;
+  agent?: string;
+  /** Canonical fingerprint of the exact sanitized public START arguments. */
+  argsFingerprint: string;
+  /**
+   * Q173: broker-resolved identity at approval time — HEAD and base commits plus
+   * the EXACT provider-negotiated candidate content (target, target evidence and
+   * candidate tree). All five are re-verified before dispatch.
+   */
+  identity: {
+    head: string;
+    baseCommit: string;
+    target: string;
+    targetEvidence: string;
+    candidateTree: string;
+  };
+  context: ApprovalContext;
+  createdAt: number;
+}
 
 /**
  * P1e t2: owner-only advance-consent payloads. One owner statement may name a

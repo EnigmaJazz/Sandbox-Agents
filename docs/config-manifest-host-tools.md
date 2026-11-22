@@ -338,6 +338,169 @@ writer that restores A before the post-read (`A → B → A`) is still accepted.
 Full refusal needs a gentle-ai contract that freezes or reports the commit
 object; that provider prerequisite is parked under Q167.
 
+**Q173 — owner-button consent (broker slice).** Starting an ordinary review now
+requires one of exactly two legitimate funders: a valid Q162 broker-resolved
+pre-approval (checked FIRST, and it dispatches `consent: "granted"` with no host
+prompt), or the plugin-only internal `hostApproval: { approvalID }` evidence that
+the trusted host handler attaches only after the OWNER's `host_review_start`
+assertion succeeded. An agent-supplied `consent` value — `granted`, `relay` or
+`declined` — has no authority and is never copied into the decision. With no
+valid funder the broker returns a typed continuation
+`{ kind: "owner_consent_required", code: "CONSENT_OWNER_REQUIRED", approvalID,
+approvalContext }`; it does not fabricate a provider envelope, dispatch START,
+grant, acknowledge, or write lineage ownership. Chain/staged starts stay funded
+only by their STORED label: an unknown, unlabelled, foreign, expired, revoked or
+exhausted chain and a moved pinned candidate are terminal typed refusals
+(`CONSENT_START_REFUSED`), never an interactive fallback and never an owner
+prompt. Store corruption remains a hard failure.
+
+The pending approval is a process-memory-only correlation record (10-minute
+expiry, at most 256, never persisted; a restart invalidates every ID). It is NOT
+a bearer credential: a foreign session/agent cannot spend it, and the exact
+sanitized START arguments — including the broker-side `externalLenses` start kind,
+which is never forwarded to the provider argv — plus the freshly resolved base
+commit and HEAD commit must match.
+
+The record also binds the EXACT candidate content, not just HEAD. Before a prompt
+is minted, the broker runs the contract's read-only STATUS/next-transition
+negotiation for the requested selectors and stores the provider-issued `target`,
+`targetEvidence` and reported candidate tree. The same negotiation is re-run
+immediately before dispatch, and any changed token is `CONSENT_APPROVAL_STALE`;
+the negotiated base token must resolve to the approved base commit. The
+owner-approved dispatch therefore carries that exact pair, never a bare HEAD
+identity. A scope the contract cannot negotiate into one matching `review.start`
+transition — including a workspace overlay, whose content no STATUS flag names —
+is a typed `CONSENT_START_REFUSED`, never a HEAD-only prompt. Tokens are
+preserved byte-for-byte, and the parked Q167 provenance residual (an A→B→A
+change across the provider's own freeze) is unchanged.
+
+The ID is burned in one synchronous check-and-delete section immediately after
+authorization and BEFORE any request validation, consent reservation or awaited
+identity/preflight work, so a changed or refused request (missing/invalid base,
+invalid trace, contradictory direct scope, unknown chain, validation failure)
+cannot leave the ID replayable with the original arguments. Recognition is
+separate from admission: a recognizable same-origin `approvalID` presented with
+any extra field or otherwise malformed approval shape is invalidated in that
+same synchronous section before `CONSENT_APPROVAL_INVALID` is returned, so a
+malformed submission also ends the approval's utility. A foreign session or
+agent is refused without consuming the owner's entry, and a malformed value from
+that origin never touches it. A reservation already made
+for a failing attempt is never refunded: it receives its terminal
+`CONSUME_FAILED` event before the typed refusal leaves, while an unrecognized ID
+is refused before a reservation is made. Any changed base/candidate/target/
+evidence/projection/untracked scope/start kind, provider failure, timeout, lost
+result or retry ends that approval's utility; nothing is auto-resent and no
+approved boolean is cached. An agentless external-lens start has no owner-button
+channel: with no Q162 reservation it is a typed `CONSENT_START_REFUSED`, and that
+refusal does not depend on whether an approval was consumed.
+
+Trust boundary (S17: these broker files are protected paths the owner reviews and
+installs by hand). The broker does NOT cryptographically verify the owner button.
+The plugin-only field distinguishes the trusted tool path at this interface; it
+is not authentication against an arbitrary same-user socket client and a
+compromised plugin or host process could forge it. Schema omission of
+`hostApproval` from a model tool is not cryptographic proof, and the ID is not a
+nonce. The sandbox socket isolation, tool admission and `codemode: false` are
+retained; there is no raw broker-payload tool, and `host_review_start` stays on
+`ask`.
+
+**Q173-C — effective START ask, real permission transport, and refusal
+handling.** The owner start must remain `ask` EFFECTIVELY, not merely as text in
+one fragment. Both fragments put it at exactly `ask`
+(`opencode/config-fragments/sandbox-permissions.jsonc:122`,
+`opencode/plugins-v2/config-fragments/sandbox-permissions.jsonc:114`). V2 applies
+an ordered base policy (`* * allow`), then global rules, then agent rules
+appended last; later rules win, and a rule that is missing is silently allowed
+(`docs/opencode-v2-discovery.md:27-32`). The static regression in
+`broker/tests/v2-config-fragments.test.ts` uses ONE rejecting predicate that
+derives the effective `host_review_start` effect for the global config and for
+EVERY agent in EVERY one of the three staged fragments (the accepted global
+`permission` map and `permissions` array forms included), in the install order
+declared by `scripts/secure-launcher-v2.conf`. It refuses an allow value, a
+deletion, a later same-scope allow, a wildcard allow, an orchestrator allow, a
+non-orchestrator role agent's `permissions` array, `permission` map or `tools`
+entry, a global `permissions` array or `permission` map in a later staged
+fragment, and a per-resource allow. Its positive control is the unmutated staged
+data, which is `ask` globally and allows in no scope; mutations are made on
+temporary copies, never on a live config file.
+
+That test is a STATIC model, not runtime proof. Only the gated real-host fixture
+(`broker/tests/v2-host.test.ts`) can show the deployed V2 permission channel.
+The S3 ordering shape is explicit: with no owner answer the handler sends
+EXACTLY ONE sanitized non-granting probe (no `consent`, no `hostApproval`) that
+PRECEDES any granting START, then returns a typed local refusal — one probe, not
+zero, is the ordering evidence that the plugin's own deferred assertion ran
+rather than a pre-handler config rejection. A static guard checks the
+probe-before-grant order (a grant-first trace fails), and the static model reads
+the three fragments in the launcher's declared `V2_FRAGMENT_FILES` order, so a
+reordered install cannot silently keep the old proof. An owner `once` answer
+carries the exact S3 headline and consent sentence in the permission request
+metadata and is the only path that sends `consent: "granted"` with the internal
+`hostApproval`; a `reject` becomes a plugin-local `CONSENT_OWNER_DECLINED` with
+one non-granting probe and no granting call; and a real Q162 pre-approval leaves
+no permission request pending at any poll (the unfiltered snapshot list; see the
+F4 paragraph for what that does and does not prove) plus an execution trace.
+
+F4 (the proof-defeating harness defect) is fixed in the collector: the fixture
+records every unfiltered pending-permission entry it observes at each poll,
+across the whole observation window, and never stops collecting when the owner
+prompt is answered. A prompt that is still pending at a later poll — a void
+continuation, a re-prompt, or a prompt answered after the owner prompt — reaches
+`permissions`, so the zero/one-prompt assertions cannot pass while such a
+request sits behind the answered one. Two ungated guard tests pin that shape (an
+answered owner prompt followed by a second, possibly dismissed, prompt).
+
+What the collector does NOT prove is full-turn prompt completeness. It is a
+snapshot poller, not an event history: a prompt created and dismissed entirely
+between two polls is invisible to it. The zero-prompt assertion is therefore
+worded as "no permission request was pending at any poll", not "no request was
+ever shown". An event-backed permission history would close the gap; the harness
+consumes none, and whether the deployed V2 server exposes such an endpoint is
+PENDING owner deployment verification against the pinned binary — neither
+"exposed" nor "absent" is recorded as proven. A failed or timed-out
+turn-completion wait is likewise reported as an UNAVAILABLE trace proof, never as
+"the turn ended"; the tests that need a closed turn assert the completed proof,
+while a zero-prompt turn carries the unavailable proof explicitly. The
+dismiss/cancel and failed-transport channels remain PENDING owner verification
+because the public reply API exposes only `once`/`always`/`reject` and a
+transport failure cannot be induced without killing the session and losing the
+typed tool result; they are never asserted equivalent to `reject`.
+
+BL-3 (Tier 2 PENDING finding): the `once` case is answered by an external API
+client through the same permission API the TUI/OpenChamber use; it is NOT a
+live owner-button proof and does not render or click the TUI. The fixture injects
+no `ctx.ask`/`makeAsk` stub and fabricates no answer. Exact on-screen rendering
+and the real owner click stay owner-verified in the install checklist, and no
+live proof is claimed from this harness.
+
+BL-1 (void-continue differential): a gated test runs the same START with `--auto`
+active and no owner answer and requires the safe invariant — no granting START,
+never `owner-approved`, and, if the deferred assertion ran, a typed
+`CONSENT_OWNER_DECLINED`/`CONSENT_OWNER_UNAVAILABLE` fail-closed refusal.
+`--auto`/yolo is NEVER evidence: it answers the config `ask` with no owner, so it
+is only a control. The check is PENDING while the gated suite has no V2 binary; a
+skip is not a pass. If a host cannot produce a rejection or the differential, the
+fixture marks the channel unavailable and fails closed rather than weaken the
+check.
+
+V1 is unsupported until the fragment defers its pre-handler prompt. The V1
+fragment still marks `host_review_start` as `ask`, so a deployed V1 host prompts
+BEFORE the shared handler runs; that outer prompt is not this bounded owner
+assertion. V1/V2 source-only parity is therefore not a runtime claim. Do not
+relabel, auto-answer, re-arm, retry, or toggle the permission to suppress the
+outer prompt; route it through the deferred assertion instead. The trust
+boundary remains as above: no cryptographic verification of the owner button, no
+nonce claim, and no replacement of the real project/base/candidate fields by an
+FNV `tokenDigest`.
+
+Retained Q173 regression suites, by name:
+`broker/tests/q173-host-review-consent.test.ts` (Q173-A broker consent),
+`broker/tests/host-tool-approval.test.ts` (Q173-B owner prompt/assertion),
+`broker/tests/v2-adapter.test.ts` (Q173-B V2 mapping), and the Q173-C cases in
+`broker/tests/v2-config-fragments.test.ts` and the gated
+`broker/tests/v2-host.test.ts`. The gated suite is skipped visibly without a V2
+binary; a skip is not runtime evidence.
+
 ### 5c. Dormant since gentle-ai 4 — host SDD entries
 
 These 13 permission entries are retained for history and rollback reference, but

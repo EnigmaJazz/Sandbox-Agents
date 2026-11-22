@@ -80,6 +80,22 @@ export interface SddRawResult {
   json?: unknown;
 }
 
+/**
+ * Q173 F1: the provider-issued candidate identity a pending owner approval binds,
+ * read from the read-only STATUS/next-transition negotiation. Every value is
+ * preserved byte-for-byte; the broker never synthesizes one.
+ */
+export interface ReviewStartCandidateEvidence {
+  /** The negotiated `review.start` target token. */
+  target: string;
+  /** The negotiated `--target-evidence` token for the same transition. */
+  targetEvidence: string;
+  /** The provider-reported candidate tree the evidence names. */
+  candidateTree: string;
+  /** The provider-negotiated base token the evidence names. */
+  baseToken: string;
+}
+
 export interface SddStatusArgvInput {
   binary: string;
   projectRoot: string;
@@ -186,6 +202,24 @@ function assertRecord(value: unknown, what: string): asserts value is Record<str
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ValidationError(`${what} must be an object`);
   }
+}
+
+/**
+ * Q173 F1: read the single provider token named by a negotiated transition
+ * argument. Duplicate or missing names are ambiguous, so they fail closed.
+ */
+function negotiatedArgumentToken(args: unknown, name: string): string {
+  if (!Array.isArray(args)) throw new SddRuntimeError("missing negotiated arguments");
+  const matches = args.filter((arg: unknown) => {
+    if (typeof arg !== "object" || arg === null || Array.isArray(arg)) {
+      throw new SddRuntimeError("malformed negotiated review argument");
+    }
+    return (arg as Record<string, unknown>).name === name;
+  });
+  if (matches.length !== 1) throw new SddRuntimeError(`missing or duplicate negotiated ${name}`);
+  const arg = matches[0] as Record<string, unknown>;
+  assertReviewToken(arg.value, name);
+  return arg.value;
 }
 
 function assertProjectRootInput(projectRoot: unknown): asserts projectRoot is string {
@@ -822,6 +856,133 @@ export class SddRuntimeExecutor {
       projectRoot,
     );
     return { ...result, json: addOperatorGuidance(result.json) };
+  }
+
+  /**
+   * Q173 F1: read-only candidate preflight for a pending owner-approved START.
+   *
+   * Runs the contract's own STATUS/next-transition negotiation — the same
+   * read-only source the pinned committed-only path uses — for the requested
+   * START selectors, and returns ONLY the provider-issued candidate tokens that
+   * transition carries. It never spawns START and writes nothing. A scope the
+   * contract cannot negotiate into exactly one matching `review.start` execute
+   * transition is a typed refusal: HEAD is not the candidate of a workspace or
+   * staged review, so the caller must not fall back to it.
+   */
+  async reviewStartCandidate(payload: {
+    projectDir: unknown;
+    agent?: unknown;
+    baseRef?: unknown;
+    projection?: unknown;
+    committedOnly?: unknown;
+    untrackedScope?: unknown;
+    expectedUntrackedInventory?: unknown;
+    intendedUntracked?: unknown;
+    lenses?: unknown;
+    lensesReason?: unknown;
+    target?: unknown;
+    targetEvidence?: unknown;
+  }): Promise<ReviewStartCandidateEvidence> {
+    const projectRoot = this.resolveReviewProjectRoot(payload.projectDir);
+    const argv = buildReviewStatusArgv({
+      binary: this.options.binary,
+      projectRoot,
+      ...(payload.agent === undefined ? {} : { agent: payload.agent as string }),
+      ...(payload.baseRef === undefined ? {} : { baseRef: payload.baseRef as string }),
+      ...(payload.projection === undefined
+        ? {}
+        : { projection: payload.projection as "workspace" | "staged" }),
+      ...(payload.committedOnly === undefined
+        ? {}
+        : { committedOnly: payload.committedOnly as boolean }),
+      ...(payload.lenses === undefined ? {} : { lenses: payload.lenses as string }),
+      ...(payload.lensesReason === undefined ? {} : { lensesReason: payload.lensesReason as string }),
+    });
+    appendUntrackedDeclaration(
+      argv,
+      {
+        projectRoot,
+        ...(payload.untrackedScope === undefined
+          ? {}
+          : { untrackedScope: payload.untrackedScope as "exclude" | "select" }),
+        ...(payload.expectedUntrackedInventory === undefined
+          ? {}
+          : { expectedUntrackedInventory: payload.expectedUntrackedInventory as string }),
+        ...(payload.intendedUntracked === undefined
+          ? {}
+          : { intendedUntracked: payload.intendedUntracked as string[] }),
+      },
+      { unique: true },
+    );
+    const status = await this.options.spawn(argv, {
+      cwd: projectRoot,
+      timeoutMs: STATUS_TIMEOUT_MS,
+      maxOutputBytes: this.outputMaxBytes,
+      env: { NO_COLOR: "1" },
+    });
+    if (status.status !== 0 || status.timedOut || status.outputTruncated) {
+      throw new SddRuntimeError("review candidate preflight failed");
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(status.stdout);
+    } catch {
+      throw new SddRuntimeError("review candidate preflight returned no usable envelope");
+    }
+    assertRecord(json, "review candidate preflight");
+    const transition = json.next_transition;
+    if (typeof transition !== "object" || transition === null || Array.isArray(transition)) {
+      throw new SddRuntimeError("the review candidate preflight carried no usable transition");
+    }
+    if ((transition as Record<string, unknown>).kind !== "execute") {
+      throw new SddRuntimeError("the requested scope has no negotiated review.start candidate");
+    }
+    const execute = (transition as Record<string, unknown>).execute;
+    if (
+      typeof execute !== "object" ||
+      execute === null ||
+      Array.isArray(execute) ||
+      (execute as Record<string, unknown>).operation !== "review.start" ||
+      !Array.isArray((execute as Record<string, unknown>).arguments)
+    ) {
+      throw new SddRuntimeError("the requested scope has no negotiated review.start candidate");
+    }
+    const executeArguments = (execute as Record<string, unknown>).arguments;
+    const projection = json.projection;
+    if (typeof projection !== "object" || projection === null || Array.isArray(projection)) {
+      throw new SddRuntimeError("the review candidate preflight reported no projection");
+    }
+    const candidateTree = (projection as Record<string, unknown>).current_candidate_tree;
+    if (typeof candidateTree !== "string" || !/^[0-9a-f]{40}$/.test(candidateTree)) {
+      throw new SddRuntimeError("the preflight reported no exact candidate tree");
+    }
+    const target = negotiatedArgumentToken(executeArguments, "target");
+    const targetEvidence = negotiatedArgumentToken(executeArguments, "target-evidence");
+    if (target !== json.target_identity) {
+      throw new SddRuntimeError("the negotiated target does not name the reported candidate");
+    }
+    const fields = targetEvidence.split(":");
+    const tool = payload.projection === "staged" ? "staged" : "workspace";
+    if (
+      fields.length !== 7 ||
+      fields[0] !== "v1" ||
+      fields[1] !== "base-diff" ||
+      fields[2] !== tool ||
+      fields[3] === undefined ||
+      fields[3].length === 0 ||
+      fields[4] !== candidateTree ||
+      fields[5] !== "sha256" ||
+      !/^[0-9a-f]{64}$/.test(fields[6]!)
+    ) {
+      throw new SddRuntimeError("the negotiated candidate evidence does not bind the reported tree");
+    }
+    if (payload.target !== undefined && payload.target !== target) {
+      throw new SddRuntimeError("the requested target does not match the negotiated candidate");
+    }
+    if (payload.targetEvidence !== undefined && payload.targetEvidence !== targetEvidence) {
+      throw new SddRuntimeError("the requested target evidence does not match the negotiated candidate");
+    }
+    return { target, targetEvidence, candidateTree, baseToken: fields[3]! };
   }
 
   /**

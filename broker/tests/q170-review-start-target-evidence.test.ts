@@ -15,6 +15,12 @@
  *
  * The wire half is a plain in-process import: broker validation has no zod.
  *
+ * Q173-B: the broker answers a sanitized first request with its typed
+ * `owner_consent_required` continuation. Case (a) therefore records BOTH phases
+ * — the prompt-free public request and the single granting request that follows
+ * the owner assertion — plus a same-harness control whose first reply is a
+ * normal result, so the two-phase behaviour is not merely assumed.
+ *
  * Case (a) executes the REAL `host_review_start` body through both adapters
  * (V1 plugin registration and the V2 `adaptToolSpec` mapping) in a second fresh
  * child, against a recording unix socket this file listens on. The assertion is
@@ -358,6 +364,18 @@ const RECORD_SOURCE = [
   "});",
   "await v2.execute({ ...v2ValidParse.data }, { sessionID: 'ses-q170-v2', agent: 'pm-odd' });",
   "",
+  "// Same-harness success control: the broker's FIRST reply is a normal result",
+  "// (the Q162 pre-approved path), so the handler must not prompt and must send",
+  "// exactly one request. This isolates the two-phase arms above as real",
+  "// continuations rather than a harness that prompts on every call.",
+  "const v1ControlAsked = [];",
+  "const v1ControlResult = await v1.execute({ ...v1ValidParse.data }, {",
+  "  sessionID: 'ses-q170-v1-control',",
+  "  agent: 'pm-odd',",
+  "  directory: '/work/project',",
+  "  ask: async (request) => { v1ControlAsked.push(request); },",
+  "});",
+  "",
   "const missingPermissions = permissions.filter((request) => request.sessionID === 'ses-q170-v2-missing');",
   "const validPermissions = permissions.filter((request) => request.sessionID === 'ses-q170-v2');",
   "const v1MissingAskedCount = v1MissingAsked.length;",
@@ -377,6 +395,9 @@ const RECORD_SOURCE = [
   "  v1Asked: v1Asked.length,",
   "  v1Permission: v1Asked.length > 0 ? v1Asked[0].permission : null,",
   "  v1ResultType: typeof v1Result,",
+  "  v1ControlAsked: v1ControlAsked.length,",
+  "  v1ControlReturnedBrokerResult: (() => { try { const parsed = JSON.parse(v1ControlResult); return parsed !== null && parsed.accepted === 'reviewStart'; } catch { return false; } })(),",
+  "  v2Asked: validPermissions.length,",
   "  v2Action: validPermissions.length > 0 ? validPermissions[0].action : null,",
   "  v2SessionID: validPermissions.length > 0 ? validPermissions[0].sessionID : null,",
   "  v2Agent: validPermissions.length > 0 ? validPermissions[0].agent : null,",
@@ -404,6 +425,9 @@ interface RecordFacts {
   readonly v1Asked: number;
   readonly v1Permission: string | null;
   readonly v1ResultType: string;
+  readonly v1ControlAsked: number;
+  readonly v1ControlReturnedBrokerResult: boolean;
+  readonly v2Asked: number;
   readonly v2Action: string | null;
   readonly v2SessionID: string | null;
   readonly v2Agent: string | null;
@@ -418,9 +442,32 @@ interface WireRequest {
   readonly payload: Record<string, unknown>;
 }
 
+/** The broker-resolved context a real owner continuation carries (asserted subset). */
+interface OwnerContinuationContext {
+  readonly projectID: string;
+  readonly projectRoot: string;
+  readonly baseRef: string;
+  readonly baseCommit: string;
+  readonly candidate: { readonly kind: "commit"; readonly sha: string };
+  readonly candidateTree: string;
+  readonly target: string;
+  readonly targetEvidence: string;
+  readonly projection?: string;
+  readonly committedOnly: boolean;
+  readonly workspaceOverlay: boolean;
+  readonly externalLenses: boolean;
+  readonly sessionID: string;
+  readonly agent?: string;
+  readonly startArgs: Record<string, unknown>;
+}
+
 interface RecordedRun {
   readonly requests: readonly WireRequest[];
   readonly facts: RecordFacts;
+  /** The approvalID minted for each two-phase session's phase-1 continuation. */
+  readonly approvals: Readonly<Record<string, string>>;
+  /** The exact context each phase-1 continuation returned. */
+  readonly continuations: Readonly<Record<string, OwnerContinuationContext>>;
 }
 
 /** Run both adapters against a unix socket that records each NDJSON request. */
@@ -428,6 +475,53 @@ async function recordReviewStart(): Promise<RecordedRun> {
   const socketPath = join(tmpdir(), `q170-review-start-${randomUUID()}.sock`);
   const requests: WireRequest[] = [];
   const buffers = new WeakMap<object, Buffer>();
+  const approvals = new Map<string, string>();
+  const continuations: Record<string, OwnerContinuationContext> = {};
+  const BASE_COMMIT = "a".repeat(40);
+  const CANDIDATE_TREE = "b".repeat(40);
+  /**
+   * Q173-B: answer a sanitized first request with the broker's typed owner
+   * continuation, and a granting request (internal `hostApproval` present) with
+   * the normal provider result. The control session's first reply is a normal
+   * result too: that is the zero-prompt Q162 pre-approved path.
+   */
+  const ownerContinuationFor = (request: WireRequest): Record<string, unknown> | null => {
+    if (request.payload.hostApproval !== undefined) return null;
+    if (request.sessionID.endsWith("-control")) return null;
+    let approvalID = approvals.get(request.sessionID);
+    if (approvalID === undefined) {
+      approvalID = String(approvals.size + 1).padStart(32, "0");
+      approvals.set(request.sessionID, approvalID);
+    }
+    const projection = request.payload.projection;
+    const agent = request.agent;
+    const context: OwnerContinuationContext = {
+      projectID: "q170-project",
+      projectRoot: "/work/project",
+      baseRef: String(request.payload.baseRef),
+      baseCommit: BASE_COMMIT,
+      candidate: { kind: "commit", sha: BASE_COMMIT },
+      candidateTree: CANDIDATE_TREE,
+      target: String(request.payload.target),
+      targetEvidence: String(request.payload.targetEvidence),
+      ...(typeof projection === "string" ? { projection } : {}),
+      committedOnly: request.payload.committedOnly === true,
+      workspaceOverlay: request.payload.workspaceOverlay === true,
+      externalLenses: false,
+      sessionID: request.sessionID,
+      ...(typeof agent === "string" ? { agent } : {}),
+      // Faithful to startArgsSnapshot(projectDir, payload): the exact sanitized
+      // public START binding the broker will dispatch.
+      startArgs: request.payload,
+    };
+    continuations[request.sessionID] = context;
+    return {
+      kind: "owner_consent_required",
+      code: "CONSENT_OWNER_REQUIRED",
+      approvalID,
+      approvalContext: context,
+    };
+  };
   const server = Bun.listen({
     unix: socketPath,
     socket: {
@@ -440,9 +534,8 @@ async function recordReviewStart(): Promise<RecordedRun> {
           if (line.trim().length === 0) continue;
           const request = JSON.parse(line) as WireRequest;
           requests.push(request);
-          sock.write(
-            `${JSON.stringify({ version: 1, id: request.id, ok: true, result: { accepted: request.operation } })}\n`,
-          );
+          const result = ownerContinuationFor(request) ?? { accepted: request.operation };
+          sock.write(`${JSON.stringify({ version: 1, id: request.id, ok: true, result })}\n`);
         }
         buffers.set(sock, rx);
       },
@@ -464,7 +557,12 @@ async function recordReviewStart(): Promise<RecordedRun> {
     if (exitCode !== 0) throw new Error(`tool execution probe failed: ${stderr}`);
     const line = stdout.trim().split("\n").pop();
     if (line === undefined) throw new Error("tool execution probe produced no output");
-    return { requests, facts: JSON.parse(line) as RecordFacts };
+    return {
+      requests,
+      facts: JSON.parse(line) as RecordFacts,
+      approvals: Object.fromEntries(approvals),
+      continuations,
+    };
   } finally {
     child?.kill();
     server.stop(true);
@@ -475,39 +573,107 @@ async function recordReviewStart(): Promise<RecordedRun> {
 const facts = await probe();
 const run = await recordReviewStart();
 
-test("(a) the real host_review_start sends the granted set, targetEvidence included, on the reviewStart request", () => {
-  const expected = { projectDir: "/work/project", ...GRANTED_SET };
+test("(a) the real host_review_start asks the owner once per start and forwards the granted tokens byte-identically", () => {
+  // Phase 1 sends ONLY the sanitized public args: caller consent has no
+  // authority, so it is absent, and the internal hostApproval is not assembled
+  // yet. Phase 2 is the one granting request, with the exact saved args plus the
+  // broker-issued approvalID. The control session proves a broker reply that
+  // needs no owner prompt stays a single, prompt-free request.
+  expect(GRANTED_SET.consent).toBe("granted");
+  const publicExpected: Record<string, string | boolean> = {
+    projectDir: "/work/project",
+    ...Object.fromEntries(Object.entries(GRANTED_SET).filter(([key]) => key !== "consent")),
+  };
+  const providerKeys = [
+    "agent",
+    "contract",
+    "target",
+    "targetEvidence",
+    "projection",
+    "lineage",
+    "baseRef",
+    "committedOnly",
+  ] as const;
   if (process.env.Q170_RECORD_DUMP === "1") {
     console.log("recorded reviewStart requests:", JSON.stringify(run.requests));
   }
-  // The schema declares every provider-granted key, so the host forwards all of
-  // them — and the refused missing-base arm added nothing.
-  expect(run.requests).toHaveLength(2);
-  const bySession = new Map(run.requests.map((request) => [request.sessionID, request]));
-  const v1 = bySession.get("ses-q170-v1");
-  const v2 = bySession.get("ses-q170-v2");
-  if (!v1 || !v2) throw new Error(`missing wire request for a session: ${JSON.stringify(run.requests)}`);
-  for (const request of [v1, v2]) {
-    expect(request.operation).toBe("reviewStart");
-    expect(request.agent).toBe("pm-odd");
-    // Full outgoing payload: no granted key dropped, none added.
-    expect(request.payload).toEqual(expected);
-    expect(Object.keys(request.payload).sort()).toEqual(Object.keys(expected).sort());
-    // The token is byte-identical to the provider-issued value.
-    expect(request.payload.targetEvidence).toBe(GRANTED_SET.targetEvidence);
+  // Two phases per adapter plus the control's single request.
+  expect(run.requests).toHaveLength(5);
+  const bySession = new Map<string, WireRequest[]>();
+  for (const request of run.requests) {
+    bySession.set(request.sessionID, [...(bySession.get(request.sessionID) ?? []), request]);
+  }
+  expect(bySession.size).toBe(3);
+  for (const session of ["ses-q170-v1", "ses-q170-v2"] as const) {
+    const pair = bySession.get(session);
+    if (!pair || pair.length !== 2) {
+      throw new Error(`expected two reviewStart requests for ${session}: ${JSON.stringify(run.requests)}`);
+    }
+    const [first, grant] = pair as [WireRequest, WireRequest];
+    for (const request of [first, grant]) {
+      expect(request.operation).toBe("reviewStart");
+      expect(request.agent).toBe("pm-odd");
+    }
+    // Phase 1: exactly the sanitized public set, no authority fields.
+    expect(first.payload).toEqual(publicExpected);
+    expect(Object.keys(first.payload).sort()).toEqual(Object.keys(publicExpected).sort());
+    expect(first.payload).not.toHaveProperty("consent");
+    expect(first.payload).not.toHaveProperty("hostApproval");
+    // Phase 2: exactly one granting call carrying caller consent and the exact
+    // `{ approvalID }` evidence the broker minted for this session.
+    const approvalID = run.approvals[session];
+    if (approvalID === undefined) throw new Error(`no approvalID minted for ${session}`);
+    expect(grant.payload).toEqual({ ...publicExpected, consent: "granted", hostApproval: { approvalID } });
+    expect(Object.keys(grant.payload).sort()).toEqual(
+      [...Object.keys(publicExpected), "consent", "hostApproval"].sort(),
+    );
+    expect(grant.payload.consent).toBe("granted");
+    expect(grant.payload.hostApproval).toEqual({ approvalID });
+    expect(Object.keys(grant.payload.hostApproval as Record<string, unknown>)).toEqual(["approvalID"]);
+    // Token round-trip: every provider-issued value is byte-identical in both
+    // phases, so no sanitization drops or rewrites a granted token.
+    for (const key of providerKeys) {
+      expect(first.payload[key]).toEqual(GRANTED_SET[key]);
+      expect(grant.payload[key]).toEqual(GRANTED_SET[key]);
+    }
+    expect(first.payload.targetEvidence).toBe("provider-issued-token");
+    // Candidate/base/target unchanged: the broker-resolved continuation names
+    // the same base and provider candidate, and no broker-resolved candidate or
+    // baseCommit is substituted into the START payload.
+    const context = run.continuations[session];
+    if (context === undefined) throw new Error(`no continuation captured for ${session}`);
+    expect(context.baseRef).toBe(GRANTED_SET.baseRef);
+    expect(context.target).toBe(GRANTED_SET.target);
+    expect(context.targetEvidence).toBe(GRANTED_SET.targetEvidence);
+    expect(context.candidate).toEqual({ kind: "commit", sha: "a".repeat(40) });
+    expect(grant.payload).not.toHaveProperty("candidate");
+    expect(grant.payload).not.toHaveProperty("baseCommit");
   }
   expect(run.facts.dropped).toEqual([]);
-  // The schema still declares the token (test b covers its constraints).
-  expect(facts.hasEvidence).toBe(true);
-  // Both adapters actually ran the shared body's approval step.
+  // One owner assertion per adapter, through the same tool permission as before.
   expect(run.facts.v1Asked).toBe(1);
   expect(run.facts.v1Permission).toBe("host_review_start");
   expect(run.facts.v1ResultType).toBe("string");
+  expect(run.facts.v2Asked).toBe(1);
   expect(run.facts.v2Action).toBe("host_review_start");
   expect(run.facts.v2SessionID).toBe("ses-q170-v2");
   expect(run.facts.v2Agent).toBe("pm-odd");
-  // Wire allowlist still admits exactly this payload shape.
-  expect(() => assertPayloadKeys("reviewStart", expected)).not.toThrow();
+  // Same-harness success control: a normal first broker result is one request
+  // with no owner prompt, so the two-phase assertions above are not tautological.
+  expect(bySession.get("ses-q170-v1-control")).toHaveLength(1);
+  expect(run.facts.v1ControlAsked).toBe(0);
+  expect(run.facts.v1ControlReturnedBrokerResult).toBe(true);
+  // The schema still declares the token (test b covers its constraints).
+  expect(facts.hasEvidence).toBe(true);
+  // Wire allowlist admits both the sanitized and the granting payload shape.
+  expect(() => assertPayloadKeys("reviewStart", publicExpected)).not.toThrow();
+  expect(() =>
+    assertPayloadKeys("reviewStart", {
+      ...publicExpected,
+      consent: "granted",
+      hostApproval: { approvalID: "f".repeat(32) },
+    }),
+  ).not.toThrow();
 });
 
 test("(b) targetEvidence reuses the target token validator: empty and >4096 are refused, 4096 and omission are not", () => {
@@ -572,9 +738,18 @@ test("(d) Q172: a refused missing baseRef never asks and never reaches the socke
   expect(run.facts.v2MissingExecuted).toBe(false);
   expect(run.facts.v1MissingAsked).toBe(0);
   expect(run.facts.v2MissingAsked).toBe(0);
-  // Both recorded requests belong to the valid arm; the refused arm sent none.
-  expect(run.requests).toHaveLength(2);
-  expect(run.requests.map((request) => request.sessionID).sort()).toEqual(["ses-q170-v1", "ses-q170-v2"]);
+  // No refused arm reached the socket; the recorded traffic is exactly the
+  // valid arms (two phases each) plus the same-harness control.
+  const sessions = run.requests.map((request) => request.sessionID).sort();
+  expect(sessions).not.toContain("ses-q170-v1-missing");
+  expect(sessions).not.toContain("ses-q170-v2-missing");
+  expect(sessions).toEqual([
+    "ses-q170-v1",
+    "ses-q170-v1",
+    "ses-q170-v1-control",
+    "ses-q170-v2",
+    "ses-q170-v2",
+  ]);
 });
 
 test("(d) Q172: the committed-range example shows committedOnly and a provider-returned projection", () => {

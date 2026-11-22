@@ -11,7 +11,9 @@ import { join } from "node:path";
 import { CAPTURE_LINEAGE_NON_OWNER, CAPTURE_LINEAGE_UNKNOWN, CaptureBindingError, isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
 import { buildAdvisorAskOp, buildAdvisorReadOp, buildAdvisorRespondOp } from "../src/advisor-records.ts";
 import { defaultConfig } from "../src/config.ts";
+import { reviewConsentRecord } from "../src/review-consent.ts";
 import { buildReviewCaptureResultOp, buildReviewStartOp, type SddOpContext } from "../src/sdd-service.ts";
+import { chainCreate } from "../src/staging-chain.ts";
 import type { BrokerRequestEnvelope } from "../src/types.ts";
 
 const ORCH = "gentle-orchestrator";
@@ -111,7 +113,21 @@ function setup() {
   } as unknown as SddOpContext;
   const req = (operation: string, sessionID: string, payload: Record<string, unknown>) =>
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
-  const start = (payload: Record<string, unknown>) => buildReviewStartOp(ctx)(req("reviewStart", ORCH_SESSION, { projectDir: projectPath, baseRef: BASE_REF, ...payload }));
+  /**
+   * Q173: a review start dispatches only when Q162 consent funds it or the owner
+   * button approved it. An agentless external-lens start has NO owner-button
+   * channel (F01), so every start here is funded by one STORED chain label: the
+   * broker resolves the label server-side and burns the record exactly once.
+   */
+  const fund = (): string => {
+    const label = "change-a";
+    reviewConsentRecord(ctx, "repo", { labels: [label], note: "owner confirmed the review day" });
+    return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
+  };
+  const start = (payload: Record<string, unknown>) =>
+    buildReviewStartOp(ctx)(
+      req("reviewStart", ORCH_SESSION, { projectDir: projectPath, baseRef: BASE_REF, chainID: fund(), ...payload }),
+    );
   const captureAs = (sessionID: string, payload: Record<string, unknown>) =>
     buildReviewCaptureResultOp(ctx)(req("reviewCaptureResult", sessionID, { projectDir: projectPath, ...payload })) as Promise<any>;
   const capture = (payload: Record<string, unknown>) => captureAs(ORCH_SESSION, payload);

@@ -33,6 +33,21 @@ Read in this order, and stop at anything you do not understand:
 cd ~/agent-sandbox-integration/broker && bun test                                       # whole suite
 OPENCODE_V2_HOST_TEST=1 OPENCODE_V2_BIN=$HOME/opencode-v2-probe/prefix-2.2.2/node_modules/.bin/opencode2 bun test tests/v2-host.test.ts   # real V2, fake broker
 ```
+Retained Q173 regression suites, by name: `broker/tests/q173-host-review-consent.test.ts`
+(Q173-A broker consent), `broker/tests/host-tool-approval.test.ts` (Q173-B owner
+prompt/assertion) and `broker/tests/v2-adapter.test.ts` (Q173-B V2 mapping).
+Q173-C adds the effective-rule cases in `broker/tests/v2-config-fragments.test.ts`
+and the gated owner-button cases in `broker/tests/v2-host.test.ts`. The host
+suite is skipped visibly unless `OPENCODE_V2_HOST_TEST=1` and a V2 binary (not
+`~/.opencode`) are present; a skip is not a pass and does not discharge the
+deployment steps below.
+
+On a machine that cannot write `/nonexistent`, `bun test` reports exactly three
+pre-existing environment failures: `tests/staging-stage-ops.test.ts` (H4 ×2) and
+`tests/gate-verdict-auto.test.ts` (`config: gateRouterAgents`), all
+`EACCES: permission denied, mkdir '/nonexistent'`. They are unrelated to Q173-C
+and are not a regression; do not silence them or widen permissions to make them
+pass.
 
 ## 3. Install the V2 CLI into its own prefix
 ```bash
@@ -64,7 +79,7 @@ python3 scripts/derive-v2-config.py --source global-config --sandbox-repo ~/agen
   --target ~/.local/share/opencode-v2/config/opencode --apply    # writes; backs up differing files; never deletes
 ```
 It writes `opencode.json` (plugin list as V2 `plugins` with `~x.y.z` ranges; the auto-update fork and `opencode-usage-total` dropped), `cli.json`, `AGENTS.md`, `systematic.jsonc`, `rate-limit-fallback.json`, `prompts/`, `skills/`, the repo's dual-mode `plugins/`, and a copy of the rate-limit fork under `vendor/`. Permissions are carried over from V1 unchanged.
-- [x] Read the `note:` and `WARNING:` lines it prints. Decided: `opencode-usage-total` is retired on V2; the three live-only prompts are now in `global-config/prompts/`; the vision bridge is in `global-config/mcp/vision-bridge/` and runs from the V2 root with V2-owned auth and log paths. One warning remains: `gentle-orchestrator` has `host_review_start: allow` (V2 will not prompt for it).
+- [x] Read the `note:` and `WARNING:` lines it prints. Decided: `opencode-usage-total` is retired on V2; the three live-only prompts are now in `global-config/prompts/`; the vision bridge is in `global-config/mcp/vision-bridge/` and runs from the V2 root with V2-owned auth and log paths. One warning remains: `gentle-orchestrator` has `host_review_start: allow` (V2 will not prompt for it). **Q173: this value is the defect; it MUST be `ask` in the deployed config — see step 5a.**
 - [ ] The vision bridge reads its OpenAI token from the V2 data root (`~/.local/share/opencode-v2/data/opencode/auth.json`), not from V1's `auth.json` (the V2 profile does not grant the V1 data directory, deliberately). Log V2 into OpenAI once after the first start, or the bridge has no OpenAI leg. **Owner to confirm** whether this login has been done on the V2 data root; the repository cannot show it.
 - [ ] The three sandbox fragments staged in step 4 are NOT merged by this script. The V1 policy already denies the sandbox and host tools globally and grants them per agent, which is stricter than the fragments; the fragments are the fallback reference. Do not merge them on top without comparing.
 - [x] Check the running server (after step 7's start): one command, read-only, prints PASS or FAIL per check and never prints the password:
@@ -72,6 +87,60 @@ It writes `opencode.json` (plugin list as V2 `plugins` with `~x.y.z` ranges; the
 cd ~/agent-sandbox-integration && bun scripts/check-v2-stack.ts
 ```
   It reads `~/.local/share/opencode-v2/server-password`, asks the server at `http://127.0.0.1:4097` for its agents (`debug agents`) and plugins (`plugin list`), and checks: the orchestrator cannot use host `shell` or `edit`; secret reads are denied; the six `asi-review-*` relay agents exist as hidden subagents; all ten plugins are loaded (aft-opencode, astra-sol-upgrade, opencode-magic-context, rate-limit-fallback-mapped, systematic, systematic-routing-guard, workflow-health-check, sandbox-tools, routing-guard, reviewer-relay-transport) and none failed. Exit code 0 only if everything passes. The first run after a start waits up to two minutes while the packages install; options: `--wait SECONDS`, `--server URL`. A fresh install resolves each `~` range to the newest patch, so versions can be ahead of the reviewed pins (magic-context came up as 0.49.30); that is expected. It checks orchestrator permission rules, relay agent names and plugin names, **not the complete tool-ID set or file hashes**, so byte-level deployment verification is still open (tracked in `docs/TODO.md`, Tier 2).
+
+### 5a. Q173 owner-consent deployment (owner-only; no test discharges these steps)
+
+The owner button is only real if the deployed config keeps `host_review_start`
+effectively `ask` and the V2 server actually asks. Tests can prove the repo
+bytes and (gated) the host fixture; they cannot install, restart, or assert the
+live prompt. Do this by hand, after step 5 has written the config root:
+
+1. **Merge the three staged fragments into the built V2 config root** by hand
+   (S17): `sandbox-permissions.jsonc`, `role-agents.jsonc`,
+   `reviewer-relay-agents.jsonc`. Do this AFTER `derive-v2-config.py --apply`;
+   that script writes `opencode.json` and would overwrite an earlier merge. Both
+   the V1 fragment and the V2 fragment must say
+   `"host_review_start": "ask"`; do not convert it to `allow` to silence a
+   prompt.
+2. **Restart the broker** so the applied broker slice is live:
+   `systemctl --user restart sandbox-broker`.
+3. **Restart OpenCode V2** so the installed plugins and merged config are live:
+   `systemctl --user restart secure-opencode-v2.service`.
+4. **Read the effective rule back manually — AFTER steps 2 and 3, never before.**
+   A read taken before the restarts sees the old policy and can report a stale
+   success. There is no `opencode debug permissions` command. Inspect the merged
+   `opencode.json(c)` for any later rule that would win: a `permissions` array
+   entry, a wildcard `* * allow`, a per-agent `permissions`/`tools` entry, or a
+   per-resource allow. Then run
+   `opencode2 debug agents --server http://127.0.0.1:4097` (the restarted
+   server) and, for `gentle-orchestrator` and **every** agent that may call the
+   tool, confirm the LAST matching `host_review_start` rule is `ask`.
+   **Reconcile the step-5 warning that records `gentle-orchestrator` as
+   `host_review_start: allow`:** that value is the defect this work unit
+   removes; with it, V2 never prompts. Set it to `ask` in the deployed config,
+   restart OpenCode V2 again, and re-read the effective rule.
+5. **Check prompt behaviour by hand.** Start an ordinary review (not a Q162
+   pre-approval). The prompt must show exactly
+   `REVIEW CONSENT — OWNER ONLY — host_review_start` and `Approve only this
+   review START; not sandbox_apply, host apply, commit, standing consent, or
+   future retries. Tier 2 must not answer this prompt.` Reject it once: no
+   provider START, no lineage ownership, and the tool result is a local
+   `CONSENT_OWNER_DECLINED`/`CONSENT_OWNER_UNAVAILABLE` (never a void approval).
+   Then approve one START and confirm exactly one run starts. `--auto`/yolo is
+   not evidence for any of this.
+
+**Still PENDING owner deployment (no test discharges these).** (a) A cancelled or
+dismissed prompt and (b) a failed prompt transport: the harness cannot express
+either, and neither is equivalent to `reject`. (c) The BL-1 void-continue
+differential: with `--auto` active and no owner answer there must be NO granting
+START, or a `CONSENT_OWNER_DECLINED`/`CONSENT_OWNER_UNAVAILABLE` fail-closed
+refusal; the gated check is skipped without a V2 binary and a skip is not a pass.
+(d) BL-3: the fixture answers through the permission API but does not render or
+click the TUI, so exact on-screen rendering and the real owner click are Tier 2
+PENDING (also `docs/config-manifest-host-tools.md`).
+
+These are plain owner-deployment steps: the repository and its tests cannot
+discharge them.
 
 ## 6. Install the unit (S17: `systemd-user/` is a protected path)
 ```bash
