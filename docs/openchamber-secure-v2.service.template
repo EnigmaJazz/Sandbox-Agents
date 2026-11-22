@@ -6,7 +6,7 @@
 # The V2 server password is read by the launcher from ~/.local/share/opencode-v2/server-password and never appears here.
 #
 # One-time install of OpenChamber 2 into its own prefix (the V1-era global install stays as the rollback):
-#   npm install --prefix ~/.local/share/opencode-v2/openchamber --save-exact @openchamber/web@2.5.3
+#   npm install --prefix ~/.local/share/opencode-v2/openchamber --save-exact @openchamber/web@2.7.3
 [Unit]
 Description=Secure OpenChamber 2 web server (OpenCode V2)
 PartOf=graphical-session.target
