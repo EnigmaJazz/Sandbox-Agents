@@ -404,6 +404,103 @@ nonce. The sandbox socket isolation, tool admission and `codemode: false` are
 retained; there is no raw broker-payload tool, and `host_review_start` stays on
 `ask`.
 
+**Q173-C — effective START ask, real permission transport, and refusal
+handling.** The owner start must remain `ask` EFFECTIVELY, not merely as text in
+one fragment. Both fragments put it at exactly `ask`
+(`opencode/config-fragments/sandbox-permissions.jsonc:122`,
+`opencode/plugins-v2/config-fragments/sandbox-permissions.jsonc:114`). V2 applies
+an ordered base policy (`* * allow`), then global rules, then agent rules
+appended last; later rules win, and a rule that is missing is silently allowed
+(`docs/opencode-v2-discovery.md:27-32`). The static regression in
+`broker/tests/v2-config-fragments.test.ts` uses ONE rejecting predicate that
+derives the effective `host_review_start` effect for the global config and for
+EVERY agent in EVERY one of the three staged fragments (the accepted global
+`permission` map and `permissions` array forms included), in the install order
+declared by `scripts/secure-launcher-v2.conf`. It refuses an allow value, a
+deletion, a later same-scope allow, a wildcard allow, an orchestrator allow, a
+non-orchestrator role agent's `permissions` array, `permission` map or `tools`
+entry, a global `permissions` array or `permission` map in a later staged
+fragment, and a per-resource allow. Its positive control is the unmutated staged
+data, which is `ask` globally and allows in no scope; mutations are made on
+temporary copies, never on a live config file.
+
+That test is a STATIC model, not runtime proof. Only the gated real-host fixture
+(`broker/tests/v2-host.test.ts`) can show the deployed V2 permission channel.
+The S3 ordering shape is explicit: with no owner answer the handler sends
+EXACTLY ONE sanitized non-granting probe (no `consent`, no `hostApproval`) that
+PRECEDES any granting START, then returns a typed local refusal — one probe, not
+zero, is the ordering evidence that the plugin's own deferred assertion ran
+rather than a pre-handler config rejection. A static guard checks the
+probe-before-grant order (a grant-first trace fails), and the static model reads
+the three fragments in the launcher's declared `V2_FRAGMENT_FILES` order, so a
+reordered install cannot silently keep the old proof. An owner `once` answer
+carries the exact S3 headline and consent sentence in the permission request
+metadata and is the only path that sends `consent: "granted"` with the internal
+`hostApproval`; a `reject` becomes a plugin-local `CONSENT_OWNER_DECLINED` with
+one non-granting probe and no granting call; and a real Q162 pre-approval leaves
+no permission request pending at any poll (the unfiltered snapshot list; see the
+F4 paragraph for what that does and does not prove) plus an execution trace.
+
+F4 (the proof-defeating harness defect) is fixed in the collector: the fixture
+records every unfiltered pending-permission entry it observes at each poll,
+across the whole observation window, and never stops collecting when the owner
+prompt is answered. A prompt that is still pending at a later poll — a void
+continuation, a re-prompt, or a prompt answered after the owner prompt — reaches
+`permissions`, so the zero/one-prompt assertions cannot pass while such a
+request sits behind the answered one. Two ungated guard tests pin that shape (an
+answered owner prompt followed by a second, possibly dismissed, prompt).
+
+What the collector does NOT prove is full-turn prompt completeness. It is a
+snapshot poller, not an event history: a prompt created and dismissed entirely
+between two polls is invisible to it. The zero-prompt assertion is therefore
+worded as "no permission request was pending at any poll", not "no request was
+ever shown". An event-backed permission history would close the gap; the harness
+consumes none, and whether the deployed V2 server exposes such an endpoint is
+PENDING owner deployment verification against the pinned binary — neither
+"exposed" nor "absent" is recorded as proven. A failed or timed-out
+turn-completion wait is likewise reported as an UNAVAILABLE trace proof, never as
+"the turn ended"; the tests that need a closed turn assert the completed proof,
+while a zero-prompt turn carries the unavailable proof explicitly. The
+dismiss/cancel and failed-transport channels remain PENDING owner verification
+because the public reply API exposes only `once`/`always`/`reject` and a
+transport failure cannot be induced without killing the session and losing the
+typed tool result; they are never asserted equivalent to `reject`.
+
+BL-3 (Tier 2 PENDING finding): the `once` case is answered by an external API
+client through the same permission API the TUI/OpenChamber use; it is NOT a
+live owner-button proof and does not render or click the TUI. The fixture injects
+no `ctx.ask`/`makeAsk` stub and fabricates no answer. Exact on-screen rendering
+and the real owner click stay owner-verified in the install checklist, and no
+live proof is claimed from this harness.
+
+BL-1 (void-continue differential): a gated test runs the same START with `--auto`
+active and no owner answer and requires the safe invariant — no granting START,
+never `owner-approved`, and, if the deferred assertion ran, a typed
+`CONSENT_OWNER_DECLINED`/`CONSENT_OWNER_UNAVAILABLE` fail-closed refusal.
+`--auto`/yolo is NEVER evidence: it answers the config `ask` with no owner, so it
+is only a control. The check is PENDING while the gated suite has no V2 binary; a
+skip is not a pass. If a host cannot produce a rejection or the differential, the
+fixture marks the channel unavailable and fails closed rather than weaken the
+check.
+
+V1 is unsupported until the fragment defers its pre-handler prompt. The V1
+fragment still marks `host_review_start` as `ask`, so a deployed V1 host prompts
+BEFORE the shared handler runs; that outer prompt is not this bounded owner
+assertion. V1/V2 source-only parity is therefore not a runtime claim. Do not
+relabel, auto-answer, re-arm, retry, or toggle the permission to suppress the
+outer prompt; route it through the deferred assertion instead. The trust
+boundary remains as above: no cryptographic verification of the owner button, no
+nonce claim, and no replacement of the real project/base/candidate fields by an
+FNV `tokenDigest`.
+
+Retained Q173 regression suites, by name:
+`broker/tests/q173-host-review-consent.test.ts` (Q173-A broker consent),
+`broker/tests/host-tool-approval.test.ts` (Q173-B owner prompt/assertion),
+`broker/tests/v2-adapter.test.ts` (Q173-B V2 mapping), and the Q173-C cases in
+`broker/tests/v2-config-fragments.test.ts` and the gated
+`broker/tests/v2-host.test.ts`. The gated suite is skipped visibly without a V2
+binary; a skip is not runtime evidence.
+
 ### 5c. Dormant since gentle-ai 4 — host SDD entries
 
 These 13 permission entries are retained for history and rollback reference, but
