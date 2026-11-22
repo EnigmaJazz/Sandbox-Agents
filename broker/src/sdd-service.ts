@@ -1061,9 +1061,11 @@ function burnHostApproval(
  *
  * The provider-issued target/evidence pair and the candidate tree it names are
  * bound into the pending record; the same negotiation runs immediately before
- * dispatch. Tokens are preserved byte-for-byte, and the negotiated base token
- * must resolve to the approved base commit, so evidence for another base can
- * never be bound. The remaining window is the parked Q167 provenance residual:
+ * dispatch. Target and evidence tokens are preserved byte-for-byte, but the
+ * evidence base field must be exactly the 40-hex tree git reports for the
+ * approved base commit: the broker resolves `<baseCommit>^{tree}` itself and
+ * never rev-parses the provider token, so evidence for another base can never
+ * be bound. The remaining window is the parked Q167 provenance residual:
  * an A -> B -> A content change across the provider's own freeze is not
  * distinguishable by any read-only broker read.
  */
@@ -1089,16 +1091,29 @@ async function negotiateStartCandidate(
     ...(payload.target === undefined ? {} : { target: payload.target }),
     ...(payload.targetEvidence === undefined ? {} : { targetEvidence: payload.targetEvidence }),
   });
-  const negotiatedBase = await directGitStdout(ctx, identity.projectRoot, [
+  // Q177: the evidence base field is a 40-hex TREE, checked in its raw form
+  // (lowercase only: no normalizing, trimming or case folding).
+  if (!DIRECT_COMMIT_RE.test(candidate.baseTree)) {
+    throw consentRefusal(
+      "CONSENT_START_REFUSED",
+      "the provider-negotiated candidate evidence names no exact 40-hex base tree",
+    );
+  }
+  // The broker resolves the approved base commit's tree itself. The provider
+  // token is never passed to git, so it cannot name a different object.
+  const expectedTree = await directGitStdout(ctx, identity.projectRoot, [
     "rev-parse",
     "--verify",
     "--end-of-options",
-    `${candidate.baseToken}^{commit}`,
+    `${identity.baseCommit}^{tree}`,
   ]);
-  if (negotiatedBase === null || negotiatedBase !== identity.baseCommit) {
+  if (expectedTree === null || !DIRECT_COMMIT_RE.test(expectedTree)) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the approved base-commit tree cannot be established");
+  }
+  if (candidate.baseTree !== expectedTree) {
     throw consentRefusal(
       "CONSENT_START_REFUSED",
-      "the provider-negotiated candidate does not bind the approved base commit",
+      "the provider-negotiated candidate does not bind the approved base tree",
     );
   }
   return candidate;

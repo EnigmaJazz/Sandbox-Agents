@@ -2013,11 +2013,12 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     // approval, so a stable candidate derived from git is enough here.
     const candidateEvidence = async () => {
       const tree = gitIn(repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
+      const baseTree = gitIn(repo, ["rev-parse", "--verify", `${tip}^{tree}`]).stdout.trim();
       return {
         target: `target-${tree}`,
-        targetEvidence: `v1:base-diff:workspace:${START_BASE}:${tree}:sha256:${"d".repeat(64)}`,
+        targetEvidence: `v1:base-diff:workspace:${baseTree}:${tree}:sha256:${"d".repeat(64)}`,
         candidateTree: tree,
-        baseToken: START_BASE,
+        baseTree,
       };
     };
     const sddCtx = {
@@ -2210,11 +2211,12 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
         },
         reviewStartCandidate: async () => {
           const tree = gitIn(h.repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
+          const baseTree = gitIn(h.repo, ["rev-parse", "--verify", `${h.tip}^{tree}`]).stdout.trim();
           return {
             target: `target-${tree}`,
-            targetEvidence: `v1:base-diff:workspace:${START_BASE}:${tree}:sha256:${"d".repeat(64)}`,
+            targetEvidence: `v1:base-diff:workspace:${baseTree}:${tree}:sha256:${"d".repeat(64)}`,
             candidateTree: tree,
-            baseToken: START_BASE,
+            baseTree,
           };
         },
       },
