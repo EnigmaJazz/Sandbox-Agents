@@ -52,7 +52,7 @@ interface CandidateEvidence {
   target: string;
   targetEvidence: string;
   candidateTree: string;
-  baseToken: string;
+  baseTree: string;
 }
 
 interface RuntimeStub {
@@ -113,6 +113,16 @@ function gitTip(dir: string): string {
   return head.stdout.trim();
 }
 
+/**
+ * Q177: the evidence base field is the 40-hex TREE of the approved base commit,
+ * never the ref name. Every producer derives it from real git.
+ */
+function baseTreeOf(dir: string, baseCommit: string): string {
+  const tree = gitIn(dir, ["rev-parse", "--verify", `${baseCommit}^{tree}`]).stdout.trim();
+  expect(tree).toMatch(/^[0-9a-f]{40}$/);
+  return tree;
+}
+
 function commitAll(dir: string, message: string): string {
   expect(gitIn(dir, ["add", "--all"]).status).toBe(0);
   expect(gitIn(dir, ["commit", "--quiet", "-m", message]).status).toBe(0);
@@ -159,6 +169,7 @@ function harness(overrides: RuntimeStub = {}): Harness {
     const tree = gitIn(repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
     const baseRef = typeof payload.baseRef === "string" ? payload.baseRef : "HEAD";
     const base = gitIn(repo, ["rev-parse", "--verify", `${baseRef}^{commit}`]).stdout.trim();
+    const baseTree = baseTreeOf(repo, base);
     const diff =
       payload.committedOnly === true
         ? gitIn(repo, ["diff", "--binary", base, head])
@@ -171,9 +182,9 @@ function harness(overrides: RuntimeStub = {}): Harness {
       targetEvidence:
         typeof payload.targetEvidence === "string"
           ? payload.targetEvidence
-          : `v1:base-diff:${projection}:${baseRef}:${tree}:sha256:${digest}`,
+          : `v1:base-diff:${projection}:${baseTree}:${tree}:sha256:${digest}`,
       candidateTree: tree,
-      baseToken: baseRef,
+      baseTree,
     };
   };
   const sddCtx = {
@@ -925,11 +936,12 @@ test("F1: provider evidence naming another base is refused, never bound to the a
   writeFileSync(join(h.repo, "src", "b.txt"), "second\n");
   const second = commitAll(h.repo, "second");
   expect(second).not.toBe(first);
+  const otherTree = baseTreeOf(h.repo, first);
   h.setReviewStartCandidate(async () => ({
     target: "target-other",
-    targetEvidence: `v1:base-diff:workspace:${first}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`,
+    targetEvidence: `v1:base-diff:workspace:${otherTree}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`,
     candidateTree: "a".repeat(40),
-    baseToken: first,
+    baseTree: otherTree,
   }));
   const error = await refusalOf(h.dispatch(startPayload(h, { projection: "workspace" })));
   expect(error).toBeInstanceOf(ValidationError);
@@ -953,9 +965,123 @@ test("F1: a workspace-overlay start has no exact negotiated candidate and is ref
   expect(pending.kind).toBe("owner_consent_required");
 });
 
+// ---------------------------------------------------------------------------
+// Q177 — the evidence base field is the approved base COMMIT's tree
+// ---------------------------------------------------------------------------
+
+/** One evidence string with an arbitrary base field (deliberate refusals). */
+function evidenceWithBase(baseField: string): string {
+  return `v1:base-diff:workspace:${baseField}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`;
+}
+
+function candidateWithBase(baseField: string): CandidateEvidence {
+  return {
+    target: "target-q177",
+    targetEvidence: evidenceWithBase(baseField),
+    candidateTree: "a".repeat(40),
+    baseTree: baseField,
+  };
+}
+
+test("Q177: the default negotiation binds the real base-commit tree and prompts", async () => {
+  const h = harness();
+  const pending = await h.dispatch(startPayload(h));
+  expect(pending.kind).toBe("owner_consent_required");
+  const context = pending.approvalContext as Record<string, unknown>;
+  expect(context.baseCommit).toBe(h.tip);
+  // Field 3 is the tree of the approved base commit, not the ref name.
+  expect((context.targetEvidence as string).split(":")[3]).toBe(baseTreeOf(h.repo, h.tip));
+  expect(h.calls).toHaveLength(0);
+});
+
+test("Q177: evidence naming another tree, a commit id or a ref is refused with a distinct message", async () => {
+  const arms: Array<[string, (h: Harness) => string, RegExp, RegExp]> = [
+    ["another 40-hex tree", () => "e".repeat(40), /does not bind the approved base tree/, /names no exact/],
+    ["a commit id in the base field", (h) => h.tip, /does not bind the approved base tree/, /names no exact/],
+    ["a ref name in the base field", () => BASE, /names no exact 40-hex base tree/, /does not bind/],
+  ];
+  for (const [name, field, expected, other] of arms) {
+    const h = harness();
+    const baseField = field(h);
+    h.setReviewStartCandidate(async () => candidateWithBase(baseField));
+    const error = await refusalOf(h.dispatch(startPayload(h)));
+    expect(error, name).toBeInstanceOf(ValidationError);
+    expect((error as Error).message, name).toMatch(/CONSENT_START_REFUSED/);
+    expect((error as Error).message, name).toMatch(expected);
+    // Three DISTINCT static messages: this arm never borrows the other one, and
+    // no message echoes the offending value.
+    expect((error as Error).message, name).not.toMatch(other);
+    expect((error as Error).message, name).not.toContain(baseField);
+    expect(h.calls, name).toHaveLength(0);
+    expect(h.ackCalls, name).toHaveLength(0);
+    expect(existsSync(consentFile(h)), name).toBe(false);
+    expect(readLineageOwnerAbsent(h), name).toBe(true);
+  }
+
+  // Same-harness controls: the default negotiation prompts for the exact tree.
+  const control = harness();
+  expect((await control.dispatch(startPayload(control))).kind).toBe("owner_consent_required");
+});
+
+test("Q177: an unresolvable base-commit tree refuses with its own message and mutates nothing", async () => {
+  for (const mode of ["unresolved", "throws", "timedOut"] as const) {
+    const h = harness();
+    const original = h.ctx.git.spawn;
+    h.ctx.git.spawn = async (argv, opts) => {
+      const last = argv[argv.length - 1] ?? "";
+      if (last.endsWith("^{tree}")) {
+        if (mode === "throws") throw new Error("git seam failed");
+        if (mode === "timedOut") return { status: 0, stdout: "", stderr: "", timedOut: true };
+        return { status: 1, stdout: "", stderr: "cannot peel", timedOut: false };
+      }
+      return original(argv, opts);
+    };
+    const error = await refusalOf(h.dispatch(startPayload(h)));
+    expect(error, mode).toBeInstanceOf(ValidationError);
+    expect((error as Error).message, mode).toMatch(/CONSENT_START_REFUSED/);
+    expect((error as Error).message, mode).toMatch(/the approved base-commit tree cannot be established/);
+    expect((error as Error).message, mode).not.toMatch(/does not bind|names no exact/);
+    expect(h.calls, mode).toHaveLength(0);
+    expect(h.ackCalls, mode).toHaveLength(0);
+    expect(existsSync(consentFile(h)), mode).toBe(false);
+    expect(readLineageOwnerAbsent(h), mode).toBe(true);
+  }
+
+  // Same-shape control: the untouched git seam prompts.
+  const control = harness();
+  expect((await control.dispatch(startPayload(control))).kind).toBe("owner_consent_required");
+});
+
+test("Q177: an approved start whose base tree no longer binds burns the ID and records CONSUME_FAILED", async () => {
+  const h = harness();
+  const pending = await h.dispatch(startPayload(h, { committedOnly: true }));
+  expect(pending.kind).toBe("owner_consent_required");
+  // A reservation exists at dispatch time, so the failure has an audit arm.
+  recordCommit(h, h.tip);
+  h.setReviewStartCandidate(async () => candidateWithBase("e".repeat(40)));
+  const approved = startPayload(h, { committedOnly: true, hostApproval: { approvalID: pending.approvalID } });
+
+  const error = await refusalOf(h.dispatch(approved));
+  expect(error).toBeInstanceOf(ValidationError);
+  expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+  expect((error as Error).message).toMatch(/does not bind the approved base tree/);
+  expect(h.calls).toHaveLength(0);
+  expect(h.ackCalls).toHaveLength(0);
+  expect(readLineageOwnerAbsent(h)).toBe(true);
+  const [record] = reviewConsentList(h.ctx, "repo").records;
+  expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+  expect(record!.consumedAt).toBeDefined();
+
+  // The burned ID is never reusable: no refund, no retry, no dispatch.
+  const replay = await refusalOf(h.dispatch(approved));
+  expect((replay as Error).message).toMatch(/CONSENT_APPROVAL_INVALID|CONSENT_APPROVAL_STALE/);
+  expect(h.calls).toHaveLength(0);
+});
+
 test("F1: the real candidate preflight reads exactly the negotiated tokens and refuses a non-start transition", async () => {
   const tree = "a".repeat(40);
-  const evidence = `v1:base-diff:workspace:origin/main:${tree}:sha256:${"b".repeat(64)}`;
+  const baseTree = baseTreeOf(process.cwd(), gitTip(process.cwd()));
+  const evidence = `v1:base-diff:workspace:${baseTree}:${tree}:sha256:${"b".repeat(64)}`;
   const calls: string[][] = [];
   const envelope = {
     schema: "gentle-ai.review-integration.status/v1",
@@ -990,7 +1116,7 @@ test("F1: the real candidate preflight reads exactly the negotiated tokens and r
     target: "Target-TOKEN",
     targetEvidence: evidence,
     candidateTree: tree,
-    baseToken: "origin/main",
+    baseTree,
   });
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain("--next-transition");
@@ -1197,16 +1323,21 @@ test("F2 residual: the same session with a different agent refuses without consu
 
 test("F2 residual: the 256-entry cap is a typed refusal, never an eviction", async () => {
   resetOwnerApprovalStore();
-  const h = harness({
-    reviewStartCandidate: async () => ({
-      target: "target-cap",
-      targetEvidence: `v1:base-diff:workspace:${BASE}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`,
-      candidateTree: "a".repeat(40),
-      baseToken: BASE,
-    }),
-  });
-  // Cheap, stable identity seam: the cap is about process memory, not git.
-  h.ctx.git.spawn = async () => ({ status: 0, stdout: h.tip, stderr: "", timedOut: false });
+  const h = harness();
+  const capTree = baseTreeOf(h.repo, h.tip);
+  h.setReviewStartCandidate(async () => ({
+    target: "target-cap",
+    targetEvidence: `v1:base-diff:workspace:${capTree}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`,
+    candidateTree: "a".repeat(40),
+    baseTree: capTree,
+  }));
+  // Cheap, stable identity seam: the cap is about process memory, not git. The
+  // base-tree resolution still answers the tree of the commit it is asked for.
+  h.ctx.git.spawn = async (argv) => {
+    const last = argv[argv.length - 1] ?? "";
+    const stdout = last.endsWith("^{tree}") ? baseTreeOf(h.repo, last.slice(0, -"^{tree}".length)) : h.tip;
+    return { status: 0, stdout, stderr: "", timedOut: false };
+  };
   const args = { projection: "workspace" as const };
 
   const first = await h.dispatch(startPayload(h, args));

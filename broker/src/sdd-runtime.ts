@@ -92,8 +92,8 @@ export interface ReviewStartCandidateEvidence {
   targetEvidence: string;
   /** The provider-reported candidate tree the evidence names. */
   candidateTree: string;
-  /** The provider-negotiated base token the evidence names. */
-  baseToken: string;
+  /** The provider-negotiated base-tree field the evidence names (a 40-hex tree the broker verifies). */
+  baseTree: string;
 }
 
 export interface SddStatusArgvInput {
@@ -982,7 +982,7 @@ export class SddRuntimeExecutor {
     if (payload.targetEvidence !== undefined && payload.targetEvidence !== targetEvidence) {
       throw new SddRuntimeError("the requested target evidence does not match the negotiated candidate");
     }
-    return { target, targetEvidence, candidateTree, baseToken: fields[3]! };
+    return { target, targetEvidence, candidateTree, baseTree: fields[3]! };
   }
 
   /**
