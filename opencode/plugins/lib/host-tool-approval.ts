@@ -758,3 +758,289 @@ export function buildSandboxResultInstallAsk(args: SandboxResultInstallAskArgs):
     details,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Q173-B: the bounded owner consent prompt. This is deliberately PURE, like the
+// rest of this module: it renders a broker-resolved context and never reads the
+// caller's args, the broker, or the host. The V1/V2 shared handler passes ONLY
+// the `approvalContext` returned by the broker's `owner_consent_required`
+// continuation; a caller-supplied field can never become prompt text.
+// ---------------------------------------------------------------------------
+
+/** The owner prompt's first line must begin with exactly this prefix. */
+export const REVIEW_OWNER_CONSENT_HEADLINE = "REVIEW CONSENT — OWNER ONLY — host_review_start";
+/** Required owner prompt sentence: one START, no standing consent, Tier 2 excluded. */
+export const REVIEW_OWNER_CONSENT_TEXT =
+  "Approve only this review START; not sandbox_apply, host apply, commit, standing consent, or future retries. Tier 2 must not answer this prompt.";
+const REVIEW_OWNER_LENSES_RE =
+  /^(risk|resilience|readability|reliability)(,(risk|resilience|readability|reliability)){0,3}$/;
+const REVIEW_OWNER_INVENTORY_RE = /^sha256:[a-f0-9]{64}$/;
+
+/** The broker-selected candidate identity. */
+export type OwnerConsentCandidate =
+  | { kind: "commit"; sha: string }
+  | { kind: "branch"; name: string };
+
+/**
+ * Q173-B: the immutable context the broker returns on `owner_consent_required`.
+ * Mirrors `ApprovalContext` (broker/src/types.ts) structurally; this module stays
+ * dependency-free, so the handler validates the wire shape and passes it here.
+ */
+export interface OwnerApprovalContext {
+  projectID: string;
+  projectRoot: string;
+  chainID?: string;
+  baseRef: string;
+  baseCommit: string;
+  candidate: OwnerConsentCandidate;
+  candidateTree?: string;
+  target?: string;
+  targetEvidence?: string;
+  projection?: "workspace" | "staged";
+  committedOnly: boolean;
+  workspaceOverlay: boolean;
+  externalLenses: boolean;
+  untrackedScope?: "exclude" | "select";
+  expectedUntrackedInventory?: string;
+  intendedUntracked?: string[];
+  lenses?: string;
+  lensesReason?: string;
+  sessionID: string;
+  agent?: string;
+  startArgs?: Record<string, unknown>;
+}
+
+/** Q173-B: the typed continuation the broker returns instead of a provider START. */
+export interface OwnerConsentRequired {
+  kind: "owner_consent_required";
+  code: "CONSENT_OWNER_REQUIRED";
+  approvalID: string;
+  approvalContext: OwnerApprovalContext;
+}
+
+/**
+ * Q173-B: the internal sentinel produced ONLY after a real host assertion
+ * resolved. A V2 adapter maps a void `permission.assert` result to this value so
+ * the shared classifier never has to guess from truthiness.
+ */
+export const OWNER_ASSERTION_APPROVED: unique symbol = Symbol.for("odd.owner-assertion.approved");
+
+/** Normalized owner assertion. `approved` is the ONLY path that may send a grant. */
+export type OwnerAssertionOutcome =
+  | { kind: "approved" }
+  | { kind: "declined"; detail: string }
+  | { kind: "unavailable"; detail: string };
+
+/**
+ * Q173-B: map a resolved host answer to the internal sentinel. ONLY `undefined`
+ * (the V1/V2 "nothing was thrown" answer) becomes approval. `false`, `null`,
+ * `true`, strings, objects and every other answer are returned unchanged so the
+ * classifier fails them closed. Never called from a catch block.
+ */
+export function markOwnerApproval(answer: unknown): unknown {
+  return answer === undefined ? OWNER_ASSERTION_APPROVED : answer;
+}
+
+/**
+ * Q173-B: classify a resolved host answer. There is no truthiness: only the
+ * sentinel or `undefined` approves; explicit `false` is a decline; anything else
+ * (including an answer-shaped object) is unavailable and must not grant.
+ */
+export function classifyOwnerAssertion(answer: unknown): OwnerAssertionOutcome {
+  if (answer === OWNER_ASSERTION_APPROVED || answer === undefined) return { kind: "approved" };
+  if (answer === false) return { kind: "declined", detail: "the owner declined the review START" };
+  return { kind: "unavailable", detail: "the owner assertion returned an unexpected answer; no approval is inferred" };
+}
+
+/** Q173-B: the adapter sends an owner-consent ask only through this marker. */
+export function isOwnerConsentAsk(request: unknown): boolean {
+  if (request === null || typeof request !== "object") return false;
+  const metadata = (request as { metadata?: unknown }).metadata;
+  return metadata !== null && typeof metadata === "object" &&
+    (metadata as Record<string, unknown>).ownerConsent === "yes";
+}
+
+/**
+ * Q173-B: classify a thrown host assertion. A recognized rejection/cancellation
+ * is a decline; everything else is unavailable. This is used ONLY to build a
+ * local refusal — a catch here can never return `approved`.
+ */
+export function classifyOwnerAssertionError(error: unknown): Exclude<OwnerAssertionOutcome, { kind: "approved" }> {
+  const record = (error ?? {}) as { code?: unknown; name?: unknown; message?: unknown };
+  const text = [record.code, record.name, record.message]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ")
+    .toLowerCase();
+  if (text.includes("permission.rejected") || text.includes("rejected") || text.includes("declined") ||
+      text.includes("denied") || text.includes("abort") || text.includes("cancel")) {
+    return { kind: "declined", detail: "the host owner prompt rejected or cancelled the request" };
+  }
+  return { kind: "unavailable", detail: "the host owner prompt could not be answered" };
+}
+
+function boundedText(value: unknown, what: string, max = 4096): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new HostToolAskError(`${what} must be a non-empty string`);
+  }
+  if (value.length > max) throw new HostToolAskError(`${what} exceeds the ${max}-character prompt bound`);
+  return value;
+}
+
+function fullCommit(value: unknown, what: string): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{40}$/.test(value)) {
+    throw new HostToolAskError(`${what} must be a full lowercase 40-hex commit id`);
+  }
+  return value;
+}
+
+function yesNo(value: unknown, what: string): string {
+  if (typeof value !== "boolean") throw new HostToolAskError(`${what} must be a boolean`);
+  return value ? "yes" : "no";
+}
+
+function boundedOptional(value: unknown, what: string, max = 4096): string | undefined {
+  if (value === undefined) return undefined;
+  return boundedText(value, what, max);
+}
+
+function listPreview(values: unknown, what: string): string {
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new HostToolAskError(`${what} must be a non-empty array`);
+  }
+  const items = values.map((entry) => boundedText(entry, what));
+  const text = items.join(", ");
+  if (text.length > 4096) throw new HostToolAskError(`${what} preview exceeds the 4096-character prompt bound`);
+  return text;
+}
+
+function chainStep(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return String(value);
+  if (typeof value === "string" && /^[0-9]{1,4}(\.[0-9]{1,4})?$/.test(value)) return value;
+  throw new HostToolAskError("chain step must be N or N.M");
+}
+
+/**
+ * Q173-B: build the owner prompt from the broker-resolved context. Every field
+ * is required unless the broker itself may omit it; a missing field, an
+ * out-of-bound value or an over-size prompt is a typed refusal, never a
+ * partially rendered ask. `tokenDigest` is deliberately absent: an FNV digest is
+ * not an identity and must never stand in for the real project/base/candidate
+ * fields below.
+ */
+export function buildReviewOwnerConsentAsk(context: OwnerApprovalContext): HostToolAsk {
+  if (context === null || typeof context !== "object" || Array.isArray(context)) {
+    throw new HostToolAskError("owner approval context must be an object");
+  }
+  const projectID = boundedText(context.projectID, "projectID", 256);
+  const projectRoot = boundedText(context.projectRoot, "projectRoot");
+  const projectDir = boundedText(
+    context.startArgs !== null && typeof context.startArgs === "object" &&
+      typeof (context.startArgs as Record<string, unknown>).projectDir === "string"
+      ? (context.startArgs as Record<string, unknown>).projectDir
+      : context.projectRoot,
+    "projectDir",
+  );
+  const baseRef = boundedText(context.baseRef, "baseRef", 1024);
+  const baseCommit = fullCommit(context.baseCommit, "baseCommit");
+  let candidate: string;
+  if (context.candidate !== null && typeof context.candidate === "object" && context.candidate.kind === "commit") {
+    candidate = `commit ${fullCommit(context.candidate.sha, "candidate.sha")}`;
+  } else if (context.candidate !== null && typeof context.candidate === "object" && context.candidate.kind === "branch") {
+    candidate = `branch ${boundedText(context.candidate.name, "candidate.name", 1024)}`;
+  } else {
+    throw new HostToolAskError("candidate must be a commit or branch identity");
+  }
+  const candidateTree = boundedText(context.candidateTree, "candidateTree");
+  const target = boundedText(context.target, "target");
+  const targetEvidence = boundedText(context.targetEvidence, "targetEvidence");
+  const sessionID = boundedText(context.sessionID, "sessionID", 64);
+  const agent = boundedText(context.agent, "agent", 128);
+  if (context.externalLenses === true) {
+    throw new HostToolAskError("an agentless external-lens start has no owner prompt");
+  }
+  if (context.workspaceOverlay && context.committedOnly) {
+    throw new HostToolAskError("review scope must not be both committed-only and a workspace overlay");
+  }
+  const scope = context.workspaceOverlay
+    ? "workspace overlay"
+    : context.projection === "staged"
+      ? "staged index"
+      : context.committedOnly
+        ? "committed range"
+        : "workspace";
+  const projected = context.projection === undefined ? "none" : boundedText(context.projection, "projection", 16);
+  if (projected !== "none" && projected !== "workspace" && projected !== "staged") {
+    throw new HostToolAskError("projection must be workspace or staged");
+  }
+  const untracked = (() => {
+    if (context.untrackedScope === undefined) return "not specified (provider default)";
+    if (context.untrackedScope === "exclude") {
+      return context.expectedUntrackedInventory === undefined
+        ? "excluded"
+        : `excluded; inventory ${boundedText(context.expectedUntrackedInventory, "expectedUntrackedInventory", 128)}`;
+    }
+    if (context.untrackedScope !== "select") throw new HostToolAskError("untrackedScope must be exclude or select");
+    const preview = listPreview(context.intendedUntracked, "intendedUntracked");
+    const inventory = boundedText(context.expectedUntrackedInventory, "expectedUntrackedInventory", 128);
+    if (!REVIEW_OWNER_INVENTORY_RE.test(inventory)) {
+      throw new HostToolAskError("expectedUntrackedInventory must be a sha256 inventory digest");
+    }
+    return `selected ${preview}; inventory ${inventory}`;
+  })();
+  const lenses = context.lenses === undefined
+    ? "provider default (no lenses named)"
+    : (() => {
+        const selected = boundedText(context.lenses, "lenses", 128);
+        if (!REVIEW_OWNER_LENSES_RE.test(selected)) throw new HostToolAskError("lenses must be a comma list of risk|resilience|readability|reliability");
+        const reason = boundedText(context.lensesReason, "lensesReason", 512);
+        return `${selected} — ${reason}`;
+      })();
+  const start = context.startArgs ?? {};
+  const chain: string[] = [];
+  if (context.chainID !== undefined) chain.push(`chain ${boundedText(context.chainID, "chainID", 256)}`);
+  const chainLabel = boundedOptional(start.chainLabel, "chainLabel", 256);
+  const chainStepText = chainStep(start.chainStep ?? start.n);
+  const chainRef = boundedOptional(start.chainRef, "chainRef", 1024);
+  const chainResult = boundedOptional(start.chainResult, "chainResult", 1024);
+  if (chainLabel !== undefined) chain.push(`label ${chainLabel}`);
+  if (chainStepText !== undefined) chain.push(`step ${chainStepText}`);
+  if (chainRef !== undefined) chain.push(`ref ${chainRef}`);
+  if (chainResult !== undefined) chain.push(`result ${chainResult}`);
+  const chainScope = chain.length === 0 ? "none (direct review start)" : chain.join("; ");
+  const details: Record<string, string | number> = {
+    headline: REVIEW_OWNER_CONSENT_HEADLINE,
+    consentText: REVIEW_OWNER_CONSENT_TEXT,
+    ownerConsent: "yes",
+    ownerOnly: "yes",
+    host_review_start: "one call",
+    projectID,
+    projectDir,
+    projectRoot,
+    baseRef,
+    baseCommit,
+    candidate,
+    candidateTree,
+    target,
+    targetEvidence,
+    scope,
+    projection: projected,
+    committedOnly: yesNo(context.committedOnly, "committedOnly"),
+    workspaceOverlay: yesNo(context.workspaceOverlay, "workspaceOverlay"),
+    untracked,
+    chain: chainScope,
+    lenses,
+    oneCall: "This approval covers exactly one START call; changed arguments, expiry, or a retry require the owner again.",
+    sessionID,
+    agent,
+  };
+  if (Buffer.byteLength(JSON.stringify(details), "utf8") > 16 * 1024) {
+    throw new HostToolAskError("owner consent prompt exceeds the 16 KiB bound");
+  }
+  return buildHostToolAsk({
+    permission: "host_review_start",
+    operation: "reviewStart",
+    summary: `${REVIEW_OWNER_CONSENT_HEADLINE} — one-call owner approval for ${projectID}`,
+    details,
+  });
+}

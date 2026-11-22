@@ -17,6 +17,7 @@
  *
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
+import { isOwnerConsentAsk, markOwnerApproval } from "../../plugins/lib/tool-runtime.ts";
 
 /** Structural twin of HostToolSpec (opencode/plugins/lib/tool-runtime.ts), without importing its zod dependency. */
 export interface HostToolSpecLike {
@@ -99,7 +100,15 @@ export function adaptToolSpec(name: string, spec: HostToolSpecLike, deps: V2Adap
         sessionID,
         agent,
         directory,
-        ask: (request) => deps.assertPermission(askToPermission(request, sessionID, agent)),
+        // Q173-B: retain promise forwarding (no fire-and-forget). A rejection
+        // propagates unchanged. Only the marked owner-consent ask is normalized:
+        // a void `permission.assert` becomes the internal approval sentinel so
+        // the shared classifier never guesses from truthiness; every other tool
+        // keeps the host's raw answer.
+        ask: (request) => {
+          const assertion = deps.assertPermission(askToPermission(request, sessionID, agent));
+          return isOwnerConsentAsk(request) ? assertion.then(markOwnerApproval) : assertion;
+        },
       });
       return resultToV2(result);
     },

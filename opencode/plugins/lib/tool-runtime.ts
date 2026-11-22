@@ -250,3 +250,151 @@ export function describeInlineReviewInput(
     inputJsonDigest: createHash("sha256").update(inputJson).digest("hex").slice(0, 16),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Q173-B: the shared two-phase owner consent plumbing. Both the V1 and V2
+// adapters consume these through the one `host_review_start` spec, so the
+// snapshot, the continuation parser, the prompt classifier and the local
+// refusal are defined exactly once. The prompt itself is built by
+// `buildReviewOwnerConsentAsk` in ./host-tool-approval.ts.
+// ---------------------------------------------------------------------------
+
+export {
+  OWNER_ASSERTION_APPROVED,
+  REVIEW_OWNER_CONSENT_HEADLINE,
+  REVIEW_OWNER_CONSENT_TEXT,
+  classifyOwnerAssertion,
+  classifyOwnerAssertionError,
+  isOwnerConsentAsk,
+  markOwnerApproval,
+  type OwnerApprovalContext,
+  type OwnerAssertionOutcome,
+  type OwnerConsentCandidate,
+  type OwnerConsentRequired,
+} from "./host-tool-approval.ts";
+import type {
+  OwnerApprovalContext,
+  OwnerConsentRequired,
+  OwnerAssertionOutcome,
+} from "./host-tool-approval.ts";
+
+/**
+ * Q173-B: the explicit public START allowlist. `consent` is absent because caller
+ * consent is never authority; `hostApproval` is absent because it is assembled
+ * by this handler only after the owner assertion; `chainID`/`externalLenses` are
+ * absent because the model schema never declares them, so a direct-execute call
+ * must not smuggle a broker selector through a public tool.
+ */
+export const REVIEW_START_PUBLIC_KEYS = [
+  "agent",
+  "contract",
+  "target",
+  "targetEvidence",
+  "projection",
+  "focus",
+  "lenses",
+  "lensesReason",
+  "untrackedScope",
+  "expectedUntrackedInventory",
+  "intendedUntracked",
+  "baseRef",
+  "committedOnly",
+  "workspaceOverlay",
+  "lineage",
+  "locale",
+  "policy",
+  "trace",
+] as const;
+
+export type ReviewStartPublicArgs = Partial<Record<(typeof REVIEW_START_PUBLIC_KEYS)[number], unknown>>;
+
+/**
+ * Q173-B: snapshot ONLY the public START keys. Every other key — including
+ * caller `consent`, the internal `hostApproval`, broker selectors and any
+ * direct-execute extra — is dropped before the first broker call.
+ */
+export function snapshotReviewStartArgs(args: unknown): ReviewStartPublicArgs {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("host_review_start arguments must be an object");
+  }
+  const source = args as Record<string, unknown>;
+  const snapshot: Record<string, unknown> = {};
+  for (const key of REVIEW_START_PUBLIC_KEYS) {
+    if (source[key] !== undefined) snapshot[key] = source[key];
+  }
+  if (typeof snapshot.baseRef !== "string" || snapshot.baseRef.length === 0) {
+    throw new Error("host_review_start requires baseRef");
+  }
+  return snapshot as ReviewStartPublicArgs;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Q173-B: parse the ONE continuation that may prompt. Any other result is the
+ * broker's normal answer and is returned untouched. A malformed
+ * `owner_consent_required` is a hard refusal (throw, no prompt); every other
+ * CONSENT_* code never enters the prompt path.
+ */
+export function parseOwnerConsentContinuation(result: unknown): OwnerConsentRequired | undefined {
+  if (!isRecord(result) || result.kind !== "owner_consent_required") return undefined;
+  if (result.code !== "CONSENT_OWNER_REQUIRED") {
+    throw new Error("owner_consent_required continuation carried an unexpected consent code");
+  }
+  if (typeof result.approvalID !== "string" || !/^[0-9a-f]{32}$/.test(result.approvalID)) {
+    throw new Error("owner_consent_required continuation carried no valid approvalID");
+  }
+  const context = result.approvalContext;
+  if (!isRecord(context)) throw new Error("owner_consent_required continuation carried no approval context");
+  for (const key of ["projectID", "projectRoot", "baseRef", "baseCommit", "sessionID"]) {
+    if (typeof context[key] !== "string" || (context[key] as string).length === 0) {
+      throw new Error(`owner_consent_required context is missing ${key}`);
+    }
+  }
+  if (!/^[0-9a-f]{40}$/.test(context.baseCommit as string)) {
+    throw new Error("owner_consent_required context does not carry a full base commit");
+  }
+  const candidate = context.candidate;
+  if (!isRecord(candidate) || (candidate.kind !== "commit" && candidate.kind !== "branch")) {
+    throw new Error("owner_consent_required context does not carry a candidate identity");
+  }
+  for (const key of ["committedOnly", "workspaceOverlay", "externalLenses"]) {
+    if (typeof context[key] !== "boolean") throw new Error(`owner_consent_required context is missing ${key}`);
+  }
+  return {
+    kind: "owner_consent_required",
+    code: "CONSENT_OWNER_REQUIRED",
+    approvalID: result.approvalID,
+    approvalContext: context as unknown as OwnerApprovalContext,
+  };
+}
+
+/**
+ * Q173-B: a plugin-LOCAL typed refusal. The broker wire has no producer for
+ * CONSENT_OWNER_DECLINED / CONSENT_OWNER_UNAVAILABLE (broker/src/types.ts:756-762
+ * reserves them for this handler), so this object is returned directly and the
+ * handler sends NO second reviewStart. It is deliberately not shaped like a
+ * broker result, and it deliberately carries NO approvalID: a live correlation
+ * ID returned to the model could be resubmitted as `hostApproval` in the same
+ * session and the broker would dispatch a declined start. The pending entry is
+ * left to its 10-minute TTL and is never disclosed.
+ */
+export interface OwnerConsentLocalResult {
+  kind: "owner_consent_local";
+  code: "CONSENT_OWNER_DECLINED" | "CONSENT_OWNER_UNAVAILABLE";
+  source: "plugin";
+  detail: string;
+}
+
+export function localOwnerConsentRefusal(
+  outcome: Exclude<OwnerAssertionOutcome, { kind: "approved" }>,
+): OwnerConsentLocalResult {
+  return {
+    kind: "owner_consent_local",
+    code: outcome.kind === "declined" ? "CONSENT_OWNER_DECLINED" : "CONSENT_OWNER_UNAVAILABLE",
+    source: "plugin",
+    detail: `${outcome.detail}; no granting reviewStart was sent, no pending correlation ID is disclosed, and the pending approval expires after its 10-minute TTL`,
+  };
+}

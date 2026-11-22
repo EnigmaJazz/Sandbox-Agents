@@ -22,6 +22,14 @@ import {
   buildReviewPersistAsk,
   buildSddArchiveComposeAsk,
   buildSddAttemptGrantAsk,
+  buildReviewOwnerConsentAsk,
+  OWNER_ASSERTION_APPROVED,
+  REVIEW_OWNER_CONSENT_HEADLINE,
+  REVIEW_OWNER_CONSENT_TEXT,
+  classifyOwnerAssertion,
+  classifyOwnerAssertionError,
+  isOwnerConsentAsk,
+  markOwnerApproval,
 } from "../../opencode/plugins/lib/host-tool-approval.ts";
 import { OPERATION_TIMEOUT_MS } from "../../opencode/plugins/lib/broker-client.ts";
 
@@ -396,6 +404,105 @@ describe("host tool ask metadata", () => {
       expect(ask.metadata.inputJsonDigest).toBe("abcd1234");
       expect(JSON.stringify(ask.metadata)).not.toContain("reviewer");
     });
+  });
+});
+
+describe("Q173-B owner consent prompt and assertion", () => {
+  const context = {
+    projectID: "repo",
+    projectRoot: "/work/project",
+    baseRef: "origin/main",
+    baseCommit: "a".repeat(40),
+    candidate: { kind: "commit" as const, sha: "b".repeat(40) },
+    candidateTree: "c".repeat(40),
+    target: "target-token",
+    targetEvidence: "v1:base-diff:staged:origin/main:tree:sha256:" + "d".repeat(64),
+    projection: "staged" as const,
+    committedOnly: false,
+    workspaceOverlay: false,
+    externalLenses: false,
+    untrackedScope: "select" as const,
+    expectedUntrackedInventory: `sha256:${"e".repeat(64)}`,
+    intendedUntracked: ["src/a.ts", "src/b.ts"],
+    lenses: "risk,reliability",
+    lensesReason: "one review of the staged range",
+    sessionID: "orch",
+    agent: "gentle-orchestrator",
+    startArgs: { projectDir: "/work/project", chainLabel: "change-a", chainStep: "2.1", chainRef: "refs/x", chainResult: "passed" },
+  };
+
+  test("renders the exact owner-only headline and required sentence", () => {
+    const ask = buildReviewOwnerConsentAsk(context);
+    expect(ask.permission).toBe("host_review_start");
+    expect(ask.patterns).toEqual(["*"]);
+    expect(ask.always).toEqual([]);
+    expect(String(ask.metadata.summary).startsWith(REVIEW_OWNER_CONSENT_HEADLINE)).toBe(true);
+    expect(ask.metadata.headline).toBe(REVIEW_OWNER_CONSENT_HEADLINE);
+    expect(ask.metadata.consentText).toBe(REVIEW_OWNER_CONSENT_TEXT);
+    expect(REVIEW_OWNER_CONSENT_TEXT).toBe(
+      "Approve only this review START; not sandbox_apply, host apply, commit, standing consent, or future retries. Tier 2 must not answer this prompt.",
+    );
+    expect(ask.metadata.ownerConsent).toBe("yes");
+    expect(ask.metadata.ownerOnly).toBe("yes");
+    expect(ask.metadata.hostOperation).toBe("reviewStart");
+    expect(ask.metadata).not.toHaveProperty("details");
+  });
+
+  test("names the real identity: project, base, candidate, target, scope, untracked and lenses", () => {
+    const ask = buildReviewOwnerConsentAsk(context);
+    expect(ask.metadata).toMatchObject({
+      projectID: "repo",
+      projectDir: "/work/project",
+      projectRoot: "/work/project",
+      baseRef: "origin/main",
+      baseCommit: "a".repeat(40),
+      candidate: `commit ${"b".repeat(40)}`,
+      candidateTree: "c".repeat(40),
+      target: "target-token",
+      targetEvidence: context.targetEvidence,
+      scope: "staged index",
+      projection: "staged",
+      committedOnly: "no",
+      workspaceOverlay: "no",
+      untracked: `selected src/a.ts, src/b.ts; inventory sha256:${"e".repeat(64)}`,
+      lenses: "risk,reliability — one review of the staged range",
+      sessionID: "orch",
+      agent: "gentle-orchestrator",
+      chain: "label change-a; step 2.1; ref refs/x; result passed",
+    });
+    // Q173-B: a short FNV digest is not identity and must not appear.
+    expect(ask.metadata).not.toHaveProperty("tokenDigest");
+    expect(JSON.stringify(ask.metadata)).not.toContain("tokenDigest");
+  });
+
+  test("fails closed on missing or ambiguous context, never a partial prompt", () => {
+    const noTarget = { ...context, target: undefined };
+    expect(() => buildReviewOwnerConsentAsk(noTarget as never)).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, agent: undefined } as never)).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, baseCommit: "abc" } as never)).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, externalLenses: true })).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, workspaceOverlay: true, committedOnly: true })).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, untrackedScope: "select", intendedUntracked: [] })).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, untrackedScope: "select", expectedUntrackedInventory: undefined })).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, lenses: "risk", lensesReason: undefined })).toThrow(HostToolAskError);
+    expect(() => buildReviewOwnerConsentAsk({ ...context, projectRoot: "x".repeat(4097) })).toThrow(HostToolAskError);
+  });
+
+  test("assertion normalization approves only void/sentinel; every other answer fails closed", () => {
+    expect(classifyOwnerAssertion(undefined)).toEqual({ kind: "approved" });
+    expect(classifyOwnerAssertion(OWNER_ASSERTION_APPROVED)).toEqual({ kind: "approved" });
+    expect(classifyOwnerAssertion(false).kind).toBe("declined");
+    for (const answer of [null, true, "yes", 1, {}, [], { approved: true }]) {
+      expect(classifyOwnerAssertion(answer).kind).toBe("unavailable");
+    }
+    expect(markOwnerApproval(undefined)).toBe(OWNER_ASSERTION_APPROVED);
+    expect(markOwnerApproval(false)).toBe(false);
+    expect(isOwnerConsentAsk({ metadata: { ownerConsent: "yes" } })).toBe(true);
+    expect(isOwnerConsentAsk({ metadata: {} })).toBe(false);
+    expect(isOwnerConsentAsk(null)).toBe(false);
+    expect(classifyOwnerAssertionError(Object.assign(new Error("permission.rejected"), { code: "permission.rejected" })).kind).toBe("declined");
+    expect(classifyOwnerAssertionError(Object.assign(new Error("cancelled"), { name: "AbortError" })).kind).toBe("declined");
+    expect(classifyOwnerAssertionError(new Error("no responder")).kind).toBe("unavailable");
   });
 });
 

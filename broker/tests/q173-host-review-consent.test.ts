@@ -14,7 +14,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readLineageOwner, recordLineageOwner } from "../src/advisor-lineages.ts";
@@ -34,6 +34,10 @@ import type { OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 import type { BrokerRequestEnvelope } from "../src/types.ts";
 import { ValidationError } from "../src/validation.ts";
+import {
+  REVIEW_OWNER_CONSENT_HEADLINE,
+  REVIEW_OWNER_CONSENT_TEXT,
+} from "../../opencode/plugins/lib/host-tool-approval.ts";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -339,9 +343,12 @@ test("R4: a valid direct commit record starts once with RESERVED + CONSUMED and 
   expect(started.status).toBe(0);
   expect(h.calls).toHaveLength(1);
   expect(h.calls[0]).toMatchObject({ consent: "granted", committedOnly: true, pinnedHead: h.tip });
-  const [record] = reviewConsentList(h.ctx, "repo").records;
-  expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
-  expect(record!.candidate).toEqual({ kind: "commit", sha: h.tip });
+  // Real store bytes written by the broker, not a helper-shaped success.
+  const record = storedConsent(h).records[0]!;
+  expect(record.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+  expect(record.candidate).toEqual({ kind: "commit", sha: h.tip });
+  expect(record.consumedAt).toBeDefined();
+  expect(record.events[2]!.lineage).toBe("review-lineage1");
 
   // The same fixture with no remaining pre-approval now needs the owner button:
   // the proof that the funded arm never created or consulted a prompt.
@@ -358,11 +365,10 @@ test("R4: a labelled chain record starts once with broker-selected granted", asy
   expect(h.calls).toHaveLength(1);
   expect(h.calls[0]).toMatchObject({ consent: "granted" });
   expect(h.calls[0]).not.toHaveProperty("chainID");
-  expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
-    "RECORDED",
-    "RESERVED",
-    "CONSUMED",
-  ]);
+  const record = storedConsent(h).records[0]!;
+  expect(record.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+  expect(record.consumedAt).toBeDefined();
+  expect(record.events[2]!.lineage).toBe("review-lineage1");
 });
 
 // ---------------------------------------------------------------------------
@@ -1221,4 +1227,687 @@ test("F2 residual: the 256-entry cap is a typed refusal, never an eviction", asy
   expect(started.status).toBe(0);
   expect(h.calls).toHaveLength(1);
   resetOwnerApprovalStore();
+});
+
+// ---------------------------------------------------------------------------
+// Q173-B (slice B) — the trusted host handler's bounded two-phase consent flow.
+//
+// The real `host_review_start` body runs in a child (zod is not a broker
+// dependency) through BOTH adapters against a real recording Unix socket. Only
+// the host prompt (`ask` / `assertPermission`) and the provider result are
+// scripted. Every negative arm has a same-harness success control.
+// ---------------------------------------------------------------------------
+
+const Q173B_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-lineage1" }, stderr: "" };
+
+function q173bContext(sessionID: string): Record<string, unknown> {
+  return {
+    projectID: "repo",
+    projectRoot: "/work/project",
+    baseRef: "origin/main",
+    baseCommit: "a".repeat(40),
+    candidate: { kind: "commit", sha: "a".repeat(40) },
+    candidateTree: "b".repeat(40),
+    target: "target-1",
+    targetEvidence: "evidence-1",
+    projection: "staged",
+    committedOnly: true,
+    workspaceOverlay: false,
+    externalLenses: false,
+    untrackedScope: "exclude",
+    expectedUntrackedInventory: `sha256:${"c".repeat(64)}`,
+    lenses: "risk,reliability",
+    lensesReason: "one review",
+    sessionID,
+    agent: "pm-odd",
+    startArgs: { projectDir: "/work/project", baseRef: "origin/main" },
+  };
+}
+
+const Q173B_CHILD = `
+import { mock } from "bun:test";
+const node = new Proxy({}, { get: () => () => node });
+mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => node }) }));
+mock.module("@opencode-ai/plugin", () => ({ tool: (d) => d }));
+const { reviewCaptureToolSpecs } = await import("./opencode/plugins/lib/tool-specs-review-capture.ts");
+const { adaptToolSpec } = await import("./opencode/plugins-v2/lib/v2-adapter.ts");
+const { default: sandboxToolsPlugin } = await import("./opencode/plugins/sandbox-tools.ts");
+const fs = await import("node:fs");
+const arm = process.env.ARM;
+const realSide = process.env.SIDE;
+const projectDir = process.env.PROJECT_DIR || "/work/project";
+const baseRef = process.env.BASE_REF || "origin/main";
+const inject = process.env.INJECT || "none";
+const askMode = process.env.ASK || "approve";
+const recordFile = process.env.RECORD_FILE;
+const spec = reviewCaptureToolSpecs.host_review_start;
+const baseArgs = { baseRef, target: "target-1", targetEvidence: "evidence-1", projection: "staged", committedOnly: true, lenses: "risk,reliability", lensesReason: "one review" };
+function wire(sessionID) {
+  if (!fs.existsSync(recordFile)) return [];
+  return fs.readFileSync(recordFile, "utf8").trim().split("\\n").filter(Boolean).map((line) => JSON.parse(line)).filter((r) => r.sessionID === sessionID);
+}
+function makeAsk(sessionID, captured) {
+  return async (request) => {
+    captured.push(request);
+    if (askMode === "reject") throw Object.assign(new Error("permission.rejected"), { code: "permission.rejected" });
+    if (arm === "deferred") {
+      const before = wire(sessionID).length;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      captured.push({ pendingBefore: before, pendingAfter: wire(sessionID).length });
+      return undefined;
+    }
+    if (arm === "reject-throw") throw Object.assign(new Error("permission.rejected"), { code: "permission.rejected" });
+    if (arm === "reject-false") return false;
+    if (arm === "unexpected") return { approved: true };
+    if (arm === "unavailable") throw new Error("no responder");
+    if (arm === "cancel") throw Object.assign(new Error("cancelled"), { name: "AbortError" });
+    return undefined;
+  };
+}
+function v1(sessionID, captured) {
+  return async (args) => {
+    const tool = sandboxToolsPlugin().tool.host_review_start;
+    return tool.execute(args, { sessionID, agent: "pm-odd", directory: projectDir, ask: makeAsk(sessionID, captured) });
+  };
+}
+function v2(sessionID, captured) {
+  const tool = adaptToolSpec("host_review_start", spec, {
+    toInputSchema: (args) => args,
+    bindSessionAgent: async () => {},
+    assertPermission: (request) => makeAsk(sessionID, captured)(request),
+    sessionDirectory: async () => projectDir,
+  });
+  return async (args) => tool.execute(args, { sessionID, agent: "pm-odd" });
+}
+async function attempt(execute, args) {
+  try { return { result: await execute(args) }; }
+  catch (error) { return { error: { message: String(error && error.message), code: error && error.code ? error.code : null } }; }
+}
+const out = {
+  arm,
+  side: realSide || null,
+  declaresHostApproval: Object.keys(spec.args).indexOf("hostApproval") !== -1,
+  declaresConsent: Object.keys(spec.args).indexOf("consent") !== -1,
+  declaresChainID: Object.keys(spec.args).indexOf("chainID") !== -1,
+};
+if (realSide) {
+  const session = arm + "-" + realSide;
+  const captured = [];
+  const forged = Object.assign({}, baseArgs);
+  if (inject === "consent" || inject === "both") forged.consent = "granted";
+  if (inject === "hostApproval" || inject === "both") forged.hostApproval = { approvalID: "0".repeat(32) };
+  out.result = await attempt(realSide === "v1" ? v1(session, captured) : v2(session, captured), forged);
+  out.asked = captured.filter((c) => !c || c.pendingBefore === undefined).length;
+  out.wire = wire(session);
+} else if (arm === "r5") {
+  const session = "r5";
+  const ask1 = []; const ask2 = []; const ask3 = [];
+  out.exec1 = await attempt(v1(session, ask1), baseArgs);
+  const tool2 = sandboxToolsPlugin().tool.host_review_start;
+  try {
+    out.exec2 = { result: await tool2.execute(baseArgs, { sessionID: session, agent: "pm-odd", directory: "/work/project", ask: async (request) => { ask2.push(request); throw Object.assign(new Error("permission.rejected"), { code: "permission.rejected" }); } }) };
+  } catch (error) { out.exec2 = { error: { message: String(error && error.message) } }; }
+  out.exec3 = await attempt(v1(session, ask3), baseArgs);
+  out.asks = [ask1.length, ask2.length, ask3.length];
+  out.wire = wire(session);
+} else {
+  const v1Session = arm + "-v1";
+  const v1Captured = [];
+  const forged = Object.assign({}, baseArgs, { consent: "granted", hostApproval: { approvalID: "0".repeat(32) } });
+  out.v1 = await attempt(v1(v1Session, v1Captured), arm === "forged" ? forged : baseArgs);
+  out.v1Asked = v1Captured.filter((c) => !c || c.pendingBefore === undefined).length;
+  out.v1Capture = v1Captured;
+  out.v1Wire = wire(v1Session);
+  const v2Session = arm + "-v2";
+  const v2Captured = [];
+  out.v2 = await attempt(v2(v2Session, v2Captured), baseArgs);
+  out.v2Asked = v2Captured.filter((c) => !c || c.pendingBefore === undefined).length;
+  out.v2Capture = v2Captured;
+  out.v2Wire = wire(v2Session);
+}
+console.log(JSON.stringify(out));
+const { client } = await import("./opencode/plugins/lib/tool-runtime.ts");
+(await client()).close();
+`;
+
+interface Q173BWire {
+  sessionID: string;
+  grant: boolean;
+  responded: "start" | "continuation" | "error";
+  approvalID?: string;
+  payload: Record<string, unknown>;
+}
+
+async function runQ173BArm(arm: string): Promise<{ facts: any; records: Q173BWire[] }> {
+  const dir = mkdtempSync(join(tmpdir(), `q173b-${arm}-`));
+  const recordFile = join(dir, "wire.ndjson");
+  const socketPath = join(dir, "broker.sock");
+  writeFileSync(recordFile, "");
+  let sequence = 0;
+  const grantCounts = new Map<string, number>();
+  const buffers = new WeakMap<object, Buffer>();
+  const server = Bun.listen({
+    unix: socketPath,
+    socket: {
+      data(sock, chunk) {
+        let rx = Buffer.concat([buffers.get(sock) ?? Buffer.alloc(0), Buffer.from(chunk)]);
+        let newline: number;
+        while ((newline = rx.indexOf(0x0a)) !== -1) {
+          const line = rx.subarray(0, newline).toString("utf8");
+          rx = rx.subarray(newline + 1);
+          if (line.trim().length === 0) continue;
+          const request = JSON.parse(line) as { id: string; sessionID: string; payload?: Record<string, unknown> };
+          const payload = request.payload ?? {};
+          const grant = payload.hostApproval !== undefined;
+          let response: Record<string, unknown>;
+          let responded: Q173BWire["responded"];
+          let approvalID: string | undefined;
+          if (!grant) {
+            sequence += 1;
+            approvalID = sequence.toString(16).padStart(32, "0");
+            response = {
+              version: 1,
+              id: request.id,
+              ok: true,
+              result: {
+                kind: "owner_consent_required",
+                code: "CONSENT_OWNER_REQUIRED",
+                approvalID,
+                approvalContext: q173bContext(request.sessionID),
+              },
+            };
+            responded = "continuation";
+          } else {
+            const count = (grantCounts.get(request.sessionID) ?? 0) + 1;
+            grantCounts.set(request.sessionID, count);
+            if (request.sessionID === "r5" && count === 1) {
+              response = {
+                version: 1,
+                id: request.id,
+                ok: false,
+                error: { code: "CONSENT_APPROVAL_STALE", message: "the owner approval expired" },
+              };
+              responded = "error";
+            } else {
+              response = { version: 1, id: request.id, ok: true, result: Q173B_START };
+              responded = "start";
+            }
+          }
+          appendFileSync(
+            recordFile,
+            `${JSON.stringify({ sessionID: request.sessionID, payload, grant, responded, ...(approvalID ? { approvalID } : {}) })}\n`,
+          );
+          sock.write(`${JSON.stringify(response)}\n`);
+        }
+        buffers.set(sock, rx);
+      },
+    },
+  });
+  let child: ReturnType<typeof Bun.spawn> | null = null;
+  try {
+    child = Bun.spawn(["bun", "-e", Q173B_CHILD], {
+      cwd: `${import.meta.dir}/../..`,
+      env: { ...process.env, ARM: arm, BROKER_SOCKET: socketPath, RECORD_FILE: recordFile },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (exitCode !== 0) throw new Error(`q173b ${arm} child failed: ${stderr}`);
+    const line = stdout.trim().split("\n").pop();
+    if (line === undefined) throw new Error("q173b child produced no output");
+    const records = readFileSync(recordFile, "utf8").trim().split("\n").filter(Boolean).map((entry) => JSON.parse(entry) as Q173BWire);
+    return { facts: JSON.parse(line), records };
+  } finally {
+    child?.kill();
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+interface Q173BRealRun {
+  facts: any;
+  records: Q173BWire[];
+  h: Harness;
+}
+
+/**
+ * Drives the REAL broker `buildReviewStartOp` fixture from the plugin child over
+ * a real recording Unix socket. Only the host prompt (ask/assertPermission) and
+ * the provider runtime are stand-ins; the consent store, owner-approval store,
+ * git identity, ownership writes and audit bytes are the real broker's.
+ */
+async function runQ173BRealSide(opts: {
+  arm: string;
+  side: "v1" | "v2";
+  inject?: "none" | "consent" | "hostApproval" | "both";
+  ask?: "approve" | "reject";
+  prepare?: (h: Harness) => void;
+  existing?: Harness;
+}): Promise<Q173BRealRun> {
+  const h = opts.existing ?? harness();
+  const session = `${opts.arm}-${opts.side}`;
+  h.store.touch(session, { agent: "gentle-orchestrator" });
+  opts.prepare?.(h);
+  const dir = mkdtempSync(join(h.base, "wire-"));
+  const recordFile = join(dir, "wire.ndjson");
+  const socketPath = join(dir, "broker.sock");
+  writeFileSync(recordFile, "");
+  const op = buildReviewStartOp(h.sddCtx);
+  const buffers = new WeakMap<object, Buffer>();
+  const server = Bun.listen({
+    unix: socketPath,
+    socket: {
+      data(sock, chunk) {
+        let rx = Buffer.concat([buffers.get(sock) ?? Buffer.alloc(0), Buffer.from(chunk)]);
+        let newline: number;
+        while ((newline = rx.indexOf(0x0a)) !== -1) {
+          const line = rx.subarray(0, newline).toString("utf8");
+          rx = rx.subarray(newline + 1);
+          if (line.trim().length === 0) continue;
+          const request = JSON.parse(line) as {
+            id: string;
+            sessionID: string;
+            agent?: string;
+            payload?: Record<string, unknown>;
+          };
+          const payload = request.payload ?? {};
+          const grant = payload.hostApproval !== undefined;
+          void (async () => {
+            let response: Record<string, unknown>;
+            let responded: Q173BWire["responded"];
+            let approvalID: string | undefined;
+            try {
+              const result = (await op({
+                version: 1,
+                id: request.id,
+                operation: "reviewStart",
+                sessionID: request.sessionID,
+                ...(request.agent === undefined ? {} : { agent: request.agent }),
+                payload,
+              } as BrokerRequestEnvelope)) as unknown as Record<string, unknown>;
+              approvalID = result.kind === "owner_consent_required" ? (result.approvalID as string) : undefined;
+              responded = approvalID === undefined ? "start" : "continuation";
+              response = { version: 1, id: request.id, ok: true, result };
+            } catch (error) {
+              responded = "error";
+              response = {
+                version: 1,
+                id: request.id,
+                ok: false,
+                error: {
+                  code: (error as { code?: string }).code ?? "internal",
+                  message: error instanceof Error ? error.message : String(error),
+                },
+              };
+            }
+            appendFileSync(
+              recordFile,
+              `${JSON.stringify({ sessionID: request.sessionID, payload, grant, responded, ...(approvalID ? { approvalID } : {}) })}\n`,
+            );
+            sock.write(`${JSON.stringify(response)}\n`);
+          })();
+        }
+        buffers.set(sock, rx);
+      },
+    },
+  });
+  let child: ReturnType<typeof Bun.spawn> | null = null;
+  try {
+    child = Bun.spawn(["bun", "-e", Q173B_CHILD], {
+      cwd: `${import.meta.dir}/../..`,
+      env: {
+        ...process.env,
+        ARM: opts.arm,
+        SIDE: opts.side,
+        PROJECT_DIR: h.repo,
+        BASE_REF: BASE,
+        INJECT: opts.inject ?? "none",
+        ASK: opts.ask ?? "approve",
+        BROKER_SOCKET: socketPath,
+        RECORD_FILE: recordFile,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (exitCode !== 0) throw new Error(`q173b real ${opts.arm}/${opts.side} child failed: ${stderr}`);
+    const line = stdout.trim().split("\n").pop();
+    if (line === undefined) throw new Error("q173b real child produced no output");
+    const records = readFileSync(recordFile, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((entry) => JSON.parse(entry) as Q173BWire);
+    return { facts: JSON.parse(line), records, h };
+  } finally {
+    child?.kill();
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+interface StoredConsent {
+  records: Array<{
+    label: string;
+    candidate?: { kind: string; sha?: string; name?: string };
+    consumedAt?: string;
+    events: Array<{ event: string; lineage?: string; reason?: string; candidate?: unknown }>;
+  }>;
+}
+
+/** The consent audit exactly as the REAL broker wrote it, read from raw bytes. */
+function storedConsent(h: Harness): StoredConsent {
+  return JSON.parse(readFileSync(consentFile(h), "utf8")) as StoredConsent;
+}
+
+function q173bPrompt(facts: any, side: "v1" | "v2"): Record<string, any> {
+  const capture = (side === "v1" ? facts.v1Capture : facts.v2Capture)[0];
+  return capture.metadata;
+}
+
+function q173bResult(value: unknown): any {
+  if (typeof value === "string") return JSON.parse(value);
+  if (value !== null && typeof value === "object" && typeof (value as { content?: unknown }).content === "string") {
+    return JSON.parse((value as { content: string }).content);
+  }
+  throw new Error(`unexpected tool result shape: ${JSON.stringify(value)}`);
+}
+
+test("R1/R2: a real owner approval sends exactly one grant with the broker ID; tokens/base/evidence unchanged (V1+V2)", async () => {
+  const { facts } = await runQ173BArm("approve");
+  expect(facts.declaresHostApproval).toBe(false);
+  expect(facts.declaresConsent).toBe(true);
+  for (const side of ["v1", "v2"] as const) {
+    const outcome = facts[side];
+    expect(outcome.error).toBeUndefined();
+    expect(q173bResult(outcome.result).json.lineage_id).toBe("review-lineage1");
+    expect(facts[`${side}Asked`]).toBe(1);
+    const wire = facts[`${side}Wire`] as Q173BWire[];
+    expect(wire).toHaveLength(2);
+    const [first, grant] = wire;
+    expect(first!.grant).toBe(false);
+    expect(first!.responded).toBe("continuation");
+    expect(first!.payload).not.toHaveProperty("consent");
+    expect(first!.payload).not.toHaveProperty("hostApproval");
+    expect(grant!.grant).toBe(true);
+    expect(grant!.responded).toBe("start");
+    expect(grant!.payload.consent).toBe("granted");
+    expect(grant!.payload.hostApproval).toEqual({ approvalID: first!.approvalID });
+    for (const key of ["baseRef", "target", "targetEvidence", "projection", "committedOnly", "lenses", "lensesReason"]) {
+      expect(grant!.payload[key]).toEqual(first!.payload[key]);
+    }
+    const prompt = q173bPrompt(facts, side);
+    expect(prompt.headline).toBe(REVIEW_OWNER_CONSENT_HEADLINE);
+    expect(prompt.consentText).toBe(REVIEW_OWNER_CONSENT_TEXT);
+    expect(prompt.projectRoot).toBe("/work/project");
+    expect(prompt.baseCommit).toBe("a".repeat(40));
+    expect(prompt.target).toBe("target-1");
+    expect(prompt.targetEvidence).toBe("evidence-1");
+    expect(prompt.sessionID).toBe(side === "v1" ? "approve-v1" : "approve-v2");
+    expect(prompt.agent).toBe("pm-odd");
+    expect(prompt.oneCall).toContain("exactly one START call");
+    expect(prompt).not.toHaveProperty("tokenDigest");
+  }
+});
+
+test("R2: a deferred owner assertion makes zero second calls while pending, then exactly one (V1+V2)", async () => {
+  const { facts } = await runQ173BArm("deferred");
+  for (const side of ["v1", "v2"] as const) {
+    expect(facts[side].error).toBeUndefined();
+    const captures = facts[`${side}Capture`] as any[];
+    const pending = captures.find((entry) => entry && entry.pendingBefore !== undefined);
+    expect(pending).toBeDefined();
+    expect(pending.pendingBefore).toBe(1);
+    expect(pending.pendingAfter).toBe(1);
+    const wire = facts[`${side}Wire`] as Q173BWire[];
+    expect(wire).toHaveLength(2);
+    expect(wire[1]!.payload.hostApproval).toEqual({ approvalID: wire[0]!.approvalID });
+  }
+});
+
+test("R1: a model-supplied consent/hostApproval is dropped before the first call and cannot mint", async () => {
+  const { facts } = await runQ173BArm("forged");
+  for (const side of ["v1", "v2"] as const) {
+    const wire = facts[`${side}Wire`] as Q173BWire[];
+    expect(wire[0]!.payload).not.toHaveProperty("consent");
+    expect(wire[0]!.payload).not.toHaveProperty("hostApproval");
+    expect(wire[1]!.payload.consent).toBe("granted");
+    expect(wire[1]!.payload.hostApproval).toEqual({ approvalID: wire[0]!.approvalID });
+    expect((wire[1]!.payload.hostApproval as { approvalID: string }).approvalID).not.toBe("0".repeat(32));
+  }
+});
+
+test("R4: a REAL Q162 direct record funds one START with zero prompts and real audit bytes (V1+V2)", async () => {
+  for (const side of ["v1", "v2"] as const) {
+    const { facts, h } = await runQ173BRealSide({
+      arm: "r4-direct",
+      side,
+      prepare: (fixture) => {
+        // REAL Q162 direct record, written by the real consent store.
+        recordCommit(fixture, fixture.tip);
+        // A REAL labelled-chain record coexists in the same store. The public
+        // START schema has no chainID (asserted below), so the plugin can never
+        // name it; the broker-side R4 test covers that arm at the broker boundary.
+        recordLabel(fixture, ["change-a"]);
+        chainWith(fixture, "repo", "change-a");
+      },
+    });
+    expect(facts.declaresHostApproval).toBe(false);
+    expect(facts.declaresChainID).toBe(false);
+    expect(facts.result.error).toBeUndefined();
+    expect(q173bResult(facts.result.result).json.lineage_id).toBe("review-lineage1");
+    // The assertion spy is the host prompt: a pre-approved start never asks.
+    expect(facts.asked).toBe(0);
+    const wire = facts.wire as Q173BWire[];
+    expect(wire).toHaveLength(1);
+    expect(wire[0]!.responded).toBe("start");
+    expect(wire[0]!.grant).toBe(false);
+    expect(wire[0]!.payload).not.toHaveProperty("consent");
+    expect(wire[0]!.payload).not.toHaveProperty("hostApproval");
+    // The REAL provider runtime starts exactly once, on broker-selected consent.
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({ consent: "granted", committedOnly: true, pinnedHead: h.tip });
+    // Read the audit from the store BYTES the broker wrote, never a success shape
+    // synthesized by the test.
+    const stored = storedConsent(h);
+    const direct = stored.records.find(
+      (record) => record.candidate?.kind === "commit" && record.candidate.sha === h.tip,
+    );
+    expect(direct).toBeDefined();
+    expect(direct!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+    expect(direct!.consumedAt).toBeDefined();
+    expect(direct!.events[2]!.lineage).toBe("review-lineage1");
+    const chain = stored.records.find((record) => record.candidate === undefined);
+    expect(chain!.events.map((event) => event.event)).toEqual(["RECORDED"]);
+    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeDefined();
+  }
+});
+
+test("R4: a moved pinned HEAD through the REAL fixture refuses with zero START and real CONSUME_FAILED bytes", async () => {
+  const h = harness();
+  recordCommit(h, h.tip);
+  const original = h.ctx.git.spawn;
+  let headCalls = 0;
+  h.ctx.git.spawn = async (argv, opts) => {
+    if (argv[0] === "git" && argv.includes("HEAD^{commit}")) {
+      headCalls += 1;
+      // The direct path reads HEAD to reserve, then re-reads it at the pin
+      // re-verify immediately before dispatch. Move it on that second read.
+      if (headCalls === 2) {
+        writeFileSync(join(h.repo, "src", "a.txt"), "moved before dispatch\n");
+        commitAll(h.repo, "moved before dispatch");
+      }
+    }
+    return original(argv, opts);
+  };
+  const { facts } = await runQ173BRealSide({ arm: "r4-pin", side: "v1", existing: h, ask: "approve" });
+  expect(facts.result.error).toBeDefined();
+  expect(String(facts.result.error.message)).toMatch(/moved before dispatch|no longer the repository HEAD/);
+  expect(h.calls).toHaveLength(0);
+  const wire = facts.wire as Q173BWire[];
+  expect(wire).toHaveLength(1);
+  expect(wire[0]!.responded).toBe("error");
+  // The pin failure is completed in the real store, not left dangling.
+  const record = storedConsent(h).records[0]!;
+  expect(record.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+  expect(record.consumedAt).toBeDefined();
+});
+
+/**
+ * F1: a plugin-local refusal must not disclose the pending correlation ID. Deep
+ * scan every key and string plus the serialized form, so neither a renamed key
+ * nor a nested value can smuggle it to the model.
+ */
+function assertNoApprovalID(value: unknown, continuationIDs: readonly string[]): void {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  for (const id of continuationIDs) expect(serialized, "serialized refusal").not.toContain(id);
+  expect(serialized, "serialized refusal").not.toMatch(/[0-9a-f]{32}/);
+  const walk = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((entry, index) => walk(entry, `${path}[${index}]`));
+      return;
+    }
+    if (node !== null && typeof node === "object") {
+      for (const [key, entry] of Object.entries(node)) {
+        expect(key, `${path} key`).not.toMatch(/approval/i);
+        walk(entry, `${path}.${key}`);
+      }
+      return;
+    }
+    if (typeof node === "string") expect(node, path).not.toMatch(/[0-9a-f]{32}/);
+  };
+  walk(value, "$");
+}
+
+const Q173B_REJECTIONS: Array<[string, string]> = [
+  ["reject-throw", "CONSENT_OWNER_DECLINED"],
+  ["reject-false", "CONSENT_OWNER_DECLINED"],
+  ["cancel", "CONSENT_OWNER_DECLINED"],
+  ["unexpected", "CONSENT_OWNER_UNAVAILABLE"],
+  ["unavailable", "CONSENT_OWNER_UNAVAILABLE"],
+];
+
+for (const [arm, code] of Q173B_REJECTIONS) {
+  test(`R3 ${arm}: a non-void owner answer is a typed local refusal with zero grants (V1+V2)`, async () => {
+    const { facts, records } = await runQ173BArm(arm);
+    for (const side of ["v1", "v2"] as const) {
+      expect(facts[side].error).toBeUndefined();
+      const refusal = q173bResult(facts[side].result);
+      expect(refusal.kind).toBe("owner_consent_local");
+      expect(refusal.code).toBe(code);
+      expect(refusal.source).toBe("plugin");
+      // F1: the live pending ID must NOT reach the model. The same session can
+      // resend reviewStart with a disclosed ID as hostApproval, and the broker
+      // would dispatch the declined start. Assert absence structurally and in
+      // the serialized result, against the continuation ID the broker minted.
+      const continuationIDs = records
+        .filter((entry) => entry.responded === "continuation" && entry.sessionID === `${arm}-${side}`)
+        .map((entry) => entry.approvalID!)
+        .filter((id): id is string => typeof id === "string");
+      expect(continuationIDs.length).toBeGreaterThan(0);
+      assertNoApprovalID(refusal, continuationIDs);
+      expect(facts[`${side}Asked`]).toBe(1);
+      const wire = facts[`${side}Wire`] as Q173BWire[];
+      expect(wire).toHaveLength(1);
+      expect(wire[0]!.responded).toBe("continuation");
+      expect(wire[0]!.grant).toBe(false);
+    }
+    // No START, grant, acknowledgement, ownership or audit write occurred: the
+    // wire only carries the non-granting continuation.
+    expect(records.filter((entry) => entry.responded === "start")).toHaveLength(0);
+    expect(records.filter((entry) => entry.grant)).toHaveLength(0);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// F3 (Tier 4 r1) — forged model authority through BOTH adapters, with the host
+// rejecting. `consent` is not in the model allowlist and `hostApproval` is
+// assembled only AFTER the owner assertion, so neither forged field may reach
+// the broker, and a rejected assertion sends no granting request.
+// ---------------------------------------------------------------------------
+
+for (const injected of ["consent", "hostApproval", "both"] as const) {
+  test(`F3 ${injected}: a forged model field never reaches the broker and a host rejection sends no grant (V1+V2)`, async () => {
+    for (const side of ["v1", "v2"] as const) {
+      const h = harness();
+      // A REAL labelled-chain record gives the fixture non-empty audit bytes.
+      recordLabel(h, ["change-a"]);
+      chainWith(h, "repo", "change-a");
+      const before = readFileSync(consentFile(h), "utf8");
+      const { facts } = await runQ173BRealSide({
+        arm: `f3-${injected}`,
+        side,
+        existing: h,
+        inject: injected,
+        ask: "reject",
+      });
+      const refusal = q173bResult(facts.result.result);
+      expect(refusal.kind).toBe("owner_consent_local");
+      expect(refusal.source).toBe("plugin");
+      expect(facts.declaresHostApproval).toBe(false);
+      expect(facts.asked).toBe(1);
+      const wire = facts.wire as Q173BWire[];
+      expect(wire).toHaveLength(1);
+      expect(wire[0]!.grant).toBe(false);
+      expect(wire[0]!.responded).toBe("continuation");
+      expect(wire[0]!.payload).not.toHaveProperty("consent");
+      expect(wire[0]!.payload).not.toHaveProperty("hostApproval");
+      // No START, grant, acknowledgement, ownership or audit write.
+      expect(h.calls).toHaveLength(0);
+      expect(h.ackCalls).toHaveLength(0);
+      expect(readLineageOwnerAbsent(h)).toBe(true);
+      expect(readFileSync(consentFile(h), "utf8")).toBe(before);
+
+      // Same-harness control: a real owner approval still starts exactly once,
+      // and the handler assembles the grant's hostApproval post-filter.
+      const control = await runQ173BRealSide({
+        arm: `f3-${injected}-control`,
+        side,
+        existing: h,
+        inject: "none",
+        ask: "approve",
+      });
+      expect(q173bResult(control.facts.result.result).json.lineage_id).toBe("review-lineage1");
+      expect(control.facts.asked).toBe(1);
+      const controlWire = control.facts.wire as Q173BWire[];
+      expect(controlWire).toHaveLength(2);
+      expect(controlWire[1]!.grant).toBe(true);
+      expect((controlWire[1]!.payload.hostApproval as { approvalID: string }).approvalID).not.toBe("0".repeat(32));
+      expect(h.calls).toHaveLength(1);
+      expect(h.ackCalls).toHaveLength(0);
+      // Neither arm spent the labelled-chain record: its bytes are unchanged.
+      expect(readFileSync(consentFile(h), "utf8")).toBe(before);
+      expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeDefined();
+    }
+  });
+}
+
+test("R5: a second-call refusal is terminal; a no-approval retry cannot START; a fresh approval starts once", async () => {
+  const { facts } = await runQ173BArm("r5");
+  expect(facts.exec1.error.code).toBe("CONSENT_APPROVAL_STALE");
+  const refused = q173bResult(facts.exec2.result);
+  expect(refused.kind).toBe("owner_consent_local");
+  expect(refused.code).toBe("CONSENT_OWNER_DECLINED");
+  expect(q173bResult(facts.exec3.result).json.lineage_id).toBe("review-lineage1");
+  expect(facts.asks).toEqual([1, 1, 1]);
+  const wire = facts.wire as Q173BWire[];
+  expect(wire).toHaveLength(5);
+  const grants = wire.filter((entry) => entry.grant);
+  expect(grants).toHaveLength(2);
+  expect(grants[0]!.responded).toBe("error");
+  expect(grants[1]!.responded).toBe("start");
+  const continuations = wire.filter((entry) => entry.responded === "continuation");
+  expect(new Set(continuations.map((entry) => entry.approvalID)).size).toBe(3);
+  // The failed approval ID is never retried: every grant carries a distinct,
+  // fresh broker ID minted by the preceding continuation.
+  expect(grants[0]!.payload.hostApproval).toEqual({ approvalID: continuations[0]!.approvalID });
+  expect(grants[1]!.payload.hostApproval).toEqual({ approvalID: continuations[2]!.approvalID });
 });

@@ -10,8 +10,8 @@ import {
   buildReviewCaptureResultAsk,
   buildReviewCaptureUnachievableAsk,
   buildReviewCaptureValidationAsk,
+  buildReviewOwnerConsentAsk,
   buildReviewRecoverAsk,
-  buildReviewStartAsk,
   buildReviewValidateAsk,
 } from "./host-tool-approval.ts";
 import {
@@ -38,6 +38,11 @@ import {
   reviewCorrectionLinesArg,
   describeReviewInput,
   describeInlineReviewInput,
+  snapshotReviewStartArgs,
+  parseOwnerConsentContinuation,
+  classifyOwnerAssertion,
+  classifyOwnerAssertionError,
+  localOwnerConsentRefusal,
 } from "./tool-runtime.ts";
 
 export const reviewCaptureToolSpecs = {
@@ -80,13 +85,54 @@ export const reviewCaptureToolSpecs = {
       trace: reviewTokenArg.optional(),
     },
     execute: async (args, ctx) => {
-      await ctx.ask(buildReviewStartAsk(args));
+      const projectDir = currentProjectDirectory(ctx.directory);
+      // Q173-B: ONE public snapshot. Caller `consent`, the internal
+      // `hostApproval`, broker selectors (chainID/externalLenses) and every
+      // direct-execute extra are dropped before the first broker call.
+      //
+      // Ordering caveat (owner deployment): the config fragments still mark
+      // `host_review_start` as `ask`, so a deployed V1 host may prompt BEFORE
+      // this handler runs. That pre-handler prompt is not this bounded owner
+      // assertion, so V1 is unsupported until the fragment defers to the
+      // handler. The policy is not weakened here, and no V1/V2 parity is
+      // claimed from shared source alone.
+      const publicArgs = snapshotReviewStartArgs(args);
       const c = await client();
-      const result = await c.request("reviewStart", ctx.sessionID, {
-        projectDir: currentProjectDirectory(ctx.directory),
-        ...args,
+      // Phase 1: a Q162 pre-approval returns the normal provider result with
+      // ZERO prompts. Otherwise the broker returns its typed owner continuation
+      // (a return, never a throw). Any other broker throw escapes here.
+      const first = await c.request("reviewStart", ctx.sessionID, { projectDir, ...publicArgs }, ctx.agent);
+      const continuation = parseOwnerConsentContinuation(first);
+      if (continuation === undefined) return JSON.stringify(first, null, 2);
+      // Phase 2: the prompt is built ONLY from the broker-resolved context, so
+      // no caller-supplied field can become prompt text.
+      let answer: unknown;
+      try {
+        answer = await ctx.ask(buildReviewOwnerConsentAsk(continuation.approvalContext));
+      } catch (error) {
+        // A throw is never approval: it becomes a plugin-local typed refusal and
+        // no granting reviewStart is sent.
+        return JSON.stringify(
+          localOwnerConsentRefusal(classifyOwnerAssertionError(error)),
+          null,
+          2,
+        );
+      }
+      const outcome = classifyOwnerAssertion(answer);
+      if (outcome.kind !== "approved") {
+        return JSON.stringify(localOwnerConsentRefusal(outcome), null, 2);
+      }
+      // Phase 3: exactly ONE granting call with the saved public args. The
+      // approvalID is assembled here, is absent from the model schema, and never
+      // enters the tool output. A second-call refusal (stale/expired/invalid)
+      // escapes and is never retried or re-entered.
+      const started = await c.request("reviewStart", ctx.sessionID, {
+        projectDir,
+        ...publicArgs,
+        consent: "granted",
+        hostApproval: { approvalID: continuation.approvalID },
       }, ctx.agent);
-      return JSON.stringify(result, null, 2);
+      return JSON.stringify(started, null, 2);
     },
   }),
 
