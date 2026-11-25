@@ -1,4 +1,4 @@
-# Manual verification — Gates 0–10
+# Manual verification — Gates 0–12
 
 Status: the OpenCode V2 cutover is complete (owner-attested, before
 2026-11-01). Manual gate sign-off remains user-owned; do not infer completion
@@ -275,3 +275,38 @@ bun build --target=bun src/main.ts                       # must compile
 Rollback: remove the installed plugin file and the six `asi-review-*` agent
 entries, then restart. The previous loud `binding_invalid` refusal returns; no
 persisted schema changes remain.
+
+## Gate 12 — V2 reviewer relay isolation and background capture (S17, MANUAL — user completes)
+
+Status: **prepared, not installed.** Gate 11 covers the V1 entry; this gate is
+the V2 entry and is NOT satisfied by V1 results. Agents ran the unit and build
+gates below; the USER performs every install and live-transport step. Per
+AGENTS.md constraint 3, agents never self-certify a manual gate.
+
+```sh
+cd /home/james/agent-sandbox-integration
+git status                                   # only repo-local changes
+cd broker && bun test                        # unit tests must pass
+bun build --target=bun src/main.ts           # must compile
+```
+
+Preconditions (USER):
+
+- [ ] gentle-ai upgraded to the approved 5.0.0 at the agreed window
+- [ ] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [ ] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [ ] no unscoped `gentle-ai sync` was run into either plugin root
+- [ ] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
+- [ ] six `asi-review-*` agents merged from the V2 fragment into the V2 `opencode.json`
+
+Live checks (USER, one reviewer Task per lens):
+
+- [ ] a real V2 reviewer Task reaches the provider child: start, one prompt, one complete, one result; the completion nonce equals the provider prompt nonce
+- [ ] provider refusals (capability unavailable, wrong relay declaration, agent mismatch) surface a typed refusal, never reviewer prose
+- [ ] malformed frame, missing materialization envelope, missing END, premature EOF and nonzero exit all refuse closed
+- [ ] no reviewer prompt or result bytes appear in main logs, Magic Context, a main reviewer session, a Job or a `<subagent>` report at success, failure and interruption
+- [ ] V1 `review-*` lanes and ordinary subagents stay disjoint and unchanged after the V2 install
+
+Rollback: remove the installed V2 entry and its two library files from the V2
+plugin root and restart; V1 stays untouched. Do not restore the upstream
+`opencode-review-transport.ts` — a local relay is not an acceptable review path.

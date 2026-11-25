@@ -36,6 +36,65 @@ not remove V2 data, config or the password file. The installer's default mode
 is dry-run; `bash scripts/install-user-files-v2 --apply` writes the reviewed V2
 files. The scripts and accepted flags are defined in their source.
 
+## Reviewer relay transport
+
+The reviewer relay is the host-side plugin that runs the provider transport
+child (`gentle-ai review opencode-transport`) for the `asi-review-*` reviewer
+Tasks. Two entries exist, and the V2 scripts do not install either of them;
+delivery is manual (S17): the owner reviews the diff and installs exact bytes.
+
+| Stack | Entry | Plugin root |
+|---|---|---|
+| V1 | `opencode/plugins/reviewer-relay-transport.ts` | `~/.config/opencode/plugins` |
+| V2 | `opencode/plugins-v2/reviewer-relay-transport.ts` with `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` | `~/.local/share/opencode-v2/config/opencode/plugins` |
+
+Protocol: `gentle-ai.provider-transport/v1`, fixed binary and argv
+(`/home/linuxbrew/.linuxbrew/bin/gentle-ai review opencode-transport`), fixed
+start/prompt/complete/result sequencing, and a single-use provider nonce. V2
+declares `gentle-ai.opencode-relay/v2-staged`; V1 declares nothing. gentle-ai
+5.0.0 changes only Go module imports (`/v4` → `/v5`) in the provider transport:
+there is no local TypeScript import migration and no protocol rewrite.
+
+### After a gentle-ai upgrade
+
+The owner upgrades at the agreed window, then audits BOTH plugin roots before a
+restart. The upstream `opencode-review-transport.ts` keeps an unsafe local
+execution route and must be absent from both:
+
+```sh
+ls ~/.config/opencode/plugins/opencode-review-transport.ts
+ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts
+```
+
+Both must report "No such file". Do not run an unscoped `gentle-ai sync` into
+either root; the owner controls any managed-file cleanup and restoration.
+
+### Refusal matrix
+
+| Provider/host condition | Relay outcome |
+|---|---|
+| missing runtime capability (`refused`, `capability_unavailable`) | typed `reviewer_relay_frame_refused`; no prompt delivered |
+| wrong relay declaration | forwarded verbatim; the provider refuses; no local re-interpretation |
+| agent mismatch (`binding_mismatch`) | typed `reviewer_relay_frame_refused` |
+| malformed frame | typed `reviewer_relay_frame_malformed` |
+| materialization envelope missing | typed `reviewer_relay_frame_refused` (distinct from the subject-hash binding in S3) |
+| provider `refused` frame | typed refusal naming the bounded reason; no output admitted |
+| premature EOF / nonzero exit | typed `reviewer_relay_child_exited` |
+
+### Background capture (C3)
+
+The relay keeps the provider prompt and result in in-memory closures only: no
+write-capable filesystem import, no main-side reviewer session or Job, no
+artifact store, and no Magic Context ingestion. Background dispatch is ignored;
+the same one-shot capture applies. If broker artifact persistence is ever used
+for review runs, `reviewRunRoot` must sit under the reviewer root denied to main
+agents or be disabled for review runs; reviewer content is never persisted to a
+main-visible path.
+
+Fixtures prove the local parser/spawn boundary only. The owner runs one real
+reviewer Task per lens through the installed gentle-ai 5.0.0 transport; a static
+import-only diff is not acceptance.
+
 ## Running the broker
 
 ```sh
