@@ -1984,7 +1984,7 @@ function stripJsoncComments(source: string): string {
 const COUNTERPART_MODELS: Record<string, readonly [string, string]> = {
   "asi-review-risk": ["openai/gpt-5.6-sol", "high"],
   "asi-review-resilience": ["openai/gpt-5.6-luna", "high"],
-  "asi-review-readability": ["openai/gpt-5.6-luna", ""],
+  "asi-review-readability": ["openai/gpt-5.6-luna", "high"],
   "asi-review-reliability": ["opencode-go/glm-5.3-flash", "high"],
   "asi-review-refuter": ["opencode-go/qwen3.7-plus", "high"],
   "asi-review-validator": ["opencode-go/glm-5.3-flash", "max"],
