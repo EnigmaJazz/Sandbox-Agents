@@ -1,29 +1,89 @@
 #!/usr/bin/env bash
 #
-# install-user-files-v2 - installer for the parallel OpenCode V2 stack (docs/upgrades/opencode-v2.md, workstream V6).
+# install-user-files-v2 - installer for the OpenCode V2 stack (docs/upgrades/opencode-v2.md, workstream V6; Q178 S2).
 #
-# NOT to be run by an agent without the user's explicit approval. Default mode is --dry-run. It touches ONLY V2 paths:
-#   1. V2 plugins + libraries -> ~/.local/share/opencode-v2/config/opencode/plugins/
-#   2. nono profile           -> ~/.config/nono/profiles/opencode-v2-secure.json
-#   3. config fragments       -> ~/.local/share/opencode-v2/fragments/   (staged; MERGE THEM BY HAND)
-# It never edits any V2 opencode.json, never writes under ~/.config/opencode or ~/.opencode (V1), and never starts or
-# restarts a service. A destination that differs gets a timestamped .bak first. Actions are journalled for rollback-v2.
+# NOT to be run by an agent without the user's explicit approval. Default mode is --dry-run. ONE script, ONE journal
+# schema (root column plus a recorded backup column) and ONE code path for both roots:
+#
+#   --mode main      (default) the main V2 stack:
+#     1. V2 plugins + libraries -> ~/.local/share/opencode-v2/config/opencode/plugins/
+#     2. nono profile           -> ~/.config/nono/profiles/opencode-v2-secure.json
+#     3. config fragments       -> ~/.local/share/opencode-v2/fragments/   (staged; MERGE THEM BY HAND)
+#
+#   --mode reviewer  the dedicated reviewer service (Q178 S2):
+#     1. the isolation entry + its dependency-free leaf -> <reviewer root>/config/opencode/plugins/
+#     2. nono profile           -> ~/.config/nono/profiles/opencode-v2-reviewer-secure.json
+#     3. the reviewer fragment  -> <reviewer root>/fragments/              (staged; MERGE BY HAND)
+#     A reviewer --apply is refused unless the owner-projected config exists in its canonical root AND the
+#     owner-installed projection anchor is a regular, non-symlinked, owner-controlled file carrying exactly
+#     `q178-reviewer-projection/v1` plus one trailing newline (S2w install gate: presence alone is a bare marker, and
+#     surrounding whitespace or an aliased marker is rejected). `--list-plan` is side-effect-free and is the plan
+#     rollback-v2 intersects its journal against for this mode.
+#
+# Journal (one row per installed file, TSV, first column is the action):
+#   install <root> <dest> <sha256> <backup-or-> <backup-sha256-or->
+# The last two columns record the exact .bak this run created AND the digest of its bytes at creation, so rollback can
+# restore THE recorded backup for THE journal entry only when the bytes still match that provenance. `-` means "no
+# backup existed at install time". A main backup is the install-created SIBLING of its destination. A reviewer backup
+# goes to the dedicated owner-private, NON-discovery store `<reviewer root>/backups/` (never `plugins/` or
+# `plugins/lib/`), because the strict launcher inventory refuses any unrelated entry under the plugin directory.
+# R3-1: an EXISTING store is preflighted before ANY mutation (canonical, symlink-free, real, owner-owned, 0700/private);
+# an unsafe existing store is refused, never chmod'ed. C3-T2: an existing group/other-writable reviewer plugin
+# directory, or a byte-identical destination whose mode is group/other writable, is likewise refused with a corrective
+# diagnostic. The explicit 0755 directory mode applies ONLY to reviewer destinations; main destinations keep the
+# caller's umask exactly as at e4374013.
+# Rows written before the root, backup and backup-digest columns existed are 3-column `install <dest> <sha256>` main
+# rows (removal-only) or 5-column rows with no backup digest (no restore provenance).
+#
+# It never edits any opencode.json, never writes under ~/.config/opencode (V1), and never starts or restarts a
+# service. The whole plan is validated before the first write, so an invalid plan writes zero bytes. No secret path
+# is ever in the plan.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+MODE="main"
+APPLY=0
+LIST_PLAN=0
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode=*) MODE="${1#*=}"; shift ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --list-plan) LIST_PLAN=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --dry-run) shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+case "$MODE" in
+  main|reviewer) ;;
+  *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2; exit 2 ;;
+esac
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+  echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2
+  exit 2
+fi
+
+# shellcheck source=scripts/secure-launcher-v2.conf
 source "$SCRIPT_DIR/secure-launcher-v2.conf"
+if [[ "$MODE" == "reviewer" ]]; then
+  # shellcheck source=scripts/secure-launcher-v2-reviewer.conf
+  source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf"
+fi
 
 STATE_DIR="${BROKER_STATE_DIR:-$HOME/.local/state/opencode-sandbox}"
 JOURNAL="$STATE_DIR/install-journal-v2.tsv"
-APPLY=0
-case "${1:-}" in
-  --apply) APPLY=1 ;;
-  --dry-run|"") ;;
-  *) echo "usage: $0 [--dry-run|--apply]" >&2; exit 2 ;;
-esac
+# Reviewer backups live OUTSIDE the discovered plugin tree, in an owner-private root-level store (R3-1).
+REVIEWER_BACKUP_DIR=""
+if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
 
 log() { echo "[install-v2] $*"; }
+
+journal() { # root dest sha256 backup backup-sha256
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "install" "$1" "$2" "$3" "${4:--}" "${5:--}" >>"$JOURNAL"
+}
 
 reject_symlink_path() {
   local path="$1" cursor="" component
@@ -38,49 +98,345 @@ reject_symlink_path() {
   done
 }
 
-# install_file <repo-relative src> <dest> <mode>
-install_file() {
-  local src="$REPO_ROOT/$1" dest="$2" mode="$3"
+# C3-4: every EXISTING ancestor of a planned destination must be a real directory, not just the leaf. A regular file
+# (or other non-directory) on a parent path would make `mkdir -p` fail AFTER earlier plan entries were written, so the
+# whole plan is refused before the first write.
+reject_non_directory_ancestors() { # dest
+  local dir cursor="" component
+  local -a parts
+  dir="$(dirname -- "$1")"
+  IFS=/ read -r -a parts <<<"$dir"
+  for component in "${parts[@]}"; do
+    [[ -n "$component" ]] || continue
+    cursor="$cursor/$component"
+    if [[ -e "$cursor" || -L "$cursor" ]]; then
+      [[ -d "$cursor" && ! -L "$cursor" ]] || {
+        log "error: an existing ancestor of a planned destination is not a directory; refusing before any write: $cursor" >&2
+        return 1
+      }
+    fi
+  done
+}
+
+# Structural secret exclusion: the plan may never name the reviewer secrets, the password or the credential source.
+# This is checked on the MANIFEST (repo source, destination and basename), not merely on the copied output.
+reject_secret_destination() {
+  local src="$1" dest="$2" name
+  name="$(basename "$dest")"
+  case "$dest" in
+    */secrets/*|*/credential/*)
+      log "error: the install plan may not include a secret path: $dest" >&2
+      return 1 ;;
+  esac
+  case "$name" in
+    server-password|pool-proxy-key)
+      log "error: the install plan may not include the secret file $name" >&2
+      return 1 ;;
+  esac
+  case "$src" in
+    */secrets/*|*/credential/*)
+      log "error: the install plan may not name a secret source: $src" >&2
+      return 1 ;;
+  esac
+}
+
+# An owner-controlled artifact is a regular non-symlink file the running account owns, with no group/other write bit.
+require_owner_controlled_file() { # path code label
+  local path="$1" code="$2" label="$3" mode
+  [[ -f "$path" && ! -L "$path" ]] || { log "error: the $label must be a regular, non-symlinked file: $path" >&2; exit "$code"; }
+  [[ "$(stat -c '%u' "$path")" == "$EUID" ]] || { log "error: the $label must be owned by you: $path" >&2; exit "$code"; }
+  mode="$(stat -c '%a' "$path")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the $label must not be group/other writable (mode 0${mode}): $path" >&2
+    exit "$code"
+  fi
+}
+
+# C3-T2 / R3-1: an EXISTING path the reviewer install writes into must already be safe. `mkdir -p` leaves an existing
+# directory's mode untouched and a byte-identical destination skips `install -m`, so an existing group/other-writable
+# plugin directory or file would silently survive and the launcher's V07 gate would refuse the next start. These are
+# REFUSALS with a corrective instruction, never a silent chmod of an owner's path.
+require_safe_existing_dir() { # dir label
+  local dir="$1" label="$2" mode
+  [[ -e "$dir" || -L "$dir" ]] || return 0
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the existing $label is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the existing $label must be owned by you: $dir" >&2; return 1; }
+  mode="$(stat -c '%a' "$dir")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the existing $label is group/other writable (mode 0${mode}): $dir; make it owner-controlled (e.g. chmod go-w) before installing - this installer never changes your directory modes" >&2
+    return 1
+  fi
+}
+
+require_safe_existing_file() { # file label
+  local file="$1" label="$2" mode
+  [[ -f "$file" && ! -L "$file" ]] || { log "error: the existing $label is not a regular file: $file" >&2; return 1; }
+  [[ "$(stat -c '%u' "$file")" == "$EUID" ]] || { log "error: the existing $label must be owned by you: $file" >&2; return 1; }
+  mode="$(stat -c '%a' "$file")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the existing $label is group/other writable (mode 0${mode}): $file; correct its mode (e.g. chmod go-w) before installing - this installer never changes your file modes" >&2
+    return 1
+  fi
+}
+
+# R3-1: the EXISTING reviewer backup store is preflighted BEFORE any mutation. `mkdir -p -m 0700` protects a NEW
+# directory only; an existing store can be a symlink (redirecting backups outside the intended store, including back
+# into discovery) or a permissive directory. The store must be canonical, symlink-free, a REAL directory, owner-owned
+# and owner-private (no group/other permission bits). An unsafe store is refused, never chmod'ed.
+require_safe_reviewer_backup_store() { # store
+  local store="$1" mode
+  [[ -e "$store" || -L "$store" ]] || return 0
+  reject_symlink_path "$store" || return 1
+  [[ -d "$store" && ! -L "$store" ]] || { log "error: the reviewer backup store exists but is not a real directory: $store" >&2; return 1; }
+  if [[ "$(realpath -m -- "$store")" != "$store" ]]; then
+    log "error: the reviewer backup store is not canonical ($store; canonical $(realpath -m -- "$store"))" >&2
+    return 1
+  fi
+  [[ "$(stat -c '%u' "$store")" == "$EUID" ]] || { log "error: the reviewer backup store must be owned by you: $store" >&2; return 1; }
+  mode="$(stat -c '%a' "$store")"
+  if (( (8#${mode} & 8#077) != 0 )); then
+    log "error: the reviewer backup store is not owner-private (mode 0${mode}): $store; set it to 0700 deliberately (e.g. chmod 700) - this installer never changes your store mode" >&2
+    return 1
+  fi
+}
+
+# A destination must be inside the selected root's own declared tree. This is the "disjoint reviewer destination root"
+# rule: a reviewer destination can never land in the main tree (or under the reviewer secrets), and a main destination
+# can never land in the reviewer tree.
+inside_root() { # dest root
+  local dest_canon="$1" root_canon="$2"
+  case "$dest_canon" in
+    "$root_canon"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+install_file() { # root src-abs dest mode
+  local root="$1" src="$2" dest="$3" mode="$4" backup digest backup_digest binding
   [[ -f "$src" ]] || { log "error: missing source $src" >&2; return 1; }
-  reject_symlink_path "$dest"
+  reject_symlink_path "$dest" || return 1
+  reject_secret_destination "$src" "$dest" || return 1
+  # No-target-directory semantics: an existing destination must be a regular file. The plan preflight already refuses
+  # every non-regular destination, and this re-check keeps a late race or a direct call fail-closed.
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    [[ -f "$dest" && ! -L "$dest" ]] || { log "error: an existing destination is not a regular file: $dest" >&2; return 1; }
+  fi
   if [[ -f "$dest" ]] && cmp -s "$src" "$dest"; then
+    # C3-T2: a byte-identical destination is skipped by `install -m`, so its mode is never corrected. A reviewer
+    # destination must already pass the launcher's V07 owner/mode gate; refuse an unsafe one instead of reporting the
+    # tree installed. (Main destinations keep e4374013's unchanged behaviour.)
+    if [[ "$root" == "reviewer" ]]; then
+      require_safe_existing_file "$dest" "reviewer destination" || return 1
+    fi
     log "ok (unchanged) $dest"
+    return 0
+  fi
+  if [[ "$LIST_PLAN" == "1" ]]; then
+    printf '%s|%s\n' "$src" "$dest"
     return 0
   fi
   if [[ "$APPLY" != "1" ]]; then
     if [[ -f "$dest" ]]; then log "would replace $dest (backup first)"; else log "would install $dest"; fi
     return 0
   fi
-  mkdir -p "$(dirname "$dest")" "$STATE_DIR"
-  if [[ -f "$dest" ]]; then
-    cp -p "$dest" "$dest.bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
-    log "backed up $dest"
+  # Explicit modes: the reviewer tree must pass the launcher's V07 gate regardless of the caller's umask. `install -m`
+  # already fixes the file mode; `mkdir -m` fixes the directories the reviewer plan creates. The 0755 override is
+  # REVIEWER-only: a main install keeps e4374013's caller-umask behaviour for every directory it creates.
+  if [[ "$root" == "reviewer" ]]; then
+    mkdir -p -m 0755 -- "$(dirname "$dest")"
+  else
+    mkdir -p -- "$(dirname "$dest")"
   fi
-  install -m "$mode" "$src" "$dest"
-  printf '%s\t%s\t%s\n' "install" "$dest" "$(sha256sum "$dest" | cut -d' ' -f1)" >>"$JOURNAL"
+  mkdir -p -m 0700 -- "$STATE_DIR"
+  backup="-"
+  backup_digest="-"
+  if [[ -f "$dest" ]]; then
+    if [[ "$root" == "reviewer" ]]; then
+      # R3-1: NEVER a sibling inside `plugins/` or `plugins/lib/`; the dedicated store is outside discovery. The
+      # destination digest in the filename binds this backup to exactly one planned destination.
+      mkdir -p -m 0700 -- "$REVIEWER_BACKUP_DIR"
+      binding="$(printf '%s' "$dest" | sha256sum)"
+      binding="${binding%% *}"
+      backup="$REVIEWER_BACKUP_DIR/${binding}.$(basename -- "$dest").bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
+    else
+      backup="$dest.bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
+    fi
+    cp -p -- "$dest" "$backup"
+    chmod go-w -- "$backup"
+    backup_digest="$(sha256sum -- "$backup")" || { log "error: could not hash the backup $backup" >&2; return 1; }
+    backup_digest="${backup_digest%% *}"
+    [[ -n "$backup_digest" ]] || { log "error: hashing produced no backup digest for $backup" >&2; return 1; }
+    log "backed up $dest -> $backup"
+  fi
+  install -T -m "$mode" -- "$src" "$dest"
+  digest="$(sha256sum -- "$dest")" || { log "error: could not hash the installed file $dest" >&2; return 1; }
+  digest="${digest%% *}"
+  [[ -n "$digest" ]] || { log "error: hashing produced no digest for $dest" >&2; return 1; }
+  journal "$root" "$dest" "$digest" "$backup" "$backup_digest"
   log "installed $dest"
 }
 
-# Plan every install first, validate all of it, and only then write: a bad source or destination must not leave a
-# partial install behind.
-PLAN=()
-for pair in "${V2_PLUGIN_FILES[@]}"; do
-  PLAN+=("${pair%%|*}|$V2_PLUGINS_DIR/${pair##*|}")
-done
-PLAN+=("$V2_NONO_PROFILE_SRC|$V2_NONO_PROFILE_DEST")
-for fragment in "${V2_FRAGMENT_FILES[@]}"; do
-  PLAN+=("$fragment|$V2_FRAGMENT_DIR/$(basename "$fragment")")
-done
+# ── Build ONE plan for the selected root, then validate all of it before any write ──────────────────────────────────
+PLAN=()          # "root|src-abs|dest"
+if [[ "$MODE" == "main" ]]; then
+  for pair in "${V2_PLUGIN_FILES[@]}"; do
+    PLAN+=("main|$REPO_ROOT/${pair%%|*}|$V2_PLUGINS_DIR/${pair##*|}")
+  done
+  PLAN+=("main|$REPO_ROOT/$V2_NONO_PROFILE_SRC|$V2_NONO_PROFILE_DEST")
+  for fragment in "${V2_FRAGMENT_FILES[@]}"; do
+    PLAN+=("main|$REPO_ROOT/$fragment|$V2_FRAGMENT_DIR/$(basename "$fragment")")
+  done
+  # The main inventory must never carry the reviewer isolation module (Opus 7 holds it in the test as an exact pin;
+  # this is the same statement at the manifest layer, so a conf edit cannot quietly widen the main stack).
+  for entry in "${PLAN[@]}"; do
+    case "${entry##*|}" in
+      */reviewer-server-isolation.ts|*/reviewer-isolation-policy.ts)
+        log "error: the main V2 inventory may not include the reviewer isolation module: ${entry##*|}" >&2; exit 1 ;;
+    esac
+  done
+  DISJOINT_ROOTS=("$V2_PLUGINS_DIR" "$V2_FRAGMENT_DIR" "$(dirname "$V2_NONO_PROFILE_DEST")")
+else
+  # The S2w install gate applies to --apply only: `--list-plan` is side-effect-free and is the exact per-mode plan
+  # rollback-v2 intersects its journal against (so a plan stays derivable even if the projection is later removed).
+  if [[ "$APPLY" == "1" ]]; then
+    # C3-2: the RAW absolute reviewer root must already be its canonical spelling. `realpath` is used for containment
+    # checks elsewhere, so an aliased root (`..`, a symlinked component, a redundant slash) could otherwise be applied
+    # to while the canonical tree is silently a different name. This runs before the marker/config checks and any write.
+    [[ "$V2R_ROOT" == /* ]] || { log "error: refusing a reviewer install: the reviewer root must be absolute ($V2R_ROOT)" >&2; exit 1; }
+    reject_symlink_path "$V2R_ROOT" || exit 1
+    if [[ "$(realpath -m -- "$V2R_ROOT")" != "$V2R_ROOT" ]]; then
+      log "error: refusing a reviewer install: the reviewer root is not canonical ($V2R_ROOT; canonical $(realpath -m -- "$V2R_ROOT"))" >&2
+      exit 1
+    fi
+    PROJECTED_CONFIG="$V2R_XDG_CONFIG_HOME/opencode/opencode.json"
+    # The marker must be a real, owner-controlled file in the canonical root: never a symlink, never group/other
+    # writable. Presence alone proves nothing, so the file STREAM is compared with the expected literal plus one LF.
+    # `cmp` reads the file directly (NUL-safe): the previous `cat` into a shell variable dropped embedded NUL bytes and
+    # could accept a marker that was not byte-exact.
+    reject_symlink_path "$V2R_PROJECTION_ANCHOR" || exit 1
+    if [[ ! -e "$V2R_PROJECTION_ANCHOR" ]]; then
+      log "error: refusing a reviewer install: the owner projection anchor is absent ($V2R_PROJECTION_ANCHOR); derive and apply the reviewer projection first (S2w)" >&2
+      exit 1
+    fi
+    require_owner_controlled_file "$V2R_PROJECTION_ANCHOR" 1 "owner projection anchor"
+    if ! cmp -s -- "$V2R_PROJECTION_ANCHOR" <(printf '%s\n' "$V2R_PROJECTION_ANCHOR_CONTENT"); then
+      log "error: refusing a reviewer install: the projection anchor content must be exactly the bytes '${V2R_PROJECTION_ANCHOR_CONTENT}' followed by one newline (a bare marker, a whitespace-padded marker or an aliased marker is not the owner projection)" >&2
+      exit 1
+    fi
+    # The marker is not the projection: the actual owner-projected config must exist in its canonical root too.
+    reject_symlink_path "$PROJECTED_CONFIG" || exit 1
+    if [[ ! -s "$PROJECTED_CONFIG" ]]; then
+      log "error: refusing a reviewer install: the owner-projected config is absent or empty ($PROJECTED_CONFIG); the anchor alone is not a projection" >&2
+      exit 1
+    fi
+    require_owner_controlled_file "$PROJECTED_CONFIG" 1 "owner-projected config"
+    if [[ "$(realpath -m -- "$PROJECTED_CONFIG")" != "$(realpath -m -- "$V2R_XDG_CONFIG_HOME/opencode")/opencode.json" ]]; then
+      log "error: refusing a reviewer install: the projection is not in its canonical root ($PROJECTED_CONFIG)" >&2
+      exit 1
+    fi
+    # R3-1: an EXISTING backup store is preflighted before the first mutation (creation stays mkdir -p -m 0700).
+    require_safe_reviewer_backup_store "$REVIEWER_BACKUP_DIR" || exit 1
+  fi
+  for pair in "${V2R_PLUGIN_FILES[@]}"; do
+    PLAN+=("reviewer|$REPO_ROOT/${pair%%|*}|$V2R_PLUGINS_DIR/${pair##*|}")
+  done
+  PLAN+=("reviewer|$REPO_ROOT/$V2R_NONO_PROFILE_SRC|$V2R_NONO_PROFILE_DEST")
+  for fragment in "${V2R_FRAGMENT_FILES[@]}"; do
+    PLAN+=("reviewer|$REPO_ROOT/$fragment|$V2R_ROOT/fragments/$(basename "$fragment")")
+  done
+  # The reviewer install must never mirror the main plugin array into the reviewer root.
+  for entry in "${PLAN[@]}"; do
+    dest="${entry##*|}"
+    [[ "$dest" == "$V2R_PLUGINS_DIR/"* ]] || continue
+    case "${dest##*/}" in
+      reviewer-server-isolation.ts|reviewer-isolation-policy.ts) ;;
+      *) log "error: unexpected reviewer plugin entry in the plan: $dest" >&2; exit 1 ;;
+    esac
+  done
+  DISJOINT_ROOTS=("$V2R_PLUGINS_DIR" "$V2R_ROOT/fragments" "$(dirname "$V2R_NONO_PROFILE_DEST")")
+fi
+
+# The reviewer destination root is proven disjoint from every main/ambient root here as well as in the launcher, so an
+# install can never put reviewer bytes into a main tree (or the reverse) even if the launcher is bypassed.
+if [[ "$MODE" == "reviewer" ]]; then
+  REVIEWER_ROOT_CANON="$(realpath -m "$V2R_ROOT")"
+  for forbidden in "${V2R_FORBIDDEN_ROOTS[@]}"; do
+    FORBIDDEN_CANON="$(realpath -m "$forbidden")"
+    case "$REVIEWER_ROOT_CANON" in
+      "$FORBIDDEN_CANON"|"$FORBIDDEN_CANON"/*)
+        log "error: the reviewer root overlaps a main root: $V2R_ROOT is inside $forbidden" >&2; exit 1 ;;
+    esac
+    case "$FORBIDDEN_CANON" in
+      "$REVIEWER_ROOT_CANON"/*)
+        log "error: the reviewer root contains a main root: $forbidden" >&2; exit 1 ;;
+    esac
+  done
+fi
+
 for entry in "${PLAN[@]}"; do
-  [[ -f "$REPO_ROOT/${entry%%|*}" ]] || { log "error: missing source ${entry%%|*}" >&2; exit 1; }
-  reject_symlink_path "${entry##*|}" || exit 1
-done
-for entry in "${PLAN[@]}"; do
-  install_file "${entry%%|*}" "${entry##*|}" 0644
+  IFS='|' read -r _root _src _dest <<<"$entry"
+  [[ -f "$_src" ]] || { log "error: missing source $_src" >&2; exit 1; }
+  reject_symlink_path "$_dest" || exit 1
+  reject_non_directory_ancestors "$_dest" || exit 1
+  reject_secret_destination "$_src" "$_dest" || exit 1
+  # C3-4: an existing destination must be a regular file before ANY write. A directory (or other non-regular node) at
+  # a planned file path would make `install` treat that path as a directory, so the whole plan is refused up front.
+  if [[ -e "$_dest" || -L "$_dest" ]]; then
+    [[ -f "$_dest" && ! -L "$_dest" ]] || { log "error: an existing destination is not a regular file; refusing before any write: $_dest" >&2; exit 1; }
+  fi
+  # C3-T2 r5: a byte-identical EXISTING reviewer file is skipped by `install -m`, so its unsafe mode would survive; refuse
+  # it in this whole-plan pass, before any earlier plan entry or the journal is written. install_file keeps the same
+  # check as defence in depth. Install only: `--list-plan` (rollback-v2's planning) never reaches this refusal.
+  if [[ "$_root" == "reviewer" && "$LIST_PLAN" != "1" && -f "$_dest" ]] && cmp -s "$_src" "$_dest"; then
+    require_safe_existing_file "$_dest" "reviewer destination" || exit 1
+  fi
+  DEST_CANON="$(realpath -m "$_dest")"
+  if [[ "$_root" == "reviewer" ]]; then
+    # The reviewer install writes ONLY inside the reviewer root, plus the ONE declared nono profile destination (nono's
+    # shared profile directory is the owner's, and both profiles live there by design).
+    PROFILE_DEST_CANON="$(realpath -m "$V2R_NONO_PROFILE_DEST")"
+    if [[ "$DEST_CANON" == "$PROFILE_DEST_CANON" ]]; then
+      :
+    elif inside_root "$DEST_CANON" "$REVIEWER_ROOT_CANON"; then
+      # The reviewer PLUGIN tree is the one that must never coincide with a main plugin/fragment tree.
+      for main_root in "$V2_PLUGINS_DIR" "$V2_FRAGMENT_DIR"; do
+        inside_root "$DEST_CANON" "$(realpath -m "$main_root")" && { log "error: a reviewer destination lands in the main tree: $_dest" >&2; exit 1; }
+      done
+      # C3-T2: an EXISTING directory this reviewer install writes into must already pass V07's owner/mode rule.
+      # `mkdir -p` would leave a group/other-writable plugin directory exactly as it found it.
+      require_safe_existing_dir "$(dirname -- "$_dest")" "reviewer destination directory" || exit 1
+    else
+      log "error: a reviewer destination escapes the reviewer root: $_dest" >&2; exit 1
+    fi
+  else
+    allowed=0
+    for main_root in "${DISJOINT_ROOTS[@]}"; do
+      inside_root "$DEST_CANON" "$(realpath -m "$main_root")" && allowed=1
+    done
+    [[ "$allowed" == "1" ]] || { log "error: a main destination escapes its declared tree: $_dest" >&2; exit 1; }
+  fi
 done
 
-if [[ ! -d "$V2_XDG_CONFIG_HOME/opencode/node_modules/zod" ]]; then
-  log "note: zod is not resolvable from $V2_XDG_CONFIG_HOME/opencode; sandbox-tools.ts imports it (install it there before the first V2 start)"
+if [[ "$LIST_PLAN" == "1" ]]; then
+  for entry in "${PLAN[@]}"; do
+    IFS='|' read -r _root _src _dest <<<"$entry"
+    printf '%s|%s\n' "$_src" "$_dest"
+  done
+  exit 0
 fi
-log "fragments are STAGED in $V2_FRAGMENT_DIR; merge them into the V2 opencode.json by hand (S17)"
+
+for entry in "${PLAN[@]}"; do
+  IFS='|' read -r _root _src _dest <<<"$entry"
+  install_file "$_root" "$_src" "$_dest" 0644
+done
+
+if [[ "$MODE" == "main" ]]; then
+  if [[ ! -d "$V2_XDG_CONFIG_HOME/opencode/node_modules/zod" ]]; then
+    log "note: zod is not resolvable from $V2_XDG_CONFIG_HOME/opencode; sandbox-tools.ts imports it (install it there before the first V2 start)"
+  fi
+  log "fragments are STAGED in $V2_FRAGMENT_DIR; merge them into the V2 opencode.json by hand (S17)"
+else
+  log "reviewer artifact is INSTALLED in $V2R_PLUGINS_DIR; the fragment is STAGED in $V2R_ROOT/fragments (merge by hand, S17)"
+  log "the reviewer service is NOT enabled by this script: the owner reviews the unit and starts it"
+fi
 if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was installed. Re-run with --apply ONLY after manual review."; fi

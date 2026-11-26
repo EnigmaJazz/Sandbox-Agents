@@ -31,10 +31,30 @@ bash scripts/rollback-v2 --dry-run
 bash scripts/rollback-v2 --apply
 ```
 
-`rollback-v2` removes only files that still match the repository copy; it does
-not remove V2 data, config or the password file. The installer's default mode
-is dry-run; `bash scripts/install-user-files-v2 --apply` writes the reviewed V2
-files. The scripts and accepted flags are defined in their source.
+`rollback-v2` acts only on destinations named by the install journal for the
+selected mode, intersected with that mode's exact installer plan
+(`install-user-files-v2 --mode <mode> --list-plan`), and only while the live
+bytes still equal the journaled digest. A matching file is restored from the
+EXACT backup its journal row recorded, and only when that backup is the
+canonical, owner-controlled location for the mode (a main sibling, or the
+reviewer's dedicated non-discovery store) AND its bytes still match the separate
+backup digest written beside the path. When the entry recorded no backup the
+managed file is removed; an edited file is reported as drift and left in place.
+A missing, aliased, foreign, group/other-writable or altered backup — or a row
+that records a backup without a backup digest — leaves the managed file
+untouched and reports it. It never restores from the repository copy and never
+guesses a backup. Legacy 3-column main rows (written before the root and backup
+columns existed) are removal-only.
+
+If the per-mode plan cannot be derived, rollback exits NONZERO and mutates
+nothing: it never falls back to the journal alone. Recovery is to restore the
+reviewed plan inputs (the installer and the launcher confs), preview again with
+`--dry-run`, and only then apply. Do not substitute a journal-only cleanup.
+
+V2 data, config, the reviewer tree and the password file are not touched. The
+installer's default mode is dry-run; `bash scripts/install-user-files-v2
+--apply` writes the reviewed V2 files. The scripts and accepted flags are
+defined in their source.
 
 ## Reviewer relay transport
 
@@ -94,6 +114,105 @@ main-visible path.
 Fixtures prove the local parser/spawn boundary only. The owner runs one real
 reviewer Task per lens through the installed gentle-ai 5.0.0 transport; a static
 import-only diff is not acceptance.
+
+## Dedicated reviewer server (Q178 S2)
+
+The reviewer server is a THIRD instance: its own root `~/.local/share/opencode-v2-reviewer`,
+its own XDG roots, profile `opencode-v2-reviewer-secure`, and loopback port **4198**. It
+runs ALONGSIDE `secure-opencode.service` (4096) and `secure-opencode-v2.service` (4097): it
+declares no `Conflicts=` and displaces no listener; the only mutual exclusion is the
+launcher's pre-bind port probe. Every artifact is S17 source for the owner to review,
+install and start by hand (`scripts/start-secure-opencode-v2-reviewer`,
+`systemd-user/secure-opencode-v2-reviewer.service`,
+`nono/profile/opencode-v2-reviewer-secure.json`, and the isolation plugin under
+`opencode/plugins-v2/`).
+
+Isolation model, in order of enforcement:
+
+1. **Launcher refusals** — a canonical, non-symlinked reviewer root; a root that overlaps a
+   main root in either direction; a reviewer subtree that resolves outside that root; a
+   non-loopback hostname; a location that is not the fixed empty non-git one; an occupied
+   port; a foreign/missing/symlinked plugin in the reviewer `plugins/` directory; a bad
+   credential mode/owner. Each refuses before any spawn.
+2. **Rebuilt environment** — the sandboxed server starts under `env -i` plus an explicit
+   allowlist, so no ambient main configuration, plugin variable, proxy setting or model
+   selection reaches it.
+3. **Isolation hook** — the entry arms only when loaded from the reviewer root's own plugin
+   directory and throws for EVERY `tool.execute.before`, built-ins and future tools included.
+   It binds the EVENT agent and effective model/variant against the reviewer `opencode.json`
+   loaded independently from the plugin's own directory, never the stored session model
+   (`session.model` is `null` for a create with no model).
+4. **nono profile** — reviewer storage/state/cache/location/control writable; the projected
+   config and pinned binary read-only; `$TMPDIR` and the credential directory NOT granted (the
+   launcher scopes `TMPDIR`/`SQLITE_TMPDIR` and delivers the pool key out of band).
+
+### Reviewer rollback
+
+Preview with `bash scripts/rollback-v2 --mode reviewer --dry-run`, then apply. Only
+destinations in the reviewer installer's own plan are reversible: a main-mode journal
+row (including a legacy 3-column row) is never actionable under `--mode reviewer`, and
+the shared nono profiles directory does not make the main profile a reviewer
+destination (or the reverse). A reversible entry restores the exact backup recorded in
+its journal row, and only when that backup is in the reviewer's dedicated
+owner-private NON-discovery store (`<reviewer root>/backups/`, never `plugins/` or
+`plugins/lib/`), its name binds the destination, and its bytes still equal the separate
+creation digest journaled beside it. A symlinked, foreign, missing, group/other-writable
+or altered backup leaves the managed file unchanged. A 5-column row (backup path but no
+backup digest) has no restore provenance and never restores; a 6-column row with `-` in
+both backup columns is removal-only. Reviewer plugin updates therefore never leave a
+backup inside the discovered plugin tree, so the strict launcher inventory still
+accepts the next start.
+
+The installer and rollback both preflight an EXISTING `<reviewer root>/backups/`
+store before any write or restore: it must be a canonical, symlink-free, real
+directory owned by the installing account with no group/other permission bits
+(0700). An existing symlink, non-directory or over-permissive store is REFUSED
+with a corrective diagnostic and nothing is installed or restored; the scripts
+never chmod the owner's store. The installer likewise refuses an existing
+group/other-writable reviewer plugin directory or a byte-identical destination
+whose mode is group/other writable, instead of silently accepting a tree the
+launcher's V07 gate would reject.
+
+If the reviewer plan cannot be derived, rollback exits NONZERO and mutates nothing.
+Restore the reviewed installer/conf inputs, preview again, and never clean up from the
+journal alone.
+
+The installer does NOT deliver the reviewer launcher or its two confs: those are S17
+owner-installed files. When the owner copies them, the scripts directory, launcher,
+both confs and the profile must not be group/other writable (the launcher's V07 gate):
+`chmod 0755` the scripts directory and launcher, and `chmod 0644` both confs and the
+profile. The installer-created REVIEWER plugin tree is created 0755/0644 by explicit
+mode, so it passes V07 regardless of the caller's umask. That 0755 directory override
+is scoped to `--mode reviewer`; a main-mode install keeps the caller's umask for every
+directory it creates (for example `umask 0077` yields an owner-only 0700 plugin
+directory), exactly as before.
+
+### Secrets
+
+Neither secret is an argv element, a parent-environment entry or a journal line. The server
+password is read inside the sandbox from its single exact-file grant; `POOL_PROXY_KEY` is read
+outside the sandbox and handed to the sandboxed wrapper on a here-string (no credential
+directory is granted, and systemd's `LoadCredential` directory is outside every reviewer
+grant).
+
+### Readiness: S2 dispatches nothing
+
+`scripts/start-secure-opencode-v2-reviewer --dispatch` is the ONE dispatch-admission decision,
+and it refuses closed with `reviewer unavailable: no S2a readiness record is published`. S2
+publishes no readiness record — manifest generation, per-start credential derivation and the
+readiness record are S2a's artifacts — so S2 dispatches nothing and claims no attestation.
+
+Two different questions, kept apart on purpose:
+
+| Question | Answered by | Role |
+|---|---|---|
+| Is this binary the build we tested? | `<binary> --version` equals the pinned `V2R_EXPECTED_VERSION` | compatibility pin; a mismatch refuses with exit 4 |
+| May anything be dispatched? | an S2a readiness record | admission |
+
+The pin never answers the admission question, and no HTTP endpoint — `/api-version`,
+`/api/info` or otherwise — is consulted for either: the launcher reads the binary's own
+`--version` string and nothing else. A matching version is therefore not readiness, and a
+newer one still refuses at the pin. Starting the server is not a dispatch.
 
 ## Running the broker
 
