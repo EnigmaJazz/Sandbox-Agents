@@ -150,6 +150,71 @@ describe("V2 launcher config", () => {
   });
 });
 
+/**
+ * Q178 Opus change 7: the main stack must never load the reviewer's isolation entry or its policy leaf. The main plugin
+ * inventory is pinned as an EXACT list (not merely "does not contain"), so any addition — including a hand merge of the
+ * isolation module — fails here. The reviewer inventory is a separate list in its own conf.
+ *
+ * Provenance: this describe block was introduced by the S2 baseline commit (`b5eed9b`), not by S1 (`e437401`), so
+ * `broker/tests/v2-launch.test.ts` is an S2-introduced surface and belongs in the S2 owner path list.
+ */
+describe("Q178 main/reviewer plugin inventory separation", () => {
+  const showFiles = (conf: string) =>
+    run(["bash", "-c", `source "${ROOT}/scripts/${conf}"; printf '%s\\n' "\${${conf.includes("reviewer") ? "V2R_PLUGIN_FILES" : "V2_PLUGIN_FILES"}[@]}"`], { env: { HOME: join(scratch, "home-files") } });
+
+  /** The pinned main inventory as of Q178; a change to it must be a reviewed decision, not a side effect. */
+  const MAIN_PLUGIN_FILES = [
+    "opencode/plugins-v2/00-routing-guard.ts|00-routing-guard.ts",
+    "opencode/plugins-v2/reviewer-relay-transport.ts|reviewer-relay-transport.ts",
+    "opencode/plugins-v2/sandbox-tools.ts|sandbox-tools.ts",
+    "opencode/plugins-v2/lib/guard-core.ts|lib/guard-core.ts",
+    "opencode/plugins-v2/lib/relay-v2.ts|lib/relay-v2.ts",
+    "opencode/plugins-v2/lib/v2-adapter.ts|lib/v2-adapter.ts",
+    "opencode/plugins/lib/apply-preview-guard.ts|lib/apply-preview-guard.ts",
+    "opencode/plugins/lib/broker-client.ts|lib/broker-client.ts",
+    "opencode/plugins/lib/host-tool-approval.ts|lib/host-tool-approval.ts",
+    "opencode/plugins/lib/reviewer-relay-core.ts|lib/reviewer-relay-core.ts",
+    "opencode/plugins/lib/sandbox-edit-core.ts|lib/sandbox-edit-core.ts",
+    "opencode/plugins/lib/session-agent-binding.ts|lib/session-agent-binding.ts",
+    "opencode/plugins/lib/tool-runtime.ts|lib/tool-runtime.ts",
+    "opencode/plugins/lib/tool-specs-host-ops.ts|lib/tool-specs-host-ops.ts",
+    "opencode/plugins/lib/tool-specs-host-register.ts|lib/tool-specs-host-register.ts",
+    "opencode/plugins/lib/tool-specs-host-result.ts|lib/tool-specs-host-result.ts",
+    "opencode/plugins/lib/tool-specs-review-capture.ts|lib/tool-specs-review-capture.ts",
+    "opencode/plugins/lib/tool-specs-review-read.ts|lib/tool-specs-review-read.ts",
+    "opencode/plugins/lib/tool-specs-sandbox.ts|lib/tool-specs-sandbox.ts",
+  ];
+
+  test("the main V2 inventory matches its pinned list exactly and carries no reviewer isolation module", () => {
+    const files = showFiles("secure-launcher-v2.conf").out.trim().split("\n");
+    expect(files).toEqual(MAIN_PLUGIN_FILES);
+    // Absence-on-purpose: neither the entry nor the leaf may ever enter the main stack.
+    expect(files.filter((line) => line.includes("reviewer-server-isolation"))).toEqual([]);
+    expect(files.filter((line) => line.includes("reviewer-isolation-policy"))).toEqual([]);
+    // Positive control for that absence check: the same predicate DOES match the reviewer inventory.
+    const reviewer = showFiles("secure-launcher-v2-reviewer.conf").out.trim().split("\n");
+    expect(reviewer.filter((line) => line.includes("reviewer-server-isolation"))).toHaveLength(1);
+    expect(reviewer.filter((line) => line.includes("reviewer-isolation-policy"))).toHaveLength(1);
+    // The reviewer inventory is exactly those two entries: no main plugin array is mirrored into the reviewer root.
+    expect(reviewer).toEqual([
+      "opencode/plugins-v2/reviewer-server-isolation.ts|reviewer-server-isolation.ts",
+      "opencode/plugins-v2/lib/reviewer-isolation-policy.ts|lib/reviewer-isolation-policy.ts",
+    ]);
+    // The two inventories are disjoint.
+    expect(files.filter((line) => reviewer.includes(line))).toEqual([]);
+  });
+
+  test("pins reviewer 4198 apart from the main 4097 and the V1 4096", () => {
+    const reviewer = run(["bash", "-c", `source "${ROOT}/scripts/secure-launcher-v2-reviewer.conf"; printf '%s\\n' "$V2R_PORT" "$V2R_HOSTNAME"`], { env: { HOME: join(scratch, "home-port") } }).out.trim().split("\n");
+    const main = run(["bash", "-c", `source "${ROOT}/scripts/secure-launcher-v2.conf"; printf '%s\\n' "$V2_PORT"`], { env: { HOME: join(scratch, "home-port") } }).out.trim();
+    expect(reviewer[0]).toBe("4198");
+    expect(reviewer[1]).toBe("127.0.0.1");
+    expect(main).toBe("4097");
+    expect(reviewer[0]).not.toBe(main);
+    expect([main, reviewer[0]]).not.toContain("4096");
+  });
+});
+
 describe("start-secure-opencode-v2", () => {
   const LAUNCHER = join(ROOT, "scripts/start-secure-opencode-v2");
 

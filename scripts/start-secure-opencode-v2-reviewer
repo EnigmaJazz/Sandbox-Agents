@@ -1,0 +1,546 @@
+#!/usr/bin/env bash
+#
+# start-secure-opencode-v2-reviewer - launch the dedicated OpenCode V2 REVIEWER server (Q178 S2).
+#
+# This is a SEPARATE instance from V1 (port 4096, ~/.config/opencode) and from the main V2 stack (port 4097,
+# ~/.local/share/opencode-v2): its own root, XDG roots, port (4198), nono profile, password and plugin inventory.
+# It serves exactly the six asi-review-* identities with the isolation plugin loaded, and nothing else. It is designed
+# to run ALONGSIDE the main service: it conflicts with nothing and displaces no listener.
+#
+# Nothing is spawned until every check below passes: an unsafe root, a bad credential, an unvalidated projection, a
+# missing isolation module or an occupied port refuses BEFORE the server exists (fail closed).
+#
+# SECRETS never appear in any argv, in nono's environment, or in a parent environment:
+#   * the server password is read INSIDE the sandbox by the fixed wrapper from its EXACT 0600 file — the profile's one
+#     single-file read grant; the secrets DIRECTORY stays denied;
+#   * POOL_PROXY_KEY has no grant in any form (a credential DIRECTORY is never granted), so the launcher reads it
+#     outside the sandbox and hands it to the wrapper on a here-string. A here-string is an in-process bash redirection,
+#     so the value never becomes an argv element of any process.
+# The sandboxed server gets a REBUILT environment (`env -i` plus the explicit allowlist below), so no ambient main
+# configuration, plugin variable, proxy setting or model selection reaches it.
+#
+# Exit codes: 3 unsafe start/root, 4 missing or wrong binary/profile, 5 unusable projection/isolation/config,
+# 6 unsafe credential, 7 port already held (a squatter is never offered the password), 8 no dispatch admission.
+# `--dispatch` asks for DISPATCH admission instead of a service start: it still runs every artifact, credential, config
+# and isolation-module check, then refuses closed because no S2a readiness record exists (V10 / BLOCKER-1). It never
+# probes the location or the port, never creates a directory, never validates the profile and never spawns a server.
+# NOT installed - S17: the OWNER reviews, commits and installs these bytes. No script here starts a service.
+set -euo pipefail
+umask 077
+
+# >>> uid-guard
+# ── 0. A set-uid start makes every ownership comparison below meaningless, so it is refused FIRST ────────────────────
+# `id -u` prints the EFFECTIVE uid, so comparing it with `$EUID` compares effective-to-effective and can never detect a
+# different real identity (the previous check had exactly that defect). Bash's own `$UID` is the REAL uid and `$EUID` the
+# effective one, so this is the comparison that actually discriminates. It runs before the config is sourced and before
+# any binary is probed: a mismatched start must not reach a single helper.
+if [[ "$UID" != "$EUID" ]]; then
+  echo "refusing: the reviewer launcher must not run with a different effective uid (real $UID, effective $EUID)" >&2
+  exit 3
+fi
+# <<< uid-guard
+
+# ── 0b. Inherited credential variables are dropped before ANY helper or nono invocation ──────────────────────────────
+# The rebuilt `env -i` environment below only protects the sandboxed server. Everything the launcher itself runs first —
+# the JSON runtime helper and nono — would otherwise inherit a caller-supplied POOL_PROXY_KEY, OPENCODE_SERVER_PASSWORD
+# or the alternate V2 name OPENCODE_PASSWORD (docs/opencode-v2-discovery.md:43–44) and read it as if it were
+# provisioned. Only these three names are dropped: nono's trusted host HOME/XDG stay intact, because nono needs them to
+# locate its own state root.
+unset POOL_PROXY_KEY OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
+
+refuse() { local code="$1"; shift; echo "refusing: $*" >&2; exit "$code"; }
+
+# Every reviewer path below must be reached through real directory entries, never through a symlinked component, and the
+# bytes the server loads must be owner-controlled and not group/other writable. `realpath -m` alone would silently
+# collapse such a component, so the walk below inspects each component on the way down and reports the offender.
+SYMLINK_COMPONENT=""
+has_symlink_component() {
+  local target="$1" cursor="" part
+  local -a parts
+  IFS=/ read -r -a parts <<<"$target"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ -L "$cursor" ]]; then
+      SYMLINK_COMPONENT="$cursor"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Expected owner plus a mode with no group/other write bit. The owner is the account that provisioned the artifact; a
+# file another account can rewrite is not the artifact the owner reviewed. The same gate applies to a DIRECTORY: a
+# directory another account can write is a replacement point for everything inside it.
+require_owner_and_safe_mode() {
+  local path="$1" code="$2" label="$3" mode
+  [[ "$(stat -c '%u' "$path")" == "$EUID" ]] || refuse "$code" "the reviewer $label must be owned by you: $path"
+  mode="$(stat -c '%a' "$path")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    refuse "$code" "the reviewer $label must not be group/other writable (mode 0${mode}): $path"
+  fi
+}
+
+# ── 0c. The code that is about to run is validated BEFORE it runs ────────────────────────────────────────────────────
+# V07: `source` executes the conf immediately, and the reviewer conf sources the shared conf in turn. So the launcher,
+# BOTH sourced confs, and the directory that holds them are proven to be owner-controlled real entries before the first
+# `source`. The previous order sourced the conf first and only then checked the launcher path, so a substituted conf was
+# already executing by the time anything was validated.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAUNCHER_PATH="$SCRIPT_DIR/${BASH_SOURCE[0]##*/}"
+# The launcher is refused through a symlink: the bytes that run must be the bytes the owner installed.
+if [[ -L "${BASH_SOURCE[0]}" ]]; then
+  echo "refusing: the reviewer launcher must not be invoked through a symlink: ${BASH_SOURCE[0]}" >&2
+  exit 3
+fi
+if has_symlink_component "$SCRIPT_DIR"; then
+  refuse 3 "the reviewer launcher is reached through a symlinked path component: $SYMLINK_COMPONENT"
+fi
+[[ -f "$LAUNCHER_PATH" && ! -L "$LAUNCHER_PATH" ]] || refuse 3 "the reviewer launcher is not a regular file: $LAUNCHER_PATH"
+require_owner_and_safe_mode "$LAUNCHER_PATH" 3 "launcher"
+# The immediate directory that holds the launcher and both confs: a group/other writer there could rename a conf into
+# place between validation and sourcing, so it is gated too. Ancestors ABOVE this directory are the owner's checkout
+# path (and may sit under a world-writable /tmp in tests); they are not a source-file replacement point for this chain.
+require_owner_and_safe_mode "$SCRIPT_DIR" 3 "launcher directory"
+for _conf_name in secure-launcher-v2-reviewer.conf secure-launcher.conf; do
+  _conf_path="$SCRIPT_DIR/$_conf_name"
+  if has_symlink_component "$_conf_path"; then
+    refuse 3 "the reviewer launcher config is reached through a symlinked path component: $SYMLINK_COMPONENT"
+  fi
+  [[ -f "$_conf_path" && ! -L "$_conf_path" ]] || refuse 3 "the reviewer launcher config is not a regular file: $_conf_path"
+  require_owner_and_safe_mode "$_conf_path" 3 "launcher config ($_conf_name)"
+done
+# shellcheck source=scripts/secure-launcher-v2-reviewer.conf
+source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf"
+PROFILE_FILE="$SCRIPT_DIR/../nono/profile/opencode-v2-reviewer-secure.json"
+
+DISPATCH_ONLY=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --dispatch) DISPATCH_ONLY=1 ;;
+    *) refuse 2 "unknown argument: $_arg (only --dispatch is accepted)" ;;
+  esac
+done
+
+# A set-uid start was already refused at step 0: real `$UID` versus effective `$EUID`. Nothing here re-checks
+# `id -u`, which reports the effective identity and therefore cannot discriminate a mismatched start.
+
+# ── 1. Roots: canonical form only, no symlinked or aliased path may stand in for the reviewer root ───────────────────
+[[ -n "${V2R_ROOT:-}" ]] || refuse 3 "the reviewer root is unset"
+case "$V2R_ROOT" in
+  /*) ;;
+  *) refuse 3 "the reviewer root must be absolute: $V2R_ROOT" ;;
+esac
+# Every component of the reviewer root must be a real directory entry, never a symlink.
+_cursor=""
+IFS=/ read -r -a _components <<<"$V2R_ROOT"
+for _component in "${_components[@]}"; do
+  [[ -n "$_component" ]] || continue
+  _cursor="$_cursor/$_component"
+  [[ -L "$_cursor" ]] && refuse 3 "symlink in the reviewer root path refused: $_cursor"
+done
+[[ "$(realpath -m "$V2R_ROOT")" == "$V2R_ROOT" ]] || refuse 3 "the reviewer root is not canonical: $V2R_ROOT"
+
+# Loopback only, and NOT overridable: a non-loopback bind would expose the reviewer port. The conf value is itself
+# validated here so an edited conf cannot widen the listener.
+[[ "$V2R_HOSTNAME" == "127.0.0.1" ]] || refuse 3 "the reviewer hostname must be 127.0.0.1 (got $V2R_HOSTNAME)"
+# C2-3: the port is a LITERAL, checked here before any probe. A numeric-but-different port would still pass `serve`
+# and mismatch the profile's fixed network policy (one listener endpoint), so numeric syntax is not enough.
+[[ "$V2R_PORT" == "4198" ]] || refuse 4 "the reviewer port must be the pinned 4198 (got ${V2R_PORT:-unset}); the profile and the single-listener contract are fixed to that endpoint"
+
+# The reviewer root must not overlap any main or ambient root, in EITHER direction (physical containment).
+ROOT_CANON="$(realpath -m "$V2R_ROOT")"
+for forbidden in "${V2R_FORBIDDEN_ROOTS[@]}"; do
+  FORBIDDEN_CANON="$(realpath -m "$forbidden")"
+  case "$ROOT_CANON" in
+    "$FORBIDDEN_CANON"|"$FORBIDDEN_CANON"/*) refuse 3 "the reviewer root overlaps a main root: $V2R_ROOT is inside $forbidden" ;;
+  esac
+  case "$FORBIDDEN_CANON" in
+    "$ROOT_CANON"/*) refuse 3 "the reviewer root contains a main root: $forbidden" ;;
+  esac
+done
+for root in "${PROJECT_ROOTS[@]}"; do
+  ROOT_CANON_PROJECT="$(realpath -m "$root")"
+  # Both directions: the reviewer root inside a project root, and a project root inside the reviewer root.
+  case "$ROOT_CANON" in
+    "$ROOT_CANON_PROJECT"|"$ROOT_CANON_PROJECT"/*) refuse 3 "the reviewer root is inside a project root: $V2R_ROOT" ;;
+  esac
+  case "$ROOT_CANON_PROJECT" in
+    "$ROOT_CANON"/*) refuse 3 "the reviewer root contains a project root: $root" ;;
+  esac
+done
+[[ -e "$ROOT_CANON/.git" ]] && refuse 3 "the reviewer root is a git checkout: $V2R_ROOT"
+
+# ── 2. Start directory: exactly the reviewer control directory, never a project or a checkout ─────────────────────────
+CWD_CANON="$(realpath -m "$PWD")"
+CONTROL_CANON="$(realpath -m "$V2R_CONTROL_DIR")"
+[[ "$CWD_CANON" == "$CONTROL_CANON" ]] || refuse 3 "refusing to start the reviewer outside its control dir: $PWD (expected $V2R_CONTROL_DIR)"
+[[ -e "$CONTROL_CANON/.git" ]] && refuse 3 "the reviewer control dir is a git checkout: $V2R_CONTROL_DIR"
+for root in "${PROJECT_ROOTS[@]}"; do
+  ROOT_CANON_PROJECT="$(realpath -m "$root")"
+  case "$CONTROL_CANON" in
+    "$ROOT_CANON_PROJECT"|"$ROOT_CANON_PROJECT"/*) refuse 3 "the reviewer control dir is inside a project root: $V2R_CONTROL_DIR" ;;
+  esac
+done
+
+# ── 3. Descendant confinement, both directions: every reviewer subtree must resolve inside the reviewer root ────────────
+# A single escaped descendant would give the server a root the profile and the isolation hook do not describe, so each
+# one is proven to resolve INSIDE the reviewer root, and the reviewer root is proven not to sit inside any of them.
+for subtree in "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_LOCATION" "$V2R_CONTROL_DIR" "$V2R_PLUGINS_DIR"; do
+  SUBTREE_CANON="$(realpath -m "$subtree")"
+  case "$SUBTREE_CANON" in
+    "$ROOT_CANON"/*) ;;
+    *) refuse 3 "a reviewer subtree resolves outside the reviewer root: $subtree -> $SUBTREE_CANON" ;;
+  esac
+  case "$ROOT_CANON" in
+    "$SUBTREE_CANON"/*) refuse 3 "the reviewer root sits inside one of its own subtrees: $subtree" ;;
+  esac
+done
+
+# ── 4. Binary: pinned, executable, and the version this reviewer is proven against ────────────────────────────────────
+[[ -x "$NONO_BIN" ]] || refuse 4 "missing required binary: $NONO_BIN"
+[[ -x "$V2R_BIN" ]] || refuse 4 "missing pinned V2 binary: $V2R_BIN"
+# Compatibility pin only. It answers "is this the build the artifact shapes were verified against"; it is NOT an
+# admission decision and never substitutes for a readiness record (S2a owns readiness).
+BIN_VERSION="$("$V2R_BIN" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+[[ "$BIN_VERSION" == "$V2R_EXPECTED_VERSION" ]] || refuse 4 "unsupported V2 binary version '${BIN_VERSION:-unknown}' (pinned $V2R_EXPECTED_VERSION)"
+# The profile is a trusted artifact too: it is handed to nono, so a substituted or writable file would define the
+# confinement. Gate it like the launcher/confs (real components, owner-controlled, not group/other writable).
+if has_symlink_component "$PROFILE_FILE"; then
+  refuse 4 "the reviewer profile is reached through a symlinked path component: $SYMLINK_COMPONENT"
+fi
+[[ -f "$PROFILE_FILE" && ! -L "$PROFILE_FILE" ]] || refuse 4 "reviewer nono profile missing in repo; cannot continue"
+require_owner_and_safe_mode "$PROFILE_FILE" 4 "nono profile"
+
+# ── 5. Server password: owner-only regular file, never generated, never echoed, never put in argv ─────────────────────
+# The secrets directory is OWNER-provisioned: its mode and owner are verified, never repaired here, because silently
+# chmod-ing an owner directory would hide exactly the misconfiguration this check exists to catch. Only non-emptiness
+# is asserted here; the bytes are read inside the sandbox by the wrapper below.
+[[ -d "$V2R_SECRETS_DIR" ]] || refuse 6 "missing reviewer secrets directory (owner-provisioned, 0700): $V2R_SECRETS_DIR"
+[[ ! -L "$V2R_SECRETS_DIR" ]] || refuse 6 "the reviewer secrets directory must not be a symlink: $V2R_SECRETS_DIR"
+[[ "$(stat -c '%a' "$V2R_SECRETS_DIR")" == "700" ]] || refuse 6 "the reviewer secrets directory must have mode 0700: $V2R_SECRETS_DIR"
+[[ "$(stat -c '%u' "$V2R_SECRETS_DIR")" == "$EUID" ]] || refuse 6 "the reviewer secrets directory must be owned by you: $V2R_SECRETS_DIR"
+[[ -e "$V2R_PASSWORD_FILE" ]] || refuse 6 "missing reviewer server-password file: $V2R_PASSWORD_FILE"
+[[ -f "$V2R_PASSWORD_FILE" && ! -L "$V2R_PASSWORD_FILE" ]] || refuse 6 "the server-password path must be a regular file, not a symlink: $V2R_PASSWORD_FILE"
+[[ "$(stat -c '%a' "$V2R_PASSWORD_FILE")" == "600" ]] || refuse 6 "the server-password file must have mode 0600: $V2R_PASSWORD_FILE"
+[[ "$(stat -c '%u' "$V2R_PASSWORD_FILE")" == "$EUID" ]] || refuse 6 "the server-password file must be owned by you: $V2R_PASSWORD_FILE"
+[[ -s "$V2R_PASSWORD_FILE" ]] || refuse 6 "the reviewer server-password file is empty; refusing to serve an unauthenticated port"
+
+# ── 6. POOL_PROXY_KEY source: the systemd credential when present, else the owner-provisioned file ─────────────────────
+# systemd owns the mode of a LoadCredential runtime directory (0400 inside a 0700 root), so the owner/mode gate applies
+# only to the owner-provisioned file. Neither location is granted to the sandbox.
+POOL_KEY_SOURCE=""
+if [[ -n "${CREDENTIALS_DIRECTORY:-}" && -f "$CREDENTIALS_DIRECTORY/pool-proxy-key" ]]; then
+  POOL_KEY_SOURCE="$CREDENTIALS_DIRECTORY/pool-proxy-key"
+  [[ ! -L "$POOL_KEY_SOURCE" ]] || refuse 6 "the LoadCredential pool-proxy-key must not be a symlink: $POOL_KEY_SOURCE"
+  [[ -s "$POOL_KEY_SOURCE" ]] || refuse 6 "the LoadCredential pool-proxy-key is empty"
+else
+  POOL_KEY_SOURCE="$V2R_CREDENTIAL_FILE"
+  [[ -f "$POOL_KEY_SOURCE" && ! -L "$POOL_KEY_SOURCE" ]] || refuse 6 "missing POOL_PROXY_KEY credential file: $POOL_KEY_SOURCE"
+  [[ "$(stat -c '%a' "$POOL_KEY_SOURCE")" == "600" ]] || refuse 6 "the POOL_PROXY_KEY credential must have mode 0600 (owner-provisioned): $POOL_KEY_SOURCE"
+  [[ "$(stat -c '%u' "$POOL_KEY_SOURCE")" == "$EUID" ]] || refuse 6 "the POOL_PROXY_KEY credential must be owned by you: $POOL_KEY_SOURCE"
+  [[ -s "$POOL_KEY_SOURCE" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty"
+fi
+
+# ── 7. Projected config: STRUCTURAL checks, never a raw text search ──────────────────────────────────────────────────
+# One JSON-capable runtime performs every structural check in a single pass: valid JSON, the six required identities
+# with a provider/model and a string variant, no fallback chain, no denied alias, an optional `plugins` list that may
+# only name the isolation entry, and EVERY `{env:NAME}` occurrence anywhere in the projection (so a second, unset
+# placeholder cannot slip past a first-match scan).
+# The config file and the arm directory are the identity authority and the loaded code, so both are reached through real
+# components only and both must be owner-controlled files no other account can rewrite (V07).
+if has_symlink_component "$V2R_CONFIG_FILE"; then
+  refuse 5 "the reviewer config is reached through a symlinked path component: $SYMLINK_COMPONENT"
+fi
+[[ -f "$V2R_CONFIG_FILE" && ! -L "$V2R_CONFIG_FILE" ]] || refuse 5 "missing or symlinked reviewer config: $V2R_CONFIG_FILE"
+require_owner_and_safe_mode "$V2R_CONFIG_FILE" 5 "config"
+
+# V07: the config and discovery DIRECTORIES are replacement points, not only the file leaves. An account that can write
+# any ancestor of the projected config (or of the plugin tree) can swap in a different projection or module between the
+# check and the load. So the reviewer root and both config ancestors are owner-controlled, real directories with no
+# group/other write bit. The plugins directory itself is gated in section 8 with the discovery tree.
+CONFIG_DIR="$(dirname "$V2R_CONFIG_FILE")"
+for _cfg_dir in "$V2R_ROOT" "$V2R_XDG_CONFIG_HOME" "$CONFIG_DIR"; do
+  if has_symlink_component "$_cfg_dir"; then
+    refuse 5 "the reviewer config directory is reached through a symlinked path component: $SYMLINK_COMPONENT"
+  fi
+  [[ -d "$_cfg_dir" && ! -L "$_cfg_dir" ]] || refuse 5 "the reviewer config directory is missing or not a real directory: $_cfg_dir"
+  require_owner_and_safe_mode "$_cfg_dir" 5 "config path component"
+done
+
+# C2-1: V2 can read MORE than one user config format from this directory, and the launcher validates only the one
+# `opencode.json`. So every OTHER consumable source is refused rather than silently trusted. `plugins` is the arm
+# directory checked below; `.q178-projection-anchor` is the installer's non-consumable marker (never read as config).
+# Entries are compared DIRECTLY by name — never serialized into newline text and re-split — so a name that embeds a
+# newline cannot masquerade as two approved entries. The rest of the pinned consumer's discovery set is closed
+# elsewhere: OPENCODE_DISABLE_PROJECT_CONFIG=1 (below) stops ancestor/project config, the rebuilt environment carries no
+# OPENCODE_CONFIG_DIR, and the profile denies ~/.claude and ~/.agents while OPENCODE_DISABLE_CLAUDE_CODE=1 hides the
+# former. What remains in THIS root is what this block and the discovery walk gate.
+V2R_ALLOWED_CONFIG_ENTRIES=("opencode.json" "plugins" ".q178-projection-anchor")
+config_entry_allowed() {
+  local candidate="$1" allowed
+  for allowed in "${V2R_ALLOWED_CONFIG_ENTRIES[@]}"; do
+    [[ "$candidate" == "$allowed" ]] && return 0
+  done
+  return 1
+}
+UNEXPECTED_CONFIG_ENTRIES=()
+shopt -s nullglob dotglob
+for _cfg_entry in "$CONFIG_DIR"/*; do
+  _cfg_name="${_cfg_entry##*/}"
+  config_entry_allowed "$_cfg_name" || UNEXPECTED_CONFIG_ENTRIES+=("$_cfg_name")
+done
+shopt -u nullglob dotglob
+if (( ${#UNEXPECTED_CONFIG_ENTRIES[@]} > 0 )); then
+  _unexpected_config=""
+  for _cfg_name in "${UNEXPECTED_CONFIG_ENTRIES[@]}"; do _unexpected_config="$_unexpected_config $_cfg_name"; done
+  refuse 5 "the reviewer config directory holds an unapproved config source (refused, never deleted):$_unexpected_config"
+fi
+
+CONFIG_CHECK='
+const fs = require("node:fs");
+const [file, allowedRaw] = process.argv.slice(-2);
+const fail = (why) => { process.stderr.write("refusing: " + why + "\n"); process.exit(1); };
+let cfg;
+try { cfg = JSON.parse(fs.readFileSync(file, "utf8")); } catch { fail("the reviewer config is not valid JSON"); }
+if (cfg === null || typeof cfg !== "object" || Array.isArray(cfg)) fail("the reviewer config is not a JSON object");
+const required = ["asi-review-readability","asi-review-refuter","asi-review-reliability","asi-review-resilience","asi-review-risk","asi-review-validator"];
+const agents = cfg.agent;
+if (agents === null || typeof agents !== "object" || Array.isArray(agents)) fail("the reviewer config declares no agent map");
+for (const agent of required) {
+  const entry = agents[agent];
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) fail("the reviewer config does not define " + agent);
+  if (typeof entry.model !== "string") fail("the reviewer identity " + agent + " has no provider/model string");
+  const slash = entry.model.indexOf("/");
+  if (slash <= 0 || slash === entry.model.length - 1) fail("the reviewer identity " + agent + " has no complete provider/model string");
+  if (Object.hasOwn(entry, "variant")) {
+    if (typeof entry.variant !== "string") fail("the reviewer identity " + agent + " has a non-string variant");
+    if (entry.variant.length === 0) fail("the reviewer identity " + agent + " has an empty variant");
+  }
+}
+const isAlias = (name) => name === "astra" || name.startsWith("astra-");
+if (Object.hasOwn(cfg, "fallback")) fail("the reviewer config declares a fallback chain");
+if (cfg.provider !== null && typeof cfg.provider === "object" && !Array.isArray(cfg.provider)) {
+  for (const [name, entry] of Object.entries(cfg.provider)) {
+    if (isAlias(name)) fail("the reviewer config declares a denied provider alias: " + name);
+    if (entry !== null && typeof entry === "object" && Object.hasOwn(entry, "fallback")) fail("the reviewer provider " + name + " declares a fallback");
+  }
+}
+for (const [agent, entry] of Object.entries(agents)) {
+  if (entry === null || typeof entry !== "object" || typeof entry.model !== "string") continue;
+  const providerID = entry.model.slice(0, entry.model.indexOf("/"));
+  if (isAlias(providerID)) fail("the reviewer identity " + agent + " is routed through a denied alias: " + providerID);
+}
+if (Object.hasOwn(cfg, "plugins")) {
+  if (!Array.isArray(cfg.plugins)) fail("the reviewer config plugins field is not a list");
+  for (const plugin of cfg.plugins) {
+    if (plugin !== "./plugins/reviewer-server-isolation.ts") fail("the reviewer config registers a plugin other than the isolation entry: " + String(plugin));
+  }
+}
+const names = new Set();
+const walk = (value) => {
+  if (typeof value === "string") { for (const match of value.matchAll(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g)) names.add(match[1]); return; }
+  if (Array.isArray(value)) { for (const item of value) walk(item); return; }
+  if (value !== null && typeof value === "object") { for (const key of Object.keys(value)) { walk(key); walk(value[key]); } }
+};
+walk(cfg);
+const allowed = allowedRaw.split(":");
+for (const name of names) if (!allowed.includes(name)) fail("the reviewer config references an environment variable this launcher does not provide: " + name);
+process.exit(0);
+'
+# ALLOWLIST, not a denylist: the reviewer config may reference only the variables this launcher can supply.
+ALLOWED_ENV_NAMES="POOL_PROXY_KEY"
+CONFIG_RUNTIME=""
+for candidate in bun node; do
+  if CONFIG_RUNTIME="$(command -v "$candidate" 2>/dev/null)" && [[ -n "$CONFIG_RUNTIME" ]]; then break; fi
+  CONFIG_RUNTIME=""
+done
+[[ -n "$CONFIG_RUNTIME" ]] || refuse 5 "no JSON runtime (bun or node) is available; an unvalidated projection must never be served"
+"$CONFIG_RUNTIME" -e "$CONFIG_CHECK" "$V2R_CONFIG_FILE" "$ALLOWED_ENV_NAMES" || refuse 5 "the reviewer config failed its structural checks: $V2R_CONFIG_FILE"
+
+# ── 8. Isolation module: the entry AND its dependency-free leaf, confined to the arm directory ────────────────────────
+# Local discovery: V2 loads every module under the reviewer user config's `plugins/` directory, so no registration
+# string is required and `plugins: []` is a valid projection. What must hold is that the two modules exist there and
+# that each resolves INSIDE that directory - a symlink pointing elsewhere would load foreign bytes into the server.
+ARM_CANON="$(realpath -m "$V2R_PLUGINS_DIR")"
+case "$ARM_CANON" in
+  "$ROOT_CANON"/*) ;;
+  *) refuse 5 "the isolation arm directory resolves outside the reviewer root: $V2R_PLUGINS_DIR" ;;
+esac
+[[ -d "$ARM_CANON" ]] || refuse 5 "the isolation arm directory is missing: $V2R_PLUGINS_DIR"
+if has_symlink_component "$ARM_CANON"; then
+  refuse 5 "the isolation arm directory is reached through a symlinked path component: $SYMLINK_COMPONENT"
+fi
+require_owner_and_safe_mode "$ARM_CANON" 5 "isolation arm directory"
+
+# V07: the loaded bytes must be the reviewed bytes. Each module is a real, non-symlinked, owner-controlled file that no
+# other account can rewrite, and the leaf is the entry's only dependency, so both are gated.
+for module in "reviewer-server-isolation.ts" "lib/reviewer-isolation-policy.ts"; do
+  MODULE_PATH="$V2R_PLUGINS_DIR/$module"
+  if has_symlink_component "$MODULE_PATH"; then
+    refuse 5 "the isolation module is reached through a symlinked path component: $SYMLINK_COMPONENT"
+  fi
+  [[ -f "$MODULE_PATH" && ! -L "$MODULE_PATH" ]] || refuse 5 "missing or symlinked isolation module: $MODULE_PATH"
+  [[ -s "$MODULE_PATH" ]] || refuse 5 "empty isolation module: $MODULE_PATH"
+  MODULE_CANON="$(realpath -m "$MODULE_PATH")"
+  case "$MODULE_CANON" in
+    "$ARM_CANON"/*) ;;
+    *) refuse 5 "the isolation module resolves outside the arm directory: $MODULE_PATH -> $MODULE_CANON" ;;
+  esac
+  require_owner_and_safe_mode "$MODULE_PATH" 5 "isolation module"
+done
+# The leaf's own directory is a replacement point for the dependency-free policy module, so it is gated as well.
+require_owner_and_safe_mode "$ARM_CANON/lib" 5 "isolation leaf directory"
+
+# C2-1: the discovery ALLOWLIST is the tree itself, not the config's registration list. V2 loads every loadable under
+# this directory, and an extra local module is not constrained by the isolation hook's tool veto (S0c C-f: the plugin SDK
+# can create and prompt sessions). So the ACTUAL tree is enumerated and each pathname is compared DIRECTLY against the
+# allowed set. It is deliberately NOT serialized into newline-separated text and re-split: a filename can itself contain
+# a newline, and a file literally named `lib\nreviewer-server-isolation.ts` would then read as the two approved lines it
+# is not. Any unexpected entry REFUSES the launch; it is never deleted or renamed here. Enumeration is bash-native (no
+# external `find`): the launcher must not depend on a tool the profile does not name.
+V2R_ALLOWED_DISCOVERY=(
+  "lib"
+  "lib/reviewer-isolation-policy.ts"
+  "reviewer-server-isolation.ts"
+)
+discovery_entry_allowed() {
+  local candidate="$1" allowed
+  for allowed in "${V2R_ALLOWED_DISCOVERY[@]}"; do
+    [[ "$candidate" == "$allowed" ]] && return 0
+  done
+  return 1
+}
+UNEXPECTED_DISCOVERY=()
+walk_discovery() {
+  local directory="$1" prefix="$2" entry name
+  for entry in "$directory"/*; do
+    name="${entry##*/}"
+    if [[ -d "$entry" && ! -L "$entry" ]]; then
+      discovery_entry_allowed "$prefix$name" || UNEXPECTED_DISCOVERY+=("$prefix$name")
+      walk_discovery "$entry" "$prefix$name/"
+    else
+      discovery_entry_allowed "$prefix$name" || UNEXPECTED_DISCOVERY+=("$prefix$name")
+    fi
+  done
+}
+shopt -s nullglob dotglob
+walk_discovery "$ARM_CANON" ""
+shopt -u nullglob dotglob
+if (( ${#UNEXPECTED_DISCOVERY[@]} > 0 )); then
+  _unexpected_discovery=""
+  for _entry in "${UNEXPECTED_DISCOVERY[@]}"; do _unexpected_discovery="$_unexpected_discovery $_entry"; done
+  refuse 5 "the reviewer plugin discovery tree holds an unexpected entry (refused, never deleted):$_unexpected_discovery"
+fi
+# The inventory is exact in BOTH directions: nothing expected may be absent either.
+for _allowed_entry in "${V2R_ALLOWED_DISCOVERY[@]}"; do
+  [[ -e "$ARM_CANON/$_allowed_entry" || -L "$ARM_CANON/$_allowed_entry" ]] || refuse 5 "a required reviewer discovery entry is missing: $_allowed_entry"
+done
+
+# ── 9. Dispatch admission: fail closed, unconditionally, in S2 ───────────────────────────────────────────────────────
+# Q178 S2 publishes NO readiness record: manifest generation, launcher measurement, the per-start credential derivation
+# and the readiness record itself are S2a's artifacts. So S2 admits no DISPATCH, and no sentence here may claim
+# otherwise. This is the ONE place that decides admission; S2a replaces readiness_admits with its own readiness
+# contract rather than bypassing it. An upstream version string is never an admission decision.
+#
+# Starting the process is not dispatching: the server may exist so the owner can inspect it and so the wire-level
+# canary control is observable. What must never happen is a review being dispatched into it, which is what
+# `--dispatch` asks for. It refuses here — after every artifact/credential/config/module check, before the location
+# probe, the port probe, any directory creation and any profile validation — with no spawn and no bind attempt.
+readiness_admits() { return 1; }
+if [[ "$DISPATCH_ONLY" == "1" ]]; then
+  if ! readiness_admits; then
+    refuse 8 "$V2R_READINESS_REFUSAL"
+  fi
+  exit 0
+fi
+
+# ── 10. Location: the fixed empty, non-git directory under the reviewer root ─────────────────────────────────────────
+[[ "$(realpath -m "$V2R_LOCATION")" == "$ROOT_CANON/location" ]] || refuse 3 "the reviewer location must be the fixed path under the reviewer root: $V2R_LOCATION"
+if [[ -e "$V2R_LOCATION" ]]; then
+  [[ -d "$V2R_LOCATION" && ! -L "$V2R_LOCATION" ]] || refuse 3 "the reviewer location must be a real directory: $V2R_LOCATION"
+  [[ -e "$V2R_LOCATION/.git" ]] && refuse 3 "the reviewer location is a git checkout: $V2R_LOCATION"
+  # An empty, non-git location: any entry means a stray project or plugin discovery surface.
+  if [[ -n "$(ls -A "$V2R_LOCATION" 2>/dev/null)" ]]; then
+    refuse 3 "the reviewer location must be empty (found entries): $V2R_LOCATION"
+  fi
+fi
+
+# ── 11. Port: only 4198, and never offered to an existing listener ───────────────────────────────────────────────────
+# The literal is already enforced at the start (C2-3), so this section only proves it is syntactically a port and free.
+[[ "$V2R_PORT" =~ ^[0-9]+$ ]] || refuse 4 "the reviewer port must be numeric: $V2R_PORT"
+if (exec 3<>"/dev/tcp/$V2R_HOSTNAME/$V2R_PORT") 2>/dev/null; then
+  refuse 7 "something already holds $V2R_HOSTNAME:$V2R_PORT; refusing to present credentials to it"
+fi
+
+# ── 12. Roots and profile: create the reviewer tree with owner-only modes, then validate the profile ─────────────────
+mkdir -p "$V2R_CONTROL_DIR" "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_XDG_DATA_HOME/tmp" "$V2R_LOCATION"
+chmod 700 "$V2R_CONTROL_DIR" "$V2R_ROOT" "$V2R_XDG_DATA_HOME/tmp" 2>/dev/null || true
+"$NONO_BIN" profile validate "$PROFILE_FILE" >/dev/null
+"$NONO_BIN" run --dry-run --profile "$PROFILE_FILE" -- true >/dev/null
+
+echo "starting the dedicated reviewer server at ${V2R_HOSTNAME}:${V2R_PORT} (profile: ${V2R_NONO_PROFILE})"
+echo "reviewer root: $V2R_ROOT (cwd: $PWD)"
+echo "isolation module: reviewer-server-isolation.ts + lib/reviewer-isolation-policy.ts"
+
+# ── 13. Hand the server its REBUILT environment, and nothing ambient ─────────────────────────────────────────────────
+# `env -i` drops the inherited environment and re-adds exactly this allowlist, so no main configuration, plugin
+# variable, proxy setting or model selection leaks into the reviewer. The arming variables are listed because the
+# isolation hook refuses to arm without them. PATH is carried because the sandboxed server and its children need an
+# executable search path; HOME is the reviewer's own home under its read-only config root.
+DENY_ROOTS_JOINED=""
+for forbidden in "${V2R_FORBIDDEN_ROOTS[@]}"; do
+  [[ -n "$DENY_ROOTS_JOINED" ]] && DENY_ROOTS_JOINED="$DENY_ROOTS_JOINED:"
+  DENY_ROOTS_JOINED="$DENY_ROOTS_JOINED$(realpath -m "$forbidden")"
+done
+SANDBOX_SHELL="$(command -v bash 2>/dev/null || true)"
+[[ -n "$SANDBOX_SHELL" ]] || refuse 4 "no bash is available for the sandboxed wrapper"
+# The pool key is read HERE, outside the sandbox, because no credential directory is granted at all (and systemd's
+# LoadCredential directory is outside every reviewer grant). `$(<file)` is a bash builtin: no child process, so the
+# value never becomes an argv element. It is delivered on a here-string below — an in-process redirection, again no
+# argv. A credential must be exactly one non-empty line; anything else is refused rather than silently truncated.
+read_pool_key() {
+  local path="$1" value
+  [[ -r "$path" ]] || refuse 6 "the POOL_PROXY_KEY credential is not readable: $path"
+  value="$(<"$path")"
+  [[ "$value" != *$'\n'* ]] || refuse 6 "the POOL_PROXY_KEY credential must be exactly one line: $path"
+  [[ "$value" != *$'\r'* ]] || refuse 6 "the POOL_PROXY_KEY credential contains a carriage return: $path"
+  [[ -n "$value" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty"
+  printf '%s' "$value"
+}
+# The wrapper is a FIXED literal with no interpolation: the password arrives as the exact file path the profile grants
+# read on, and the pool key on stdin, so no untrusted byte can become script text. It exports exactly the two secrets
+# and then execs the server.
+SANDBOX_WRAPPER='
+set -eu
+OPENCODE_SERVER_PASSWORD="$(cat -- "$1")"
+OPENCODE_SERVER_PASSWORD="${OPENCODE_SERVER_PASSWORD%$'"'"'\n'"'"'}"
+[ -n "$OPENCODE_SERVER_PASSWORD" ] || { echo "refusing: the reviewer server password is empty" >&2; exit 6; }
+IFS= read -r POOL_PROXY_KEY
+[ -n "$POOL_PROXY_KEY" ] || { echo "refusing: the POOL_PROXY_KEY credential is empty" >&2; exit 6; }
+export OPENCODE_SERVER_PASSWORD POOL_PROXY_KEY
+shift
+exec "$@"
+'
+# C2-2: the credential is read and validated HERE, in the parent, with an EXPLICIT failure check before `exec`. The
+# previous form put `$(read_pool_key ...)` inside the redirection of `exec`, where a failed read only failed a subshell:
+# `read_pool_key`'s own `refuse`/`exit` ran in that subshell, so `exec` still started the server with EMPTY stdin. A
+# failure now aborts the launcher without ever exec-ing.
+POOL_KEY_VALUE=""
+if ! POOL_KEY_VALUE="$(read_pool_key "$POOL_KEY_SOURCE")"; then
+  refuse 6 "the POOL_PROXY_KEY credential could not be read from $POOL_KEY_SOURCE; refusing to start the reviewer"
+fi
+[[ -n "$POOL_KEY_VALUE" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty after reading $POOL_KEY_SOURCE"
+
+# shellcheck disable=SC2046
+exec "$NONO_BIN" run --profile "$PROFILE_FILE" -- env -i \
+  PATH="$PATH" HOME="$V2R_XDG_CONFIG_HOME/home" \
+  XDG_CONFIG_HOME="$V2R_XDG_CONFIG_HOME" XDG_DATA_HOME="$V2R_XDG_DATA_HOME" \
+  XDG_STATE_HOME="$V2R_XDG_STATE_HOME" XDG_CACHE_HOME="$V2R_XDG_CACHE_HOME" \
+  TMPDIR="$V2R_XDG_DATA_HOME/tmp" SQLITE_TMPDIR="$V2R_XDG_DATA_HOME/tmp" npm_config_cache="$V2R_XDG_CACHE_HOME/npm-cache" \
+  OPENCODE_V2_REVIEWER_ROOT="$V2R_ROOT" OPENCODE_V2_REVIEWER_ARM_DIR="$V2R_PLUGINS_DIR" \
+  OPENCODE_V2_REVIEWER_LOCATION="$V2R_LOCATION" OPENCODE_V2_REVIEWER_DENY_ROOTS="$DENY_ROOTS_JOINED" \
+  OPENCODE_V2_REVIEWER_CONFIG="$V2R_CONFIG_FILE" \
+  OPENCODE_LOG_LEVEL="$V2R_LOG_LEVEL" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
+  "$SANDBOX_SHELL" -c "$SANDBOX_WRAPPER" bash "$V2R_PASSWORD_FILE" \
+  "$V2R_BIN" serve --hostname "$V2R_HOSTNAME" --port "$V2R_PORT" <<<"$POOL_KEY_VALUE"
