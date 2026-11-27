@@ -3805,7 +3805,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     });
 
   /** A PATH shim earlier than the host binaries, so one step of the installer transaction can be controlled. */
-  function shimDir(name: string, binary: "cp" | "mv" | "sha256sum" | "stat" | "tail" | "mktemp", body: string): string {
+  function shimDir(name: string, binary: "cp" | "mv" | "sha256sum" | "stat" | "tail" | "mktemp" | "truncate" | "cmp", body: string): string {
     const dir = join(scratch, `o-shim-${name}`);
     mkdirSync(dir, { recursive: true });
     chmodSync(dir, 0o755);
@@ -4218,7 +4218,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     driftMeasuredInput(home);
     const shim = shimDir("journal-stat", "stat", [
       'case "$*" in',
-      "  *install-journal-v2.tsv*) exit 1 ;;",
+      "  */proc/self/fd/*|*install-journal-v2.tsv*) exit 1 ;;",
       "esac",
       'exec /usr/bin/stat "$@"',
     ].join("\n"));
@@ -4235,31 +4235,31 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
 
-  test("RED r3-7: a failed journal READBACK leaves the restored pair AND the written rows for rollback to refuse", () => {
+  test("RED r3-7: a failed journal readback returns the journal to its previous length and restores the pair", () => {
     const { home } = installHome("journal-readback");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     const oldBytes = readFileSync(manifestOf(home));
     const rowsBefore = pairRows(home).length;
+    const journalBefore = readFileSync(journalOf(home));
     driftMeasuredInput(home);
     const shim = shimDir("journal-readback", "tail", [
       'case "$*" in',
-      "  *install-journal-v2.tsv*) printf 'unverified\\n'; exit 0 ;;",
+      "  */proc/self/fd/*) printf 'unverified\\n'; exit 0 ;;",
       "esac",
       'exec /usr/bin/tail "$@"',
     ].join("\n"));
     const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
     expect(refused.code).not.toBe(0);
     expect(refused.err).toMatch(/journal|verified/i);
-    // The pair is restored, but the written rows are LEFT IN PLACE (no truncate): journal recovery is not rolled back.
+    // IH-b1 (D2): the pair is restored AND the journal is truncated back under the lock, so rollback sees the first-install rows.
     expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
     expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
-    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
-    // Rollback therefore refuses the mismatched manifest destinations (live bytes != last row) and recovers the rest.
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
     const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
     expect(rolled.code).toBe(0);
-    expect(rolled.out).toMatch(/DRIFT .*differ from the install journal digest/);
-    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
-    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(existsSync(manifestOf(home))).toBe(false);
+    expect(existsSync(anchorOf(home))).toBe(false);
     expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
   });
   test("RED r4-2: rollback --apply refuses an unsafe lock-directory ancestor before opening the lock; nothing changes", () => {
@@ -4403,7 +4403,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     });
   }
 
-  test("RED r4-4: a journal readback that exits non-zero with MATCHING bytes is refused; the pair is restored, rows and the main row stay", () => {
+  test("RED r4-4: a journal readback that exits non-zero with MATCHING bytes is refused; the pair is restored and the journal is unchanged", () => {
     const { home } = installHome("journal-readback-status");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     const mainRow = `install\tmain\t${join(home, "unrelated-main-dest")}\t${"a".repeat(64)}\t-\t-\n`;
@@ -4414,7 +4414,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     driftMeasuredInput(home);
     const shim = shimDir("journal-readback-status", "tail", [
       'case "$*" in',
-      '  *install-journal-v2.tsv*) /usr/bin/tail "$@"; exit 1 ;;',
+      '  */proc/self/fd/*) /usr/bin/tail "$@"; exit 1 ;;',
       "esac",
       'exec /usr/bin/tail "$@"',
     ].join("\n"));
@@ -4424,11 +4424,10 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(refused.err).not.toMatch(/all or nothing|committed together or not at all/);
     expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
     expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
-    // No truncation: every pre-existing journal byte (including the main row) survives as a prefix.
-    const journalAfter = readFileSync(journalOf(home));
-    expect(journalAfter.subarray(0, journalBefore.length)).toEqual(journalBefore);
+    // IH-b1 (D2): the journal is byte-identical to its pre-run bytes (the main row included).
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
     expect(readFileSync(journalOf(home), "utf8")).toContain(mainRow);
-    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
     // Positive control: without the shim the same drifted input publishes both copies.
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
@@ -4442,7 +4441,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     driftMeasuredInput(home);
     const shim = shimDir("journal-readback-newline", "tail", [
       'case "$*" in',
-      '  *install-journal-v2.tsv*) /usr/bin/tail "$@" | /usr/bin/head -c -1; exit 0 ;;',
+      '  */proc/self/fd/*) /usr/bin/tail "$@" | /usr/bin/head -c -1; exit 0 ;;',
       "esac",
       'exec /usr/bin/tail "$@"',
     ].join("\n"));
@@ -4451,7 +4450,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(refused.err).toMatch(/read back and verified/);
     expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
     expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
-    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
     // Positive control: without the shim the same drifted input publishes.
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
@@ -4471,7 +4470,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     // At readback time, record which scratch files exist in the state dir.
     const shim = shimDir("tmpdir-scratch", "tail", [
       'case "$*" in',
-      `  *install-journal-v2.tsv*) /bin/ls -A "${join(home, ".local/state/opencode-sandbox")}" > "${seen}" ;;`,
+      `  */proc/self/fd/*) /bin/ls -A "${join(home, ".local/state/opencode-sandbox")}" > "${seen}" ;;`,
       "esac",
       'exec /usr/bin/tail "$@"',
     ].join("\n"));
@@ -4483,7 +4482,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
 
-  test("RED r6-B: a failing SECOND mktemp removes the first scratch file; the pair is restored and the rows stay", () => {
+  test("RED r6-B: a failing SECOND mktemp removes the first scratch file; the pair is restored and nothing is appended", () => {
     const { home } = installHome("second-mktemp");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     const oldBytes = readFileSync(manifestOf(home));
@@ -4501,7 +4500,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(scratchLeft(home)).toEqual([]);
     expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
     expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
-    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) })); // positive control
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
@@ -4524,11 +4523,11 @@ describe("O. S2a-1 fix round 2 controls", () => {
     ].join("\n"));
     const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
     expect(refused.code).not.toBe(0);
-    expect(refused.err).toMatch(/could not write the expected reviewer manifest rows/);
+    expect(refused.err).toMatch(/could not write the expected journal rows/);
     expect(scratchLeft(home)).toEqual([]);
     expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
     expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
-    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) })); // positive control
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
@@ -4623,7 +4622,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(applied.code).toBe(0); // r8-B3: the install itself succeeded
     expect(applied.err).not.toMatch(/BROKER_STATE_DIR/);
     expect(existsSync(join(override, "install-journal-v2.tsv"))).toBe(true);
-    expect(existsSync(canonicalState(home))).toBe(false);
+    // IH-b1 (D3): the canonical state directory holds only the shared lock (the journal follows the override).
+    expect(readdirSync(canonicalState(home))).toEqual(["q178-reviewer-apply.lock"]);
   });
 
   // ── IH-a: state-directory hardening (item 2) and ordinary-copy recovery (item 1a) ──────────────────────────────────
@@ -4694,6 +4694,993 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(readFileSync(fragment, "utf8")).toBe("old reviewer bytes\n");
     expect(rowsFor(rev, fragment)).toBe(before);
     expect(readdirSync(join(rootOf(rev), "backups")).some((n) => n.includes("reviewer-relay-agents.jsonc.bak-"))).toBe(true);
+  });
+
+  // ── IH-b1: ONE lock and ONE all-or-nothing journal commit, both modes ───────────────────────────────────────────────
+  const mainPlanDests = (home: string, extra: Record<string, string> = {}) =>
+    run(["bash", INSTALL, "--mode", "main", "--list-plan"], { env: { HOME: home, ...extra } }).out
+      .split("\n").filter((line) => line.includes("|")).map((line) => line.split("|")[1]!);
+  const writeOld = (file: string, text = "old bytes\n") => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); chmodSync(file, 0o644); };
+  const bakCount = (dest: string) => readdirSync(dirname(dest)).filter((n) => n.startsWith(`${basename(dest)}.bak-`)).length;
+  /** Runs `cmd` while holding the shared lock (the launcher's own protocol). The lock file is pre-created 0600 in 0755/0755/0700 dirs. */
+  const underLock = (home: string, cmd: string[], extra: Record<string, string> = {}) => {
+    for (const [dir, mode] of [[".local", 0o755], [".local/state", 0o755], [".local/state/opencode-sandbox", 0o700]] as const) {
+      mkdirSync(join(home, dir), { recursive: true });
+      chmodSync(join(home, dir), mode);
+    }
+    writeFileSync(lockOf(home), "");
+    chmodSync(lockOf(home), 0o600);
+    return run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98; shift; exec "$@"', "bash", lockOf(home), ...cmd], { env: { HOME: home, ...extra } });
+  };
+
+  test("JB1: a main --apply takes the SHARED lock (also with a BROKER_STATE_DIR override) and refuses while it is held; a fresh ~/.local is not group-writable", () => {
+    const a = ihMainHome("jb1-a");
+    const dests = mainPlanDests(a);
+    const held = underLock(a, ["bash", INSTALL, "--mode", "main", "--apply"]);
+    expect(held.code).not.toBe(0);
+    expect(held.err).toMatch(/holds .*q178-reviewer-apply\.lock/);
+    for (const dest of dests) expect(existsSync(dest)).toBe(false);
+    expect(existsSync(journalOf(a))).toBe(false);
+    const override = join(a, "main-state");
+    const heldOverride = underLock(a, ["bash", INSTALL, "--mode", "main", "--apply"], { BROKER_STATE_DIR: override });
+    expect(heldOverride.code).not.toBe(0);
+    expect(heldOverride.err).toMatch(/holds .*q178-reviewer-apply\.lock/);
+    expect(existsSync(override)).toBe(false);
+    // Dry-run and --list-plan stay lock-free.
+    expect(underLock(a, ["bash", INSTALL, "--mode", "main"]).code).toBe(0);
+    expect(underLock(a, ["bash", INSTALL, "--mode", "main", "--list-plan"]).code).toBe(0);
+    // Positive control: with the lock free the same apply succeeds.
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: a } }));
+    for (const dest of dests) expect(existsSync(dest)).toBe(true);
+    // N3: the lock directory is created before any destination write, so a fresh ~/.local is not group-writable.
+    const b = ihMainHome("jb1-n3");
+    ok(run([...underUmask("0002"), INSTALL, "--mode", "main", "--apply"], { env: { HOME: b } }));
+    for (const dir of [".local", ".local/state"]) expect(statSync(join(b, dir)).mode & 0o022).toBe(0);
+    expect(statSync(lockOf(b)).mode & 0o777).toBe(0o600);
+    expect(statSync(join(b, ".local/share/opencode-v2/config/opencode/plugins")).mode & 0o777).toBe(0o775); // C3-T2 control
+  });
+
+  test("JB2: source pin - one journal open and one append (inside txn_commit), no journal(), the lock before the plan loop, the commit after it", () => {
+    const text = readFileSync(INSTALL, "utf8");
+    expect(text).not.toMatch(/^journal\(\)/m);
+    const commit = text.slice(text.indexOf("txn_commit() {"), text.indexOf("\n}\n", text.indexOf("txn_commit() {")));
+    expect(commit.length).toBeGreaterThan(100);
+    // Fix-2: the journal is opened ONCE for the whole commit; every later step addresses that descriptor, so there is
+    // exactly one pathname open and no pathname append or truncate anywhere.
+    expect(text.match(/exec \{JOURNAL_FD\}>>"\$JOURNAL"/g)).toHaveLength(1);
+    expect(commit).toMatch(/open_journal \|\|/);
+    expect(text).not.toMatch(/printf [^\n]*>>"\$JOURNAL"/);
+    expect(text.match(/>>"\$JOURNAL"/g)).toHaveLength(1);
+    expect(text).not.toMatch(/truncate [^\n]*-- "\$JOURNAL"/);
+    expect(text.match(/truncate -c -s "\$journal_size" -- "\/proc\/self\/fd\/\$JOURNAL_FD"/g)).toHaveLength(1);
+    const listPlanExit = text.indexOf('if [[ "$LIST_PLAN" == "1" ]]; then\n  for entry');
+    const acquire = text.indexOf("acquire_main_operation_lock || exit 1");
+    const loop = text.indexOf('install_file "$_root" "$_src" "$_dest" 0644');
+    const manifest = text.indexOf("install_manifest ||");
+    expect(listPlanExit).toBeGreaterThan(0);
+    expect(acquire).toBeGreaterThan(listPlanExit);
+    expect(loop).toBeGreaterThan(acquire);
+    expect(text.indexOf("txn_commit || exit 1")).toBeGreaterThan(loop);
+    expect(text.lastIndexOf("txn_commit || exit 1")).toBeGreaterThan(manifest);
+    expect(manifest).toBeGreaterThan(loop);
+  });
+
+  test("JB3: a main apply that fails on a LATER plan entry puts every replaced destination back and writes no row", () => {
+    const home = ihMainHome("jb3");
+    const dests = mainPlanDests(home);
+    const [first, last] = [dests[0]!, dests[dests.length - 1]!];
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    const j0 = readFileSync(journalOf(home));
+    writeOld(first);
+    writeOld(last);
+    const shim = failHashFor("jb3");
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), SHIM_DEST: last } });
+    expect(refused.code).not.toBe(0);
+    expect(readFileSync(first, "utf8")).toBe("old bytes\n");
+    expect(readFileSync(last, "utf8")).toBe("old bytes\n");
+    expect(readFileSync(journalOf(home))).toEqual(j0);
+    expect(bakCount(first)).toBeGreaterThan(0);
+    expect(bakCount(last)).toBeGreaterThan(0);
+    // Fresh variant: every plan destination this run created is removed and no journal exists.
+    const fresh = ihMainHome("jb3-fresh");
+    const failed = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: fresh, PATH: pathWith(failHashFor("jb3-fresh")), SHIM_DEST: mainPlanDests(fresh).at(-1)! } });
+    expect(failed.code).not.toBe(0);
+    for (const dest of mainPlanDests(fresh)) expect(existsSync(dest)).toBe(false);
+    expect(existsSync(journalOf(fresh))).toBe(false);
+    // Positive control: without the shim both destinations are replaced and journaled once each.
+    const [rowsFirst, rowsLast] = [rowsFor(home, first), rowsFor(home, last)];
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    expect(rowsFor(home, first)).toBe(rowsFirst + 1);
+    expect(rowsFor(home, last)).toBe(rowsLast + 1);
+  });
+
+  test("JB4: a failed main journal commit returns the journal to its exact previous bytes and restores every destination; rollback still works", () => {
+    const home = ihMainHome("jb4");
+    const dests = mainPlanDests(home);
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    appendFileSync(journalOf(home), `install\tmain\t${join(home, "unrelated-main-dest")}\t${"a".repeat(64)}\t-\t-\n`);
+    const j1 = readFileSync(journalOf(home));
+    const [edited1, edited2, untouched] = [dests[0]!, dests[dests.length - 1]!, dests[1]!];
+    writeOld(edited1);
+    writeOld(edited2);
+    const shim = shimDir("jb4", "tail", ['case "$*" in', '  */proc/self/fd/*) /usr/bin/tail "$@"; exit 1 ;;', "esac", 'exec /usr/bin/tail "$@"'].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/read back and verified/);
+    expect(refused.err).toMatch(/previous length/);
+    expect(readFileSync(journalOf(home))).toEqual(j1);
+    expect(readFileSync(edited1, "utf8")).toBe("old bytes\n");
+    expect(readFileSync(edited2, "utf8")).toBe("old bytes\n");
+    // Rollback sees exactly the first-install rows: the untouched destination is removed, the edited two are DRIFT.
+    const rolled = run(["bash", ROLLBACK, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(rolled.code).toBe(0);
+    expect(existsSync(untouched)).toBe(false);
+    for (const dest of [edited1, edited2]) expect(rolled.out).toContain(`DRIFT ${dest}: live bytes differ`);
+  });
+
+  test("JB5: a reviewer apply whose manifest publish OR journal commit fails undoes the plugin/fragment copy with the pair", () => {
+    const { home } = installHome("jb5");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const fragment = join(rootOf(home), "fragments/reviewer-relay-agents.jsonc");
+    writeOld(fragment, "old reviewer bytes\n");
+    driftMeasuredInput(home);
+    const journalBefore = readFileSync(journalOf(home));
+    const managedBefore = managedSnapshot(home);
+    const mvShim = shimDir("jb5-mv", "mv", ['case "$*" in', "  *q178-reviewer-manifest-v1.anchor) exit 1 ;;", "esac", 'exec /bin/mv "$@"'].join("\n"));
+    const tailShim = shimDir("jb5-tail", "tail", ['case "$*" in', "  */proc/self/fd/*) printf 'unverified\\n'; exit 0 ;;", "esac", 'exec /usr/bin/tail "$@"'].join("\n"));
+    for (const shim of [mvShim, tailShim]) {
+      const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+      expect(refused.code).not.toBe(0);
+      expect(managedSnapshot(home)).toBe(managedBefore);
+      expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+      expect(readFileSync(fragment, "utf8")).toBe("old reviewer bytes\n");
+    }
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) })); // positive control
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("JB6: the journal must be a regular file you own: a symlink or a directory is refused before any write; a 0664 journal is still accepted", () => {
+    const home = ihMainHome("jb6");
+    const target = mainPlanDests(home)[0]!;
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    const elsewhere = join(home, "elsewhere.tsv");
+    writeFileSync(elsewhere, "X\n");
+    chmodSync(elsewhere, 0o600);
+    rmSync(journalOf(home));
+    symlinkSync(elsewhere, journalOf(home));
+    writeOld(target);
+    const viaLink = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(viaLink.code).not.toBe(0);
+    expect(viaLink.err).toMatch(/not a regular file you own/);
+    expect(readFileSync(target, "utf8")).toBe("old bytes\n");
+    expect(readFileSync(elsewhere, "utf8")).toBe("X\n");
+    rmSync(journalOf(home));
+    mkdirSync(journalOf(home), { mode: 0o700 });
+    chmodSync(journalOf(home), 0o700);
+    const asDir = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(asDir.code).not.toBe(0);
+    expect(asDir.err).toMatch(/not a regular file you own/);
+    expect(readFileSync(target, "utf8")).toBe("old bytes\n");
+    // D5 control: an existing 0664 journal is not refused for its mode.
+    const other = ihMainHome("jb6-mode");
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: other } }));
+    chmodSync(journalOf(other), 0o664);
+    writeOld(target.replace(home, other));
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: other } }));
+    expect(rowsFor(other, target.replace(home, other))).toBe(2);
+  });
+
+  test("JB7: a torn last row (no LF) is never swallowed: this run's rows start on a new line and rollback restores from them", () => {
+    const home = ihMainHome("jb7");
+    const target = mainPlanDests(home)[0]!;
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    appendFileSync(journalOf(home), "install\tmain\t/partial");
+    const before = readFileSync(journalOf(home));
+    writeOld(target);
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    const after = readFileSync(journalOf(home));
+    expect(after.subarray(0, before.length)).toEqual(before);
+    expect(after[before.length]).toBe(0x0a);
+    ok(run(["bash", ROLLBACK, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    expect(readFileSync(target, "utf8")).toBe("old bytes\n");
+  });
+
+  test("NB1: a main dry-run and --list-plan need no reviewer conf (rollback-v2 --mode main depends on it); a main --apply without it fails closed", () => {
+    const home = ihMainHome("nb1");
+    // A copied installer whose directory holds the MAIN confs only; the rest of the repo is linked in for the plan sources.
+    const root = join(scratch, "nb1-repo");
+    mkdirSync(join(root, "scripts"), { recursive: true });
+    for (const name of readdirSync(ROOT)) if (name !== "scripts" && name !== ".git" && name !== "node_modules") symlinkSync(join(ROOT, name), join(root, name));
+    for (const name of ["install-user-files-v2", "secure-launcher-v2.conf", "secure-launcher.conf"]) copyFileSync(join(ROOT, "scripts", name), join(root, "scripts", name));
+    const copied = join(root, "scripts/install-user-files-v2");
+    expect(existsSync(join(root, "scripts/secure-launcher-v2-reviewer.conf"))).toBe(false);
+    const listed = run(["bash", copied, "--mode", "main", "--list-plan"], { env: { HOME: home } });
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain("|");
+    ok(run(["bash", copied, "--mode", "main"], { env: { HOME: home } }));
+    const apply = run(["bash", copied, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(apply.code).not.toBe(0);
+    expect(apply.err).toMatch(/shared operation lock path could not be derived/);
+    expect(existsSync(journalOf(home))).toBe(false);
+    for (const dest of mainPlanDests(home)) expect(existsSync(dest)).toBe(false);
+  });
+
+  test("NB3: a symlink planted at the lock path makes a main --apply refuse and its target is never truncated; an existing regular 0600 lock still works", () => {
+    const home = ihMainHome("nb3");
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, 0o700);
+    const victim = join(home, "victim.txt");
+    writeFileSync(victim, "precious\n");
+    chmodSync(victim, 0o600);
+    symlinkSync(victim, lockOf(home));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(refused.code).not.toBe(0);
+    expect(readFileSync(victim, "utf8")).toBe("precious\n");
+    for (const dest of mainPlanDests(home)) expect(existsSync(dest)).toBe(false);
+    // Static pin: the create runs under noclobber, which is what closes the check-to-create window (a race cannot be timed here).
+    expect(readFileSync(INSTALL, "utf8")).toMatch(/\( set -C; umask 077; : >"\$lock" \)/);
+    // Control: an existing regular 0600 lock is used as before.
+    rmSync(lockOf(home));
+    writeFileSync(lockOf(home), "");
+    chmodSync(lockOf(home), 0o600);
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+  });
+
+  test("NB2: a journal swapped for a symlink after the append is never followed, and the truncate is refused as a replaced path", () => {
+    const home = ihMainHome("nb2");
+    const victim = join(home, "victim.tsv");
+    writeFileSync(victim, "precious\n");
+    chmodSync(victim, 0o600);
+    // The readback `tail` is the first journal read after the append: swap the journal for a link to the victim, then fail.
+    const shim = shimDir("nb2", "tail", [
+      'case "$*" in',
+      "  */proc/self/fd/*|*install-journal-v2.tsv*) /bin/rm -f -- \"$SHIM_JOURNAL\"; /bin/ln -s -- \"$SHIM_VICTIM\" \"$SHIM_JOURNAL\"; exit 1 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), SHIM_JOURNAL: journalOf(home), SHIM_VICTIM: victim } });
+    expect(refused.code).not.toBe(0);
+    // Fix-2: the path no longer names the descriptor's inode, so NOTHING is truncated and no restored length is claimed.
+    expect(refused.err).toMatch(/no longer names the file/);
+    expect(refused.err).not.toMatch(/returned to its previous length/);
+    expect(readFileSync(victim, "utf8")).toBe("precious\n");
+    // Static pin: the truncate goes through the ONE validated descriptor, never by re-resolving the path.
+    expect(readFileSync(INSTALL, "utf8")).toMatch(/truncate -c -s "\$journal_size" -- "\/proc\/self\/fd\/\$JOURNAL_FD"/);
+  });
+
+  test("NB3-fix2: an absent journal is created exclusively; a dangling symlink is refused and its referent is never created", () => {
+    const home = ihMainHome("nb3-fix2-dangling");
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, 0o700);
+    const referent = join(home, "never-created.tsv");
+    symlinkSync(referent, journalOf(home));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(refused.code).not.toBe(0);
+    expect(existsSync(referent)).toBe(false); // the referent was never created
+    expect(lstatSync(journalOf(home)).isSymbolicLink()).toBe(true); // the link itself was neither followed nor replaced
+    for (const dest of mainPlanDests(home)) expect(existsSync(dest)).toBe(false);
+    // IH-b1 fix-3: the source pin of the create form is dropped (the pinned name is no longer the literal); the
+    // behaviour above is the assertion: the dangling link is refused and its referent never appears.
+    // Positive control: without the link the same apply creates the journal owner-private and journals the destination.
+    rmSync(journalOf(home));
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    expect(statSync(journalOf(home)).mode & 0o777).toBe(0o600);
+    expect(rowsFor(home, mainPlanDests(home)[0]!)).toBe(1);
+  });
+
+  test("NB2-fix2: a journal path REPLACED by another regular file after the append is refused; neither file is truncated", () => {
+    const home = ihMainHome("nb2-fix2-replaced");
+    const original = join(home, "original-journal.tsv");
+    const replacement = "replacement bytes\n";
+    const dest = mainPlanDests(home)[0]!;
+    // Same window as NB2 (the readback `tail`), but the replacement is a regular file owned by the installer - which the
+    // old type/owner check accepted - so only descriptor/path inode identity refuses it.
+    const shim = shimDir("nb2-fix2", "tail", [
+      'case "$*" in',
+      '  */proc/self/fd/*|*install-journal-v2.tsv*) /bin/mv -- "$SHIM_JOURNAL" "$SHIM_ORIGINAL" && /usr/bin/printf "%s" "$SHIM_REPLACEMENT" > "$SHIM_JOURNAL"; exit 1 ;;',
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const env2 = { HOME: home, PATH: pathWith(shim), SHIM_JOURNAL: journalOf(home), SHIM_ORIGINAL: original, SHIM_REPLACEMENT: replacement };
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: env2 });    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/no longer names the file/);
+    expect(refused.err).not.toMatch(/returned to its previous length|restored/i); // no restored-state claim (fresh home)
+    expect(readFileSync(journalOf(home), "utf8")).toBe(replacement); // the replacement keeps exactly its bytes
+    expect(readFileSync(original, "utf8")).toContain(`\t${dest}\t`); // the appended original keeps this run's rows
+    expect(existsSync(dest)).toBe(false); // the copy this run created is put back (removed)
+  });
+
+  test("NB1-fix2: --apply --list-plan together needs no reviewer conf and takes the plan-only exit", () => {
+    const home = ihMainHome("nb1-fix2");
+    const root = join(scratch, "nb1-fix2-repo");
+    mkdirSync(join(root, "scripts"), { recursive: true });
+    for (const name of readdirSync(ROOT)) if (name !== "scripts" && name !== ".git" && name !== "node_modules") symlinkSync(join(ROOT, name), join(root, name));
+    for (const name of ["install-user-files-v2", "secure-launcher-v2.conf", "secure-launcher.conf"]) copyFileSync(join(ROOT, "scripts", name), join(root, "scripts", name));
+    const copied = join(root, "scripts/install-user-files-v2");
+    expect(existsSync(join(root, "scripts/secure-launcher-v2-reviewer.conf"))).toBe(false);
+    const listed = run(["bash", copied, "--mode", "main", "--apply", "--list-plan"], { env: { HOME: home } });
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain("|");
+    expect(existsSync(journalOf(home))).toBe(false); // plan-only: no state directory, lock or journal churn
+    for (const dest of mainPlanDests(home)) expect(existsSync(dest)).toBe(false);
+  });
+
+  // ── IH-b1 fix-3: an owner-only state directory pinned by ONE descriptor (r3 NB1/NB2/NB3) ─────────────────────────
+  /** A main home whose state directory is pre-created with an EXPLICIT mode (never inherited from the invoking umask). */
+  const fix3Home = (name: string, stateMode: number) => {
+    const home = ihMainHome(name);
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, stateMode);
+    return { home, state };
+  };
+  const applyMain = (home: string, extra: Record<string, string> = {}) => run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, ...extra } });
+  const backupsOf = (dest: string) => (existsSync(dirname(dest)) ? readdirSync(dirname(dest)).filter((n) => n.includes(".bak-")) : []);
+  /** The shared lock is re-acquirable: flock -n on the SAME lock path from a separate process. */
+  const lockFree = (home: string) => run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)]).code === 0;
+  /** fix-4 (r4 item 5): no verification scratch name may survive in the pinned OR the decoy directory. */
+  const scratchNames = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith(".reviewer-")) : []);
+
+  test("fix3-1: a group-writable STATE_DIR refuses a main --apply before any write and creates no lock file", () => {
+    const { home, state } = fix3Home("fix3-gate", 0o775);
+    const dest = mainPlanDests(home)[0]!;
+    // fix-4 (r4 item 5): a DRIFTED pre-existing destination, so "no backup" is a real observation: a gate that ran
+    // after the copy/backup step would leave a .bak- here.
+    writeOld(dest);
+    const refused = applyMain(home);
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/REMOVE the group\/other write bit/);
+    expect(statSync(state).mode & 0o777).toBe(0o775); // the installer never chmods the owner's directory
+    // fix-4 (r4 item 3b): the gate runs BEFORE the lock setup, so the lock file was never created (test file :5039).
+    expect(existsSync(lockOf(home))).toBe(false);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // the drifted destination is untouched
+    expect(backupsOf(dest)).toEqual([]); // and no backup was taken
+    expect(existsSync(journalOf(home))).toBe(false);
+    for (const other of mainPlanDests(home).slice(1)) expect(existsSync(other)).toBe(false);
+    // Positive control: after the OWNER removes the write bit the identical apply succeeds and releases the lock.
+    chmodSync(state, 0o700);
+    ok(applyMain(home));
+    expect(rowsFor(home, dest)).toBe(1);
+    expect(backupsOf(dest)).toHaveLength(1);
+    expect(lockFree(home)).toBe(true);
+  });
+
+  test("fix3-2: a group-writable BROKER_STATE_DIR override is refused before the lock; the control releases it", () => {
+    const home = ihMainHome("fix3-override");
+    const override = join(home, "shared-state");
+    mkdirSync(override, { recursive: true });
+    chmodSync(override, 0o775);
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest); // drifted pre-existing destination: a backup would be visible if the gate ran later
+    const refused = applyMain(home, { BROKER_STATE_DIR: override });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/REMOVE the group\/other write bit/);
+    expect(existsSync(join(override, "install-journal-v2.tsv"))).toBe(false);
+    expect(existsSync(lockOf(home))).toBe(false); // the gate ran before the lock setup
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(backupsOf(dest)).toEqual([]);
+    for (const other of mainPlanDests(home).slice(1)) expect(existsSync(other)).toBe(false);
+    expect(statSync(override).mode & 0o777).toBe(0o775); // never silently repaired
+    // Positive control: the SAME override at 0700 installs and journals there, and releases the lock.
+    chmodSync(override, 0o700);
+    ok(applyMain(home, { BROKER_STATE_DIR: override }));
+    expect(existsSync(join(override, "install-journal-v2.tsv"))).toBe(true);
+    expect(rowsFor(home, dest, join(override, "install-journal-v2.tsv"))).toBe(1);
+    expect(lockFree(home)).toBe(true);
+  });
+
+  test("fix3-3: STATE_DIR 0700 and 0755 both install normally (0755 is not group/other WRITABLE)", () => {
+    for (const mode of [0o700, 0o755]) {
+      const { home } = fix3Home(`fix3-mode-${mode.toString(8)}`, mode);
+      const dests = mainPlanDests(home);
+      ok(applyMain(home));
+      for (const dest of dests) expect(existsSync(dest)).toBe(true);
+      expect(rowsFor(home, dests[0]!)).toBe(1);
+    }
+  });
+
+  test("fix3-4: a failed readback on the SAME inode restores the journal byte-for-byte and reports it", () => {
+    const { home } = fix3Home("fix3-restored", 0o700);
+    const dest = mainPlanDests(home)[0]!;
+    ok(applyMain(home));
+    const journalBefore = readFileSync(journalOf(home));
+    writeOld(dest); // drift: this run backs up, installs and journals a row
+    const shim = shimDir("fix3-restored", "tail", [
+      'case "$*" in',
+      "  */proc/self/fd/*) printf 'unverified\\n'; exit 0 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = applyMain(home, { PATH: pathWith(shim) });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/restored to its previous length/);
+    expect(refused.err).not.toMatch(/not restored/);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore); // byte-for-byte, not just one row
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // the copy this run replaced is put back
+    // Positive control: without the shim the same drifted input installs and appends its row.
+    ok(applyMain(home));
+    expect(rowsFor(home, dest)).toBe(2);
+  });
+
+  test("fix3-5: a journal name REPLACED during recovery refuses with 'not restored' and keeps the replacement intact", () => {
+    const { home } = fix3Home("fix3-replaced-recovery", 0o700);
+    const dest = mainPlanDests(home)[0]!;
+    ok(applyMain(home));
+    const journalBefore = readFileSync(journalOf(home));
+    writeOld(dest);
+    const original = join(home, "original-journal.tsv");
+    const replacement = "replacement bytes\n";
+    const tailShim = shimDir("fix3-recovered-tail", "tail", [
+      'case "$*" in',
+      "  */proc/self/fd/*) printf 'unverified\\n'; exit 0 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    // The swap lands AFTER the descriptor-bound truncate, i.e. inside the recovery window the r3 BLOCKER describes.
+    const truncShim = shimDir("fix3-recovered-truncate", "truncate", [
+      'case "$*" in',
+      '  */proc/self/fd/*) /usr/bin/truncate "$@" || exit $?',
+      '    /bin/mv -- "$SHIM_JOURNAL" "$SHIM_ORIGINAL" && /usr/bin/printf "%s" "$SHIM_REPLACEMENT" > "$SHIM_JOURNAL"',
+      "    exit 0 ;;",
+      "esac",
+      'exec /usr/bin/truncate "$@"',
+    ].join("\n"));
+    const refused = applyMain(home, {
+      PATH: `${truncShim}:${tailShim}:${stubBin}:${process.env.PATH ?? ""}`,
+      SHIM_JOURNAL: journalOf(home), SHIM_ORIGINAL: original, SHIM_REPLACEMENT: replacement,
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/journal path changed; not restored/);
+    expect(refused.err).not.toMatch(/restored to its previous length/);
+    expect(readFileSync(journalOf(home), "utf8")).toBe(replacement); // the replacement keeps exactly its bytes
+    expect(readFileSync(original)).toEqual(journalBefore); // the pinned original was shortened to the measured length
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // destinations still put back
+  });
+
+  test("fix3-5: a journal name REPLACED after a successful readback refuses with 'not restored' and keeps the replacement intact", () => {
+    const home = ihMainHome("fix3-replaced-readback");
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, 0o700);
+    const dest = mainPlanDests(home)[0]!;
+    const original = join(home, "original-journal.tsv");
+    const replacement = "replacement bytes\n";
+    // The readback COMPARISON succeeds; the name is swapped right after it, so only the post-readback identity check can refuse.
+    const shim = shimDir("fix3-readback-cmp", "cmp", [
+      'case "$*" in',
+      '  *reviewer-readback*) /bin/mv -- "$SHIM_JOURNAL" "$SHIM_ORIGINAL" && /usr/bin/printf "%s" "$SHIM_REPLACEMENT" > "$SHIM_JOURNAL" ;;',
+      "esac",
+      'exec /usr/bin/cmp "$@"',
+    ].join("\n"));
+    const refused = applyMain(home, { PATH: pathWith(shim), SHIM_JOURNAL: journalOf(home), SHIM_ORIGINAL: original, SHIM_REPLACEMENT: replacement });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/journal path changed; not restored/);
+    expect(readFileSync(journalOf(home), "utf8")).toBe(replacement); // untouched by the installer
+    expect(readFileSync(original, "utf8")).toContain(`\t${dest}\t`); // the verified rows stayed in the original
+    expect(existsSync(dest)).toBe(false); // the copy this run created is put back
+  });
+
+  test("fix3-6: renaming STATE_DIR's parent with a decoy at the old path mid-commit still commits into the PINNED directory", () => {
+    const home = ihMainHome("fix3-rename");
+    const state = canonicalState(home);
+    const parent = join(home, ".local/state");
+    const parked = join(home, ".local/state.parked");
+    const decoyJournal = join(state, "install-journal-v2.tsv");
+    const decoyBytes = "decoy journal - must stay untouched\n";
+    const parkedJournal = join(parked, "opencode-sandbox/install-journal-v2.tsv");
+    /** Park the real parent and plant a decoy state directory (with its own journal) at the old path, exactly once. */
+    const renameLines = [
+      '    if [ ! -e "$SHIM_MARK" ]; then',
+      '      : > "$SHIM_MARK"; /bin/mv -- "$SHIM_PARENT" "$SHIM_PARKED"',
+      '      /bin/mkdir -p -m 0700 -- "$SHIM_STATE"',
+      '      /usr/bin/printf "%s" "$SHIM_DECOY" > "$SHIM_STATE/install-journal-v2.tsv"',
+      "    fi",
+    ];
+    // (a) append: the shim's FIRST match is the non-dereferencing `%d:%i` name stat inside open_journal (the `-L` descriptor
+    // stat is skipped), so the rename lands BEFORE the scratch allocation and before the append; the append, the readback
+    // and the final identity check still resolve the PINNED directory, so the row lands in the pinned original only.
+    // fix-5: the site is named explicitly (`install-journal-v2.tsv`), because the state directory's own identity records
+    // are now also non-`-L` `%d:%i` stats and must not consume the arrow.
+    const appendShim = shimDir("fix3-rename-append", "stat", [
+      'case "$*" in',
+      "  *%d:%i*) case \"$*\" in *-L*) exec /usr/bin/stat \"$@\" ;; *install-journal-v2.tsv*) ;; *) exec /usr/bin/stat \"$@\" ;; esac",
+      ...renameLines,
+      "    ;;",
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    mkdirSync(state, { recursive: true });
+    chmodSync(join(home, ".local"), 0o755);
+    chmodSync(parent, 0o755);
+    chmodSync(state, 0o700);
+    const dest = mainPlanDests(home)[0]!;
+    ok(applyMain(home));
+    expect(rowsFor(home, dest)).toBe(1); // the seed row this run wrote
+    writeOld(dest); // drift: this run appends ANOTHER row
+    ok(applyMain(home, { PATH: pathWith(appendShim), SHIM_PARENT: parent, SHIM_PARKED: parked, SHIM_STATE: state, SHIM_DECOY: decoyBytes, SHIM_MARK: join(home, "renamed.marker") }));
+    // fix-4 (r4 item 5): the ADDED row is asserted by COUNT, not by matching the seed row that already contained this dest.
+    expect(rowsFor(home, dest, parkedJournal)).toBe(2);
+    expect(readFileSync(decoyJournal, "utf8")).toBe(decoyBytes);
+    // fix-4: no verification scratch name survives in EITHER directory.
+    expect(scratchNames(join(parked, "opencode-sandbox"))).toEqual([]);
+    expect(scratchNames(state)).toEqual([]);
+    // (b) shorten: the SAME rename inside the failing-readback window; recovery truncates the PINNED original and still
+    // reports "restored", leaving the decoy untouched.
+    const home2 = ihMainHome("fix3-rename-truncate");
+    const state2 = canonicalState(home2);
+    const parent2 = join(home2, ".local/state");
+    mkdirSync(state2, { recursive: true });
+    chmodSync(join(home2, ".local"), 0o755);
+    chmodSync(parent2, 0o755);
+    chmodSync(state2, 0o700);
+    const dest2 = mainPlanDests(home2)[0]!;
+    ok(applyMain(home2));
+    const before2 = readFileSync(journalOf(home2));
+    writeOld(dest2);
+    const readbackShim = shimDir("fix3-rename-truncate", "tail", [
+      'case "$*" in',
+      "  */proc/self/fd/*)",
+      ...renameLines,
+      "    printf 'unverified\\n'; exit 0 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = applyMain(home2, {
+      PATH: pathWith(readbackShim),
+      SHIM_PARENT: parent2, SHIM_PARKED: join(home2, ".local/state.parked"), SHIM_STATE: state2,
+      SHIM_DECOY: decoyBytes, SHIM_MARK: join(home2, "renamed.marker"),
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/restored to its previous length/);
+    expect(readFileSync(join(home2, ".local/state.parked/opencode-sandbox/install-journal-v2.tsv"))).toEqual(before2);
+    expect(readFileSync(join(state2, "install-journal-v2.tsv"), "utf8")).toBe(decoyBytes);
+    // fix-4: neither the pinned (parked) directory nor the decoy keeps a verification scratch name.
+    expect(scratchNames(join(home2, ".local/state.parked/opencode-sandbox"))).toEqual([]);
+    expect(scratchNames(state2)).toEqual([]);
+  });
+
+  // ── IH-b1 fix-4: alias-proof gate, gate before the lock write, driven scratch names ───────────────────────────────
+  test("fix4-1: a symlink spelled with a trailing slash is refused as a symlink; the filesystem root is refused", () => {
+    const home = ihMainHome("fix4-alias");
+    const real = join(home, "owned-state");
+    mkdirSync(real, { recursive: true });
+    chmodSync(real, 0o700);
+    const link = join(home, "state-link");
+    symlinkSync(real, link);
+    const dests = mainPlanDests(home);
+    // The trailing-separator spellings are the SAME alias as the bare link, so they are refused the SAME way: a gate that
+    // let `link/` through would install into, and journal in, the link's target.
+    for (const spelling of [`${link}/`, `${link}//`, link]) {
+      const refused = applyMain(home, { BROKER_STATE_DIR: spelling });
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/is not a real directory/);
+      expect(existsSync(join(real, "install-journal-v2.tsv"))).toBe(false);
+      expect(existsSync(lockOf(home))).toBe(false);
+      for (const dest of dests) expect(existsSync(dest)).toBe(false);
+    }
+    // The root never becomes a state directory: it is a real owner-uncontrolled directory, so stripping `/` to the empty
+    // string (or accepting it as-is) must never silently select a relative directory.
+    for (const root of ["/", "////"]) {
+      const refused = applyMain(home, { BROKER_STATE_DIR: root });
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/may not be the filesystem root/);
+    }
+    // Positive control: a REAL owner-only directory spelled with a trailing slash still installs (normalizing is not a
+    // blanket refusal), and it journals in that directory.
+    ok(applyMain(home, { BROKER_STATE_DIR: `${real}/` }));
+    expect(existsSync(join(real, "install-journal-v2.tsv"))).toBe(true);
+    expect(rowsFor(home, dests[0]!, join(real, "install-journal-v2.tsv"))).toBe(1);
+  });
+
+  test("fix4-2: an invalid pre-existing state dir is refused BEFORE the lock setup, so no lock file is created", () => {
+    const home = ihMainHome("fix4-prelock");
+    // A regular FILE at the state path: `-d` is false, so the gate refuses, but a gate that runs after the lock setup has
+    // already created the lock directory and the lock file.
+    const notADir = join(home, "state-file");
+    writeFileSync(notADir, "not a directory\n");
+    chmodSync(notADir, 0o600);
+    const dest = mainPlanDests(home)[0]!;
+    const refused = applyMain(home, { BROKER_STATE_DIR: notADir });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/is not a real directory/);
+    expect(existsSync(lockOf(home))).toBe(false); // the literal "before any write" contract, lock file included
+    expect(readFileSync(notADir, "utf8")).toBe("not a directory\n"); // the invalid path is untouched
+    for (const other of mainPlanDests(home)) expect(existsSync(other)).toBe(false);
+    // Positive control: the SAME path as a real 0700 directory installs, journals, and DOES hold the lock file.
+    rmSync(notADir);
+    mkdirSync(notADir);
+    chmodSync(notADir, 0o700);
+    ok(applyMain(home, { BROKER_STATE_DIR: notADir }));
+    expect(existsSync(lockOf(home))).toBe(true);
+    expect(rowsFor(home, dest, join(notADir, "install-journal-v2.tsv"))).toBe(1);
+  });
+
+  test("fix4-3: an ancestor swap between scratch allocations cannot redirect verification; no scratch survives in the decoy", () => {
+    const home = ihMainHome("fix4-scratch");
+    const state = canonicalState(home);
+    const parent = join(home, ".local/state");
+    const parked = join(home, ".local/state.parked");
+    const decoyBytes = "decoy journal - must stay untouched\n";
+    const parkedState = join(parked, "opencode-sandbox");
+    mkdirSync(state, { recursive: true });
+    chmodSync(join(home, ".local"), 0o755);
+    chmodSync(parent, 0o755);
+    chmodSync(state, 0o700);
+    const dest = mainPlanDests(home)[0]!;
+    ok(applyMain(home));
+    const before = readFileSync(journalOf(home));
+    writeOld(dest); // drift: this run appends a row, so a verified commit is observable
+    // The swap lands AFTER the first scratch allocation: the second allocation and every later pathname operation resolve
+    // the DECOY unless the names are addressed through the pinned directory.
+    const mktempShim = shimDir("fix4-scratch-mktemp", "mktemp", [
+      'case "$*" in',
+      '  *reviewer-expected*)',
+      '    out="$(/usr/bin/mktemp "$@")" || exit $?',
+      '    printf "%s\\n" "$out"',
+      '    if [ ! -e "$SHIM_MARK" ]; then',
+      '      : > "$SHIM_MARK"; /bin/mv -- "$SHIM_PARENT" "$SHIM_PARKED"',
+      '      /bin/mkdir -p -m 0700 -- "$SHIM_STATE"',
+      '      /usr/bin/printf "%s" "$SHIM_DECOY" > "$SHIM_STATE/install-journal-v2.tsv"',
+      "    fi",
+      "    exit 0 ;;",
+      "esac",
+      'exec /usr/bin/mktemp "$@"',
+    ].join("\n"));
+    // A failing readback drives the recovery path, where the scratch files are removed.
+    const readbackShim = shimDir("fix4-scratch-tail", "tail", [
+      'case "$*" in',
+      "  */proc/self/fd/*) printf 'unverified\\n'; exit 0 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = applyMain(home, {
+      PATH: `${readbackShim}:${mktempShim}:${stubBin}:${process.env.PATH ?? ""}`,
+      SHIM_PARENT: parent, SHIM_PARKED: parked, SHIM_STATE: state, SHIM_DECOY: decoyBytes,
+      SHIM_MARK: join(home, "scratch-swapped.marker"),
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/restored to its previous length/);
+    // The commit addressed the PINNED directory: the restored journal is the original, the decoy is untouched.
+    expect(readFileSync(join(parkedState, "install-journal-v2.tsv"))).toEqual(before);
+    expect(readFileSync(join(state, "install-journal-v2.tsv"), "utf8")).toBe(decoyBytes);
+    // ...and both verification names were removed through the pinned descriptor: nothing is left in either directory.
+    expect(scratchNames(parkedState)).toEqual([]);
+    expect(scratchNames(state)).toEqual([]);
+  });
+
+  // ── IH-b1 fix-5: definite absence, and the pinned descriptor bound to the leaf the gate checked ───────────────────
+  test("fix5-1: an existing state dir behind a NON-SEARCHABLE ancestor is refused before the lock creates anything", () => {
+    const home = ihMainHome("fix5-lookup");
+    // The brief's 0300 ancestor spelling is NOT a lookup failure: 0300 keeps the owner's execute bit, so traversal
+    // still succeeds. This fixture uses 0400 for the owner - the least privileged mode that genuinely denies it - and
+    // proves the denial before asserting anything.
+    const blocked = join(home, "blocked");
+    const state = join(blocked, "opencode-sandbox");
+    mkdirSync(state, { recursive: true });
+    chmodSync(state, 0o700);
+    expect(statSync(state).isDirectory()).toBe(true); // the state directory EXISTS (checked before traversal is denied)
+    chmodSync(blocked, 0o400);
+    expect(run(["bash", "-c", 'test -e "$1"', "bash", state]).code).not.toBe(0); // the running user cannot see the child
+    expect(run(["bash", "-c", 'test -d "$1"', "bash", blocked]).code).toBe(0); // control: the ancestor itself is visible
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    try {
+      const refused = applyMain(home, { BROKER_STATE_DIR: state });
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/nearest existing ancestor/); // a failed lookup is REFUSED, never read as absence
+      // The refusal precedes the lock setup: neither its directory nor its file was created.
+      expect(existsSync(join(home, ".local/state/opencode-sandbox"))).toBe(false);
+      expect(existsSync(lockOf(home))).toBe(false);
+      expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // the drifted destination is untouched
+      expect(backupsOf(dest)).toEqual([]);
+    } finally {
+      chmodSync(blocked, 0o700); // restore traversal so the fixture cleans up and the control can run
+    }
+    // Positive control: with the ancestor searchable again the SAME override applies and journals in that directory.
+    ok(applyMain(home, { BROKER_STATE_DIR: state }));
+    expect(rowsFor(home, dest, join(state, "install-journal-v2.tsv"))).toBe(1);
+  });
+
+  test("fix5-2: a state leaf replaced between the gate and the pin is refused as 'changed during pin'; nothing is written", () => {
+    const home = ihMainHome("fix5-pinbind");
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, 0o700);
+    const parked = `${state}.parked`;
+    // fix-6 retarget: the gate now takes ONE no-follow `%F|%u|%a|%d|%i` snapshot of the leaf, so there is no second
+    // identity record to interpose on. The shim therefore swaps AFTER that single snapshot has emitted (its output is
+    // already captured, so the gate genuinely validated the ORIGINAL), and before the pin opens the path. The pin then
+    // opens a directory whose type, owner and mode all pass - only the recorded identity can refuse it.
+    const shim = shimDir("fix5-pinbind", "stat", [
+      'case "$*" in',
+      '  *%F*%u*%a*%d*%i*) case "$*" in',
+      '    *"/proc/self/fd/"*) exec /usr/bin/stat "$@" ;;',
+      '  esac',
+      '  out="$(/usr/bin/stat "$@")" || exit $?',
+      '  printf "%s\\n" "$out"',
+      '  if [ ! -e "$SHIM_MARK" ]; then',
+      '    : > "$SHIM_MARK"; /bin/mv -- "$SHIM_STATE" "$SHIM_PARKED"; /bin/mkdir -m 0700 -- "$SHIM_STATE"',
+      '  fi',
+      '  exit 0 ;;',
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    const dest = mainPlanDests(home)[0]!;
+    const refused = applyMain(home, {
+      PATH: pathWith(shim), SHIM_STATE: state, SHIM_PARKED: parked,
+      SHIM_MARK: join(home, "pinbound.marker"),
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/changed during pin/);
+    // Nothing was written: no journal in the parked original or in the decoy, no destination, no backup. With ONE snapshot
+    // the swap lands before the lock, so the shared lock file now lives in the DECOY the swap created; the pinned open
+    // still refuses because the descriptor cannot name the snapped identity.
+    expect(existsSync(parked)).toBe(true); // the directory the snapshot validated was moved aside intact
+    expect(existsSync(join(parked, "install-journal-v2.tsv"))).toBe(false);
+    expect(existsSync(join(state, "install-journal-v2.tsv"))).toBe(false);
+    expect(existsSync(dest)).toBe(false);
+    expect(backupsOf(dest)).toEqual([]); // the destination directory was never even created
+  });
+
+  test("fix5-3: a slash-only BROKER_STATE_DIR keeps read-only plan derivation working and is refused by a real apply", () => {
+    const home = ihMainHome("fix5-rootreadonly");
+    const dest = mainPlanDests(home)[0]!;
+    // Read-only paths never consume the state path (rollback-v2 derives its plan from `--list-plan`), so the root
+    // spelling must not abort them.
+    const listed = run(["bash", INSTALL, "--mode", "main", "--list-plan"], { env: { HOME: home, BROKER_STATE_DIR: "/" } });
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain(`|${dest}`);
+    const dry = run(["bash", INSTALL, "--mode", "main"], { env: { HOME: home, BROKER_STATE_DIR: "/" } });
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain(`would install ${dest}`);
+    // ...while the path that pins and locks it still refuses, before any write.
+    const refused = applyMain(home, { BROKER_STATE_DIR: "/" });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/may not be the filesystem root/);
+    expect(existsSync(journalOf(home))).toBe(false);
+    expect(existsSync(dest)).toBe(false);
+    expect(existsSync(lockOf(home))).toBe(false);
+    // Positive control: the canonical state directory still applies.
+    ok(applyMain(home));
+    expect(existsSync(dest)).toBe(true);
+  });
+
+  // ── IH-b1 fix-6: ONE leaf snapshot, and ENOENT-only absence before any lock setup ────────────────────────────────
+  test("fix6-1: a leaf LOOKUP ERROR under a searchable parent is refused before any lock directory or file exists", () => {
+    const home = ihMainHome("fix6-lookup");
+    // The parent is perfectly searchable; the LEAF component alone is unrepresentable (> NAME_MAX), so the lookup fails
+    // with ENAMETOOLONG - not ENOENT. A `-e`/`-L` gate reads that failure as "absent" and lets the create path (and the
+    // lock) run before the create fails; an ENOENT-only classifier refuses here, before the lock.
+    const parent = join(home, "state-parent");
+    mkdirSync(parent, { recursive: true });
+    chmodSync(parent, 0o700);
+    expect(run(["bash", "-c", 'test -x "$1"', "bash", parent]).code).toBe(0); // control: the parent IS searchable
+    const overlong = join(parent, "s".repeat(300));
+    const refused = applyMain(home, { BROKER_STATE_DIR: overlong });
+    expect(refused.code).not.toBe(0);
+    // The lookup error is named as such; it is never reported as absence ("would create") or as an invalid directory.
+    expect(refused.err).toMatch(/reason other than absence/);
+    expect(refused.out).not.toMatch(/would create/);
+    // ...and the refusal precedes the lock setup, so neither the lock directory nor the lock file exists.
+    expect(existsSync(join(home, ".local/state"))).toBe(false);
+    expect(existsSync(lockOf(home))).toBe(false);
+    expect(existsSync(join(parent, "install-journal-v2.tsv"))).toBe(false);
+    for (const dest of mainPlanDests(home)) expect(existsSync(dest)).toBe(false);
+    // Positive control: the SAME home applies normally with a representable leaf (the parent chain is not the problem).
+    ok(applyMain(home));
+    expect(rowsFor(home, mainPlanDests(home)[0]!)).toBe(1);
+  });
+
+  test("fix6-3: a RELATIVE BROKER_STATE_DIR is refused by a main --apply and creates no lock", () => {
+    const home = ihMainHome("fix6-relative");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    // A relative state path would resolve against the CALLER's working directory, so the directory this run pins would not
+    // be the one the owner named. Read-only paths stay usable (rollback-v2 derives its plan from --list-plan).
+    const listed = run(["bash", INSTALL, "--mode", "main", "--list-plan"], { env: { HOME: home, BROKER_STATE_DIR: "relative-state" } });
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain(`|${dest}`);
+    // fix-7 (r7 item 4): the process cwd IS the fixture HOME, so "never created" checks the real relative target, and a
+    // gate-less run can leave its artifact inside fixture cleanup instead of the worktree.
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { cwd: home, env: { HOME: home, BROKER_STATE_DIR: "relative-state" } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/must be an absolute path/);
+    expect(existsSync(join(home, "relative-state"))).toBe(false); // never created relative to the run
+    expect(existsSync(join(ROOT, "relative-state"))).toBe(false); // ...and nothing was left in the worktree
+    expect(existsSync(lockOf(home))).toBe(false);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(backupsOf(dest)).toEqual([]);
+    // Positive control: the ABSOLUTE spelling of that same directory installs and journals there.
+    ok(applyMain(home, { BROKER_STATE_DIR: join(home, "relative-state") }));
+    expect(rowsFor(home, dest, join(home, "relative-state/install-journal-v2.tsv"))).toBe(1);
+  });
+
+  test("fix6-4: a missing immediate parent under an existing higher directory is created; a symlinked searchable parent no longer blocks", () => {
+    const home = ihMainHome("fix6-bootstrap");
+    const dest = mainPlanDests(home)[0]!;
+    // (a) The IH3 nested-override bootstrap: NEITHER `nested` nor `nested/deep` exists, but `home` does. Proven absence
+    // walks up to `home` and the private-mode creation path builds the rest.
+    const nested = join(home, "nested/deep/state");
+    ok(applyMain(home, { BROKER_STATE_DIR: nested }));
+    expect(existsSync(join(nested, "install-journal-v2.tsv"))).toBe(true);
+    expect(rowsFor(home, dest, join(nested, "install-journal-v2.tsv"))).toBe(1);
+    expect(statSync(nested).mode & 0o777).toBe(0o700);
+    // (b) A SEARCHABLE symlinked parent must not block first-time creation (r6 non-blocking; D1 leaves ancestors outside
+    // the leaf policy): the leaf itself is absent, the link resolves to a real owner-controlled directory.
+    const real = join(home, "real-parent");
+    mkdirSync(real, { recursive: true });
+    chmodSync(real, 0o700);
+    const link = join(home, "linked-parent");
+    symlinkSync(real, link);
+    const throughLink = join(link, "state");
+    writeOld(dest); // drift, so this apply really records a row (a byte-identical destination is skipped)
+    ok(applyMain(home, { BROKER_STATE_DIR: throughLink }));
+    expect(existsSync(join(real, "state/install-journal-v2.tsv"))).toBe(true);
+    expect(rowsFor(home, dest, join(real, "state/install-journal-v2.tsv"))).toBe(1);
+    // ...while a SYMLINKED LEAF is still refused by the snapshot's own type check (the leaf policy is unchanged).
+    const leafTarget = join(home, "leaf-target");
+    mkdirSync(leafTarget, { recursive: true });
+    chmodSync(leafTarget, 0o700);
+    const leafLink = join(home, "leaf-link");
+    symlinkSync(leafTarget, leafLink);
+    const refused = applyMain(home, { BROKER_STATE_DIR: leafLink });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/is not a real directory/);
+    expect(existsSync(join(leafTarget, "install-journal-v2.tsv"))).toBe(false);
+  });
+
+  test("fix6-2: a swap AFTER the one snapshot is refused; a swap BEFORE it yields a consistent, pinned snapshot", () => {
+    // Part 1 (refusal) is fix5-2 above: the swap lands after the single `%F|%u|%a|%d|%i` snapshot emitted, so the pin's
+    // descriptor cannot name the snapped identity and the apply refuses. This test covers the OTHER side of the same
+    // boundary, because both halves are what a one-snapshot gate guarantees.
+    const home = ihMainHome("fix6-preswap");
+    const state = canonicalState(home);
+    mkdirSync(state, { recursive: true });
+    for (const dir of [".local", ".local/state"]) chmodSync(join(home, dir), 0o755);
+    chmodSync(state, 0o700);
+    const parked = join(home, "swap-state.parked");
+    // The swap lands BEFORE the snapshot: the shim replaces the directory, THEN delegates, so the snapshot it returns is
+    // the DECOY's own. Asserted outcome: the apply SUCCEEDS and the journal, destination row and backups belong to the
+    // decoy. That is the correct guarantee, not a bug: with ONE snapshot there is no split between "what was validated"
+    // and "what was pinned" - the directory that was validated is the directory that is used, whichever one that is. What
+    // must never happen is a snapshot of A pinned as B; fix5-2 proves that half refuses.
+    const shim = shimDir("fix6-preswap", "stat", [
+      'case "$*" in',
+      '  *%F*%u*%a*%d*%i*) case "$*" in',
+      '    *"/proc/self/fd/"*) exec /usr/bin/stat "$@" ;;',
+      '    *"$SHIM_STATE")',
+      '      if [ ! -e "$SHIM_MARK" ]; then',
+      '        : > "$SHIM_MARK"; /bin/mv -- "$SHIM_STATE" "$SHIM_PARKED"; /bin/mkdir -m 0700 -- "$SHIM_STATE"',
+      '      fi',
+      '      exec /usr/bin/stat "$@" ;;',
+      '  esac ;;',
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    const dest = mainPlanDests(home)[0]!;
+    const applied = applyMain(home, {
+      PATH: pathWith(shim), SHIM_STATE: state, SHIM_PARKED: parked, SHIM_MARK: join(home, "preswap.marker"),
+    });
+    expect(applied.code).toBe(0);
+    expect(existsSync(join(home, "preswap.marker"))).toBe(true); // positive control: the swap really fired
+    expect(existsSync(parked)).toBe(true); // the original directory was moved aside intact...
+    expect(existsSync(join(parked, "install-journal-v2.tsv"))).toBe(false); // ...and never received the journal
+    expect(existsSync(dest)).toBe(true); // the install completed, in the directory the snapshot validated
+    expect(rowsFor(home, dest, join(state, "install-journal-v2.tsv"))).toBe(1);
+    expect(statSync(state).mode & 0o777).toBe(0o700);
+  });
+
+  // ── IH-b1 fix-7: a locale-independent pin snapshot, and no silent fallback in the leaf decision ───────────────────
+  test("fix7-1: a translated-locale state directory still installs and journals one row per destination", () => {
+    const { home, state } = fix3Home("fix7-locale", 0o700);
+    // The host has no translated locale, so the shim SUPPLIES the translation: `%F` renders as "Verzeichnis" unless
+    // LC_ALL=C reaches it, and every other invocation delegates. That is GNU stat's gnulib file_type() under a locale
+    // that translates "directory", which the gate's LC_ALL=C neutralizes and the pin's stat must too.
+    const shim = shimDir("fix7-locale", "stat", [
+      'if [ "${LC_ALL:-}" = "C" ]; then exec /usr/bin/stat "$@"; fi',
+      'case "$*" in',
+      "  *%F*)",
+      '    out="$(/usr/bin/stat "$@")" || exit $?',
+      '    rest="${out#*|}"',
+      '    if [ "$rest" != "$out" ]; then printf \'Verzeichnis|%s\\n\' "$rest"; else printf \'Verzeichnis\\n\'; fi',
+      "    exit 0 ;;",
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    // Control: the shim really translates without LC_ALL=C (so the RED has a named cause, not a broken shim).
+    const probe = run(["stat", "-L", "-c", "%F|%u|%a|%d|%i", "--", state], { env: { PATH: pathWith(shim), LC_ALL: "de_DE.UTF-8" } });
+    expect(probe.out.startsWith("Verzeichnis|")).toBe(true);
+    const dests = mainPlanDests(home);
+    const applied = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8" } });
+    expect(applied.code).toBe(0);
+    for (const dest of dests) expect(existsSync(dest)).toBe(true);
+    // ONE row per destination: the commit appended its rows once, and the pin neither refused nor duplicated them.
+    expect(rowsFor(home, dests[0]!)).toBe(1);
+    expect(readFileSync(journalOf(home), "utf8").split("\n").filter((row) => row.length > 0)).toHaveLength(dests.length);
+    // Positive control: the same shim with LC_ALL=C (its delegation branch) installs a second, drifted run normally.
+    writeOld(dests[0]!);
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), LC_ALL: "C" } }));
+    expect(rowsFor(home, dests[0]!)).toBe(2);
+  });
+
+  test("fix7-2: an EMPTY descriptor snapshot is refused as empty/malformed; no journal row and no destination is written", () => {
+    const { home, state } = fix3Home("fix7-emptysnap", 0o700);
+    // A broken probe that SUCCEEDS with no output for the pinned descriptor. The gate's own snapshot is unaffected, so a
+    // leaf decision that quietly re-read STATE_SNAP would accept the empty result and install anyway.
+    const shim = shimDir("fix7-emptysnap", "stat", [
+      'case "$*" in',
+      '  *%F*%u*%a*%d*%i*) case "$*" in',
+      '    *"/proc/self/fd/"*) exit 0 ;;',
+      "  esac ;;",
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    const dest = mainPlanDests(home)[0]!;
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    // The diagnostic names the SNAPSHOT as empty/malformed, not the directory as merely "not a real directory".
+    expect(refused.err).toMatch(/snapshot is empty or malformed/);
+    expect(refused.err).not.toMatch(/is not a real directory/);
+    expect(existsSync(journalOf(home))).toBe(false); // no journal row
+    for (const other of mainPlanDests(home)) expect(existsSync(other)).toBe(false); // and no destination
+    expect(backupsOf(dest)).toEqual([]);
+    expect(statSync(state).mode & 0o777).toBe(0o700); // the owner's directory is untouched
+    // Positive control: without the shim the same home installs and journals that destination.
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+    expect(rowsFor(home, dest)).toBe(1);
+  });
+
+  // ── IH-b1 fix-8: an owner-unreadable state directory, and the reviewer spelling kept strict ────────────────────
+  test("fix8-1: a state dir at mode 0300 is refused before the lock with the chmod u+r diagnostic; 0700 installs", () => {
+    // ACCEPTED D41 compatibility break with 09afef3: the base opened only the journal CHILD, so a 0300 state directory
+    // installed. The pinned descriptor now opens the directory ITSELF read-only, so this installer refuses it up front.
+    const { home, state } = fix3Home("fix8-unreadable", 0o300);
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest); // drifted: a gate that ran after the copy/backup step would leave a .bak- and a new row
+    const refused = applyMain(home);
+    // The fixture starts at 0300, which the suite's recursive cleanup cannot read: restore the mode before asserting, so a
+    // failing assertion never leaves an unreadable temp tree behind.
+    try {
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/not readable by its owner/);
+      expect(refused.err).toMatch(/chmod u\+r/);
+      expect(refused.err).toMatch(/never changes your directory modes/);
+      expect(statSync(state).mode & 0o777).toBe(0o300); // the owner's directory is never repaired
+      expect(existsSync(lockOf(home))).toBe(false); // the refusal precedes the lock setup
+      expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+      expect(backupsOf(dest)).toEqual([]);
+      expect(existsSync(journalOf(home))).toBe(false);
+    } finally {
+      if (existsSync(state)) chmodSync(state, 0o700);
+    }
+    // Control: the SAME fixture at 0700 installs and journals exactly one row for that destination.
+    ok(applyMain(home));
+    expect(rowsFor(home, dest)).toBe(1);
+  });
+
+  test("fix8-2: reviewer mode keeps the strict canonical state spelling, so canonical + / is REFUSED (as on base)", () => {
+    const { home } = installHome("fix8-reviewer-slash");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    driftMeasuredInput(home); // an accepted apply would republish the pair and append rows
+    const snapshotBefore = managedSnapshot(home);
+    const journalBefore = readFileSync(journalOf(home));
+    // 09afef3 compared the RAW spelling, so a trailing separator was refused. The main-only normalization must not
+    // widen that: the trailing slash is not the canonical path the reviewer install is allowed to write into.
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), BROKER_STATE_DIR: `${canonicalState(home)}/` } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/BROKER_STATE_DIR/);
+    expect(managedSnapshot(home)).toBe(snapshotBefore); // no managed destination changed
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+    // Control: the same path WITHOUT the separator is the canonical spelling and still applies.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), BROKER_STATE_DIR: canonicalState(home) } }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
 
   for (const badMode of ["zz", ""]) {

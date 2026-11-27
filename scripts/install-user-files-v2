@@ -42,9 +42,23 @@
 #   * a reviewer --apply takes the ONE owner-controlled operation lock shared with the launcher, non-blocking, and
 #     refuses while a start/generation holds it. It never stops or waits for anything (r2-6);
 #   * the manifest pair is published as ONE transaction: all backups before the first rename, verified restoration on
-#     every post-replacement exit, and BOTH journal rows committed as one guarded append (r2-7). r3-7: that append never
-#     TRUNCATES the journal (it is shared with main mode and has no exclusion against a main writer); a failed `stat` is a
-#     refusal, and a failed readback leaves the restored pair AND the written rows in place for rollback to refuse.
+#     every post-replacement exit (r2-7).
+#
+# Q178 IH-b1: a main --apply takes the SAME lock (non-blocking, held to exit; dry-run and --list-plan stay lock-free).
+# Every journal append of either mode is ONE checked commit (txn_commit) under that lock, after every destination of the
+# run is in place and verified. If any step fails, every destination this run replaced is put back. The journal must be
+# a regular, non-symlinked file you own, and a torn last row can never swallow this run's first row. N5: a plan that
+# becomes invalid between the two validate_plan passes refuses after the lock directory and lock file exist; that is
+# accepted.
+#
+# Q178 IH-b1 fix-3 contract: A main --apply refuses, before any write, unless the state directory (STATE_DIR, including a BROKER_STATE_DIR override) is a real directory owned by the invoking user with no group/other write permission. The journal is reached only through one descriptor held on that directory, so no other non-root user can create, rename or replace any name the commit uses. 'Restored' is reported only when, after the descriptor-bound truncate, the journal name in the pinned directory still names the descriptor's file at the measured length. Same-UID and root actors are outside the threat model.
+#
+# Residuals (fix-4, recorded and NOT fixed): R-a group-writable ancestors (D1) can still redirect a later rollback-v2
+# pathname open; R-b same-UID and root actors are outside the threat model; R-c an existing 0775 state directory now
+# needs a manual chmod (release note); R-d the D1 lock reopen and D4 interruption behaviour are unchanged; R-e a legacy
+# group-writable journal file (0664, accepted by D5) can still be written IN PLACE by group members with traversal of the
+# state directory - descriptor pinning says which NAME the commit uses and makes no claim about the file mode of a journal
+# that already existed.
 #
 # It never edits any opencode.json, never writes under ~/.config/opencode (V1), and never starts or restarts a
 # service. The whole plan is validated before the first write, so an invalid plan writes zero bytes. No secret path
@@ -85,8 +99,46 @@ if [[ "$MODE" == "reviewer" ]]; then
   source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf"
 fi
 
+# IH-b1 (D1/D3): a main --apply takes the same canonical lock as the reviewer entry points. One source of truth: the
+# reviewer conf, read in a SUBSHELL so no reviewer variable leaks into main mode. Derived ONLY for a real apply: a main
+# dry-run and EVERY --list-plan invocation (including `--apply --list-plan`) never read the reviewer conf (NB1).
+OPERATION_LOCK=""
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  OPERATION_LOCK="$(source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf" >/dev/null 2>&1 && printf '%s' "$V2R_APPLY_LOCK")" || OPERATION_LOCK=""
+  if [[ -z "$OPERATION_LOCK" || "$OPERATION_LOCK" != /* || "$OPERATION_LOCK" != "$HOME"/* ]]; then
+    echo "[install-v2] error: the shared operation lock path could not be derived from the reviewer conf (or is not under $HOME): '${OPERATION_LOCK}'" >&2
+    exit 1
+  fi
+fi
 STATE_DIR="${BROKER_STATE_DIR:-$HOME/.local/state/opencode-sandbox}"
-JOURNAL="$STATE_DIR/install-journal-v2.tsv"
+# IH-b1 fix-4 (r4 item 3a) / fix-8 (r8 NB): normalize the state directory spelling BEFORE any check, for the MAIN --apply
+# consumer ONLY. A trailing separator makes `-L` test the RESOLVED directory instead of the leaf, so a symlink spelled
+# `link/` would pass a gate that refuses `link`. Every trailing separator is stripped (a repeated one is the same alias)
+# and the filesystem root stays REFUSED by a real main apply: stripping `/` would leave the empty string, which must never
+# silently become a relative state directory. Reviewer mode keeps the RAW spelling it has on 09afef3, so the reviewer
+# canonical-spelling check below still refuses `canonical/`; dry-run and --list-plan keep the root spelling.
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  while [[ "$STATE_DIR" == */ ]]; do STATE_DIR="${STATE_DIR%/}"; done
+fi
+# IH-b1 fix-6 (r6 item 1): a RELATIVE state path is refused before any lock by a real main apply: it would resolve
+# against the caller's working directory, so the directory this run pins would not be the one the caller named. The
+# read-only paths keep their independence (see below).
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" && -n "$STATE_DIR" && "$STATE_DIR" != /* ]]; then
+  echo "[install-v2] error: the state directory must be an absolute path (BROKER_STATE_DIR='${BROKER_STATE_DIR:-}'): a relative path would resolve against the caller's working directory" >&2
+  exit 1
+fi
+if [[ -z "$STATE_DIR" ]]; then
+  # IH-b1 fix-5 (r5 item 4): only a real main apply consumes the state path (it is the one caller that pins and locks it).
+  # `--list-plan` (rollback-v2's plan derivation), a dry-run and every reviewer path stay independent of this setting, so
+  # the slash-only refusal is scoped to that apply and the root spelling is kept for the read-only paths.
+  if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+    echo "[install-v2] error: the state directory may not be the filesystem root (BROKER_STATE_DIR='${BROKER_STATE_DIR:-/}'): give it a real directory path" >&2
+    exit 1
+  fi
+  STATE_DIR="/"
+fi
+JOURNAL_NAME="install-journal-v2.tsv"
+JOURNAL="$STATE_DIR/$JOURNAL_NAME"
 # Reviewer backups live OUTSIDE the discovered plugin tree, in an owner-private root-level store (R3-1).
 REVIEWER_BACKUP_DIR=""
 if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
@@ -95,12 +147,111 @@ log() { echo "[install-v2] $*"; }
 
 # IH-a item 2: create the state directory (holder of the shared journal) so that no component THIS run creates has a
 # group/other write bit, whatever the caller's umask (022 is ORed into it, in a subshell; the caller's umask is untouched).
-make_state_dir() {
-  ( umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))" && mkdir -p -m 0700 -- "$STATE_DIR" )
+make_private_dir() { # path
+  ( umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))" && mkdir -p -m 0700 -- "$1" )
+}
+make_state_dir() { make_private_dir "$STATE_DIR"; }
+
+# IH-b1 fix-6 (r6 items 1/2): ONE no-follow snapshot of the leaf decides everything about it. `-e`/`-L` are false BOTH for
+# an absent leaf and for a lookup that never reached it (ENAMETOOLONG, EACCES, ELOOP), so absence is decided from the stat
+# RESULT: 0 = exists (in STATE_SNAP), 1 = exactly ENOENT = absent, 2 = any other failure, which always refuses.
+STATE_SNAP=""
+state_lookup() { # path
+  local out
+  STATE_SNAP=""
+  if out="$(LC_ALL=C stat -c '%F|%u|%a|%d|%i' -- "$1" 2>&1)"; then STATE_SNAP="$out"; return 0; fi
+  [[ "$out" == *": No such file or directory" ]] || return 2
+  return 1
+}
+STATE_FD=""
+# IH-b1 fix-6 (r6 item 2): the identity the ONE snapshot recorded; the pin's descriptor must name exactly this object.
+STATE_DEVINO=""
+# The leaf's properties, all from the SAME snapshot: type ("directory"; a symlink reports "symbolic link"), owner, octal
+# mode with no group/other write bit, and the identity. The gate and the pin share this ONE decision; the pin passes the
+# identity it must match, so the same code proves the opened object qualifies AND is the gated one. IH-b1 fix-7 (r7 item
+# 1): every caller passes its snapshot EXPLICITLY. There is no fallback to STATE_SNAP, so a probe that succeeds with
+# empty or unparsable output refuses as an unusable snapshot instead of silently validating a different stat.
+state_leaf_ok() { # snapshot [expected-identity]
+  local t u m d i snap="${1:-}"
+  local -a leaf
+  IFS='|' read -r -a leaf <<<"$snap"
+  if [[ -z "$snap" || ${#leaf[@]} -ne 5 ]]; then
+    log "error: the state directory snapshot is empty or malformed (expected five '|'-separated fields): $STATE_DIR; the directory could not be validated, so nothing was written - check the path and re-run" >&2
+    return 1
+  fi
+  t="${leaf[0]}" u="${leaf[1]}" m="${leaf[2]}" d="${leaf[3]}" i="${leaf[4]}"
+  [[ "$t" == "directory" ]] || { log "error: the state directory is not a real directory: $STATE_DIR; create it as a directory you own and re-run" >&2; return 1; }
+  [[ "$u" == "$EUID" ]] || { log "error: the state directory must be owned by you (uid $EUID): $STATE_DIR" >&2; return 1; }
+  [[ "$m" =~ ^[0-7]{3,4}$ ]] || { log "error: the state directory mode could not be read as octal: $STATE_DIR; check it by hand and re-run" >&2; return 1; }
+  (( (8#${m} & 8#022) == 0 )) || { log "error: the state directory is group/other writable (mode 0${m}): $STATE_DIR; REMOVE the group/other write bit (e.g. chmod go-w $STATE_DIR) and re-run - this installer never changes your directory modes" >&2; return 1; }
+  # IH-b1 fix-8 (r8 BLOCKER, owner decision): the commit opens the pinned directory itself read-only (a Bash input
+  # redirection on the gate's own snapshot), so a leaf its owner may write and search but NOT read fails with EACCES after
+  # the lock exists. Refuse it HERE, on the gate's own snapshot, so the refusal lands before lock setup and before any
+  # state write. This is an ACCEPTED D41 compatibility break with the base 09afef3 (which opened only the journal child
+  # and needed no directory read): a 0300 state directory that used to install is now refused with this diagnostic.
+  (( (8#${m} & 8#400) != 0 )) || { log "error: the state directory is not readable by its owner (mode 0${m}): $STATE_DIR; make it owner-readable (e.g. chmod u+r $STATE_DIR) and re-run - this installer never changes your directory modes" >&2; return 1; }
+  [[ -n "$d" && -n "$i" ]] || { log "error: the state directory identity could not be recorded: $STATE_DIR" >&2; return 1; }
+  if [[ -n "${2:-}" && "$d|$i" != "$2" ]]; then
+    log "error: the state directory changed during pin (the descriptor does not name the directory that passed the gate): $STATE_DIR; no journal row and no destination was written - check the directory and re-run" >&2
+    return 1
+  fi
+  STATE_DEVINO="$d|$i"
+}
+# Set only when the leaf lookup returned exactly ENOENT: a directory is created only where its absence was PROVEN.
+STATE_ABSENT=0
+# IH-b1 fix-4 (r4 item 3b) / fix-6 (r6 item 1): a PRE-EXISTING state directory is validated BEFORE the operation lock
+# creates anything, so an invalid one is refused before any write at all (the lock file included). A leaf that is PROVABLY
+# absent is not an error: the create path makes it. Definite absence walks up through ENOENT-absent components to the
+# nearest EXISTING ancestor, which only has to be a searchable directory (D1: ancestors are never policed).
+require_preexisting_state_dir() {
+  local status=0 cursor
+  state_lookup "$STATE_DIR" || status=$?
+  case "$status" in
+    0) state_leaf_ok "$STATE_SNAP" ;;
+    1)
+      cursor="$STATE_DIR"
+      while :; do
+        cursor="$(dirname -- "$cursor")"
+        status=0
+        state_lookup "$cursor" || status=$?
+        case "$status" in
+          0) [[ -d "$cursor" && -x "$cursor" ]] || { log "error: the nearest existing ancestor of the state directory is not a searchable directory: $cursor; make it searchable and re-run" >&2; return 1; }
+             STATE_ABSENT=1; return 0 ;;
+          # `/` is the last candidate: if it reported ENOENT the ancestry is unusable.
+          1) [[ "$cursor" != "/" ]] || { log "error: the state directory has no existing ancestor to create it under: $STATE_DIR" >&2; return 1; } ;;
+          *) log "error: the nearest existing ancestor of the state directory cannot be determined (its lookup failed): $cursor" >&2; return 1 ;;
+        esac
+      done ;;
+    *) log "error: the state directory lookup failed for a reason other than absence (not ENOENT), so neither it nor its nearest existing ancestor can be established: $STATE_DIR; check the path and re-run (a failed lookup is never treated as an absent directory)" >&2; return 1 ;;
+  esac
 }
 
-journal() { # root dest sha256 backup backup-sha256
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "install" "$1" "$2" "$3" "${4:--}" "${5:--}" >>"$JOURNAL" || return 1
+# IH-b1 fix-3 (r3) / fix-6 (r6 item 2): ONE descriptor held on the gated directory, bound to the snapshot's identity and
+# re-checked through /proc/self/fd. Every journal name below is addressed through it, so a rename or a decoy planted at
+# the pathname can redirect neither the exclusive create, a leaf check, the append open nor the post-truncate recheck.
+pin_state_dir() {
+  local pinned
+  exec {STATE_FD}<"$STATE_DIR" || { STATE_FD=""; log "error: could not pin the state directory: $STATE_DIR" >&2; return 1; }
+  # ONE descriptor snapshot, then the SAME leaf decision bound to the identity the gate recorded. The lock may already
+  # exist, so a refusal here names what this run has NOT written. IH-b1 fix-7 (r7 BLOCKER): LC_ALL=C for the same reason
+  # state_lookup forces it - GNU stat formats %F through gnulib's translated file_type(), so a translated locale would
+  # reject a valid 0700/0755 directory AFTER the lock is taken. The snapshot is then passed explicitly (no fallback).
+  if ! pinned="$(LC_ALL=C stat -L -c '%F|%u|%a|%d|%i' -- "/proc/self/fd/$STATE_FD" 2>/dev/null)"; then
+    close_state_fd
+    log "error: the pinned state directory could not be inspected: $STATE_DIR" >&2
+    return 1
+  fi
+  state_leaf_ok "$pinned" "$STATE_DEVINO" || { close_state_fd; return 1; }
+  JOURNAL="/proc/self/fd/$STATE_FD/$JOURNAL_NAME"
+  trap 'close_journal_fd; close_state_fd' EXIT
+}
+
+# IH-b1: the run's journal rows are collected here (same 6-column schema as before) and appended ONCE by txn_commit.
+TXN_DEST=() TXN_BACKUP=() TXN_ROWS=""
+txn_record() { # root dest sha256 backup backup-sha256
+  TXN_ROWS+="$(printf '%s\t%s\t%s\t%s\t%s\t%s\n' "install" "$1" "$2" "$3" "${4:--}" "${5:--}")"$'\n'
+  TXN_DEST+=("$2")
+  TXN_BACKUP+=("${4:--}")
 }
 
 # S2a-1 fix r1-2: every EXISTING ancestor from $HOME (the trusted base) down to this path must be a real directory the
@@ -401,6 +552,37 @@ acquire_reviewer_operation_lock() {
   fi
 }
 
+# IH-b1 (D1): the main-mode acquirer. Same path, same non-blocking flock and same lock-file identity checks as the
+# reviewer acquirer above (which is not touched), and no symlinked path component. It does NOT apply the ancestor mode
+# walk: a main install never refused a group-writable home or ancestor (IH-a), and such a home already fails every
+# reviewer entry point. The lock directory follows the IH-a rule (caller's umask OR 022, leaf 0700).
+acquire_main_operation_lock() {
+  local lock="$OPERATION_LOCK" dir mode
+  command -v flock >/dev/null 2>&1 || { log "error: flock is unavailable; the operation lock cannot be established (fail closed)" >&2; return 1; }
+  reject_symlink_path "$lock" || return 1
+  dir="$(dirname -- "$lock")"
+  make_private_dir "$dir" || { log "error: could not create the operation lock directory $dir" >&2; return 1; }
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the operation lock directory is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the operation lock directory must be owned by you: $dir" >&2; return 1; }
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || { log "error: the reviewer operation lock is not a regular file: $lock" >&2; return 1; }
+    [[ "$(stat -c '%u' "$lock")" == "$EUID" ]] || { log "error: the reviewer operation lock must be owned by you: $lock" >&2; return 1; }
+    mode="$(stat -c '%a' "$lock")"
+    if (( (8#${mode} & 8#077) != 0 )); then
+      log "error: the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this installer never changes it" >&2
+      return 1
+    fi
+  else
+    # noclobber (O_EXCL): a symlink planted at the lock path after the -e check is refused, never followed or truncated (NB3).
+    ( set -C; umask 077; : >"$lock" ) || { log "error: could not create the reviewer operation lock $lock with an explicit private mode" >&2; return 1; }
+  fi
+  exec {V2R_LOCK_FD}>>"$lock" || { log "error: could not open the reviewer operation lock $lock" >&2; return 1; }
+  if ! flock -n "$V2R_LOCK_FD"; then
+    log "error: another install, a rollback or a running reviewer generation holds $lock; refusing a main install (this installer never stops or waits for anything)" >&2
+    return 1
+  fi
+}
+
 # A destination must be inside the selected root's own declared tree. This is the "disjoint reviewer destination root"
 # rule: a reviewer destination can never land in the main tree (or under the reviewer secrets), and a main destination
 # can never land in the reviewer tree.
@@ -432,7 +614,7 @@ restore_failed_install() { # dest backup reason
 }
 
 install_file() { # root src-abs dest mode
-  local root="$1" src="$2" dest="$3" mode="$4" backup digest backup_digest binding
+  local root="$1" src="$2" dest="$3" mode="$4" backup digest backup_digest binding stamp dest_dir
   [[ -f "$src" ]] || { log "error: missing source $src" >&2; return 1; }
   reject_symlink_path "$dest" || return 1
   reject_secret_destination "$src" "$dest" || return 1
@@ -441,7 +623,8 @@ install_file() { # root src-abs dest mode
   if [[ -e "$dest" || -L "$dest" ]]; then
     [[ -f "$dest" && ! -L "$dest" ]] || { log "error: an existing destination is not a regular file: $dest" >&2; return 1; }
   fi
-  if [[ -f "$dest" ]] && cmp -s "$src" "$dest"; then
+  # IH-b1 fix-5 (r5 item 5): a comparison of two destination files needs no pinned descriptor either.
+  if [[ -f "$dest" ]] && state_closed cmp -s "$src" "$dest"; then
     # C3-T2: a byte-identical destination is skipped by `install -m`, so its mode is never corrected. A reviewer
     # destination must already pass the launcher's V07 owner/mode gate; refuse an unsafe one instead of reporting the
     # tree installed. (Main destinations keep e4374013's unchanged behaviour.)
@@ -465,42 +648,222 @@ install_file() { # root src-abs dest mode
   if [[ "$root" == "reviewer" ]]; then
     ensure_owner_controlled_dir "$(dirname "$dest")" "reviewer destination directory" 0755 || return 1
   else
-    mkdir -p -- "$(dirname "$dest")" || { log "error: could not create the destination directory for $dest" >&2; return 1; }
+    # IH-b1 fix-4 (r4 item 4) / fix-5 (r5 item 5): a destination write needs no pinned descriptor. The dirname is resolved
+    # through the same wrapper, so the command substitution that computes it does not inherit STATE_FD either.
+    dest_dir="$(state_closed dirname -- "$dest")" || { log "error: could not resolve the destination directory for $dest" >&2; return 1; }
+    state_closed mkdir -p -- "$dest_dir" || { log "error: could not create the destination directory for $dest" >&2; return 1; }
   fi
-  make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; return 1; }
   backup="-"
   backup_digest="-"
   if [[ -f "$dest" ]]; then
+    # IH-b1: checked (this function runs on the left of `||`, so errexit is off; every other command here is explicit).
+    # IH-b1 fix-5 (r5 item 5): the clock read and the backup-mode fix address no pinned descriptor.
+    stamp="$(state_closed date -u +%Y%m%dT%H%M%S.%NZ)" || { log "error: could not read the clock for the backup name of $dest" >&2; return 1; }
     if [[ "$root" == "reviewer" ]]; then
       # R3-1: NEVER a sibling inside `plugins/` or `plugins/lib/`; the dedicated store is outside discovery. The
       # destination digest in the filename binds this backup to exactly one planned destination.
       ensure_owner_controlled_dir "$REVIEWER_BACKUP_DIR" "reviewer backup store" 0700 || return 1
       binding="$(printf '%s' "$dest" | sha256sum)" || { log "error: could not bind the backup to $dest" >&2; return 1; }
       binding="${binding%% *}"
-      backup="$REVIEWER_BACKUP_DIR/${binding}.$(basename -- "$dest").bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
+      backup="$REVIEWER_BACKUP_DIR/${binding}.$(basename -- "$dest").bak-${stamp}-$$"
     else
-      backup="$dest.bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
+      backup="$dest.bak-${stamp}-$$"
     fi
-    cp -p -- "$dest" "$backup" || { log "error: could not back up $dest -> $backup" >&2; return 1; }
-    chmod go-w -- "$backup" || { log "error: could not harden the backup $backup" >&2; return 1; }
-    backup_digest="$(sha256sum -- "$backup")" || { log "error: could not hash the backup $backup" >&2; return 1; }
+    state_closed cp -p -- "$dest" "$backup" || { log "error: could not back up $dest -> $backup" >&2; return 1; }
+    state_closed chmod go-w -- "$backup" || { log "error: could not harden the backup $backup" >&2; return 1; }
+    backup_digest="$(state_closed sha256sum -- "$backup")" || { log "error: could not hash the backup $backup" >&2; return 1; }
     backup_digest="${backup_digest%% *}"
     [[ -n "$backup_digest" ]] || { log "error: hashing produced no backup digest for $backup" >&2; return 1; }
     log "backed up $dest -> $backup"
   fi
-  install -T -m "$mode" -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "could not install $dest"; return 1; }
-  cmp -s -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "the installed bytes do not match the source: $dest"; return 1; }
-  digest="$(sha256sum -- "$dest")" || { restore_failed_install "$dest" "$backup" "could not hash the installed file $dest"; return 1; }
+  # IH-b1 fix-4 (r4 item 4): the copy, the install and the hashes address destinations, never the pinned directory.
+  state_closed install -T -m "$mode" -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "could not install $dest"; return 1; }
+  state_closed cmp -s -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "the installed bytes do not match the source: $dest"; return 1; }
+  digest="$(state_closed sha256sum -- "$dest")" || { restore_failed_install "$dest" "$backup" "could not hash the installed file $dest"; return 1; }
   digest="${digest%% *}"
   [[ -n "$digest" ]] || { restore_failed_install "$dest" "$backup" "hashing produced no digest for $dest"; return 1; }
-  # S2a-1 fix r2-7: a replacement without its provenance row is not a completed install. Put the destination back the
-  # way it was found (or remove the copy this run created) and CHECK that outcome, so the managed bytes and the journal
-  # never disagree.
-  if ! journal "$root" "$dest" "$digest" "$backup" "$backup_digest"; then
-    restore_failed_install "$dest" "$backup" "could not journal the installed file $dest"
+  # S2a-1 fix r2-7 / IH-b1: a replacement without its provenance row is not a completed install. The row is only RECORDED
+  # here; txn_commit appends every row of the run at once, after all destinations are in place, and a failure there (or on
+  # a later plan entry) puts every recorded destination back (txn_abort).
+  txn_record "$root" "$dest" "$digest" "$backup" "$backup_digest"
+}
+
+# IH-b1: put back every destination this run replaced (reverse order). Never touches backups or the journal.
+txn_abort() { # reason
+  local i
+  for (( i=${#TXN_DEST[@]}-1; i>=0; i-- )); do
+    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "$1"
+  done
+}
+
+# IH-b1 (B2): the journal, when it exists (or is a link), must be a regular, non-symlinked file you own. Its mode is not
+# checked: main journals created by `>>` under umask 0002 are 0664 today. Only the leaf is checked.
+require_safe_journal() {
+  if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
+    if [[ ! -f "$JOURNAL" || -L "$JOURNAL" || "$(journal_closed stat -c '%u' -- "$JOURNAL" 2>/dev/null)" != "$EUID" ]]; then
+      log "error: the install journal is not a regular file you own: $JOURNAL" >&2
+      return 1
+    fi
+  fi
+}
+
+# IH-b1 fix-3 (r3): ONE descriptor carries the whole commit - measure, probe, append, readback and truncate all go
+# through /proc/self/fd; a name that stops mapping to that inode in the PINNED directory is REFUSED, never truncated.
+JOURNAL_FD="" JOURNAL_DEVINO=""
+JOURNAL_REPLACED="the install journal path no longer names the file this apply opened (it was replaced or linked during the commit); NOTHING was truncated and the journal was NOT returned to any previous length - inspect the journal and recover by hand before using rollback-v2"
+JOURNAL_PATH_CHANGED="the journal path changed; not restored - the name in the pinned state directory no longer names the file this apply holds, so nothing further is shortened and no journal length is claimed - inspect the journal and recover by hand before using rollback-v2"
+close_journal_fd() {
+  local fd="${JOURNAL_FD:-}"
+  JOURNAL_FD=""
+  trap - EXIT
+  # NOTE: no `2>/dev/null` on this `exec`: with no command, a redirection applies to the CURRENT shell permanently.
+  [[ -z "$fd" ]] || exec {fd}>&- || true
+}
+close_state_fd() {
+  local fd="${STATE_FD:-}"
+  STATE_FD=""
+  [[ -z "$fd" ]] || exec {fd}>&- || true
+}
+# r3 non-blocking: a foreground child that does not address a pinned descriptor must not inherit it (`journal_closed
+# state_closed cmd` closes both; a child addressing /proc/self/fd keeps exactly the descriptor it reads).
+journal_closed() { ( if [[ -n "${JOURNAL_FD:-}" ]]; then exec {JOURNAL_FD}>&-; fi; "$@" ); }
+state_closed() { ( if [[ -n "${STATE_FD:-}" ]]; then exec {STATE_FD}>&-; fi; "$@" ); }
+# The ONE identity test (the name in the pinned directory still maps to the descriptor's inode, not a link), used at
+# readback, recovery and the post-truncate recheck.
+journal_bound() {
+  local path_devino
+  [[ -n "${JOURNAL_FD:-}" && -n "$JOURNAL_DEVINO" ]] || return 1
+  [[ -f "/proc/self/fd/$JOURNAL_FD" ]] || return 1
+  [[ ! -L "$JOURNAL" ]] || return 1
+  path_devino="$(journal_closed stat -c '%d:%i' -- "$JOURNAL" 2>/dev/null)" || return 1
+  [[ "$path_devino" == "$JOURNAL_DEVINO" ]]
+}
+open_journal() { # opens the validated journal ONCE for the whole commit; closes itself on every failure
+  local fd_devino path_devino
+  JOURNAL_FD="" JOURNAL_DEVINO=""
+  # bash has no O_NOFOLLOW, so the link check repeats immediately before the open; `>>` never truncates.
+  [[ ! -L "$JOURNAL" ]] || { log "error: the install journal path is a link; refusing to open it: $JOURNAL" >&2; return 1; }
+  exec {JOURNAL_FD}>>"$JOURNAL" || { JOURNAL_FD=""; log "error: could not open the install journal $JOURNAL for its one checked append" >&2; return 1; }
+  # The descriptor stays open for the whole commit and is closed on EVERY exit path: success, refusal, error, trap.
+  trap 'close_journal_fd; close_state_fd' EXIT
+  [[ -f "/proc/self/fd/$JOURNAL_FD" ]] || { log "error: the install journal descriptor does not name a regular file: $JOURNAL" >&2; close_journal_fd; return 1; }
+  # IH-b1 fix-4 (r4 item 4): each child keeps exactly the descriptor it resolves and drops the other:
+  # the descriptor stat needs JOURNAL_FD, the pinned-name stat needs STATE_FD.
+  [[ "$(state_closed stat -L -c '%u' -- "/proc/self/fd/$JOURNAL_FD" 2>/dev/null)" == "$EUID" ]] || { log "error: the install journal descriptor does not name a file you own: $JOURNAL" >&2; close_journal_fd; return 1; }
+  if ! fd_devino="$(state_closed stat -L -c '%d:%i' -- "/proc/self/fd/$JOURNAL_FD" 2>/dev/null)" \
+    || ! path_devino="$(journal_closed stat -c '%d:%i' -- "$JOURNAL" 2>/dev/null)"; then
+    log "error: could not prove the install journal path and its descriptor name the same file: $JOURNAL" >&2
+    close_journal_fd
     return 1
   fi
-  log "installed $dest"
+  if [[ -L "$JOURNAL" || "$path_devino" != "$fd_devino" ]]; then
+    log "error: the install journal path no longer names the file this apply opened (it was replaced or linked after the open); refusing to append - delete or restore $JOURNAL deliberately" >&2
+    close_journal_fd
+    return 1
+  fi
+  JOURNAL_DEVINO="$fd_devino"
+}
+
+# IH-b1 (B4): the ONE checked journal append of a run, under the operation lock, after every destination is in place.
+# Every failure puts every recorded destination back and leaves the journal at its length measured here.
+txn_commit() {
+  local journal_size current now last sep="" count="${#TXN_DEST[@]}" expected_file="" readback_file="" dest shortened=1 scratch_dir="$STATE_DIR"
+  [[ -n "$TXN_ROWS" ]] || return 0
+  commit_fail() { # message
+    # fix-4: the scratch names live in the PINNED directory, so the removing child keeps STATE_FD and drops JOURNAL_FD.
+    [[ -z "$expected_file" ]] || journal_closed rm -f -- "$expected_file"
+    [[ -z "$readback_file" ]] || journal_closed rm -f -- "$readback_file"
+    close_journal_fd
+    close_state_fd
+    txn_abort "$1"
+    return 1
+  }
+  # IH-b1 fix-4 (r4 item 2): once main has PINNED the state directory, the verification scratch names are allocated,
+  # written, compared and removed through /proc/self/fd/$STATE_FD, so a writable ancestor cannot redirect them away from
+  # the cleanup path. Main also no longer needs a second pathname mkdir here: the pinned directory already exists and was
+  # verified. Reviewer mode keeps its pathname behaviour unchanged (it never pins a descriptor).
+  if [[ -z "${STATE_FD:-}" ]]; then
+    make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; commit_fail "could not create the state directory"; return 1; }
+  else
+    scratch_dir="/proc/self/fd/$STATE_FD"
+  fi
+  require_safe_journal || { commit_fail "the install journal is not safe to append to"; return 1; }
+  if [[ ! -e "$JOURNAL" && ! -L "$JOURNAL" ]]; then
+    # Fix-2 (r2 NB3): noclobber opens with O_EXCL, so an absent journal is created exclusively and a file OR a link that
+    # appeared since the absence check is refused (a dangling link's referent is never created).
+    ( set -C; umask 077; : >"$JOURNAL" ) || { log "error: could not create the install journal $JOURNAL exclusively (a file or link appeared at that path)" >&2; commit_fail "could not create the install journal"; return 1; }
+    require_safe_journal || { commit_fail "the new install journal is not safe to append to"; return 1; }
+  fi
+  open_journal || { commit_fail "the install journal could not be bound to one validated descriptor"; return 1; }
+  # Scratch files live in the owner-controlled state directory (never TMPDIR) and, once main has pinned it, are addressed
+  # ONLY through that descriptor; every allocation is removed on every path. Each child below KEEPS STATE_FD (it resolves
+  # the pinned path) and drops JOURNAL_FD, which it never touches.
+  if ! expected_file="$(journal_closed mktemp -p "$scratch_dir" .reviewer-expected.XXXXXX)"; then
+    expected_file=""
+    log "error: could not create temporary files to verify the journal rows (nothing was appended)" >&2
+    commit_fail "could not create temporary files to verify the journal rows"; return 1
+  fi
+  if ! readback_file="$(journal_closed mktemp -p "$scratch_dir" .reviewer-readback.XXXXXX)"; then
+    readback_file=""
+    log "error: could not create temporary files to verify the journal rows (nothing was appended)" >&2
+    commit_fail "could not create temporary files to verify the journal rows"; return 1
+  fi
+  if ! printf '%s' "$TXN_ROWS" >"$expected_file"; then
+    log "error: could not write the expected journal rows for verification (nothing was appended)" >&2
+    commit_fail "could not write the expected journal rows for verification"; return 1
+  fi
+  if ! journal_size="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || [[ ! "$journal_size" =~ ^[0-9]+$ ]]; then
+    log "error: could not measure the journal $JOURNAL before appending (refusing to guess its length; nothing was appended)" >&2
+    commit_fail "could not measure the journal"; return 1
+  fi
+  # A pre-existing torn last row (no LF) is never removed (it is not this run's) and never swallows this run's first row.
+  # `od`, not `tail`: tail is what the readback uses. Both go through the descriptor.
+  if (( journal_size > 0 )); then
+    if ! last="$(state_closed od -An -tx1 -j $((journal_size - 1)) -N1 -- "/proc/self/fd/$JOURNAL_FD")"; then
+      log "error: could not read the last byte of the journal $JOURNAL (nothing was appended)" >&2
+      commit_fail "could not inspect the end of the journal"; return 1
+    fi
+    [[ "${last//[[:space:]]/}" == "0a" ]] || sep=$'\n'
+  fi
+  # The append, readback and truncate all address the descriptor, so a path swapped meanwhile cannot redirect the bytes.
+  if ! printf '%s%s' "$sep" "$TXN_ROWS" >&"$JOURNAL_FD" \
+    || ! state_closed tail -n "$count" -- "/proc/self/fd/$JOURNAL_FD" >"$readback_file" || ! journal_closed cmp -s -- "$expected_file" "$readback_file"; then
+    # Fix-2 (r2 NB2/NB3): a path that no longer names THIS descriptor's inode is a distinct refusal, decided before any
+    # length reasoning, because the truncate would target a different file. The destinations are still put back.
+    if ! journal_bound; then commit_fail "$JOURNAL_REPLACED"; return 1; fi
+    # Return the journal to the length measured under the lock in THIS run: only when it is longer, and verified.
+    if ! current="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || [[ ! "$current" =~ ^[0-9]+$ ]]; then
+      shortened=0
+    elif (( current > journal_size )); then
+      # `-c` never creates the file.
+      if state_closed truncate -c -s "$journal_size" -- "/proc/self/fd/$JOURNAL_FD"; then :; else shortened=0; fi
+      now="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || now=""
+      [[ "$now" == "$journal_size" ]] || shortened=0
+    elif (( current < journal_size )); then
+      shortened=0
+    fi
+    if (( shortened )); then
+      # Fix-3 (r3 BLOCKER): 'restored' is claimed only when the NAME in the pinned directory still maps to this
+      # descriptor's file at the measured length; a name swapped inside the truncate window is a distinct refusal.
+      if ! journal_bound || [[ "$(journal_closed stat -L -c '%s' -- "$JOURNAL" 2>/dev/null)" != "$journal_size" ]]; then
+        commit_fail "$JOURNAL_PATH_CHANGED"
+        return 1
+      fi
+      commit_fail "the journal rows of this apply could not be read back and verified; the journal was restored to its previous length and every destination this apply replaced was put back"
+    else
+      commit_fail "the journal rows of this apply could not be read back and verified AND the journal could not be returned to its previous length ($journal_size bytes); rows of this failed apply may remain - recover before using rollback-v2"
+    fi
+    return 1
+  fi
+  # Fix-3: the rows verified through the descriptor, but a name swapped after that readback means rollback would read a
+  # different file; nothing is claimed as restored.
+  journal_bound || { commit_fail "$JOURNAL_PATH_CHANGED"; return 1; }
+  # fix-4: the scratch names are addressed through STATE_FD, so they are removed BEFORE that descriptor is closed, and the
+  # removing child keeps STATE_FD while dropping the journal descriptor it never touches.
+  journal_closed rm -f -- "$expected_file" "$readback_file"
+  close_journal_fd
+  close_state_fd
+  for dest in "${TXN_DEST[@]}"; do log "installed $dest"; done
 }
 
 # S2a-1 manifest v1. The byte stream is BUILT from the measured inputs (never from a repo file, never a self-digest,
@@ -615,7 +978,7 @@ const manifest = {
 fs.writeFileSync(out, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
 '
 install_manifest() {
-  local runtime candidate bin_real bin_version tmp dest dest_dir dest_tmp backup backup_digest binding generated_sha index entry_value journal_size rows expected_rows_file readback_file
+  local runtime candidate bin_real bin_version tmp dest dest_dir dest_tmp backup backup_digest binding generated_sha index entry_value
   local -a staged_dest=() staged_tmp=() staged_old=() backup_of=() backup_digest_of=() replaced=() replaced_backup=() replaced_digest=()
   runtime=""
   for candidate in bun node; do
@@ -661,8 +1024,8 @@ install_manifest() {
   #   3. rename both copies;
   #   4. on ANY post-replacement exit, restore every replaced copy and VERIFY each restoration, remove the copies this
   #      run created, and clean every staged file;
-  #   5. commit the corresponding journal rows as ONE guarded append and verify it; a failure restores the pair and, since
-  #      r3-7, never truncates the shared journal (rows already written stay in place for rollback to refuse).
+  #   5. IH-b1: hand the pair's journal rows to the run's transaction (txn_record); txn_commit appends them, together with
+  #      the plan rows, under the lock, and a failure there restores the pair and every plan destination (txn_abort).
   # Every step is checked explicitly: this function runs on the left of `||`, so `set -e` does NOT protect its body.
   stage_cleanup() {
     local staged_entry
@@ -794,60 +1157,11 @@ install_manifest() {
     return 1
   fi
 
-  # 4. Commit BOTH journal rows as ONE guarded append, then prove it landed. A re-run that found identical bytes adds
-  # no churn (replaced is empty).
-  # S2a-1 fix r3-7: this is NOT a transactional journal recovery. The journal is shared with the main mode, and this
-  # reviewer path has no exclusion against a main append, so it must never TRUNCATE it back: truncating to an earlier
-  # size could delete a valid unrelated row. A failed `stat` is therefore a REFUSAL (never a guessed zero length), and
-  # on any readback failure the restored pair and the rows already written are LEFT IN PLACE for rollback to refuse;
-  # the broader shared-journal/ordinary-copy recovery is OUT of this slice.
-  if (( ${#replaced[@]} > 0 )); then
-    rows=""
-    for index in "${!replaced[@]}"; do
-      rows+="install"$'\t'"reviewer"$'\t'"${replaced[$index]}"$'\t'"$generated_sha"$'\t'"${replaced_backup[$index]}"$'\t'"${replaced_digest[$index]}"$'\n'
-    done
-    make_state_dir || { fail_publish "could not create the state directory $STATE_DIR"; return 1; }
-    if ! journal_size="$(stat -c '%s' -- "$JOURNAL")"; then
-      fail_publish "could not measure the journal $JOURNAL before appending (refusing to guess its length; nothing was appended)"
-      return 1
-    fi
-    [[ "$journal_size" =~ ^[0-9]+$ ]] || { fail_publish "the journal $JOURNAL reported a non-numeric length (nothing was appended)"; return 1; }
-    if ! printf '%s' "$rows" >>"$JOURNAL"; then
-      fail_publish "could not append the installed reviewer manifest rows to the journal (rows already written, if any, are not undone)"
-      return 1
-    fi
-    # S2a-1 fix r4-4: readback must SUCCEED and match byte for byte; either failure takes the same no-truncate restoration.
-    # Raw-byte comparison: the readback goes to a temp file (tail's own status is kept) and `cmp` checks it against the
-    # expected rows byte for byte, including the trailing line terminator (command substitution would strip it).
-    # S2a-1 fix r6-A: the scratch files live under the owner-controlled state directory (created 0700 above and walked by
-    # require_owner_controlled_chain before any write), NEVER under ambient TMPDIR. r6-B: every allocated file is removed
-    # on every path, and the expected-row write is checked explicitly (errexit is suppressed under ||).
-    expected_rows_file=""
-    readback_file=""
-    if ! expected_rows_file="$(mktemp -p "$STATE_DIR" .reviewer-expected.XXXXXX)"; then
-      expected_rows_file=""
-      fail_publish "could not create temporary files to verify the journaled reviewer manifest rows"
-      return 1
-    fi
-    if ! readback_file="$(mktemp -p "$STATE_DIR" .reviewer-readback.XXXXXX)"; then
-      readback_file=""
-      rm -f -- "$expected_rows_file"
-      fail_publish "could not create temporary files to verify the journaled reviewer manifest rows"
-      return 1
-    fi
-    if ! printf '%s' "$rows" >"$expected_rows_file"; then
-      rm -f -- "$expected_rows_file" "$readback_file"
-      fail_publish "could not write the expected reviewer manifest rows for verification (the rows stay so rollback refuses them)"
-      return 1
-    fi
-    if ! tail -n "${#replaced[@]}" -- "$JOURNAL" >"$readback_file" || ! cmp -s -- "$expected_rows_file" "$readback_file"; then
-      rm -f -- "$expected_rows_file" "$readback_file"
-      fail_publish "the journaled reviewer manifest rows could not be read back and verified (the rows stay so rollback refuses them)"
-      return 1
-    fi
-    rm -f -- "$expected_rows_file" "$readback_file"
-    for index in "${!replaced[@]}"; do log "installed ${replaced[$index]}"; done
-  fi
+  # 4. IH-b1: the pair is recorded ONLY now, after both copies are published and verified; txn_commit writes the rows.
+  # A re-run that found identical bytes adds no churn (replaced is empty).
+  for index in "${!replaced[@]}"; do
+    txn_record reviewer "${replaced[$index]}" "$generated_sha" "${replaced_backup[$index]}" "${replaced_digest[$index]}"
+  done
   rm -f -- "$tmp"
 }
 
@@ -1150,6 +1464,30 @@ if [[ "$MODE" == "reviewer" && "$APPLY" == "1" ]]; then
   # an unavailable probe is a refusal, never an assumption.
   require_reviewer_operationally_stopped || exit 1
 fi
+if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then
+  # IH-b1 fix-4 (r4 item 3b) / fix-6 (r6 item 1): an INVALID pre-existing state directory is refused HERE, before the lock
+  # setup creates the lock directory or the lock file. Only a leaf whose lookup returned exactly ENOENT is created below.
+  require_preexisting_state_dir || exit 1
+  # IH-b1: the same lock, taken before any destination write (this also creates ~/.local/state first, N3), then the same
+  # second validation pass as the reviewer.
+  acquire_main_operation_lock || exit 1
+  # IH-b1 fix-3 (r3) / fix-6 (r6 items 1/2): a leaf whose absence the pre-lock gate PROVED (exactly ENOENT) is created
+  # 0700 explicitly; any other leaf is not created over. Then ONE snapshot of the result validates type/owner/mode and
+  # records the identity, and the directory is pinned by one descriptor bound to that identity.
+  if (( STATE_ABSENT )); then
+    make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; exit 1; }
+    state_lookup "$STATE_DIR" || { log "error: the newly created state directory cannot be inspected: $STATE_DIR" >&2; exit 1; }
+    state_leaf_ok "$STATE_SNAP" || exit 1
+  fi
+  pin_state_dir || exit 1
+  # IH-b1 fix-4 (r4 item 4): the plan revalidation needs no pinned descriptor, so its children do not inherit it.
+  state_closed validate_plan || exit 1
+fi
+if [[ "$APPLY" == "1" ]]; then
+  # IH-b1: both modes, under the lock and before any write: the journal must be safe and the commit's rollback tool exists.
+  command -v truncate >/dev/null 2>&1 || { log "error: truncate is unavailable; a failed journal commit could not be undone (fail closed: no destination and no journal row was written; the lock and state directories may already exist)" >&2; exit 1; }
+  require_safe_journal || exit 1
+fi
 
 if [[ "$MODE" == "reviewer" ]]; then
   # Q178 S2A-3: provision the empty readiness slot once, after all validation and before the first plan write.
@@ -1174,12 +1512,14 @@ fi
 
 for entry in "${PLAN[@]}"; do
   IFS='|' read -r _root _src _dest <<<"$entry"
-  install_file "$_root" "$_src" "$_dest" 0644
+  install_file "$_root" "$_src" "$_dest" 0644 || { txn_abort "a later plan entry failed; this apply was undone"; exit 1; }
 done
+if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then txn_commit || exit 1; fi
 
 if [[ "$MODE" == "reviewer" ]]; then
   if [[ "$APPLY" == "1" ]]; then
-    install_manifest || exit 1
+    install_manifest || { txn_abort "the reviewer manifest could not be published; this apply was undone"; exit 1; }
+    txn_commit || exit 1
   else
     log "would install the reviewer manifest v1 at $V2R_MANIFEST_PATH and its trusted anchor $V2R_MANIFEST_ANCHOR (measured from the installed inputs at --apply)"
   fi
