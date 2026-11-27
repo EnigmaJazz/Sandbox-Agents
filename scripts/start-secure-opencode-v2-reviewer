@@ -19,11 +19,14 @@
 # The sandboxed server gets a REBUILT environment (`env -i` plus the explicit allowlist below), so no ambient main
 # configuration, plugin variable, proxy setting or model selection reaches it.
 #
-# Exit codes: 3 unsafe start/root, 4 missing or wrong binary/profile, 5 unusable projection/isolation/config,
-# 6 unsafe credential, 7 port already held (a squatter is never offered the password), 8 no dispatch admission.
+# Exit codes: 3 unsafe start/root or an unavailable reviewer operation lock (S2a-1 r2-6), 4 missing or wrong
+# binary/profile, 5 unusable projection/isolation/config or a reviewer manifest v1 / launch-input mismatch (S2a-1),
+# 6 unsafe credential, 7 port already held (a squatter is never
+# offered the password), 8 no dispatch admission (the readiness record is S2a-3's and is not published here).
 # `--dispatch` asks for DISPATCH admission instead of a service start: it still runs every artifact, credential, config
-# and isolation-module check, then refuses closed because no S2a readiness record exists (V10 / BLOCKER-1). It never
-# probes the location or the port, never creates a directory, never validates the profile and never spawns a server.
+# and isolation-module check AND the S2a-1 measured-launch gate, then refuses closed because no S2a readiness record
+# exists (V10 / BLOCKER-1). It never probes the location or the port, never creates a directory, never validates the
+# profile and never spawns a server.
 # NOT installed - S17: the OWNER reviews, commits and installs these bytes. No script here starts a service.
 set -euo pipefail
 umask 077
@@ -47,6 +50,10 @@ fi
 # provisioned. Only these three names are dropped: nono's trusted host HOME/XDG stay intact, because nono needs them to
 # locate its own state root.
 unset POOL_PROXY_KEY OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
+# S2a-1: the measured launch resolves specifiers from the pinned closure only. NODE_PATH would add an ambient module
+# resolution root to every helper and to the server, so it is dropped before any helper runs (the rebuilt `env -i`
+# environment below never carried it either).
+unset NODE_PATH
 
 refuse() { local code="$1"; shift; echo "refusing: $*" >&2; exit "$code"; }
 
@@ -79,6 +86,34 @@ require_owner_and_safe_mode() {
   if (( (8#${mode} & 8#022) != 0 )); then
     refuse "$code" "the reviewer $label must not be group/other writable (mode 0${mode}): $path"
   fi
+}
+
+# S2a-1 fix r1-2: a safe file under a safe immediate parent is NOT a trusted reference when a HIGHER ancestor can be
+# replaced, so the whole account-controlled chain is validated: every EXISTING component from the owner's home (the
+# trusted base) down to the artifact's parent must be a real directory the account owns with no group/other write bit.
+# A path outside $HOME is refused outright: there is no trusted base to anchor it to, and `realpath` containment is
+# never a string-prefix guess. Components that do not exist yet are created by the installer with explicit modes.
+require_owner_controlled_chain() { # dir code label
+  local dir="$1" code="$2" label="$3" cursor="$HOME" relative part mode
+  [[ "$dir" == "$HOME" || "$dir" == "$HOME"/* ]] || refuse "$code" "the reviewer $label is outside the owner-controlled base $HOME: $dir"
+  require_owner_and_safe_mode "$HOME" "$code" "owner home base"
+  relative="${dir#"$HOME"}"
+  local -a parts
+  IFS=/ read -r -a parts <<<"$relative"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    # The first missing component ends the account-controlled chain: what follows is created with explicit modes.
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      return 0
+    fi
+    [[ -d "$cursor" && ! -L "$cursor" ]] || refuse "$code" "an ancestor of the reviewer $label is not a real directory: $cursor"
+    mode="$(stat -c '%a' "$cursor")"
+    if (( (8#${mode} & 8#022) != 0 )); then
+      refuse "$code" "an ancestor of the reviewer $label is group/other writable (mode 0${mode}): $cursor"
+    fi
+    [[ "$(stat -c '%u' "$cursor")" == "$EUID" ]] || refuse "$code" "an ancestor of the reviewer $label is not owned by you: $cursor"
+  done
 }
 
 # ── 0c. The code that is about to run is validated BEFORE it runs ────────────────────────────────────────────────────
@@ -199,11 +234,24 @@ done
 
 # ── 4. Binary: pinned, executable, and the version this reviewer is proven against ────────────────────────────────────
 [[ -x "$NONO_BIN" ]] || refuse 4 "missing required binary: $NONO_BIN"
-[[ -x "$V2R_BIN" ]] || refuse 4 "missing pinned V2 binary: $V2R_BIN"
+[[ -e "$V2R_BIN" ]] || refuse 4 "missing pinned V2 binary: $V2R_BIN"
+# S2a-1 fix r1-1: bind the executable BEFORE anything runs it. The configured path is only an alias; the reviewer serves
+# the RESOLVED file, so that file — and every ancestor of its resolution path — is validated first. The pinned bytes are
+# compared with the trusted anchor's `binary.sha256` in section 8b BEFORE the `--version` probe below, and `serve`
+# receives `$V2R_BIN_REAL`, never the alias.
+V2R_BIN_REAL="$(realpath -- "$V2R_BIN")" || refuse 4 "the pinned V2 binary cannot be resolved: $V2R_BIN"
+[[ -f "$V2R_BIN_REAL" && ! -L "$V2R_BIN_REAL" ]] || refuse 4 "the pinned V2 binary does not resolve to a regular file: $V2R_BIN"
+[[ -x "$V2R_BIN_REAL" ]] || refuse 4 "the pinned V2 binary is not executable: $V2R_BIN_REAL"
+require_owner_and_safe_mode "$V2R_BIN_REAL" 4 "V2 binary"
+require_owner_controlled_chain "$(dirname -- "$V2R_BIN_REAL")" 4 "V2 binary resolution path"
+# Owner gate (H): the digest bound here covers the ACTUAL serving executable, because the manifest binds this resolved
+# path and `serve` is handed this resolved path. If the owner's pin is an entry-point wrapper whose target changes, the
+# owner must confirm on the installed pin that the bound digest covers the wrapper AND its target; that confirmation is
+# owner proof, not something these bytes can self-certify.
 # Compatibility pin only. It answers "is this the build the artifact shapes were verified against"; it is NOT an
-# admission decision and never substitutes for a readiness record (S2a owns readiness).
-BIN_VERSION="$("$V2R_BIN" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
-[[ "$BIN_VERSION" == "$V2R_EXPECTED_VERSION" ]] || refuse 4 "unsupported V2 binary version '${BIN_VERSION:-unknown}' (pinned $V2R_EXPECTED_VERSION)"
+# admission decision and never substitutes for a readiness record (S2a owns readiness). The probe runs in
+# `probe_pinned_binary_version`, AFTER the manifest has verified these exact bytes.
+BIN_VERSION=""
 # The profile is a trusted artifact too: it is handed to nono, so a substituted or writable file would define the
 # confinement. Gate it like the launcher/confs (real components, owner-controlled, not group/other writable).
 if has_symlink_component "$PROFILE_FILE"; then
@@ -437,23 +485,296 @@ for _allowed_entry in "${V2R_ALLOWED_DISCOVERY[@]}"; do
   [[ -e "$ARM_CANON/$_allowed_entry" || -L "$ARM_CANON/$_allowed_entry" ]] || refuse 5 "a required reviewer discovery entry is missing: $_allowed_entry"
 done
 
+# ── 8a. The ONE reviewer operation lock (S2a-1 fix r2-6 / r3-6c) ──────────────────────────────────────────────────────
+# A reviewer install replaces the measured inputs, and a running generation keeps serving the bytes it measured. The two
+# entry points therefore share ONE lock: the installer takes it non-blocking for its replacement transaction (and refuses
+# when it is unavailable), and this launcher takes it non-blocking HERE — before any measured input is read — and KEEPS
+# the descriptor itself while `serve` runs as a CHILD of this trusted process, so the whole serving lifetime is inside the
+# exclusion and no confined descendant inherits it.
+# It lives outside reviewer-writable storage, is created owner-private (umask 077 is set at the top of this file), and a
+# held lock, a missing `flock`, or a loose existing lock are all REFUSALS: never a wait, never an auto-stop.
+V2R_LOCK_FD=""
+open_reviewer_operation_lock() {
+  local lock="$V2R_APPLY_LOCK" dir="$V2R_APPLY_LOCK" cursor="$HOME" relative part mode
+  local -a parts
+  command -v flock >/dev/null 2>&1 || refuse 3 "flock is unavailable; the reviewer operation lock cannot be established (fail closed)"
+  [[ "$lock" == /* ]] || refuse 3 "the reviewer operation lock must be an absolute path: $lock"
+  dir="$(dirname -- "$lock")"
+  has_symlink_component "$lock" && refuse 3 "the reviewer operation lock is reached through a symlinked path component: $SYMLINK_COMPONENT"
+  # Create the owner-controlled base one component at a time with an EXPLICIT private mode, verifying each component
+  # before the next one is created (the same order the installer uses for a fresh tree).
+  [[ "$dir" == "$HOME"/* ]] || refuse 3 "the reviewer operation lock is outside the owner-controlled base $HOME: $dir"
+  relative="${dir#"$HOME"}"
+  IFS=/ read -r -a parts <<<"$relative"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      mkdir -m 0700 -- "$cursor" || refuse 3 "could not create the reviewer lock directory $cursor with an explicit mode"
+    fi
+    [[ -d "$cursor" && ! -L "$cursor" ]] || refuse 3 "the reviewer lock directory is not a real directory: $cursor"
+    require_owner_and_safe_mode "$cursor" 3 "reviewer lock directory"
+  done
+  require_owner_controlled_chain "$dir" 3 "reviewer operation lock directory"
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || refuse 3 "the reviewer operation lock is not a regular file: $lock"
+    require_owner_and_safe_mode "$lock" 3 "reviewer operation lock"
+    mode="$(stat -c '%a' "$lock")"
+    (( (8#${mode} & 8#077) == 0 )) || refuse 3 "the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately (this launcher never changes it)"
+  fi
+  exec {V2R_LOCK_FD}>>"$lock" || refuse 3 "could not open the reviewer operation lock: $lock"
+  if ! flock -n "$V2R_LOCK_FD"; then
+    refuse 3 "another reviewer operation (an install or a running reviewer generation) holds $lock; refusing to start"
+  fi
+}
+
+# ── 8b. Measured launch inputs (S2a-1 manifest v1) ──────────────────────────────────────────────────────────────────
+# The installer pins ONE manifest byte stream: `<root>/control/q178-reviewer-manifest-v1.json` (launch input, NOT config
+# and NOT plugin discovery) plus its IDENTICAL copy in the trusted main install surface, which the reviewer profile
+# denies. This gate re-resolves and re-measures the ACTUAL inputs before any serve: the manifest copy must still equal
+# the anchor byte for byte, and every bound digest (binary, config, profile, launch policy, plugin closure, the six
+# agent identities and prompt bytes, the denied/disabled built-ins) must match the live bytes. Specifiers are resolved
+# only inside the pinned closure; a dynamic specifier that is not a literal is refused as unresolved. The measured
+# inputs are never rewritten here: a mismatch refuses before the replacement point.
+#
+# The trusted anchor, not the reviewer-writable control copy, is the reference. Same-user owner replacement of the
+# inputs is OUT OF SCOPE (never a passing control); this is a local measurement under the trusted-owner model, and it
+# says nothing about a readiness record (that is S2a-3) or about hook registration or invocation.
+MEASURE_CHECK='
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const argv = process.argv.slice(-17);
+const [manifestPath, anchorPath, reviewerRoot, configHome, dataHome, stateHome, cacheHome, location, controlDir, pluginsDir, configFile, binaryPath, expectedVersion, profilePath, reviewerConf, sharedConf, launcherPath] = argv;
+const fail = (why) => { process.stderr.write("refusing: " + why + "\n"); process.exit(1); };
+const digest = (file) => { try { return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"); } catch { return fail("a measured input could not be read: " + file); } };
+const isHex = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+let manifestBytes; let anchorBytes;
+try { manifestBytes = fs.readFileSync(manifestPath); anchorBytes = fs.readFileSync(anchorPath); } catch { fail("the reviewer manifest or its trusted anchor could not be read"); }
+if (!manifestBytes.equals(anchorBytes)) fail("the reviewer manifest copy is not byte-identical to its trusted anchor");
+let m;
+try { m = JSON.parse(manifestBytes.toString("utf8")); } catch { fail("the reviewer manifest is not valid JSON"); }
+if (m === null || typeof m !== "object" || Array.isArray(m)) fail("the reviewer manifest is not a JSON object");
+const wantKeys = ["agents", "binary", "configSha256", "deniedBuiltins", "kind", "launchPolicy", "plugins", "profile", "roots", "schemaVersion"];
+if (JSON.stringify(Object.keys(m).sort()) !== JSON.stringify(wantKeys)) fail("the reviewer manifest does not carry the exact v1 field set");
+if (m.schemaVersion !== 1 || m.kind !== "q178-reviewer-manifest/v1") fail("the reviewer manifest is not schema version 1");
+const roots = m.roots;
+const rootKeys = ["cacheHome", "configFile", "configHome", "controlDir", "dataHome", "location", "pluginsDir", "reviewerRoot", "stateHome"];
+if (roots === null || typeof roots !== "object" || Array.isArray(roots) || JSON.stringify(Object.keys(roots).sort()) !== JSON.stringify(rootKeys)) fail("the reviewer manifest roots are not the exact v1 root set");
+const actualRoots = { reviewerRoot, configHome, dataHome, stateHome, cacheHome, location, controlDir, pluginsDir, configFile };
+for (const key of rootKeys) if (roots[key] !== actualRoots[key]) fail("the reviewer manifest root does not match the actual launch root: " + key);
+if (m.binary === null || typeof m.binary !== "object") fail("the reviewer manifest carries no binary binding");
+if (m.binary.version !== expectedVersion) fail("the reviewer manifest binary version is not the pinned version");
+if (m.binary.path !== binaryPath) fail("the pinned binary resolves to a different path than the reviewer manifest");
+if (!isHex(m.binary.sha256) || digest(binaryPath) !== m.binary.sha256) fail("the pinned binary differs from the reviewer manifest");
+if (!isHex(m.configSha256) || digest(configFile) !== m.configSha256) fail("the reviewer config differs from the reviewer manifest");
+if (m.profile === null || typeof m.profile !== "object" || !isHex(m.profile.sha256)) fail("the reviewer manifest carries no nono profile hash");
+if (digest(profilePath) !== m.profile.sha256) fail("the nono profile differs from the reviewer manifest");
+if (m.launchPolicy === null || typeof m.launchPolicy !== "object" || JSON.stringify(Object.keys(m.launchPolicy).sort()) !== JSON.stringify(["launcherSha256", "reviewerConfSha256", "sharedConfSha256"])) fail("the reviewer manifest carries no launch/discovery policy hashes");
+if (!isHex(m.launchPolicy.reviewerConfSha256) || !isHex(m.launchPolicy.sharedConfSha256) || !isHex(m.launchPolicy.launcherSha256)) fail("the reviewer manifest launch/discovery policy is not a set of SHA-256 digests");
+if (digest(reviewerConf) !== m.launchPolicy.reviewerConfSha256 || digest(sharedConf) !== m.launchPolicy.sharedConfSha256) fail("the launch/discovery policy differs from the reviewer manifest");
+// S2a-1 fix r2-GAP: the LAUNCHER bytes own the discovery allowlists, the clean-environment switches and the final
+// invocation, so the reviewed launcher is measured exactly like the two sourced confs. A deliberate edit of those
+// semantics without rewriting the pair now refuses instead of keeping the same manifest identity.
+if (digest(launcherPath) !== m.launchPolicy.launcherSha256) fail("the reviewer launcher differs from the reviewer manifest (launch/discovery policy drift)");
+const pinnedPlugins = ["lib/reviewer-isolation-policy.ts", "reviewer-server-isolation.ts"];
+if (m.plugins === null || typeof m.plugins !== "object" || JSON.stringify(Object.keys(m.plugins).sort()) !== JSON.stringify(pinnedPlugins)) fail("the reviewer manifest plugin closure is not the exact pinned set");
+const walk = (directory, prefix, out) => {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const relative = prefix ? prefix + "/" + entry.name : entry.name;
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) fail("a symlink is present in the measured plugin discovery tree: " + relative);
+    if (entry.isDirectory()) { if (relative !== "lib") fail("an unexpected directory is present in the measured plugin discovery tree: " + relative); walk(full, relative, out); }
+    else out.push(relative);
+  }
+  return out;
+};
+const discovered = walk(pluginsDir, "", []).sort();
+if (JSON.stringify(discovered) !== JSON.stringify(pinnedPlugins)) fail("the plugin discovery tree is not the exact pinned closure");
+for (const relative of pinnedPlugins) if (!isHex(m.plugins[relative]) || digest(path.join(pluginsDir, relative)) !== m.plugins[relative]) fail("a pinned plugin file differs from the reviewer manifest: " + relative);
+const nodeAllowlist = ["node:crypto", "node:path"];
+// S2a-1 fix r1-3: the closure authority is an EXPLICIT reviewed dependency inventory over the fixed approved bytes,
+// not a parser. Every SHA-pinned file declares its COMPLETE expected specifier list; an empty list is the explicit
+// "zero dependencies" assertion. All four module-loading forms (static import/export-from, bare import, literal
+// require, literal dynamic import) are collected and compared for EXACT equality in both directions, so a file with no
+// recognizable imports no longer passes by default. A non-literal dynamic form, a template specifier or another
+// resolver (createRequire/require.resolve/import.meta.resolve/process.binding) is refused as an unsupported form.
+const pinnedDependencies = {
+  "lib/reviewer-isolation-policy.ts": ["node:crypto", "node:path"],
+  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts"],
+};
+// S2a-1 fix r2-3: the reviewed inventory is bound to INDEPENDENTLY PINNED SHA-256 digests of the two reviewed source
+// files (the narrow option for these two fixed files). The structural inventory above still runs; this outer binding
+// makes the exact reviewed BYTES authoritative instead of "whatever passes the heuristic". It pins THESE two files only
+// and is not a general closure proof: a later change to either reviewed file must update this pin in the same commit.
+const pinnedSourceSha256 = {
+  "lib/reviewer-isolation-policy.ts": "d13ea4d7d1695cd5dbe521b3962a8a79594dace5128e9b4da935566066d1f550",
+  "reviewer-server-isolation.ts": "f1baffebf9573db3377948e10a344e57468c6502f57cb0cc4bd27d0db7836c97",
+};
+for (const relative of pinnedPlugins) {
+  if (!Object.prototype.hasOwnProperty.call(pinnedDependencies, relative)) fail("the pinned file has no reviewed dependency inventory: " + relative);
+  const expected = pinnedDependencies[relative];
+  const source = fs.readFileSync(path.join(pluginsDir, relative), "utf8");
+  const directory = path.posix.dirname(relative);
+  // A template-literal or otherwise non-literal specifier is refused by the literal check below; only genuine
+  // module-loading FORMS need naming, because a form the scanner does not know is how a dependency disappears.
+  for (const form of ["createRequire(", "require.resolve(", "import.meta.resolve(", "process.binding("]) {
+    if (source.includes(form)) fail("an unsupported dependency form (" + form + ") is present in " + relative);
+  }
+  const specifiers = [];
+  const staticRe = /\b(?:import|export)\b[\s\S]*?\bfrom\s*["\x27]([^"\x27]+)["\x27]|\bimport\s*["\x27]([^"\x27]+)["\x27]/g;
+  let match; while ((match = staticRe.exec(source)) !== null) specifiers.push(match[1] || match[2]);
+  const dynamicRe = /\b(?:import|require)\s*\(\s*([^)]*?)\)/g;
+  while ((match = dynamicRe.exec(source)) !== null) {
+    const literal = /^["\x27]([^"\x27]+)["\x27]$/.exec(match[1].trim());
+    if (!literal) fail("an unresolved dynamic import specifier is present in " + relative);
+    specifiers.push(literal[1]);
+  }
+  const normalize = (specifier) => (specifier.startsWith("./") || specifier.startsWith("../")) ? path.posix.normalize(path.posix.join(directory, specifier)) : specifier;
+  const observed = specifiers.map(normalize).sort();
+  const wanted = expected.map(normalize).sort();
+  if (JSON.stringify(observed) !== JSON.stringify(wanted)) fail("the dependency inventory of " + relative + " is not the reviewed exact set (a plugin dependency is outside the pinned closure)");
+  for (const specifier of wanted) {
+    if (nodeAllowlist.includes(specifier)) continue;
+    if (!pinnedPlugins.includes(specifier)) fail("a plugin import escapes the pinned closure: " + relative + " -> " + specifier);
+  }
+  if (!isHex(pinnedSourceSha256[relative])) fail("the pinned file has no independent reviewed source digest: " + relative);
+  if (digest(path.join(pluginsDir, relative)) !== pinnedSourceSha256[relative]) fail("the installed source of " + relative + " is not the independently pinned reviewed bytes");
+}
+let config;
+try { config = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { fail("the reviewer config is not valid JSON"); }
+const rawAgents = config !== null && typeof config === "object" && !Array.isArray(config) ? config.agent : undefined;
+if (rawAgents === null || typeof rawAgents !== "object" || Array.isArray(rawAgents)) fail("the reviewer config declares no agent map");
+const reviewers = ["asi-review-readability", "asi-review-refuter", "asi-review-reliability", "asi-review-resilience", "asi-review-risk", "asi-review-validator"];
+const derivedAgents = {};
+for (const name of reviewers) {
+  const row = rawAgents[name];
+  if (row === null || typeof row !== "object" || Array.isArray(row) || typeof row.model !== "string") fail("the reviewer config does not carry a readable identity for " + name);
+  const slash = row.model.indexOf("/");
+  if (slash <= 0 || slash === row.model.length - 1) fail("the reviewer config identity " + name + " is not provider/model");
+  let variant = null;
+  if (Object.prototype.hasOwnProperty.call(row, "variant")) { if (typeof row.variant !== "string" || row.variant.length === 0) fail("the reviewer config variant for " + name + " is empty"); variant = row.variant; }
+  // S2a-1 fix r1-4: `variant: null` is the ABSENT-VARIANT encoding only. It is never a substitute for a missing prompt:
+  // every reviewer identity MUST carry real prompt bytes, and the digest below binds exactly those bytes.
+  if (typeof row.prompt !== "string" || row.prompt.length === 0) fail("the reviewer config carries no prompt bytes for " + name);
+  derivedAgents[name] = { providerID: row.model.slice(0, slash), id: row.model.slice(slash + 1), variant, promptSha256: crypto.createHash("sha256").update(row.prompt, "utf8").digest("hex") };
+}
+if (m.agents === null || typeof m.agents !== "object" || JSON.stringify(Object.keys(m.agents).sort()) !== JSON.stringify(reviewers.slice().sort())) fail("the reviewer manifest agent set is not the six reviewer identities");
+for (const name of reviewers) {
+  const bound = m.agents[name];
+  const live = derivedAgents[name];
+  if (bound === null || typeof bound !== "object") fail("the reviewer manifest carries no binding for " + name);
+  if (bound.providerID !== live.providerID || bound.id !== live.id || bound.variant !== live.variant) fail("the reviewer identity binding differs from the reviewer config: " + name);
+  if (!isHex(bound.promptSha256) || bound.promptSha256 !== live.promptSha256) fail("the reviewer prompt digest differs from the reviewer config: " + name);
+}
+// S2a-1 fix r1-4: the built-in denial is a PINNED policy, not whatever rows happen to look disabled. The seven built-ins
+// on the pin must each be present and neutralized (`disable: true`; `hidden` is not a disable and a wildcard tool deny
+// alone leaves the built-in invocable), and no unrecognised non-reviewer row may exist. Both sides require this
+// independently, so a config and a manifest that merely agree on an absent policy are refused, never blessed.
+const pinnedBuiltins = ["build", "compaction", "explore", "general", "plan", "summary", "title"];
+const otherRows = Object.keys(rawAgents).filter((name) => !reviewers.includes(name)).sort();
+for (const name of otherRows) if (!pinnedBuiltins.includes(name)) fail("the reviewer config declares an unrecognised agent row: " + name);
+for (const name of pinnedBuiltins) {
+  if (!otherRows.includes(name)) fail("the pinned built-in " + name + " is missing from the reviewer policy");
+  const row = rawAgents[name];
+  if (row === null || typeof row !== "object" || Array.isArray(row) || row.disable !== true) fail("the pinned built-in " + name + " is not disabled (hidden or a tool deny alone is not neutralization)");
+}
+const deniedBuiltins = pinnedBuiltins.slice().sort();
+if (!Array.isArray(m.deniedBuiltins) || m.deniedBuiltins.some((value) => typeof value !== "string") || JSON.stringify(m.deniedBuiltins) !== JSON.stringify(deniedBuiltins)) fail("the reviewer manifest denied/disabled built-ins are not the exact pinned set");
+process.stdout.write("Q178-MANIFEST-OK\n");
+'
+measure_reviewer_inputs() {
+  local path_value anchor_dir verdict
+  for path_value in "$V2R_MANIFEST_PATH" "$V2R_MANIFEST_ANCHOR"; do
+    if has_symlink_component "$path_value"; then
+      refuse 5 "the reviewer manifest v1 is reached through a symlinked path component: $SYMLINK_COMPONENT"
+    fi
+    [[ -f "$path_value" && ! -L "$path_value" ]] || refuse 5 "missing reviewer manifest v1 (owner installs it, S2a-1): $path_value"
+    require_owner_and_safe_mode "$path_value" 5 "reviewer manifest v1"
+    require_owner_controlled_chain "$(dirname -- "$path_value")" 5 "trusted reviewer manifest v1 path"
+  done
+  require_owner_and_safe_mode "$V2R_CONTROL_DIR" 5 "reviewer control directory"
+  anchor_dir="$(dirname "$V2R_MANIFEST_ANCHOR")"
+  if has_symlink_component "$anchor_dir"; then
+    refuse 5 "the trusted reviewer manifest anchor is reached through a symlinked path component: $SYMLINK_COMPONENT"
+  fi
+  [[ -d "$anchor_dir" && ! -L "$anchor_dir" ]] || refuse 5 "missing trusted reviewer manifest anchor directory: $anchor_dir"
+  require_owner_and_safe_mode "$anchor_dir" 5 "trusted reviewer manifest anchor directory"
+  require_owner_controlled_chain "$anchor_dir" 5 "trusted reviewer manifest anchor path"
+  # The pinned binary was already resolved and gated in section 4; the SAME resolved path is measured here, so the bytes
+  # that are hashed are the bytes that will be served.
+  require_owner_controlled_chain "$(dirname -- "$V2R_BIN_REAL")" 4 "V2 binary resolution path"
+  [[ -n "$CONFIG_RUNTIME" ]] || refuse 5 "no JSON runtime (bun or node) is available; the reviewer launch inputs cannot be measured"
+  verdict="$("$CONFIG_RUNTIME" -e "$MEASURE_CHECK" \
+    "$V2R_MANIFEST_PATH" "$V2R_MANIFEST_ANCHOR" "$ROOT_CANON" \
+    "$(realpath -m "$V2R_XDG_CONFIG_HOME")" "$(realpath -m "$V2R_XDG_DATA_HOME")" "$(realpath -m "$V2R_XDG_STATE_HOME")" "$(realpath -m "$V2R_XDG_CACHE_HOME")" \
+    "$(realpath -m "$V2R_LOCATION")" "$(realpath -m "$V2R_CONTROL_DIR")" "$(realpath -m "$V2R_PLUGINS_DIR")" "$(realpath -m "$V2R_CONFIG_FILE")" \
+    "$V2R_BIN_REAL" "$V2R_EXPECTED_VERSION" "$(realpath -m "$PROFILE_FILE")" "$(realpath -m "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf")" "$(realpath -m "$SCRIPT_DIR/secure-launcher.conf")" "$LAUNCHER_PATH" 2>&1)" \
+    || { printf '%s\n' "$verdict" >&2; exit 5; }
+  [[ "$verdict" == *"Q178-MANIFEST-OK"* ]] || { printf '%s\n' "$verdict" >&2; refuse 5 "the reviewer launch measurement produced no verdict"; }
+}
+
+# S2a-1 fix r1-1: the pinned executable is probed ONLY HERE, after `measure_reviewer_inputs` proved that its exact bytes
+# match the trusted anchor, its resolved path matches the manifest and every ancestor is owner-controlled. `serve` below
+# receives `$V2R_BIN_REAL`, so the probed, hashed and served executable are one and the same file.
+probe_pinned_binary_version() {
+  BIN_VERSION="$("$V2R_BIN_REAL" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+  [[ -n "$BIN_VERSION" ]] || refuse 4 "the pinned V2 binary reported no version: $V2R_BIN_REAL"
+  [[ "$BIN_VERSION" == "$V2R_EXPECTED_VERSION" ]] || refuse 4 "unsupported V2 binary version '$BIN_VERSION' (pinned $V2R_EXPECTED_VERSION)"
+  # S2a-1 producer map: `opencodeVersion` for the S2A-3 record is this ONE measured value. It is exported so the S2A-3
+  # record producer can forward it; S2a-1 deliberately does NOT add it to the `env -i` server allowlist (that transport
+  # belongs to S2A-3 together with its own test pin).
+  export BIN_VERSION
+}
+
 # ── 9. Dispatch admission: fail closed, unconditionally, in S2 ───────────────────────────────────────────────────────
-# Q178 S2 publishes NO readiness record: manifest generation, launcher measurement, the per-start credential derivation
-# and the readiness record itself are S2a's artifacts. So S2 admits no DISPATCH, and no sentence here may claim
-# otherwise. This is the ONE place that decides admission; S2a replaces readiness_admits with its own readiness
-# contract rather than bypassing it. An upstream version string is never an admission decision.
+# Q178 S2 publishes NO readiness record: the per-start credential derivation and the readiness record itself are S2a-2
+# and S2a-3 artifacts. S2a-1 replaces the former `readiness_admits(){ return 1; }` stub with the REAL pre-serve
+# measurement above, but it publishes no record, so it still admits nothing: this function measures the launch inputs
+# and then returns 1 until S2a-3 replaces that final return with the published-record validation. No sentence here may
+# claim attestation, and an upstream version string is never an admission decision.
+#
+# PRODUCER MAP handed to S2A-3 (the record fields, declared here and NOT implemented in S2a-1):
+#   opencodeVersion  <- $BIN_VERSION (measured above, exported; never re-probed)
+#   configSha256     <- sha256 of $V2R_CONFIG_FILE (bound in the manifest as `configSha256`)
+#   deniedBuiltins   <- the exact deny/disable ID set of the pinned policy projection, i.e. the non-reviewer rows this
+#                       manifest already binds as `deniedBuiltins` (measured, never re-derived from a second source)
+#   agents           <- the six bindings + promptSha256 in the manifest (`agents`)
+#   plugins          <- the pinned closure paths in the manifest (`plugins`)
+#   manifestSha256   <- lowercase hex SHA-256 of the EXACT manifest bytes measured here (S2A-2 derives it; the launcher
+#                       never self-digests, reserializes or re-writes the manifest)
+#   startID          <- S2A-2's fresh per-launch 16-byte CSPRNG value (32 lowercase hex), interface only; no KDF here
+# Main-side consumer and channel are S3a/S3b: S2a grants main nothing and dispatches nothing.
 #
 # Starting the process is not dispatching: the server may exist so the owner can inspect it and so the wire-level
 # canary control is observable. What must never happen is a review being dispatched into it, which is what
-# `--dispatch` asks for. It refuses here — after every artifact/credential/config/module check, before the location
-# probe, the port probe, any directory creation and any profile validation — with no spawn and no bind attempt.
-readiness_admits() { return 1; }
+# `--dispatch` asks for. It measures and refuses here — after every artifact/credential/config/module check, before the
+# location probe, the port probe, any directory creation and any profile validation — with no spawn and no bind attempt.
+readiness_admits() {
+  measure_reviewer_inputs
+  # The probe runs only after the pinned bytes were verified (r1-1); it is never an admission decision.
+  probe_pinned_binary_version
+  return 1
+}
 if [[ "$DISPATCH_ONLY" == "1" ]]; then
   if ! readiness_admits; then
     refuse 8 "$V2R_READINESS_REFUSAL"
   fi
   exit 0
 fi
+# S2a-1 fix r6-C: the serve path needs Bash >= 5.1 (wait -p). Refuse HERE, after the unchanged --dispatch refusal and before
+# the lock, any directory creation, profile validation or the "starting" log, so an unsupported shell changes nothing.
+(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
+  || refuse 6 "bash 5.1 or newer is required (wait -p reports which job a wait reaped); refusing to start the reviewer"
+# A service start measures the SAME inputs before `serve`, but still does not dispatch: the record gate above stays closed.
+# S2a-1 fix r2-6 / r3-6c: take the ONE shared operation lock BEFORE measuring and KEEP the descriptor in this TRUSTED
+# process while the sandboxed server runs as a child, so the installer cannot replace the measured inputs during this
+# launch or the serving lifetime and no confined descendant ever inherits the lock.
+open_reviewer_operation_lock
+measure_reviewer_inputs
+# r1-1: the pinned bytes were just verified against the trusted anchor, so this is the FIRST and only execution of the
+# executable — and it is the exact file `serve` receives below.
+probe_pinned_binary_version
 
 # ── 10. Location: the fixed empty, non-git directory under the reviewer root ─────────────────────────────────────────
 [[ "$(realpath -m "$V2R_LOCATION")" == "$ROOT_CANON/location" ]] || refuse 3 "the reviewer location must be the fixed path under the reviewer root: $V2R_LOCATION"
@@ -474,7 +795,9 @@ if (exec 3<>"/dev/tcp/$V2R_HOSTNAME/$V2R_PORT") 2>/dev/null; then
 fi
 
 # ── 12. Roots and profile: create the reviewer tree with owner-only modes, then validate the profile ─────────────────
-mkdir -p "$V2R_CONTROL_DIR" "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_XDG_DATA_HOME/tmp" "$V2R_LOCATION"
+# Explicit modes on every created parent (S2a-1 r1-2): `mkdir -p` alone would inherit the caller's umask, so a parent
+# created under umask 0002 could be group-writable and become a replacement point for the tree below it.
+mkdir -p -m 0700 "$V2R_CONTROL_DIR" "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_XDG_DATA_HOME/tmp" "$V2R_LOCATION"
 chmod 700 "$V2R_CONTROL_DIR" "$V2R_ROOT" "$V2R_XDG_DATA_HOME/tmp" 2>/dev/null || true
 "$NONO_BIN" profile validate "$PROFILE_FILE" >/dev/null
 "$NONO_BIN" run --dry-run --profile "$PROFILE_FILE" -- true >/dev/null
@@ -532,8 +855,27 @@ if ! POOL_KEY_VALUE="$(read_pool_key "$POOL_KEY_SOURCE")"; then
 fi
 [[ -n "$POOL_KEY_VALUE" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty after reading $POOL_KEY_SOURCE"
 
+# S2a-1 fix r3-6c: `nono` is NO LONGER exec'd. The trusted launcher stays alive as the lock holder and runs the sandboxed
+# server as its CHILD with the lock descriptor CLOSED for that child ({V2R_LOCK_FD}>&-): path denial is not descriptor
+# isolation, and an inherited fd would hand the exclusion to a confined descendant. TERM/INT are forwarded to the child,
+# the launcher waits for it, and it exits with the child's status, so the whole serving lifetime stays inside the lock and
+# the lock is released exactly when the child exits.
+# S2a-1 fix r4-3: Bash returns from `wait` AT ONCE when a trapped signal arrives, so an interrupted wait is NOT child
+# completion. The launcher keeps holding the lock through interrupted waits until the child is actually reaped and exits
+# with the child's real final status. Signal disposition: Bash starts a noninteractive background command with SIGINT
+# IGNORED, and an ignored-at-entry signal cannot be re-enabled for the exec'd child from the shell, so a forwarded INT would
+# be silently dropped. The launcher therefore forwards BOTH TERM and INT to the child as TERM (a signal the child honours).
+V2R_SIGNALLED=0
+forward_signal() { # signal sent to the child
+  V2R_SIGNALLED=1
+  [[ -n "${V2R_CHILD_PID:-}" ]] || return 0
+  kill -s "$1" "$V2R_CHILD_PID" 2>/dev/null || true
+}
+V2R_CHILD_PID=""
+trap 'forward_signal TERM' TERM
+trap 'forward_signal TERM' INT
 # shellcheck disable=SC2046
-exec "$NONO_BIN" run --profile "$PROFILE_FILE" -- env -i \
+"$NONO_BIN" run --profile "$PROFILE_FILE" -- env -i \
   PATH="$PATH" HOME="$V2R_XDG_CONFIG_HOME/home" \
   XDG_CONFIG_HOME="$V2R_XDG_CONFIG_HOME" XDG_DATA_HOME="$V2R_XDG_DATA_HOME" \
   XDG_STATE_HOME="$V2R_XDG_STATE_HOME" XDG_CACHE_HOME="$V2R_XDG_CACHE_HOME" \
@@ -543,4 +885,21 @@ exec "$NONO_BIN" run --profile "$PROFILE_FILE" -- env -i \
   OPENCODE_V2_REVIEWER_CONFIG="$V2R_CONFIG_FILE" \
   OPENCODE_LOG_LEVEL="$V2R_LOG_LEVEL" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
   "$SANDBOX_SHELL" -c "$SANDBOX_WRAPPER" bash "$V2R_PASSWORD_FILE" \
-  "$V2R_BIN" serve --hostname "$V2R_HOSTNAME" --port "$V2R_PORT" <<<"$POOL_KEY_VALUE"
+  "$V2R_BIN_REAL" serve --hostname "$V2R_HOSTNAME" --port "$V2R_PORT" <<<"$POOL_KEY_VALUE" {V2R_LOCK_FD}>&- &
+V2R_CHILD_PID=$!
+set +e
+# S2a-1 fix r5-3: no exit code is reserved. `wait -p` names the job whose status it returned, so a wait that COMPLETED
+# (V2R_WAITED == the child pid) carries the child's real status, even 127; an interrupted wait leaves it empty and the
+# loop simply waits again. A wait that returns with no trapped signal and no job named has nothing more to reap, so its
+# status stands (fail closed rather than spin).
+while :; do
+  V2R_SIGNALLED=0
+  unset V2R_WAITED
+  wait -p V2R_WAITED "$V2R_CHILD_PID"
+  V2R_CHILD_STATUS=$?
+  [[ "${V2R_WAITED:-}" == "$V2R_CHILD_PID" ]] && break
+  (( V2R_SIGNALLED )) || break
+done
+set -e
+trap - TERM INT
+exit "$V2R_CHILD_STATUS"

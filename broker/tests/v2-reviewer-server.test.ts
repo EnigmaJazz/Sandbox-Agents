@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -41,8 +41,32 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), "q178-reviewer-")));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) {
-  const proc = Bun.spawnSync(cmd, { cwd: opts.cwd, env: { PATH: process.env.PATH ?? "", ...opts.env }, stdin: "ignore" });
+  const proc = Bun.spawnSync(cmd, { cwd: opts.cwd, env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, ...opts.env }, stdin: "ignore" });
   return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+}
+
+/**
+ * S2a-1 r1-6 harness: the installer verifies operational exclusion before replacing measured inputs, and the ONLY
+ * deterministic way to exercise that is an explicit `systemctl` stub earlier on PATH than the host's. It reports the
+ * pinned unit as `inactive` and exits 3, exactly as `systemctl --user is-active` does for a stopped unit. Tests that
+ * need a DIFFERENT answer pass their own PATH (or their own stub) instead of relying on this one.
+ */
+const stubBin = join(scratch, "stub-bin");
+function systemctlStub(state: string): string {
+  const dir = join(scratch, `stub-${state || "silent"}-${Math.random().toString(16).slice(2)}`);
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o755);
+  const file = join(dir, "systemctl");
+  writeFileSync(file, state === "" ? "#!/bin/sh\nexit 1\n" : `#!/bin/sh\necho ${state}\nexit 3\n`);
+  chmodSync(file, 0o755);
+  return dir;
+}
+mkdirSync(stubBin, { recursive: true });
+chmodSync(stubBin, 0o755);
+{
+  const file = join(stubBin, "systemctl");
+  writeFileSync(file, "#!/bin/sh\necho inactive\nexit 3\n");
+  chmodSync(file, 0o755);
 }
 
 /** Every regular file under a directory, recursively (test-side readback only). */
@@ -68,18 +92,36 @@ const REVIEW_ARM_DIR = `${REVIEW_ROOT}/config/opencode/plugins`;
 const USER_TEXT = "frozen provider prompt bytes";
 
 /** The six identities exactly as the reviewer config fragment declares them. */
-const FRAGMENT_AGENTS: Record<string, { model: string; variant?: string }> = parseJsonc(readFileSync(FRAGMENT, "utf8")).agent;
+const FRAGMENT_AGENTS: Record<string, { model: string; variant?: string; prompt?: string }> = parseJsonc(readFileSync(FRAGMENT, "utf8")).agent;
+
+/**
+ * S2w: the seven built-ins on the pin that the reviewer projection must DISABLE. `hidden` is not a disable, and a
+ * wildcard tool deny alone leaves the built-in invocable, so the projection contract is `disable: true` for each.
+ */
+const PINNED_BUILTINS = ["build", "compaction", "explore", "general", "plan", "summary", "title"];
+
+/**
+ * The reviewer projection the launcher measures and the installer binds: the six reviewer identities with REAL prompt
+ * bytes (`variant` absent only where the fragment declares none) plus the seven pinned built-ins, each disabled. This is
+ * the S2w contract itself, not a fixture convenience: both sides refuse any other policy.
+ */
+function projectedAgents(): Record<string, unknown> {
+  const agent: Record<string, unknown> = {};
+  for (const [name, entry] of Object.entries(FRAGMENT_AGENTS)) {
+    agent[name] = entry.variant === undefined
+      ? { model: entry.model, prompt: entry.prompt }
+      : { model: entry.model, variant: entry.variant, prompt: entry.prompt };
+  }
+  for (const name of PINNED_BUILTINS) agent[name] = { disable: true, hidden: true };
+  return agent;
+}
 
 /**
  * The reviewer `opencode.json` the entry would load, rendered from the fragment. It is the binding authority: the leaf
  * never consults its own expectation table, so these bytes (not REVIEWER_IDENTITIES) decide every comparison.
  */
 function reviewerConfig(over: Record<string, unknown> = {}): string {
-  const agent: Record<string, unknown> = {};
-  for (const [name, entry] of Object.entries(FRAGMENT_AGENTS)) {
-    agent[name] = entry.variant === undefined ? { model: entry.model } : { model: entry.model, variant: entry.variant };
-  }
-  return JSON.stringify({ agent, ...over });
+  return JSON.stringify({ agent: projectedAgents(), ...over });
 }
 
 /** The effective model the context event reports for an agent, derived from the same fragment. */
@@ -219,24 +261,20 @@ describe("A. reviewer isolation leaf policy", () => {
   });
 });
 
-/** The six agent entries the config must define, in the shape `loadReviewerConfig` accepts. */
+/** The agent map the config must define: the six reviewer identities plus the pinned built-in policy. */
 function allAgents(): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [name, entry] of Object.entries(FRAGMENT_AGENTS)) {
-    out[name] = entry.variant === undefined ? { model: entry.model } : { model: entry.model, variant: entry.variant };
-  }
-  return out;
+  return projectedAgents();
 }
 
 /**
  * SYNTHETIC absent-variant fixture: every REAL agent now declares a nonempty variant (readability is "high"), so no
- * real agent can serve as the absent control. This omits the `variant` key entirely for one real agent's model, which
- * is the only honest way to exercise genuine absence. It is a test fixture, never a statement about live config.
+ * real agent can serve as the absent control. This omits the `variant` key entirely for one real agent's model while
+ * keeping its real prompt bytes (a reviewer identity MUST carry a prompt; only the variant may be absent).
  */
 function absentVariantAgents(agent = "asi-review-risk"): Record<string, unknown> {
   const out = allAgents();
-  const model = (out[agent] as { model: string }).model;
-  out[agent] = { model };
+  const row = out[agent] as { model: string; prompt?: string };
+  out[agent] = { model: row.model, prompt: row.prompt };
   return out;
 }
 
@@ -833,6 +871,71 @@ function pinnedVersion(): string {
   return match[1]!;
 }
 
+/** S2a-1: the six reviewer identities, sorted, exactly as the leaf's REVIEWER_REQUIRED_AGENTS. */
+const REVIEWER_AGENT_NAMES = Object.keys(FRAGMENT_AGENTS).sort();
+const sha256File = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+
+/**
+ * S2a-1 fixture manifest v1. It mirrors the installer's derivation over the SYNTHETIC fixture tree so the REAL launcher
+ * measures real field values. It is deliberately tolerant: a fixture whose config cannot yield a manifest still gets a
+ * syntactically valid one, so the launcher reaches its OWN (earlier) structural refusal instead of failing here.
+ */
+function fixtureManifest(root: string, pluginsDir: string, configFile: string, binary: string | null): Record<string, any> {
+  let config: any = {};
+  try { config = JSON.parse(readFileSync(configFile, "utf8")); } catch { config = {}; }
+  const rawAgents = config && typeof config.agent === "object" && config.agent !== null ? config.agent : {};
+  const agents: Record<string, any> = {};
+  for (const name of REVIEWER_AGENT_NAMES) {
+    const row = rawAgents[name];
+    if (!row || typeof row !== "object" || typeof row.model !== "string") {
+      agents[name] = { providerID: null, id: null, variant: null, promptSha256: null };
+      continue;
+    }
+    const slash = row.model.indexOf("/");
+    const variant = Object.hasOwn(row, "variant") && typeof row.variant === "string" ? row.variant : null;
+    agents[name] = {
+      providerID: slash > 0 ? row.model.slice(0, slash) : null,
+      id: slash > 0 ? row.model.slice(slash + 1) : null,
+      variant,
+      promptSha256: typeof row.prompt === "string" ? sha256(row.prompt) : null,
+    };
+  }
+  // S2a-1 r1-4: the bound built-in policy is the PINNED set, not "whatever looks disabled".
+  const deniedBuiltins = PINNED_BUILTINS.slice().sort();
+  const fileSha = (file: string) => { try { return sha256File(file); } catch { return "0".repeat(64); } };
+  return {
+    schemaVersion: 1,
+    kind: "q178-reviewer-manifest/v1",
+    roots: {
+      reviewerRoot: root,
+      configHome: join(root, "config"),
+      dataHome: join(root, "data"),
+      stateHome: join(root, "state"),
+      cacheHome: join(root, "cache"),
+      location: join(root, "location"),
+      controlDir: join(root, "control"),
+      pluginsDir: join(root, "config/opencode/plugins"),
+      configFile: join(root, "config/opencode/opencode.json"),
+    },
+    binary: { version: pinnedVersion(), path: binary ? realpathSync(binary) : join(root, "missing-binary"), sha256: binary ? fileSha(binary) : "0".repeat(64) },
+    configSha256: fileSha(configFile),
+    profile: { sha256: fileSha(PROFILE) },
+    // S2a-1 fix r2-GAP: the reviewed LAUNCHER bytes are part of the launch/discovery policy, so the manifest binds them
+    // exactly like the two sourced confs. The fixture launcher copies are byte-identical to the repo launcher.
+    launchPolicy: { reviewerConfSha256: fileSha(CONF), sharedConfSha256: fileSha(join(ROOT, "scripts/secure-launcher.conf")), launcherSha256: fileSha(LAUNCHER) },
+    plugins: {
+      "reviewer-server-isolation.ts": fileSha(join(pluginsDir, "reviewer-server-isolation.ts")),
+      "lib/reviewer-isolation-policy.ts": fileSha(join(pluginsDir, "lib/reviewer-isolation-policy.ts")),
+    },
+    agents,
+    deniedBuiltins,
+  };
+}
+
+/** S2a-1: the exact manifest paths the installer writes (conf-pinned) for a fixture home. */
+const fixtureManifestPath = (home: string) => join(home, ".local/share/opencode-v2-reviewer/control/q178-reviewer-manifest-v1.json");
+const fixtureAnchorPath = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
+
 interface Fixture {
   home: string;
   root: string;
@@ -869,6 +972,25 @@ function fixture(name: string, options: {
   configMode?: number;
   /** A two-line POOL_PROXY_KEY: passes `-f`/`-s` and then fails the one-line read (C2-2). */
   multilinePoolKey?: boolean;
+  /** S2a-1: copy the REAL entry/leaf bytes into the discovered arm instead of the synthetic stubs. */
+  realModules?: boolean;
+  /** S2a-1: override one module's source (used to exercise the pinned import closure). */
+  moduleSource?: { entry?: string; leaf?: string };
+  /** S2a-1: replace the discovered isolation entry with a symlink to identical bytes outside discovery. */
+  symlinkEntry?: boolean;
+  /** S2a-1: do NOT write a reviewer manifest v1 (a missing-input fixture). */
+  noManifest?: boolean;
+  /** S2a-1: mutate the manifest object BEFORE both copies are written (a field mismatch in BOTH copies). */
+  manifestOverride?: (manifest: any) => any;
+  /** S2a-1: mutate ONLY the reviewer-writable control copy after writing (a one-byte copy mismatch). */
+  manifestControlOnly?: (bytes: string) => string;
+  /**
+   * S2a-1 r1-9(b): make the pinned `.bin` entry a SYMLINK to a real executable elsewhere, so the alias and the resolved
+   * serving path differ. The manifest binds the resolved file, and `serve` must receive that resolved path.
+   */
+  aliasedBinary?: boolean;
+  /** S2a-1 r1-9(c): a group/other-writable ANCESTOR of the trusted anchor/binary path (not the leaf). */
+  unsafeAncestor?: string;
 } = {}): Fixture {
   const home = join(scratch, name);
   const realRoot = join(home, ".local/share/opencode-v2-reviewer");
@@ -889,10 +1011,28 @@ function fixture(name: string, options: {
 
   const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
   mkdirSync(binDir, { recursive: true });
+  // PART A: every ANCESTOR the fixture creates states its own mode. The S2a-1 anchor/binary chain gate refuses a
+  // group/other-writable ancestor, and `mkdirSync` would otherwise inherit the invoking umask (0775 under 0002).
+  for (const dir of [".local", ".local/share", ".local/share/opencode-v2", ".local/share/opencode-v2/prefix", ".local/share/opencode-v2/prefix/node_modules"]) {
+    chmodSync(join(home, dir), 0o755);
+  }
   chmodSync(binDir, 0o700);
   if (!options.noBinary) {
-    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\nexit 0\n`);
-    chmodSync(join(binDir, "opencode2"), 0o755);
+    const binTarget = join(binDir, "opencode2");
+    writeFileSync(binTarget, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(binTarget, 0o755);
+    if (options.aliasedBinary) {
+      // The `.bin` entry becomes a SYMLINK to a real executable in a different directory, exactly like npm's layout.
+      // The manifest binds the RESOLVED file; `serve` must be handed that file, never this alias.
+      const realDir = join(home, "real-bin");
+      mkdirSync(realDir, { recursive: true });
+      chmodSync(realDir, 0o755);
+      const realBin = join(realDir, "opencode2-real");
+      writeFileSync(realBin, readFileSync(binTarget));
+      chmodSync(realBin, 0o755);
+      rmSync(binTarget);
+      symlinkSync(realBin, binTarget);
+    }
   }
   // The POOL_PROXY_KEY file the owner provisions privately (the systemd unit loads it as a credential).
   const secretsDir = join(realRoot, "secrets");
@@ -909,10 +1049,21 @@ function fixture(name: string, options: {
   chmodSync(plugins, 0o700);
   chmodSync(join(plugins, "lib"), 0o700);
   if (!options.noIsolationModule) {
-    writeFileSync(join(plugins, "reviewer-server-isolation.ts"), "export default {};\n");
-    writeFileSync(join(plugins, "lib/reviewer-isolation-policy.ts"), "export {};\n");
+    // S2a-1 r1-3: the reviewed dependency inventory is authoritative for the REAL approved bytes, so a fixture that is
+    // not explicitly overriding a module carries those exact bytes (a zero-import stub could never pass the inventory).
+    const entrySource = options.moduleSource?.entry ?? readFileSync(ENTRY, "utf8");
+    const leafSource = options.moduleSource?.leaf ?? readFileSync(LEAF, "utf8");
+    writeFileSync(join(plugins, "reviewer-server-isolation.ts"), entrySource);
+    writeFileSync(join(plugins, "lib/reviewer-isolation-policy.ts"), leafSource);
     chmodSync(join(plugins, "reviewer-server-isolation.ts"), 0o644);
     chmodSync(join(plugins, "lib/reviewer-isolation-policy.ts"), 0o644);
+    if (options.symlinkEntry) {
+      const target = join(home, "entry-target.ts");
+      writeFileSync(target, entrySource);
+      chmodSync(target, 0o644);
+      rmSync(join(plugins, "reviewer-server-isolation.ts"));
+      symlinkSync(target, join(plugins, "reviewer-server-isolation.ts"));
+    }
     if (options.moduleMode !== undefined) {
       chmodSync(join(plugins, "reviewer-server-isolation.ts"), options.moduleMode);
       chmodSync(join(plugins, "lib/reviewer-isolation-policy.ts"), options.moduleMode);
@@ -948,6 +1099,34 @@ function fixture(name: string, options: {
   if (options.anchor !== null && options.anchor !== undefined) {
     writeFileSync(join(realRoot, "config/opencode/.q178-projection-anchor"), options.anchor);
     chmodSync(join(realRoot, "config/opencode/.q178-projection-anchor"), 0o644);
+  }
+
+  // S2a-1: install the manifest v1 and its trusted anchor as the installer would, so the launcher's measurement is the
+  // real gate in every positive control. Modes are explicit (0644) so neither copy is group/other writable.
+  if (!options.noManifest) {
+    const binary = options.noBinary ? null : join(binDir, "opencode2");
+    const configFile = join(realRoot, "config/opencode/opencode.json");
+    let manifest = fixtureManifest(realRoot, plugins, configFile, binary);
+    if (options.manifestOverride) manifest = options.manifestOverride(manifest);
+    const bytes = JSON.stringify(manifest, null, 2) + "\n";
+    writeFileSync(fixtureManifestPath(home), bytes);
+    chmodSync(fixtureManifestPath(home), 0o644);
+    mkdirSync(dirname(fixtureAnchorPath(home)), { recursive: true });
+    chmodSync(join(home, ".local/share/opencode-v2"), 0o700);
+    chmodSync(join(home, ".local/share/opencode-v2/config"), 0o700);
+    chmodSync(dirname(fixtureAnchorPath(home)), 0o700);
+    writeFileSync(fixtureAnchorPath(home), bytes);
+    chmodSync(fixtureAnchorPath(home), 0o644);
+    if (options.manifestControlOnly) {
+      writeFileSync(fixtureManifestPath(home), options.manifestControlOnly(bytes));
+      chmodSync(fixtureManifestPath(home), 0o644);
+    }
+  }
+
+  // S2a-1 r1-9(c): an ancestor (not the leaf) that any other account can write. The chain gate must refuse this even
+  // though the manifest file itself is perfectly safe.
+  if (options.unsafeAncestor !== undefined) {
+    chmodSync(join(home, options.unsafeAncestor), 0o777);
   }
 
   const credentialFile = join(home, "credentials/pool-proxy-key");
@@ -1918,7 +2097,7 @@ function withoutRisk(): Record<string, unknown> {
 }
 
 describe("I. installer and rollback for the reviewer root", () => {
-  const env = (home: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, "state") });
+  const env = (home: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox") });
   const mainPlugins = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/plugins");
   const reviewerPlugins = (home: string) => join(home, ".local/share/opencode-v2-reviewer/config/opencode/plugins");
   /** Installer/rollback runs must be explainable: surface stderr when a run refuses unexpectedly. */
@@ -1936,6 +2115,19 @@ describe("I. installer and rollback for the reviewer root", () => {
     chmodSync(join(home, ".local/share/opencode-v2-reviewer"), 0o700);
     chmodSync(configRoot, 0o700);
     chmodSync(join(configRoot, "opencode"), 0o700);
+    // S2a-1: the reviewer --apply now binds the pinned binary's SHA-256, so the fixture provisions the same fake CLI.
+    const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
+    mkdirSync(binDir, { recursive: true });
+    // Explicit modes on every ancestor (S2a-1 r1-2): the installer's binary/anchor chain gate refuses any group/other
+    // writable ancestor, and the invoking umask must never decide a fixture's mode.
+    chmodSync(join(home, ".local"), 0o755);
+    chmodSync(join(home, ".local/share"), 0o755);
+    chmodSync(join(home, ".local/share/opencode-v2"), 0o700);
+    chmodSync(join(home, ".local/share/opencode-v2/prefix"), 0o700);
+    chmodSync(join(home, ".local/share/opencode-v2/prefix/node_modules"), 0o700);
+    chmodSync(binDir, 0o700);
+    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(join(binDir, "opencode2"), 0o755);
     if (options.projection !== false) {
       writeFileSync(
         join(configRoot, "opencode/opencode.json"),
@@ -1988,7 +2180,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(readdirSync(plugins).sort()).toEqual(["lib", "reviewer-server-isolation.ts"]);
     expect(readdirSync(join(plugins, "lib"))).toEqual(["reviewer-isolation-policy.ts"]);
     expect(existsSync(mainPlugins(home))).toBe(false);
-    const journal = readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8");
+    const journal = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8");
     expect(journal).toContain("reviewer\t");
     expect(journal).not.toContain("server-password");
     // The journal records the backup AND its creation digest (C3-1): six columns, the last two `-` with no backup.
@@ -2000,7 +2192,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     mkdirSync(home);
     chmodSync(home, 0o700);
     expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
-    const journal = readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8");
+    const journal = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8");
     expect(journal).toContain("main\t");
     expect(journal).not.toContain("reviewer-server-isolation");
     expect(readdirSync(mainPlugins(home))).not.toContain("reviewer-server-isolation.ts");
@@ -2065,7 +2257,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     writeFileSync(guard, "// hand edit one\n");
     chmodSync(guard, 0o644);
     expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
-    const journal = readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8")
+    const journal = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8")
       .trim().split("\n").map((line) => line.split("\t"));
     const rows = journal.filter((row) => row[2] === guard);
     expect(rows.length).toBe(2);
@@ -2097,9 +2289,9 @@ describe("I. installer and rollback for the reviewer root", () => {
 
   test("rollback never removes an unmanaged file and never trusts a journal destination outside the root", () => {
     const home = reviewerHome("reviewer-unmanaged", { projection: false });
-    const state = join(home, "state");
+    const state = join(home, ".local/state/opencode-sandbox");
     mkdirSync(state, { recursive: true });
-    chmodSync(state, 0o700);
+    for (const dir of [join(home, ".local"), join(home, ".local/state"), state]) chmodSync(dir, 0o700); // never inherit the umask
     const victim = join(home, "not-ours.txt");
     writeFileSync(victim, "unmanaged\n");
     chmodSync(victim, 0o644);
@@ -2143,7 +2335,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     writeFileSync(guard, "// hand edit\n");
     chmodSync(guard, 0o644);
     expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
-    const lastRow = readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8")
+    const lastRow = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8")
       .trim().split("\n").map((line) => line.split("\t")).filter((row) => row[2] === guard).pop()!;
     expect(lastRow[1]).toBe("main");
     expect(lastRow[4]).not.toBe("-");
@@ -2152,11 +2344,11 @@ describe("I. installer and rollback for the reviewer root", () => {
   });
 
   // ── PART B (C3/V08) fixtures: journal + plan helpers ───────────────────────────────────────────────────────────────
-  const journalPath = (home: string) => join(home, "state/install-journal-v2.tsv");
+  const journalPath = (home: string) => join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv");
   function writeJournal(home: string, rows: string[]) {
-    const state = join(home, "state");
+    const state = join(home, ".local/state/opencode-sandbox");
     mkdirSync(state, { recursive: true });
-    chmodSync(state, 0o700);
+    for (const dir of [join(home, ".local"), join(home, ".local/state"), state]) chmodSync(dir, 0o700); // never inherit the umask
     writeFileSync(journalPath(home), rows.map((row) => `${row}\n`).join(""));
     chmodSync(journalPath(home), 0o600);
   }
@@ -2449,6 +2641,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(existsSync(driftedGuard)).toBe(true);
     // Legacy rows are MAIN rows: reviewer mode never acts on one.
     writeJournal(drifted, [`install\t${driftedGuard}\t${sha256("different bytes\n")}`]);
+    chmodSync(join(drifted, ".local"), 0o755); // r4-2: reviewer apply needs an owner-controlled lock chain; set only here so main-mode coverage keeps the umask default
     const reviewerRun = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(drifted) });
     expect(reviewerRun.code).toBe(0);
     expect(reviewerRun.out).toMatch(/nothing to reverse/i);
@@ -2745,6 +2938,607 @@ describe("I. installer and rollback for the reviewer root", () => {
   });
 });
 
+// ── M. S2a-1 manifest v1 and measured launch ─────────────────────────────────────────────────────────────────────────
+
+describe("M. S2a-1 manifest v1 measured launch", () => {
+  const instEnv = (home: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox") });
+  /** A reviewer install home (projection, anchor, projected config, pinned fake binary) for the installer half. */
+  function installHome(name: string): string {
+    const home = join(scratch, `m-inst-${name}`);
+    mkdirSync(home, { recursive: true });
+    chmodSync(home, 0o700);
+    const root = join(home, ".local/share/opencode-v2-reviewer");
+    const configRoot = join(root, "config");
+    mkdirSync(join(configRoot, "opencode"), { recursive: true });
+    chmodSync(root, 0o700);
+    chmodSync(configRoot, 0o700);
+    chmodSync(join(configRoot, "opencode"), 0o700);
+    const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
+    mkdirSync(binDir, { recursive: true });
+    // Explicit modes on every ancestor (S2a-1 r1-2): the installer's binary/anchor chain gate refuses any group/other
+    // writable ancestor, and the invoking umask must never decide a fixture's mode.
+    chmodSync(join(home, ".local"), 0o755);
+    chmodSync(join(home, ".local/share"), 0o755);
+    chmodSync(join(home, ".local/share/opencode-v2"), 0o700);
+    chmodSync(join(home, ".local/share/opencode-v2/prefix"), 0o700);
+    chmodSync(join(home, ".local/share/opencode-v2/prefix/node_modules"), 0o700);
+    chmodSync(binDir, 0o700);
+    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(join(binDir, "opencode2"), 0o755);
+    writeFileSync(join(configRoot, "opencode/opencode.json"), JSON.stringify({ agent: allAgents(), plugins: ["./plugins/reviewer-server-isolation.ts"] }));
+    chmodSync(join(configRoot, "opencode/opencode.json"), 0o644);
+    writeFileSync(join(configRoot, "opencode/.q178-projection-anchor"), "q178-reviewer-projection/v1\n");
+    chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
+    return home;
+  }
+  // S2a-1 r1-4: the measured projection is the S2w contract itself: six real-prompt identities plus the seven pinned
+  // built-ins, each disabled. A config without the pinned built-in policy is refused on BOTH sides.
+  const agentsWithPrompts = () => projectedAgents();
+
+  test("positive control: the exact pinned inputs are measured and admitted to serve", () => {
+    const f = fixture("s2a-ok");
+    const r = launch(f);
+    expect(r.code).toBe(0);
+    expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
+    // The manifest v1 is byte-identical in both copies and carries NO self-digest.
+    expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
+    expect(readFileSync(fixtureManifestPath(f.home), "utf8")).not.toContain("manifestSha256");
+  });
+
+  test("RED: a one-byte manifest copy mismatch refuses before serve", () => {
+    const f = fixture("s2a-byte", { manifestControlOnly: (bytes) => bytes.replace('"schemaVersion": 1', '"schemaVersion": 2') });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/byte-identical/);
+    expect(existsSync(f.log)).toBe(false);
+    // Positive control: the untampered fixture starts.
+    expect(launch(fixture("s2a-byte-ok")).code).toBe(0);
+  });
+
+  test("RED: a manifest field mismatch in BOTH copies refuses (config digest)", () => {
+    const f = fixture("s2a-field", { manifestOverride: (m) => ({ ...m, configSha256: "0".repeat(64) }) });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/config differs/);
+    expect(existsSync(f.log)).toBe(false);
+  });
+
+  test("RED: a prompt-digest mismatch refuses even when the config digest matches", () => {
+    const raw = parseJsonc(readFileSync(FRAGMENT, "utf8")).agent as Record<string, any>;
+    const f = fixture("s2a-prompt", {
+      configObject: { agent: agentsWithPrompts(), plugins: [] },
+      manifestOverride: (m) => { m.agents["asi-review-risk"].promptSha256 = "0".repeat(64); return m; },
+    });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/prompt digest/);
+    expect(existsSync(f.log)).toBe(false);
+    // Positive control: the same prompt-bearing config with a CORRECT binding starts, and the manifest binds the bytes.
+    const ok = fixture("s2a-prompt-ok", { configObject: { agent: agentsWithPrompts(), plugins: [] } });
+    expect(launch(ok).code).toBe(0);
+    expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"].promptSha256).toBe(sha256(raw["asi-review-risk"].prompt));
+  });
+
+  test("RED: a denied/disabled built-in set mismatch refuses", () => {
+    const builtinConfig = { agent: projectedAgents(), plugins: [] };
+    const f = fixture("s2a-builtin", {
+      configObject: builtinConfig,
+      manifestOverride: (m) => { m.deniedBuiltins = []; return m; },
+    });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/built-ins/);
+    expect(existsSync(f.log)).toBe(false);
+    // Positive control: the same config with the correct set starts, and the manifest binds exactly the pinned seven.
+    const ok = fixture("s2a-builtin-ok", { configObject: builtinConfig });
+    expect(launch(ok).code).toBe(0);
+    expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).deniedBuiltins).toEqual(PINNED_BUILTINS.slice().sort());
+  });
+
+  test("RED: an ABSENT built-in policy refuses on the launcher side (no symmetric blessing)", () => {
+    // The six reviewer identities alone (every built-in row dropped) is exactly the shape both sides used to bless.
+    const noBuiltins = (() => { const agents = projectedAgents(); for (const name of PINNED_BUILTINS) delete agents[name]; return agents; })();
+    const absent = fixture("s2a-builtin-absent", { configObject: { agent: noBuiltins, plugins: [] } });
+    const r = launch(absent);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/pinned built-in .* is missing/);
+    expect(existsSync(absent.log)).toBe(false);
+    // Positive control: the SAME identities with the pinned built-in policy present start.
+    expect(launch(fixture("s2a-builtin-present", { configObject: { agent: projectedAgents(), plugins: [] } })).code).toBe(0);
+  });
+
+  test("RED: an unrecognised built-in row and a merely HIDDEN built-in are refused", () => {
+    const extraRow = fixture("s2a-builtin-unknown", { configObject: { agent: { ...projectedAgents(), "some-other-agent": { disable: true } }, plugins: [] } });
+    const unknown = launch(extraRow);
+    expect(unknown.code).toBe(5);
+    expect(unknown.err).toMatch(/unrecognised agent row/);
+    expect(existsSync(extraRow.log)).toBe(false);
+    // `hidden: true` is NOT neutralization: the built-in stays invocable, so the policy is refused.
+    const hiddenOnly = { ...projectedAgents(), build: { hidden: true } };
+    const hidden = fixture("s2a-builtin-hidden", { configObject: { agent: hiddenOnly, plugins: [] } });
+    const r = launch(hidden);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/is not disabled/);
+    expect(existsSync(hidden.log)).toBe(false);
+    // Positive control: `disable: true` for the same built-in is accepted.
+    expect(launch(fixture("s2a-builtin-disabled", { configObject: { agent: projectedAgents(), plugins: [] } })).code).toBe(0);
+  });
+
+  test("RED: a missing prompt digest is refused, and null is only the ABSENT-VARIANT encoding", () => {
+    // A `null` promptSha256 in BOTH copies used to be a passing pair. A missing prompt is now a refusal on both sides.
+    const promptless = (() => {
+      const agents = projectedAgents();
+      for (const name of REVIEWER_AGENT_NAMES) {
+        const row = agents[name] as Record<string, unknown>;
+        const copy: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(row)) if (key !== "prompt") copy[key] = value;
+        agents[name] = copy;
+      }
+      return agents;
+    })();
+    const f = fixture("s2a-noprompt", { configObject: { agent: promptless, plugins: [] } });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/carries no prompt bytes/);
+    expect(existsSync(f.log)).toBe(false);
+    // Positive control: the same identities WITH prompt bytes and an absent variant for risk bind, the variant is
+    // encoded as null, and the prompt digest is real hex of the prompt bytes.
+    const absentVariant = projectedAgents();
+    const risk = FRAGMENT_AGENTS["asi-review-risk"]!;
+    absentVariant["asi-review-risk"] = { model: risk.model, prompt: risk.prompt };
+    const ok = fixture("s2a-noprompt-ok", { configObject: { agent: absentVariant, plugins: [] } });
+    expect(launch(ok).code).toBe(0);
+    const bound = JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"];
+    expect(bound.variant).toBeNull();
+    expect(bound.promptSha256).toBe(sha256(risk.prompt!));
+  });
+
+  test("RED: an unresolved dynamic import specifier or an import escaping the closure refuses", () => {
+    const dynamic = fixture("s2a-dynamic", { moduleSource: { leaf: "export {};\nconst x = await import(process.env.Q178_DYNAMIC);\n" } });
+    const r1 = launch(dynamic);
+    expect(r1.code).toBe(5);
+    expect(r1.err).toMatch(/unresolved dynamic import/);
+    expect(existsSync(dynamic.log)).toBe(false);
+
+    const escape = fixture("s2a-escape", { moduleSource: { entry: "export default {};\nimport \"../outside.ts\";\n" } });
+    const r2 = launch(escape);
+    expect(r2.code).toBe(5);
+    expect(r2.err).toMatch(/outside the pinned closure|escapes the pinned closure/);
+    expect(existsSync(escape.log)).toBe(false);
+  });
+
+  // ── r1-3: the dependency inventory is the AUTHORITY, and it is exact in both directions ────────────────────────────
+  test("RED: a pinned file with an UNRECOGNISED dependency (and no recognizable import) is refused", () => {
+    // `createRequire` is a real module-loading form that the old regex scan never saw, so a file using ONLY it looked
+    // dependency-free. The inventory refuses the unsupported form outright.
+    const viaCreateRequire = fixture("s2a-create-require", {
+      moduleSource: { leaf: "import { createRequire } from \"node:module\";\nconst r = createRequire(import.meta.url);\nexport {};\n" },
+    });
+    const r = launch(viaCreateRequire);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/not the reviewed exact set|unsupported dependency form/);
+    expect(existsSync(viaCreateRequire.log)).toBe(false);
+    // A file requiring another module by a LITERAL specifier is outside the reviewed set even when it parses cleanly.
+    const extraDependency = fixture("s2a-extra-dep", {
+      moduleSource: { leaf: "import { createHash } from \"node:crypto\";\nimport { posix } from \"node:path\";\nimport \"node:fs\";\nexport {};\n" },
+    });
+    const r2 = launch(extraDependency);
+    expect(r2.code).toBe(5);
+    expect(r2.err).toMatch(/not the reviewed exact set|outside the pinned closure/);
+    expect(existsSync(extraDependency.log)).toBe(false);
+    // A TEMPLATE specifier is an unresolved form, not a literal.
+    const template = fixture("s2a-template", { moduleSource: { leaf: "export {};\nconst x = await import(`./${process.env.Q178_X}.ts`);\n" } });
+    const r3 = launch(template);
+    expect(r3.code).toBe(5);
+    expect(r3.err).toMatch(/template-literal|unresolved dynamic import/);
+    expect(existsSync(template.log)).toBe(false);
+    // Positive control: the shipped bytes (the exact reviewed inventory) measure and serve.
+    expect(launch(fixture("s2a-inventory-ok")).code).toBe(0);
+  });
+
+  test("RED: a symlink in the measured set refuses; the REAL entry/leaf bytes are admitted", () => {
+    const f = fixture("s2a-symlink", { symlinkEntry: true });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/symlinked path component|symlink/);
+    expect(existsSync(f.log)).toBe(false);
+    // The REAL shipped entry + leaf, copied into the arm, measure and serve (not a stub-only proof).
+    const real = fixture("s2a-real", { realModules: true });
+    expect(launch(real).code).toBe(0);
+    expect(existsSync(real.log)).toBe(true);
+  });
+
+  test("RED: an extra discovery file refuses even when every manifest byte is unchanged", () => {
+    // The discovered tree, not the manifest's list, is authoritative: a third module added beside the pinned two is an
+    // extra discovery surface (C-f) and must refuse with both manifest copies left byte-identical.
+    const f = fixture("s2a-extra");
+    writeFileSync(join(f.root, "config/opencode/plugins/extra.ts"), "export default {};\n");
+    chmodSync(join(f.root, "config/opencode/plugins/extra.ts"), 0o644);
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/unexpected entry|not the exact pinned closure/);
+    expect(existsSync(f.log)).toBe(false);
+    // The manifest is untouched by the refusal: both copies still match each other and still bind only the two files.
+    expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
+    expect(Object.keys(JSON.parse(readFileSync(fixtureManifestPath(f.home), "utf8")).plugins).sort()).toEqual([
+      "lib/reviewer-isolation-policy.ts",
+      "reviewer-server-isolation.ts",
+    ]);
+    // Positive control: the same fixture without the extra file serves, so the extra module is the only difference.
+    expect(launch(fixture("s2a-extra-ok")).code).toBe(0);
+  });
+
+  test("RED: a missing manifest v1 refuses before serve with zero spawn", () => {
+    const f = fixture("s2a-missing", { noManifest: true });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/missing reviewer manifest v1/);
+    expect(existsSync(f.log)).toBe(false);
+    // The same fixture DOES start once the manifest exists, so the refusal is the missing input, not something else.
+    expect(launch(fixture("s2a-missing-ok")).code).toBe(0);
+  });
+
+  test("--dispatch measures the launch inputs BEFORE the readiness verdict (exit 5, never 8)", () => {
+    // The dispatch path must run the same measurement: a broken manifest is a measurement refusal, not an admission one.
+    const broken = fixture("s2a-dispatch-broken", { manifestOverride: (m) => ({ ...m, configSha256: "0".repeat(64) }) });
+    const refused = launch(broken, {}, ["--dispatch"]);
+    expect(refused.code).toBe(5);
+    expect(refused.err).toMatch(/config differs/);
+    expect(existsSync(broken.log)).toBe(false);
+    // Positive control: the exact inputs measure cleanly and the SAME flag then refuses at the (still closed) readiness gate.
+    const clean = fixture("s2a-dispatch-clean");
+    const r = launch(clean, {}, ["--dispatch"]);
+    expect(r.code).toBe(8);
+    expect(existsSync(clean.log)).toBe(false);
+  });
+
+  test("RED: an unsafe owner/mode on a measured manifest refuses", () => {
+    const f = fixture("s2a-mode");
+    chmodSync(fixtureManifestPath(f.home), 0o666);
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/group\/other writable/);
+    expect(existsSync(f.log)).toBe(false);
+  });
+
+  // ── r1-2/r1-9(c): the whole ancestor chain, not just the leaf ───────────────────────────────────────────────────────
+  test("RED: an UNSAFE ANCESTOR (not the manifest file) refuses the launch, and the safe tree is the only difference", () => {
+    // `.local/share/opencode-v2/config` is an ancestor of the TRUSTED ANCHOR only: the binary lives under `prefix/`, so
+    // this isolates the anchor chain from the binary chain (which would otherwise refuse first with exit 4).
+    const f = fixture("s2a-ancestor", { unsafeAncestor: ".local/share/opencode-v2/config" });
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/ancestor of the reviewer trusted reviewer manifest v1 path is group\/other writable/);
+    expect(r.err).toContain(join(f.home, ".local/share/opencode-v2/config"));
+    expect(existsSync(f.log)).toBe(false);
+    // The manifest file itself is still safe in that fixture: only the ancestor differs.
+    expect(statSync(fixtureManifestPath(f.home)).mode & 0o022).toBe(0);
+    // Positive control: restoring the ancestor's owner-controlled mode makes the same fixture serve.
+    chmodSync(join(f.home, ".local/share/opencode-v2/config"), 0o700);
+    expect(launch(f).code).toBe(0);
+    expect(existsSync(f.log)).toBe(true);
+  });
+
+  test("RED: an unsafe ancestor of the BINARY resolution path refuses too (the chain is not anchor-only)", () => {
+    const f = fixture("s2a-bin-ancestor", { unsafeAncestor: ".local/share/opencode-v2/prefix" });
+    const r = launch(f);
+    expect(r.code).toBe(4);
+    expect(r.err).toMatch(/ancestor of the reviewer V2 binary resolution path/i);
+    expect(existsSync(f.log)).toBe(false);
+    chmodSync(join(f.home, ".local/share/opencode-v2/prefix"), 0o700);
+    expect(launch(f).code).toBe(0);
+  });
+
+  // ── r1-1/r1-9(b): the VERIFIED executable is what actually serves ──────────────────────────────────────────────────
+  test("RED: serve receives the VERIFIED resolved executable, never the configured alias", () => {
+    const f = fixture("s2a-alias", { aliasedBinary: true });
+    const alias = join(f.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2");
+    const real = join(f.home, "real-bin/opencode2-real");
+    // The fixture really is aliased: the `.bin` entry is a symlink, the bytes live elsewhere.
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(realpathSync(alias)).toBe(real);
+    const r = launch(f);
+    expect(r.code).toBe(0);
+    const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
+    // The handoff is the resolved file, and the alias is nowhere in the spawned argv.
+    expect(args).toContain(`${real} serve --hostname 127.0.0.1 --port 4198`);
+    expect(args).not.toContain("/node_modules/.bin/opencode2");
+    // The manifest binds exactly the bytes of that resolved file (positive control for the digest's subject).
+    const manifest = JSON.parse(readFileSync(fixtureManifestPath(f.home), "utf8"));
+    expect(manifest.binary.path).toBe(real);
+    expect(manifest.binary.sha256).toBe(sha256File(real));
+  });
+
+  test("RED: the pinned bytes are verified BEFORE the --version probe runs (no probe of an unverified binary)", () => {
+    // A binary whose bytes do NOT match the anchor must be refused with zero execution: the probe is a side effect, so
+    // the fake records every invocation of itself. If the launcher probed first, this log would exist.
+    const f = fixture("s2a-probe-order");
+    const probed = join(f.home, "binary-probe.log");
+    const alias = join(f.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2");
+    writeFileSync(alias, `#!/bin/sh\nprintf 'probed\\n' >> "${probed}"\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(alias, 0o755);
+    const r = launch(f); // the manifest still binds the OLD bytes
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/pinned binary differs from the reviewer manifest/);
+    expect(existsSync(probed)).toBe(false); // never executed
+    expect(existsSync(f.log)).toBe(false); // never served
+    // Positive control: re-binding the new bytes lets the SAME binary run, so the refusal is about ordering, not the file.
+    const re = fixture("s2a-probe-order-ok");
+    const okAlias = join(re.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2");
+    writeFileSync(okAlias, `#!/bin/sh\nprintf 'probed\\n' >> "${join(re.home, "binary-probe.log")}"\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(okAlias, 0o755);
+    const rebound = fixtureManifest(re.root, join(re.root, "config/opencode/plugins"), join(re.root, "config/opencode/opencode.json"), okAlias);
+    const bytes = JSON.stringify(rebound, null, 2) + "\n";
+    writeFileSync(fixtureManifestPath(re.home), bytes);
+    writeFileSync(fixtureAnchorPath(re.home), bytes);
+    expect(launch(re).code).toBe(0);
+    expect(existsSync(join(re.home, "binary-probe.log"))).toBe(true);
+  });
+
+  // ── r1-9(a): LIVE-INPUT DRIFT — a measured input changed after install without rewriting the pair ──────────────────
+  test("RED: a measured input mutated AFTER install (pair not rewritten) refuses the next launch", () => {
+    const f = fixture("s2a-drift");
+    expect(launch(f).code).toBe(0); // the installed pair measures clean
+    rmSync(f.log);
+    // Drift the CONFIG bytes only: the manifest and its anchor are untouched, so this is real post-install drift.
+    const configFile = join(f.root, "config/opencode/opencode.json");
+    const before = readFileSync(configFile, "utf8");
+    const drifted = JSON.parse(before);
+    drifted.agent["asi-review-risk"] = { ...drifted.agent["asi-review-risk"], prompt: "tampered provider prompt bytes" };
+    writeFileSync(configFile, JSON.stringify(drifted));
+    chmodSync(configFile, 0o644);
+    expect(readFileSync(fixtureManifestPath(f.home), "utf8")).not.toContain("tampered provider prompt bytes");
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/config differs from the reviewer manifest|prompt digest differs/);
+    expect(existsSync(f.log)).toBe(false);
+    // Restoring the measured bytes makes the SAME pair valid again: the refusal tracked the input, not a stale cache.
+    writeFileSync(configFile, before);
+    chmodSync(configFile, 0o644);
+    expect(launch(f).code).toBe(0);
+  });
+
+  test("RED: a measured PLUGIN mutated after install refuses, and the manifest pair is left byte-identical", () => {
+    const f = fixture("s2a-drift-plugin");
+    expect(launch(f).code).toBe(0);
+    rmSync(f.log);
+    const leaf = join(f.root, "config/opencode/plugins/lib/reviewer-isolation-policy.ts");
+    const before = readFileSync(leaf, "utf8");
+    writeFileSync(leaf, `${before}\n// drifted\n`);
+    chmodSync(leaf, 0o644);
+    const r = launch(f);
+    expect(r.code).toBe(5);
+    expect(r.err).toMatch(/pinned plugin file differs/);
+    expect(existsSync(f.log)).toBe(false);
+    expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
+  });
+
+  test("RED: root overlap is refused in both directions before measurement (exit 3)", () => {
+    const f = fixture("s2a-overlap");
+    const inner = launch(f, { OPENCODE_V2_REVIEWER_ROOT: join(f.home, ".local/share/opencode-v2/reviewer") });
+    expect(inner.code).toBe(3);
+    expect(existsSync(f.log)).toBe(false);
+    const outer = launch(f, { OPENCODE_V2_REVIEWER_ROOT: join(f.home, ".local/share") });
+    expect(outer.code).toBe(3);
+    expect(existsSync(f.log)).toBe(false);
+  });
+
+  test("installer-generated manifest v1 is measured by the REAL launcher (same resolver, both copies journaled)", () => {
+    const home = installHome("s2a-installer");
+    const fakeLog = join(home, "nono.log");
+    const fakeNono = join(home, "nono");
+    writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${fakeLog}"\nexit 0\n`);
+    chmodSync(fakeNono, 0o755);
+    const credential = join(home, "credentials/pool-proxy-key");
+    mkdirSync(join(home, "credentials"), { recursive: true });
+    chmodSync(join(home, "credentials"), 0o700);
+    writeFileSync(credential, `${POOL}\n`);
+    chmodSync(credential, 0o600);
+    const secrets = join(home, ".local/share/opencode-v2-reviewer/secrets");
+    mkdirSync(secrets, { recursive: true });
+    chmodSync(secrets, 0o700);
+    writeFileSync(join(secrets, "server-password"), `${SECRET}\n`);
+    chmodSync(join(secrets, "server-password"), 0o600);
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: instEnv(home) }).code).toBe(0);
+    const manifestPath = join(home, ".local/share/opencode-v2-reviewer/control/q178-reviewer-manifest-v1.json");
+    const anchorPath = join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
+    expect(readFileSync(manifestPath)).toEqual(readFileSync(anchorPath));
+    // Two journal rows name the two copies, so rollback can restore them together.
+    const rows = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8").trim().split("\n")
+      .filter((row) => row.split("\t")[2] === manifestPath || row.split("\t")[2] === anchorPath);
+    expect(rows).toHaveLength(2);
+    // The REAL launcher re-measures the installer's bytes through the same resolver and serves.
+    const launched = run(["bash", defaultLauncher()], {
+      cwd: join(home, ".local/share/opencode-v2-reviewer/control"),
+      env: { HOME: home, NONO_BIN: fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
+    });
+    expect(launched.code).toBe(0);
+    expect(existsSync(fakeLog)).toBe(true);
+    // Rollback is journalled for the two copies as reviewer-mode rows, so `--mode reviewer` can reverse them together.
+    const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: instEnv(home) });
+    expect(rolled.code).toBe(0);
+    expect(rolled.out).toMatch(/reviewer-manifest-v1\.json/);
+    expect(existsSync(manifestPath)).toBe(false);
+    expect(existsSync(anchorPath)).toBe(false);
+  });
+});
+
+// ── N. S2a-1 install-time guards: operational exclusion and checked publish ─────────────────────────────────────────
+
+describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)", () => {
+  /** A reviewer install home plus the private secrets/credential files the install path needs. */
+  function readyHome(name: string): string {
+    const home = join(scratch, `n-inst-${name}`);
+    mkdirSync(home, { recursive: true });
+    chmodSync(home, 0o700);
+    const root = join(home, ".local/share/opencode-v2-reviewer");
+    const configRoot = join(root, "config");
+    const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
+    mkdirSync(join(configRoot, "opencode"), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    for (const dir of [".local", ".local/share", ".local/share/opencode-v2", ".local/share/opencode-v2/prefix", ".local/share/opencode-v2/prefix/node_modules"]) {
+      chmodSync(join(home, dir), 0o755);
+    }
+    chmodSync(root, 0o700);
+    chmodSync(configRoot, 0o700);
+    chmodSync(join(configRoot, "opencode"), 0o700);
+    chmodSync(binDir, 0o700);
+    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(join(binDir, "opencode2"), 0o755);
+    // The S2w projection: the six real-prompt identities PLUS the seven pinned built-ins, each disabled.
+    writeFileSync(join(configRoot, "opencode/opencode.json"), JSON.stringify({ agent: projectedAgents(), plugins: ["./plugins/reviewer-server-isolation.ts"] }));
+    chmodSync(join(configRoot, "opencode/opencode.json"), 0o644);
+    writeFileSync(join(configRoot, "opencode/.q178-projection-anchor"), "q178-reviewer-projection/v1\n");
+    chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
+    const secrets = join(root, "secrets");
+    mkdirSync(secrets, { recursive: true });
+    chmodSync(secrets, 0o700);
+    writeFileSync(join(secrets, "server-password"), `${SECRET}\n`);
+    chmodSync(join(secrets, "server-password"), 0o600);
+    const credentials = join(home, "credentials");
+    mkdirSync(credentials, { recursive: true });
+    chmodSync(credentials, 0o700);
+    writeFileSync(join(credentials, "pool-proxy-key"), `${POOL}\n`);
+    chmodSync(join(credentials, "pool-proxy-key"), 0o600);
+    return home;
+  }
+  const manifestOf = (home: string) => join(home, ".local/share/opencode-v2-reviewer/control/q178-reviewer-manifest-v1.json");
+  const anchorOfHome = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
+  const reviewerEnv = (home: string, pathPrefix?: string) => ({
+    HOME: home,
+    BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox"),
+    ...(pathPrefix === undefined ? {} : { PATH: `${pathPrefix}:${process.env.PATH ?? ""}` }),
+  });
+  const manifestRows = (home: string) => {
+    const journal = join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv");
+    if (!existsSync(journal)) return [];
+    return readFileSync(journal, "utf8").trim().split("\n")
+      .filter((row) => row.split("\t")[2] === manifestOf(home) || row.split("\t")[2] === anchorOfHome(home));
+  };
+
+  test("RED: replace is REFUSED while the pinned unit is active, and the owner's service is never stopped", () => {
+    const home = readyHome("active-unit");
+    const activeBin = systemctlStub("active");
+    const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, activeBin) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toMatch(/is 'active'.*never stops it/);
+    // No mutation happened: no plugin, no profile, no manifest, no journal.
+    expect(existsSync(join(home, ".local/share/opencode-v2-reviewer/config/opencode/plugins"))).toBe(false);
+    expect(existsSync(manifestOf(home))).toBe(false);
+    expect(existsSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"))).toBe(false);
+    // The installer issues no stop/restart verb at all: nothing in it may mutate the owner's service.
+    const source = readFileSync(INSTALL, "utf8");
+    expect(source).not.toMatch(/systemctl[^\n]*\b(stop|restart|kill|disable)\b/);
+    // Positive control: the SAME home installs once the unit reports a stopped state.
+    const stoppedBin = systemctlStub("inactive");
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, stoppedBin) }).code).toBe(0);
+    expect(existsSync(manifestOf(home))).toBe(true);
+  });
+
+  test("RED: a live listener on the pinned endpoint refuses even when the unit reports inactive", () => {
+    const home = readyHome("live-listener");
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      server = Bun.serve({ hostname: "127.0.0.1", port: 4198, fetch: () => new Response("serving") });
+    } catch {
+      server = null;
+    }
+    if (server === null) {
+      // Something already holds the endpoint, which is the same refusal reason: assert the refusal either way.
+      expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home) }).code).not.toBe(0);
+      return;
+    }
+    try {
+      const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, systemctlStub("inactive")) });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toMatch(/something holds 127\.0\.0\.1:4198/);
+      expect(existsSync(manifestOf(home))).toBe(false);
+      expect(existsSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"))).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+    // Positive control: after the listener is gone, the identical install completes.
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, systemctlStub("inactive")) }).code).toBe(0);
+  });
+
+  test("RED: an INDETERMINATE unit state or an unusable probe fails closed (never assumed stopped)", () => {
+    const home = readyHome("indeterminate");
+    // A systemctl that prints nothing and exits nonzero leaves the state unknown: exclusion cannot be proven.
+    const silentBin = systemctlStub("");
+    const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, silentBin) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toMatch(/unit state could not be established/);
+    expect(existsSync(manifestOf(home))).toBe(false);
+    // POSITIVE control for the probe itself: with a known-stopped unit the same home installs, so the refusal above
+    // was the unknown state and not something unrelated.
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home, systemctlStub("inactive")) }).code).toBe(0);
+  });
+
+  test("RED: a failed publish exits nonzero, leaves the OLD pair byte-identical and adds no journal row", () => {
+    const home = readyHome("publish-failure");
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home) }).code).toBe(0);
+    const firstBytes = readFileSync(manifestOf(home));
+    const firstRows = manifestRows(home).length;
+    expect(firstRows).toBe(2);
+    // Change a measured input so the next manifest differs, then make the anchor directory unwritable: the staging copy
+    // cannot be created, so NOTHING may be replaced (the pair is staged in full before either copy is published).
+    const configFile = join(home, ".local/share/opencode-v2-reviewer/config/opencode/opencode.json");
+    const drifted = JSON.parse(readFileSync(configFile, "utf8"));
+    drifted.agent["asi-review-risk"] = { ...drifted.agent["asi-review-risk"], prompt: "a different measured prompt" };
+    writeFileSync(configFile, JSON.stringify(drifted));
+    chmodSync(configFile, 0o644);
+    const anchorDir = dirname(anchorOfHome(home));
+    const backupStore = join(home, ".local/share/opencode-v2-reviewer/backups");
+    const backupsBefore = existsSync(backupStore) ? readdirSync(backupStore).length : 0;
+    chmodSync(anchorDir, 0o555);
+    try {
+      const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home) });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toMatch(/could not stage the reviewer manifest|nothing was replaced/);
+      // Bytes: the control copy kept its previously installed bytes and the pair is still byte-identical.
+      expect(readFileSync(manifestOf(home))).toEqual(firstBytes);
+      expect(readFileSync(anchorOfHome(home))).toEqual(firstBytes);
+      expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOfHome(home)));
+      // Nothing was replaced at all: the failure happened during STAGING, before any copy was published, so no backup
+      // was even created. A publish-then-restore design would leave a new backup here.
+      const backupsAfter = existsSync(backupStore) ? readdirSync(backupStore).length : 0;
+      expect(backupsAfter).toBe(backupsBefore);
+      // Rollback state: no manifest journal row was added for the failed run.
+      expect(manifestRows(home)).toHaveLength(firstRows);
+    } finally {
+      chmodSync(anchorDir, 0o700);
+    }
+    // Positive control: once the directory is writable again, the SAME drifted input installs and rewrites both copies.
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home) }).code).toBe(0);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOfHome(home)));
+    expect(readFileSync(manifestOf(home))).not.toEqual(firstBytes);
+    expect(manifestRows(home).length).toBeGreaterThan(firstRows);
+  });
+
+  test("the installer resolves and validates the executable BEFORE probing or hashing it", () => {
+    // The aliased `.bin` entry: the manifest must bind the RESOLVED file's bytes and path, never the alias's.
+    const home = readyHome("alias-install");
+    const alias = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2");
+    const realDir = join(home, ".local/share/opencode-v2/prefix/node_modules/@opencode/cli");
+    mkdirSync(realDir, { recursive: true });
+    chmodSync(join(home, ".local/share/opencode-v2/prefix/node_modules/@opencode"), 0o700);
+    chmodSync(realDir, 0o700);
+    const real = join(realDir, "opencode2");
+    writeFileSync(real, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(real, 0o755);
+    rmSync(alias);
+    symlinkSync(real, alias);
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: reviewerEnv(home) }).code).toBe(0);
+    const bound = JSON.parse(readFileSync(manifestOf(home), "utf8")).binary;
+    expect(bound.path).toBe(real);
+    expect(bound.sha256).toBe(sha256File(real));
+    // The REAL launcher then measures and serves that same resolved file.
+    const f = fixture("n-alias-launch", { aliasedBinary: true });
+    expect(launch(f).code).toBe(0);
+  });
+});
+
 // ── J. Readiness and readback refusals ──────────────────────────────────────────────────────────────────────────────
 
 describe("J. readiness and readback refusals (V10 / BLOCKER-1, S0b B4)", () => {
@@ -2837,3 +3631,967 @@ describe("K. reviewer secrets deny surface for the main instance", () => {
     // And no path-deny entry smuggles a process tool in (which would falsely suggest a path rule covers it).
     for (const tool of leaf.MAIN_PROCESS_DENY_SURFACE) expect(leaf.MAIN_FILE_ACCESS_DENY_SURFACE).not.toContain(tool);
   });});
+
+// ── O. S2a-1 fix round 2: fresh-install preflight, pinned closure, shared lock, late failures ─────────────────────────
+
+/** The two reviewed plugin sources whose exact bytes are independently pinned on BOTH production sides (r2-3). */
+const PINNED_SOURCES: Array<{ relative: string; file: string }> = [
+  { relative: "reviewer-server-isolation.ts", file: ENTRY },
+  { relative: "lib/reviewer-isolation-policy.ts", file: LEAF },
+];
+
+/** The digest literal a production script pins for one reviewed relative path (r2-3). */
+function pinnedDigestIn(source: string, relative: string): string | undefined {
+  const escaped = relative.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`"${escaped}"\\s*:\\s*"([a-f0-9]{64})"`).exec(source)?.[1];
+}
+
+describe("O. S2a-1 fix round 2 controls", () => {
+  const env = (home: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox") });
+  const rootOf = (home: string) => join(home, ".local/share/opencode-v2-reviewer");
+  const pluginsOf = (home: string) => join(rootOf(home), "config/opencode/plugins");
+  const configOf = (home: string) => join(rootOf(home), "config/opencode/opencode.json");
+  const manifestOf = (home: string) => join(rootOf(home), "control/q178-reviewer-manifest-v1.json");
+  const anchorOf = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
+  const lockOf = (home: string) => join(home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
+  const journalOf = (home: string) => join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv");
+  const nonoRan = (home: string) => join(home, "nono-ran");
+  const nonoValidated = (home: string) => join(home, "nono-validated");
+  const nonoDryRan = (home: string) => join(home, "nono-dry-run");
+  const pairRows = (home: string) => {
+    if (!existsSync(journalOf(home))) return [];
+    return readFileSync(journalOf(home), "utf8").split("\n")
+      .filter((row) => row.length > 0)
+      .filter((row) => row.split("\t")[2] === manifestOf(home) || row.split("\t")[2] === anchorOf(home));
+  };
+  const ok = (r: { code: number; out: string; err: string }) => {
+    if (r.code !== 0) throw new Error(`expected success, got ${r.code}\nstdout:\n${r.out}\nstderr:\n${r.err}`);
+    return r;
+  };
+  /** Drift ONE measured input so the next apply must publish a NEW manifest pair. */
+  const driftMeasuredInput = (home: string) => {
+    const drifted = JSON.parse(readFileSync(configOf(home), "utf8"));
+    drifted.agent["asi-review-risk"] = { ...drifted.agent["asi-review-risk"], prompt: "a later measured prompt" };
+    writeFileSync(configOf(home), JSON.stringify(drifted));
+    chmodSync(configOf(home), 0o644);
+  };
+
+  /** A complete reviewer install home: projection + anchor, pinned fake binary, secrets, credential, fake nono. */
+  function installHome(name: string): { home: string; nono: string; credential: string } {
+    const home = join(scratch, `o-inst-${name}`);
+    const root = join(home, ".local/share/opencode-v2-reviewer");
+    const configRoot = join(root, "config");
+    const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
+    mkdirSync(join(configRoot, "opencode"), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(join(home, "credentials"), { recursive: true });
+    chmodSync(home, 0o700);
+    const modes: Array<[string, number]> = [
+      [".local", 0o755], [".local/share", 0o755], [".local/share/opencode-v2", 0o700],
+      [".local/share/opencode-v2/prefix", 0o700], [".local/share/opencode-v2/prefix/node_modules", 0o700],
+      [".local/share/opencode-v2/prefix/node_modules/.bin", 0o700],
+      [".local/share/opencode-v2-reviewer", 0o700], [".local/share/opencode-v2-reviewer/config", 0o700],
+      [".local/share/opencode-v2-reviewer/config/opencode", 0o700], ["credentials", 0o700],
+    ];
+    for (const [dir, mode] of modes) chmodSync(join(home, dir), mode);
+    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    chmodSync(join(binDir, "opencode2"), 0o755);
+    writeFileSync(configOf(home), JSON.stringify({ agent: projectedAgents(), plugins: ["./plugins/reviewer-server-isolation.ts"] }));
+    chmodSync(configOf(home), 0o644);
+    writeFileSync(join(configRoot, "opencode/.q178-projection-anchor"), "q178-reviewer-projection/v1\n");
+    chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
+    mkdirSync(join(root, "secrets"), { recursive: true, mode: 0o700 });
+    chmodSync(join(root, "secrets"), 0o700);
+    writeFileSync(join(root, "secrets/server-password"), `${SECRET}\n`);
+    chmodSync(join(root, "secrets/server-password"), 0o600);
+    const credential = join(home, "credentials/pool-proxy-key");
+    writeFileSync(credential, `${POOL}\n`);
+    chmodSync(credential, 0o600);
+    const nono = join(home, "nono");
+    writeFileSync(nono, `#!/bin/sh\nm=0\nfor a in "$@"; do\n  case "$a" in validate) : > "${nonoValidated(home)}"; m=1;; --dry-run) : > "${nonoDryRan(home)}"; m=1;; esac\ndone\n[ "$m" = 1 ] && exit 0\n: > "${nonoRan(home)}"\nexit 0\n`);
+    chmodSync(nono, 0o755);
+    return { home, nono, credential };
+  }
+
+  /** A private copy of the production repo surface, so a test can install a MUTATED reviewed source or launcher. */
+  function treeCopy(name: string, over: { leaf?: string; entry?: string; launcher?: string } = {}) {
+    const root = join(scratch, `o-tree-${name}`);
+    for (const dir of ["scripts", "nono/profile", "opencode/plugins-v2/lib", "opencode/plugins-v2/config-fragments"]) {
+      mkdirSync(join(root, dir), { recursive: true });
+      chmodSync(join(root, dir), 0o755);
+    }
+    chmodSync(root, 0o755);
+    const put = (to: string, mode: number, from: string, body?: string) => {
+      writeFileSync(to, body ?? readFileSync(from, "utf8"));
+      chmodSync(to, mode);
+    };
+    put(join(root, "scripts/install-user-files-v2"), 0o755, INSTALL);
+    put(join(root, "scripts/rollback-v2"), 0o755, ROLLBACK);
+    put(join(root, "scripts/start-secure-opencode-v2-reviewer"), 0o755, LAUNCHER, over.launcher);
+    put(join(root, "scripts/secure-launcher-v2-reviewer.conf"), 0o644, CONF);
+    put(join(root, "scripts/secure-launcher.conf"), 0o644, join(ROOT, "scripts/secure-launcher.conf"));
+    put(join(root, "scripts/secure-launcher-v2.conf"), 0o644, join(ROOT, "scripts/secure-launcher-v2.conf"));
+    put(join(root, "nono/profile/opencode-v2-reviewer-secure.json"), 0o644, PROFILE);
+    put(join(root, "opencode/plugins-v2/reviewer-server-isolation.ts"), 0o644, ENTRY, over.entry);
+    put(join(root, "opencode/plugins-v2/lib/reviewer-isolation-policy.ts"), 0o644, LEAF, over.leaf);
+    put(join(root, "opencode/plugins-v2/config-fragments/reviewer-relay-agents.jsonc"), 0o644, FRAGMENT);
+    return {
+      root,
+      install: join(root, "scripts/install-user-files-v2"),
+      rollback: join(root, "scripts/rollback-v2"),
+      launcher: join(root, "scripts/start-secure-opencode-v2-reviewer"),
+    };
+  }
+
+  const launchInstalled = (launcher: string, home: string, nono: string, credential: string) =>
+    run(["bash", launcher], {
+      cwd: join(rootOf(home), "control"),
+      env: { HOME: home, NONO_BIN: nono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
+    });
+
+  /** A PATH shim earlier than the host binaries, so one step of the installer transaction can be controlled. */
+  function shimDir(name: string, binary: "cp" | "mv" | "sha256sum" | "stat" | "tail" | "mktemp", body: string): string {
+    const dir = join(scratch, `o-shim-${name}`);
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o755);
+    writeFileSync(join(dir, binary), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(dir, binary), 0o755);
+    return dir;
+  }
+  const pathWith = (dir: string) => `${dir}:${stubBin}:${process.env.PATH ?? ""}`;
+  /** Bytes of every managed reviewer destination (plugins, config, manifest pair), for exact before/after comparison. */
+  const managedSnapshot = (home: string) => {
+    // r5-6: the EXACT reviewer plan destinations (plugins, installed reviewer nono profile, staged agent fragment) plus
+    // the owner-projected config as an additional invariant, and the manifest pair.
+    const files = [
+      join(pluginsOf(home), "reviewer-server-isolation.ts"), join(pluginsOf(home), "lib/reviewer-isolation-policy.ts"),
+      join(home, ".config/nono/profiles/opencode-v2-reviewer-secure.json"),
+      join(rootOf(home), "fragments/reviewer-relay-agents.jsonc"),
+      configOf(home), manifestOf(home), anchorOf(home),
+    ];
+    return files.map((file) => `${file}\n${existsSync(file) ? readFileSync(file).toString("base64") : "<absent>"}`).join("\n");
+  };
+
+  test("RED r2-3: BOTH production sides pin the two reviewed source digests independently", () => {
+    const installer = readFileSync(INSTALL, "utf8");
+    const launcher = readFileSync(LAUNCHER, "utf8");
+    for (const { relative, file } of PINNED_SOURCES) {
+      const reviewed = sha256File(file);
+      expect(pinnedDigestIn(installer, relative)).toBe(reviewed);
+      expect(pinnedDigestIn(launcher, relative)).toBe(reviewed);
+    }
+    // Positive control: the scan really extracts a digest rather than matching two `undefined`s.
+    expect(pinnedDigestIn(launcher, PINNED_SOURCES[0]!.relative)).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("RED r2-3: the reviewed inventory with UNREVIEWED bytes is refused by BOTH the launcher and the installer", () => {
+    const driftedLeaf = `${readFileSync(LEAF, "utf8")}// an unreviewed byte\n`;
+    // Launcher side: the import inventory still matches the pinned set; only the bytes differ.
+    const f = fixture("o-pin-leaflaunch", { moduleSource: { leaf: driftedLeaf } });
+    const refusedLaunch = launch(f);
+    expect(refusedLaunch.code).toBe(5);
+    expect(refusedLaunch.err).toMatch(/independently pinned reviewed bytes/);
+    expect(existsSync(f.log)).toBe(false);
+    // Positive control: the reviewed bytes in the same fixture serve.
+    expect(launch(fixture("o-pin-leaflaunch-ok")).code).toBe(0);
+    // Installer side: the same drift in the SOURCE tree refuses BEFORE any write.
+    const tree = treeCopy("pin", { leaf: driftedLeaf });
+    const { home } = installHome("pin-inst");
+    const refusedInstall = run(["bash", tree.install, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(refusedInstall.code).not.toBe(0);
+    expect(refusedInstall.err).toMatch(/independently pinned reviewed bytes/);
+    expect(existsSync(pluginsOf(home))).toBe(false);
+    expect(existsSync(manifestOf(home))).toBe(false);
+    expect(existsSync(journalOf(home))).toBe(false);
+    // Positive control: the reviewed bytes in an otherwise identical tree install.
+    ok(run(["bash", treeCopy("pin-ok").install, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r2-2: a fresh install refuses an unsafe EXISTING ancestor BEFORE any write or journal row", () => {
+    const { home } = installHome("ancestor");
+    const share = join(home, ".local/share");
+    chmodSync(share, 0o775); // an existing, group-writable ancestor of every reviewer destination
+    try {
+      const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toMatch(/group\/other writable/);
+      expect(r.err).toContain(share);
+      // ZERO writes: no plugin tree, no manifest pair, no journal, no operation lock, no backup store.
+      expect(existsSync(pluginsOf(home))).toBe(false);
+      expect(existsSync(manifestOf(home))).toBe(false);
+      expect(existsSync(anchorOf(home))).toBe(false);
+      expect(existsSync(journalOf(home))).toBe(false);
+      expect(existsSync(lockOf(home))).toBe(false);
+      expect(existsSync(join(rootOf(home), "backups"))).toBe(false);
+      // The ancestor's mode is never silently repaired.
+      expect(statSync(share).mode & 0o777).toBe(0o775);
+    } finally {
+      chmodSync(share, 0o755);
+    }
+    // Positive control: the identical home installs once the OWNER corrects the ancestor.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(existsSync(manifestOf(home))).toBe(true);
+  });
+
+  test("RED r2-6: ONE shared lock — a held lock refuses BOTH entry points and replaces nothing", () => {
+    const { home, nono, credential } = installHome("lock");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    // The lock lives in owner-controlled state storage; the launcher/installer create it, so the holder does too.
+    mkdirSync(dirname(lockOf(home)), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(lockOf(home)), 0o700);
+    // The holder uses the SAME protocol as the launcher: an inherited fd plus a non-blocking flock.
+    const held = (cmd: string[], cwd?: string) => run(
+      ["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98; shift; exec "$@"', "bash", lockOf(home), ...cmd],
+      { cwd, env: { ...env(home), NONO_BIN: nono, Q178_REVIEWER_CREDENTIAL_FILE: credential } },
+    );
+    const installer = held(["bash", INSTALL, "--mode", "reviewer", "--apply"]);
+    expect(installer.code).not.toBe(0);
+    expect(installer.err).toMatch(/another reviewer operation/);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    // The launcher refuses at the SAME lock, before measurement and before any serve.
+    const launcherRun = held(["bash", defaultLauncher()], join(rootOf(home), "control"));
+    expect(launcherRun.code).toBe(3);
+    expect(launcherRun.err).toMatch(/another reviewer operation/);
+    expect(existsSync(nonoRan(home))).toBe(false);
+    // Positive control: with the lock free the same launcher serves.
+    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    expect(existsSync(nonoRan(home))).toBe(true);
+  });
+
+  test("RED r2-6: the installer HOLDS the lock across its transaction (a nested launcher start is refused mid-apply)", () => {
+    const { home, nono, credential } = installHome("lock-mid");
+    const marker = join(home, "lock-probe.log");
+    const nestedErr = join(home, "nested-launcher.err");
+    const shim = shimDir("lock-mid", "cp", [
+      'case "$*" in',
+      "  *q178-reviewer-manifest-v1*)",
+      `    if flock -n "${lockOf(home)}" true 2>/dev/null; then printf 'FREE\\n' >> "${marker}"; else printf 'BUSY\\n' >> "${marker}"; fi`,
+      `    ( cd "${join(rootOf(home), "control")}" && HOME="${home}" NONO_BIN="${nono}" Q178_REVIEWER_CREDENTIAL_FILE="${credential}" bash "${defaultLauncher()}" ) 2>"${nestedErr}"`,
+      `    printf 'LAUNCH_EXIT=%s\\n' "$?" >> "${marker}"`,
+      "    ;;",
+      "esac",
+      'exec /bin/cp "$@"',
+    ].join("\n"));
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } }));
+    const probe = readFileSync(marker, "utf8");
+    expect(probe).toContain("BUSY"); // the installer's lock was held at this exact step
+    expect(probe).toContain("LAUNCH_EXIT=3"); // and the nested start was refused because of it
+    expect(readFileSync(nestedErr, "utf8")).toMatch(/another reviewer operation/);
+    // Positive control: after the transaction the same launcher serves (the lock was released) and the pair is installed.
+    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r2-7: a SECOND-copy backup failure leaves BOTH old bytes, no journal row and no staged file", () => {
+    const { home } = installHome("backup2");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    chmodSync(anchorOf(home), 0o200); // unreadable, so ITS backup cannot be prepared
+    let refused: { code: number; out: string; err: string };
+    try {
+      refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+    } finally {
+      chmodSync(anchorOf(home), 0o644);
+    }
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could not back up/);
+    // ALL backups precede the first rename, so nothing was replaced: both copies keep their old bytes.
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    expect(readdirSync(dirname(manifestOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect(readdirSync(dirname(anchorOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    // Positive control: the same drifted input publishes once the anchor is readable again.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+    expect(readFileSync(manifestOf(home))).not.toEqual(oldBytes);
+  });
+
+  test("RED r2-7: a SECOND-rename failure restores the first copy and keeps both at their old bytes", () => {
+    const { home } = installHome("rename2");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    const shim = shimDir("rename2", "mv", ['case "$*" in', "  *q178-reviewer-manifest-v1.anchor) exit 1 ;;", "esac", 'exec /bin/mv "$@"'].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could not publish/);
+    expect(refused.err).toMatch(/the pair was restored/);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    expect(readdirSync(dirname(manifestOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect(readdirSync(dirname(anchorOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    // Positive control: without the shim the same drifted input publishes both copies.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+    expect(readFileSync(manifestOf(home))).not.toEqual(oldBytes);
+  });
+
+  test("RED r2-7: no PARTIAL pair row — a failure preparing the SECOND row restores both copies and adds none", () => {
+    const { home } = installHome("journal-row2");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    const sizeBefore = statSync(journalOf(home)).size;
+    driftMeasuredInput(home);
+    // The SECOND copy's row data (its backup digest) cannot be computed. The old row-at-a-time writer had already
+    // appended the first row by then and left it behind; ONE guarded update commits neither.
+    const shim = shimDir("journal-row2", "sha256sum", ["case \"$*\" in", "  *q178-reviewer-manifest-v1.anchor*) exit 1 ;;", "esac", 'exec /usr/bin/sha256sum "$@"'].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/backup|journal/i);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore); // never one of the two rows
+    expect(statSync(journalOf(home)).size).toBe(sizeBefore);
+    // Positive control: the same drifted input commits BOTH rows once the digest step works.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r2-7: ONE guarded journal update — an unwritable journal restores both copies and adds no row", () => {
+    const { home } = installHome("journal");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    const sizeBefore = statSync(journalOf(home)).size;
+    driftMeasuredInput(home);
+    chmodSync(journalOf(home), 0o400); // the ONE append cannot land
+    let refused: { code: number; out: string; err: string };
+    try {
+      refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+    } finally {
+      chmodSync(journalOf(home), 0o600);
+    }
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/journal/i);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(statSync(journalOf(home)).size).toBe(sizeBefore); // never one row of the pair
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    // Positive control: the same drifted input publishes both rows once the journal is writable.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r2-7(e): a mode-drifted manifest never blocks --list-plan, and rollback still recovers the rest", () => {
+    const { home } = installHome("rollback-drift");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    chmodSync(anchorOf(home), 0o666); // apply-only mode drift, bytes unchanged
+    const list = run(["bash", INSTALL, "--mode", "reviewer", "--list-plan"], { env: env(home) });
+    expect(list.code).toBe(0);
+    expect(list.out).toContain(".q178-reviewer-manifest-v1.anchor");
+    const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(rolled.code).toBe(0);
+    expect(rolled.out).not.toMatch(/cannot derive/);
+    // The other journaled destinations are still recovered...
+    expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
+    expect(existsSync(join(pluginsOf(home), "lib/reviewer-isolation-policy.ts"))).toBe(false);
+    // ...and the fresh-install manifest pair (no recorded backup) is reversed PER DESTINATION: the safe copy is
+    // removed while the mode-drifted anchor is REFUSED and kept in place for the owner.
+    expect(existsSync(manifestOf(home))).toBe(false);
+    expect(existsSync(anchorOf(home))).toBe(true);
+    expect(rolled.out).toMatch(/group\/other writable/);
+  });
+
+  test("RED r2-GAP: the manifest binds the reviewed LAUNCHER bytes, and post-install policy drift refuses", () => {
+    const tree = treeCopy("launch-policy");
+    const { home, nono, credential } = installHome("launch-policy");
+    ok(run(["bash", tree.install, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(JSON.parse(readFileSync(manifestOf(home), "utf8")).launchPolicy.launcherSha256).toBe(sha256File(tree.launcher));
+    expect(launchInstalled(tree.launcher, home, nono, credential).code).toBe(0);
+    const before = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    const reviewed = readFileSync(tree.launcher, "utf8");
+    writeFileSync(tree.launcher, `${reviewed}# an unreviewed launch-policy edit\n`);
+    chmodSync(tree.launcher, 0o755);
+    const refused = launchInstalled(tree.launcher, home, nono, credential);
+    expect(refused.code).toBe(5);
+    expect(refused.err).toMatch(/launcher differs from the reviewer manifest|launch\/discovery policy/);
+    // The refusal never rewrote the pair or the journal.
+    expect(readFileSync(manifestOf(home))).toEqual(before);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    // Positive control: restoring the reviewed launcher bytes serves again against the SAME pair.
+    writeFileSync(tree.launcher, reviewed);
+    chmodSync(tree.launcher, 0o755);
+    expect(launchInstalled(tree.launcher, home, nono, credential).code).toBe(0);
+  });
+
+  test("RED r3-6a: ONE canonical operation-lock path, never an ambient override; HOME relocation only", () => {
+    const conf = readFileSync(CONF, "utf8");
+    expect(conf).not.toContain("Q178_REVIEWER_APPLY_LOCK");
+    // Positive control: the canonical spelling is present verbatim.
+    expect(conf).toContain('V2R_APPLY_LOCK="$HOME/.local/state/opencode-sandbox/q178-reviewer-apply.lock"');
+    // Sourcing the conf under two different HOMEs yields each home's canonical path, so tests relocate the lock by
+    // moving HOME rather than by overriding the path.
+    const probe = (home: string) => run(["bash", "-c", 'source "$1"; printf "%s" "$V2R_APPLY_LOCK"', "bash", CONF], { env: { HOME: home } });
+    const first = join(scratch, "lock-home-a");
+    const second = join(scratch, "lock-home-b");
+    expect(probe(first).out).toBe(lockOf(first));
+    expect(probe(second).out).toBe(lockOf(second));
+    expect(probe(first).out).not.toBe(probe(second).out);
+  });
+
+  test("RED r3-6b: reviewer rollback --apply takes the shared lock before the journal; list/dry-run stay lock-free", () => {
+    const { home } = installHome("rollback-lock");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const isolation = join(pluginsOf(home), "reviewer-server-isolation.ts");
+    const manifestBefore = readFileSync(manifestOf(home));
+    const anchorBefore = readFileSync(anchorOf(home));
+    const journalBefore = readFileSync(journalOf(home), "utf8");
+    const managedBefore = managedSnapshot(home);
+    const held = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98; shift; exec "$@"', "bash", lockOf(home), "bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(held.code).not.toBe(0);
+    expect(held.out).toMatch(/another reviewer operation/);
+    expect(managedSnapshot(home)).toBe(managedBefore); // r4-6: EVERY managed destination, not just the manifest pair
+    expect(readFileSync(manifestOf(home))).toEqual(manifestBefore);
+    expect(readFileSync(anchorOf(home))).toEqual(anchorBefore);
+    // A refused run adds no managed edit and no journal row for EITHER mode (bytes asserted above, rows here).
+    const rowsOf = (text: string, mode: string) => text.split("\n").filter((row) => row.startsWith(`install\t${mode}\t`)).length;
+    expect(readFileSync(journalOf(home), "utf8")).toBe(journalBefore);
+    expect(rowsOf(journalBefore, "reviewer")).toBeGreaterThan(0); // positive control: rows really exist
+    expect(rowsOf(journalBefore, "main")).toBe(0);
+    // List-plan and the default dry-run are read-only and must not need the lock.
+    expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--list-plan"], { env: env(home) }).code).toBe(0);
+    expect(run(["bash", ROLLBACK, "--mode", "reviewer"], { env: env(home) }).code).toBe(0);
+    // Positive control: the same apply succeeds once the lock is free.
+    expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+  });
+
+  test("RED r3-6c: the trusted launcher keeps the lock, the serving child never inherits it, and it is re-acquirable", async () => {
+    const { home, nono, credential } = installHome("lifetime");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const ready = join(home, "nono-serve.ready");
+    const release = join(home, "nono-serve.release");
+    const selfFds = join(home, "nono-self-fds.txt");
+    const parentFds = join(home, "nono-parent-fds.txt");
+    // The fake nono models a serving generation: it records its own and its trusted parent's descriptors, signals
+    // readiness, then holds until released (bounded, so a hung test can never wait forever).
+    writeFileSync(nono, [
+      "#!/bin/sh",
+      'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
+      `for fd in /proc/$$/fd/*; do readlink "$fd" 2>/dev/null; done > "${selfFds}"`, // the fake's OWN fd dir ($$), not readlink's /proc/self
+      'ppid=$(sed -n \'s/^PPid:[[:space:]]*//p\' "/proc/$$/status")',
+      `for fd in /proc/$ppid/fd/*; do readlink "$fd" 2>/dev/null; done > "${parentFds}"`,
+      `: > "${ready}"`,
+      "i=0",
+      `while [ ! -e "${release}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 124; sleep 0.05; done`,
+      "exit 0",
+    ].join("\n"));
+    chmodSync(nono, 0o755);
+    let child: ReturnType<typeof Bun.spawn> | null = null;
+    try {
+      child = Bun.spawn(["bash", defaultLauncher()], {
+        cwd: join(rootOf(home), "control"),
+        env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: home, NONO_BIN: nono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const deadline = Date.now() + 5000;
+      while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(ready)).toBe(true);
+      expect(child.exitCode).toBeNull();
+      const childTargets = readFileSync(selfFds, "utf8");
+      const parentTargets = readFileSync(parentFds, "utf8");
+      // Positive control: the TRUSTED launcher (parent) really holds the lock descriptor...
+      expect(parentTargets).toContain(lockOf(home));
+      // ...while the served child does not inherit it.
+      expect(childTargets).not.toContain(lockOf(home));
+      expect(childTargets.trim().length).toBeGreaterThan(0);
+      // A reviewer apply is refused while the generation serves: no bytes and no journal row (either mode) change.
+      const manifestBefore = readFileSync(manifestOf(home));
+      const journalBefore = readFileSync(journalOf(home));
+      const managedBefore = managedSnapshot(home);
+      driftMeasuredInput(home);
+      const managedDrifted = managedSnapshot(home);
+      const installer = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+      expect(installer.code).not.toBe(0);
+      expect(installer.err).toMatch(/another reviewer operation/);
+      expect(managedSnapshot(home)).toBe(managedDrifted); // refused: no managed destination changed (only the test's own drift)
+      expect(managedDrifted).not.toBe(managedBefore); // positive control: the drift really changed a managed byte
+      expect(readFileSync(manifestOf(home))).toEqual(manifestBefore);
+      expect(readFileSync(anchorOf(home))).toEqual(manifestBefore);
+      expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+      // ...and for EITHER mode: rows are unchanged, and main mode has none in a reviewer-only home.
+      const rowsOfText = (text: string, mode: string) => text.split("\n").filter((row) => row.startsWith(`install\t${mode}\t`)).length;
+      const journalText = readFileSync(journalOf(home), "utf8");
+      expect(rowsOfText(journalText, "reviewer")).toBe(rowsOfText(journalBefore.toString(), "reviewer"));
+      expect(rowsOfText(journalText, "main")).toBe(0);
+      expect(rowsOfText(journalBefore.toString(), "reviewer")).toBeGreaterThan(0); // positive control: rows exist
+      // Rollback --apply is refused at the SAME lock before it reads the journal; list/dry-run stay lock-free.
+      const rollback = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+      expect(rollback.code).not.toBe(0);
+      expect(rollback.out).toMatch(/another reviewer operation/);
+      expect(managedSnapshot(home)).toBe(managedDrifted);
+      expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(true);
+      expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+      expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--list-plan"], { env: env(home) }).code).toBe(0);
+      expect(run(["bash", ROLLBACK, "--mode", "reviewer"], { env: env(home) }).code).toBe(0);
+    } finally {
+      writeFileSync(release, "release\n");
+      if (child) {
+        const deadline = Date.now() + 5000;
+        while (child.exitCode === null && Date.now() < deadline) await Bun.sleep(20);
+        if (child.exitCode === null) child.kill();
+        await child.exited;
+      }
+    }
+    // The child exited with its own status and released the lock; the SAME lock is re-acquirable.
+    expect(child!.exitCode).toBe(0);
+    const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
+    expect(reacquire.code).toBe(0);
+  });
+
+  test("RED r3-7: a failed journal stat REFUSES and restores both copies (never a zero-length fallback)", () => {
+    const { home } = installHome("journal-stat");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    const journalBefore = readFileSync(journalOf(home));
+    driftMeasuredInput(home);
+    const shim = shimDir("journal-stat", "stat", [
+      'case "$*" in',
+      "  *install-journal-v2.tsv*) exit 1 ;;",
+      "esac",
+      'exec /usr/bin/stat "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/journal/i);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    // Positive control: without the shim the same drifted input publishes both copies.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).not.toEqual(oldBytes);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r3-7: a failed journal READBACK leaves the restored pair AND the written rows for rollback to refuse", () => {
+    const { home } = installHome("journal-readback");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    const shim = shimDir("journal-readback", "tail", [
+      'case "$*" in',
+      "  *install-journal-v2.tsv*) printf 'unverified\\n'; exit 0 ;;",
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/journal|verified/i);
+    // The pair is restored, but the written rows are LEFT IN PLACE (no truncate): journal recovery is not rolled back.
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
+    // Rollback therefore refuses the mismatched manifest destinations (live bytes != last row) and recovers the rest.
+    const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(rolled.code).toBe(0);
+    expect(rolled.out).toMatch(/DRIFT .*differ from the install journal digest/);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
+  });
+  test("RED r4-2: rollback --apply refuses an unsafe lock-directory ancestor before opening the lock; nothing changes", () => {
+    const { home } = installHome("rollback-ancestor");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const stateParent = join(home, ".local/state");
+    const lockDir = join(home, ".local/state/opencode-sandbox");
+    const managedBefore = managedSnapshot(home);
+    const journalBefore = readFileSync(journalOf(home));
+    for (const unsafe of [stateParent, lockDir]) {
+      chmodSync(unsafe, 0o775); // group-writable ancestor of the lock path
+      const refused = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+      expect(refused.code).not.toBe(0);
+      expect(refused.out).toMatch(/lock ancestor is group\/other writable/);
+      expect(refused.out).not.toMatch(/another reviewer operation/); // refused on identity, never reached the flock
+      expect(managedSnapshot(home)).toBe(managedBefore);
+      expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+      chmodSync(unsafe, unsafe === stateParent ? 0o755 : 0o700);
+    }
+    // Positive control: with the chain owner-controlled again the same apply recovers.
+    ok(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
+  });
+
+  test("RED r5-3: a child that exits 127 the moment the forwarded TERM lands still propagates 127 (not the interruption status)", async () => {
+    const { home, nono, credential } = installHome("signal-immediate-127");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const ready = join(home, "nono-serve.ready");
+    writeFileSync(nono, [
+      "#!/bin/sh",
+      'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
+      "trap 'exit 127' TERM",
+      `: > "${ready}"`,
+      "i=0",
+      'while [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done',
+      "exit 124",
+    ].join("\n"));
+    chmodSync(nono, 0o755);
+    const child = Bun.spawn(["bash", defaultLauncher()], {
+      cwd: join(rootOf(home), "control"),
+      env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: home, NONO_BIN: nono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      let deadline = Date.now() + 5000;
+      while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(ready)).toBe(true);
+      child.kill("SIGTERM");
+      deadline = Date.now() + 10000;
+      while (child.exitCode === null && Date.now() < deadline) await Bun.sleep(20);
+      expect(child.exitCode).toBe(127);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+
+  test("RED r5-2: rollback --apply validates the EXISTING prefix before any mkdir; an unsafe ancestor with a missing descendant creates nothing", () => {
+    const { home } = installHome("rollback-ancestor-missing");
+    const local = join(home, ".local");
+    expect(existsSync(join(local, "state"))).toBe(false); // the lock directory chain is entirely missing below .local
+    chmodSync(local, 0o775); // group-writable EXISTING ancestor
+    const refused = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(refused.code).not.toBe(0);
+    expect(refused.out).toMatch(/lock ancestor is group\/other writable/);
+    expect(existsSync(join(local, "state"))).toBe(false);
+    expect(existsSync(join(local, "state/opencode-sandbox"))).toBe(false);
+    // Positive control: with the ancestor owner-controlled the same run creates the chain (mode 0700) and proceeds.
+    chmodSync(local, 0o755);
+    ok(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(statSync(join(local, "state/opencode-sandbox")).mode & 0o777).toBe(0o700);
+  });
+
+  // r5-3: 127 is a legitimate child status; the 127 case must propagate exactly like any other.
+  for (const [signal, childStatus] of [["TERM", 37], ["INT", 37], ["TERM", 127]] as const) {
+    test(`RED r4-3/r4-6/r5-6: a forwarded ${signal} keeps the lock through the child's delayed exit and propagates its real status ${childStatus}`, async () => {
+      const { home, nono, credential } = installHome(`signal-${signal.toLowerCase()}-${childStatus}`);
+      ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+      const ready = join(home, "nono-serve.ready");
+      const received = join(home, "nono-serve.received");
+      const finish = join(home, "nono-serve.finish");
+      const fds = join(home, "nono-self-fds.txt");
+      const pidFile = join(home, "nono-serve.pid");
+      // The fake records WHICH signal reached it, then delays its exit until the test says so (bounded), then exits 37.
+      writeFileSync(nono, [
+        "#!/bin/sh",
+        'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
+        `trap 'echo TERM >> "${received}"' TERM`,
+        `trap 'echo INT >> "${received}"' INT`,
+        `echo $$ > "${pidFile}"`,
+        `for fd in /proc/$$/fd/*; do readlink "$fd" 2>/dev/null; done > "${fds}"`,
+        `: > "${ready}"`,
+        "i=0",
+        `while [ ! -e "${received}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 124; sleep 0.05; done`,
+        "i=0",
+        `while [ ! -e "${finish}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 125; sleep 0.05; done`,
+        `exit ${childStatus}`,
+      ].join("\n"));
+      chmodSync(nono, 0o755);
+      const child = Bun.spawn(["bash", defaultLauncher()], {
+        cwd: join(rootOf(home), "control"),
+        env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: home, NONO_BIN: nono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
+        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      try {
+        let deadline = Date.now() + 5000;
+        while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
+        expect(existsSync(ready)).toBe(true);
+        // The fake's real fd directory carries no lock descriptor.
+        expect(readFileSync(fds, "utf8")).not.toContain(lockOf(home));
+        const fakePid = readFileSync(pidFile, "utf8").trim();
+        child.kill(signal === "TERM" ? "SIGTERM" : "SIGINT");
+        deadline = Date.now() + 5000;
+        while (!existsSync(received) && Date.now() < deadline) await Bun.sleep(20);
+        expect(existsSync(received)).toBe(true);
+        // r4-3 documented disposition: the launcher forwards BOTH TERM and INT as TERM (INT is ignored in an async child).
+        expect(readFileSync(received, "utf8").trim().split("\n")).toEqual(["TERM"]);
+        // DURING the delay: the child is still alive, the launcher is still alive, and the lock is still held.
+        await Bun.sleep(300);
+        expect(existsSync(`/proc/${fakePid}`)).toBe(true);
+        expect(child.exitCode).toBeNull();
+        const contended = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
+        expect(contended.code).toBe(98);
+        const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+        expect(refused.code).not.toBe(0);
+        expect(refused.err).toMatch(/another reviewer operation/);
+        // Let the child finish; the launcher must exit with ITS status, not an interruption status.
+        writeFileSync(finish, "finish\n");
+        deadline = Date.now() + 5000;
+        while (child.exitCode === null && Date.now() < deadline) await Bun.sleep(20);
+        expect(child.exitCode).toBe(childStatus);
+      } finally {
+        writeFileSync(finish, "finish\n");
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+      }
+      // After the child is reaped the SAME lock is re-acquirable.
+      expect(existsSync(`/proc/${readFileSync(pidFile, "utf8").trim()}`)).toBe(false);
+      const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
+      expect(reacquire.code).toBe(0);
+    });
+  }
+
+  test("RED r4-4: a journal readback that exits non-zero with MATCHING bytes is refused; the pair is restored, rows and the main row stay", () => {
+    const { home } = installHome("journal-readback-status");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const mainRow = `install\tmain\t${join(home, "unrelated-main-dest")}\t${"a".repeat(64)}\t-\t-\n`;
+    appendFileSync(journalOf(home), mainRow);
+    const oldBytes = readFileSync(manifestOf(home));
+    const journalBefore = readFileSync(journalOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    const shim = shimDir("journal-readback-status", "tail", [
+      'case "$*" in',
+      '  *install-journal-v2.tsv*) /usr/bin/tail "$@"; exit 1 ;;',
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/read back and verified/);
+    expect(refused.err).not.toMatch(/all or nothing|committed together or not at all/);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    // No truncation: every pre-existing journal byte (including the main row) survives as a prefix.
+    const journalAfter = readFileSync(journalOf(home));
+    expect(journalAfter.subarray(0, journalBefore.length)).toEqual(journalBefore);
+    expect(readFileSync(journalOf(home), "utf8")).toContain(mainRow);
+    expect(pairRows(home)).toHaveLength(rowsBefore + 2);
+    // Positive control: without the shim the same drifted input publishes both copies.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r5-4: a journal readback that differs only by the trailing newline is refused (raw bytes, not shell strings)", () => {
+    const { home } = installHome("journal-readback-newline");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const journalBefore = readFileSync(journalOf(home));
+    driftMeasuredInput(home);
+    const shim = shimDir("journal-readback-newline", "tail", [
+      'case "$*" in',
+      '  *install-journal-v2.tsv*) /usr/bin/tail "$@" | /usr/bin/head -c -1; exit 0 ;;',
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/read back and verified/);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    // Positive control: without the shim the same drifted input publishes.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  // ── r6: readback scratch files live in the owner-controlled state directory, every allocation is cleaned up ──────────
+  const scratchLeft = (home: string) => readdirSync(join(home, ".local/state/opencode-sandbox")).filter((n) => n.startsWith(".reviewer-"));
+
+  test("RED r6-A: with TMPDIR set to a group-writable (0777) directory no scratch file is created there; the readback uses the state dir", () => {
+    const { home } = installHome("tmpdir-scratch");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    driftMeasuredInput(home);
+    const hostile = join(scratch, "o-hostile-tmpdir");
+    mkdirSync(hostile, { recursive: true });
+    chmodSync(hostile, 0o777);
+    const seen = join(home, "readback-listing.txt");
+    // At readback time, record which scratch files exist in the state dir.
+    const shim = shimDir("tmpdir-scratch", "tail", [
+      'case "$*" in',
+      `  *install-journal-v2.tsv*) /bin/ls -A "${join(home, ".local/state/opencode-sandbox")}" > "${seen}" ;;`,
+      "esac",
+      'exec /usr/bin/tail "$@"',
+    ].join("\n"));
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), TMPDIR: hostile, PATH: pathWith(shim) } }));
+    expect(readdirSync(hostile)).toEqual([]);
+    expect(readFileSync(seen, "utf8")).toMatch(/\.reviewer-expected\./);
+    expect(readFileSync(seen, "utf8")).toMatch(/\.reviewer-readback\./);
+    expect(scratchLeft(home)).toEqual([]);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r6-B: a failing SECOND mktemp removes the first scratch file; the pair is restored and the rows stay", () => {
+    const { home } = installHome("second-mktemp");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const journalBefore = readFileSync(journalOf(home));
+    driftMeasuredInput(home);
+    const shim = shimDir("second-mktemp", "mktemp", [
+      'case "$*" in',
+      "  *reviewer-readback*) exit 1 ;;",
+      "esac",
+      'exec /usr/bin/mktemp "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/temporary files to verify/);
+    expect(scratchLeft(home)).toEqual([]);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) })); // positive control
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r6-B: a failing expected-row WRITE takes the same restoration path and leaves no scratch file", () => {
+    const { home } = installHome("expected-write");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    const journalBefore = readFileSync(journalOf(home));
+    driftMeasuredInput(home);
+    // The "expected" scratch path is a symlink to /dev/full, so the explicit write fails with ENOSPC.
+    const shim = shimDir("expected-write", "mktemp", [
+      'case "$*" in',
+      "  *reviewer-expected*)",
+      `    p="${join(home, ".local/state/opencode-sandbox")}/.reviewer-expected.fail"`,
+      '    /bin/ln -s /dev/full "$p" || exit 1',
+      '    printf "%s\\n" "$p"; exit 0 ;;',
+      "esac",
+      'exec /usr/bin/mktemp "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could not write the expected reviewer manifest rows/);
+    expect(scratchLeft(home)).toEqual([]);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(readFileSync(journalOf(home)).subarray(0, journalBefore.length)).toEqual(journalBefore);
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) })); // positive control
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r6-C: an older bash refuses the serve path BEFORE any runtime directory, profile validation or starting log", () => {
+    const { home, nono, credential } = installHome("old-bash");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    // BASH_VERSINFO is readonly, so the fake-old-bash fixture is a launcher COPY whose version array is renamed to a
+    // shim array pinned to 4.4: the SAME check expression runs against an old version.
+    const text = readFileSync(LAUNCHER, "utf8");
+    const patched = text.replace(/BASH_VERSINFO/g, "FAKE_BASH_VERSINFO").replace(/^(#!.*\n)/, "$1FAKE_BASH_VERSINFO=(4 4 0 0 release x)\n");
+    expect(patched).not.toBe(text);
+    const oldLauncher = repoCopyWith("old-bash", patched, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+    const location = join(rootOf(home), "location");
+    rmSync(location, { recursive: true, force: true });
+    const refused = launchInstalled(oldLauncher, home, nono, credential);
+    expect(refused.code).toBe(6);
+    expect(refused.err).toMatch(/bash 5\.1 or newer/);
+    expect(refused.out).not.toMatch(/starting the dedicated reviewer server/);
+    expect(existsSync(location)).toBe(false); // runtime-directory creation never ran
+    expect(existsSync(nonoRan(home))).toBe(false);
+    expect(existsSync(nonoValidated(home))).toBe(false); // r7-C: no profile validation ...
+    expect(existsSync(nonoDryRan(home))).toBe(false); // ... and no dry-run
+    // Positive control: the unpatched launcher passes the same gate and creates the runtime directories.
+    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    expect(existsSync(location)).toBe(true);
+    expect(existsSync(nonoValidated(home))).toBe(true); // r7-C: the control really validates ...
+    expect(existsSync(nonoDryRan(home))).toBe(true); // ... and dry-runs
+  });
+
+  // ── r7-A: reviewer state directory must be the canonical one, created component by component ─────────────────────
+  const canonicalState = (home: string) => join(home, ".local/state/opencode-sandbox");
+  const underUmask = (umask: string) => ["bash", "-c", `umask ${umask}; exec bash "$@"`, "umask-wrapper"];
+
+  test("RED r7-A: a reviewer apply with a nested non-canonical BROKER_STATE_DIR is refused before any write", () => {
+    const { home } = installHome("r7-noncanonical");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    driftMeasuredInput(home);
+    const snapshotBefore = managedSnapshot(home);
+    const manifestBefore = readFileSync(manifestOf(home));
+    const anchorBefore = readFileSync(anchorOf(home));
+    const journalBefore = readFileSync(journalOf(home));
+    const nested = join(home, "alt/deep/state");
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), BROKER_STATE_DIR: nested } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/BROKER_STATE_DIR/);
+    expect(existsSync(join(home, "alt"))).toBe(false); // no directory created
+    expect(managedSnapshot(home)).toBe(snapshotBefore); // r8-B1: no managed destination changed
+    expect(readFileSync(manifestOf(home))).toEqual(manifestBefore);
+    expect(readFileSync(anchorOf(home))).toEqual(anchorBefore);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+    // Positive control: the canonical state dir (explicit spelling) still applies.
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), BROKER_STATE_DIR: canonicalState(home) } }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r8-A: a reviewer apply with an explicitly EMPTY BROKER_STATE_DIR is refused and writes nothing", () => {
+    const { home } = installHome("r8-empty-state");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    driftMeasuredInput(home);
+    const snapshotBefore = managedSnapshot(home);
+    const journalBefore = readFileSync(journalOf(home));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home), BROKER_STATE_DIR: "" } });
+    expect(refused.code).toBe(1);
+    expect(refused.err).toMatch(/BROKER_STATE_DIR/);
+    expect(managedSnapshot(home)).toBe(snapshotBefore);
+    expect(readFileSync(journalOf(home))).toEqual(journalBefore);
+    // Positive control: with the variable genuinely unset, the same apply succeeds.
+    const { BROKER_STATE_DIR: _unused, ...unsetEnv } = env(home);
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: unsetEnv }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("RED r7-A: a fresh canonical state dir under umask 0002 leaves no group/other-writable component under HOME", () => {
+    const { home } = installHome("r7-fresh-umask");
+    rmSync(join(home, ".local/state"), { recursive: true, force: true });
+    expect(existsSync(join(home, ".local/state"))).toBe(false);
+    ok(run([...underUmask("0002"), INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    for (const dir of [join(home, ".local/state"), canonicalState(home)]) {
+      expect(statSync(dir).mode & 0o022).toBe(0);
+    }
+    expect(statSync(canonicalState(home)).mode & 0o777).toBe(0o700);
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
+  });
+
+  test("r7-A control: MAIN mode with a BROKER_STATE_DIR override still uses it (behaviour unchanged)", () => {
+    const home = join(scratch, "o-inst-r7-main-override");
+    mkdirSync(home, { recursive: true });
+    chmodSync(home, 0o700);
+    const override = join(home, "main-state");
+    const applied = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, BROKER_STATE_DIR: override } });
+    expect(applied.code).toBe(0); // r8-B3: the install itself succeeded
+    expect(applied.err).not.toMatch(/BROKER_STATE_DIR/);
+    expect(existsSync(join(override, "install-journal-v2.tsv"))).toBe(true);
+    expect(existsSync(canonicalState(home))).toBe(false);
+  });
+
+  for (const badMode of ["zz", ""]) {
+    test(`RED r4-5: an invalid manifest-destination mode (${JSON.stringify(badMode)}) skips only that destination; the rest recovers`, () => {
+      const { home } = installHome(`bad-mode-${badMode === "" ? "empty" : badMode}`);
+      ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+      const shim = shimDir(`bad-mode-${badMode === "" ? "empty" : badMode}`, "stat", [
+        'case "$*" in',
+        `  *%a*.q178-reviewer-manifest-v1.anchor*) printf '%s\\n' '${badMode}'; exit 0 ;;`,
+        "esac",
+        'exec /usr/bin/stat "$@"',
+      ].join("\n"));
+      const anchorBefore = readFileSync(anchorOf(home));
+      const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
+      expect(rolled.code).toBe(0);
+      expect(rolled.out).toMatch(/REFUSE .*anchor: the reviewer manifest destination (reported an invalid mode|could not read)/);
+      // Only the unverifiable destination is skipped...
+      expect(existsSync(anchorOf(home))).toBe(true);
+      expect(readFileSync(anchorOf(home))).toEqual(anchorBefore);
+      // ...the others are still recovered.
+      expect(existsSync(manifestOf(home))).toBe(false);
+      expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
+      expect(existsSync(join(pluginsOf(home), "lib/reviewer-isolation-policy.ts"))).toBe(false);
+    });
+  }
+});

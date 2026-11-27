@@ -2,6 +2,10 @@
 #
 # rollback-v2 - reverse scripts/install-user-files-v2 (docs/recovery.md; Q178 S2). Default is --dry-run; --apply acts.
 #
+# S2a-1 fix r3-6b: a reviewer --apply takes the SAME canonical, non-blocking operation lock the installer and the launcher
+# share, BEFORE the journal is read, and refuses while a start/install/serving generation holds it. `--list-plan` and the
+# default dry-run stay lock-free and read-only; this script never stops or waits for anything.
+#
 # ONE code path for both roots: the journal's first column selects the root, so `--mode reviewer` reverses exactly the
 # reviewer-managed bytes and `--mode main` the main ones. For EVERY journal entry:
 #   * the destination is first intersected with the INSTALLER'S OWN side-effect-free per-mode plan
@@ -63,6 +67,61 @@ REVIEWER_BACKUP_DIR=""
 if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
 
 log() { echo "[rollback-v2] $*"; }
+
+# S2a-1 fix r3-6b: reviewer recovery REPLACES/REMOVES the same measured inputs a running generation serves, so `--apply`
+# takes the SAME canonical, non-blocking operation lock the installer and the launcher share, BEFORE the journal is even
+# read. A held lock refuses the whole run and nothing is reversed; this script never stops or waits for anything.
+# `--list-plan` and the default dry-run are read-only planning and stay LOCK-FREE.
+# The lock's identity is verified: path, symlink freedom, every ancestor owner-owned and not group/other writable (r4-2),
+# and a regular owner-owned owner-private lock file. Repairing an unsafe tree is the INSTALLER's job; recovery refuses it.
+acquire_reviewer_operation_lock() {
+  local lock="$V2R_APPLY_LOCK" dir cursor="$HOME" relative part mode owner
+  local -a parts
+  command -v flock >/dev/null 2>&1 || { log "REFUSE: flock is unavailable; the reviewer operation lock cannot be established (fail closed)"; return 1; }
+  [[ "$lock" == /* ]] || { log "REFUSE: the reviewer operation lock must be an absolute path: $lock"; return 1; }
+  dir="$(dirname -- "$lock")"
+  symlink_component "$lock" && { log "REFUSE: the reviewer operation lock is reached through a symlinked path component ($SYMLINK_COMPONENT)"; return 1; }
+  [[ "$dir" == "$HOME"/* ]] || { log "REFUSE: the reviewer operation lock is outside the owner-controlled base $HOME: $dir"; return 1; }
+  relative="${dir#"$HOME"}"
+  IFS=/ read -r -a parts <<<"$relative"
+  # S2a-1 fix r5-2: HOME and then every component are verified BEFORE descending: an EXISTING component is validated, and a
+  # MISSING one is created (explicit 0700) and verified only after its parent passed. The existing prefix always precedes the
+  # missing suffix, so a refused run never creates anything beneath an unvalidated parent.
+  check_lock_ancestor() { # path -> 0 when a real, owner-owned, non-group/other-writable directory
+    local node="$1" node_owner node_mode
+    [[ -d "$node" && ! -L "$node" ]] || { log "REFUSE: the reviewer lock directory is not a real directory: $node"; return 1; }
+    node_owner="$(stat -c '%u' -- "$node" 2>/dev/null)" && node_mode="$(stat -c '%a' -- "$node" 2>/dev/null)" \
+      || { log "REFUSE: could not verify the reviewer lock ancestor $node (fail closed)"; return 1; }
+    [[ "$node_owner" == "$EUID" ]] || { log "REFUSE: the reviewer lock ancestor must be owned by you: $node"; return 1; }
+    [[ "$node_mode" =~ ^[0-7]+$ ]] || { log "REFUSE: the reviewer lock ancestor $node reported an invalid mode '$node_mode' (fail closed)"; return 1; }
+    (( (8#${node_mode} & 8#022) == 0 )) || { log "REFUSE: the reviewer lock ancestor is group/other writable (mode 0${node_mode}): $node; make it owner-controlled first - this script never changes it"; return 1; }
+  }
+  check_lock_ancestor "$HOME" || return 1
+  cursor="$HOME"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      mkdir -m 0700 -- "$cursor" || { log "REFUSE: could not create the reviewer lock directory $cursor with an explicit mode"; return 1; }
+    fi
+    check_lock_ancestor "$cursor" || return 1
+  done
+  # S2a-1 fix r4-2: the lock's pathname must keep naming the held inode, so every ancestor (HOME down to the lock directory)
+  # must be owner-owned and not group/other writable (checked above, before and after creation); an unsafe one refuses BEFORE the lock opens.
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || { log "REFUSE: the reviewer operation lock is not a regular file: $lock"; return 1; }
+    [[ "$(stat -c '%u' "$lock")" == "$EUID" ]] || { log "REFUSE: the reviewer operation lock must be owned by you: $lock"; return 1; }
+    mode="$(stat -c '%a' "$lock")"
+    (( (8#${mode} & 8#077) == 0 )) || { log "REFUSE: the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this script never changes it"; return 1; }
+  else
+    ( umask 077; : >"$lock" ) || { log "REFUSE: could not create the reviewer operation lock $lock with an explicit private mode"; return 1; }
+  fi
+  exec {ROLLBACK_LOCK_FD}>>"$lock" || { log "REFUSE: could not open the reviewer operation lock $lock"; return 1; }
+  if ! flock -n "$ROLLBACK_LOCK_FD"; then
+    log "REFUSE: another reviewer operation (an install or a running reviewer generation) holds $lock; refusing to reverse measured inputs (this script never stops anything)"
+    return 1
+  fi
+}
 
 # ── Path evidence: a destination is reachable only through real directory entries ─────────────────────────────────────
 SYMLINK_COMPONENT=""
@@ -142,6 +201,11 @@ in_plan() { # canonical destination
 }
 
 # ── Journal parsing: one pass, last row wins, 3-column legacy rows are main-only removal records ──────────────────────
+# S2a-1 fix r3-6b: an APPLY in reviewer mode takes the shared operation lock BEFORE the journal (or anything else) is
+# read. Planning (`--list-plan`) and the default dry-run stay lock-free and read-only.
+if [[ "$MODE" == "reviewer" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  acquire_reviewer_operation_lock || exit 3
+fi
 declare -A ENTRY_SCHEMA=()
 declare -A ENTRY_DIGEST=()
 declare -A ENTRY_BACKUP=()
@@ -298,6 +362,41 @@ valid_recorded_backup() { # dest backup expected-backup-digest -> 0 when provena
   return 0
 }
 
+# S2a-1 fix r3-7(e) / r3-6: the manifest pair is the reviewer's MEASURED launch input, so rollback re-checks the LIVE
+# owner/mode of a manifest destination before touching it. This is an ACTION check, not plan derivation: the installer's
+# `--list-plan` stays derivable when a manifest mode has drifted, and a drifted destination refuses HERE, per
+# destination, while every other journaled destination is still recovered.
+reviewer_manifest_destination() { # canonical dest -> 0 when this is one of the two manifest destinations
+  local dest="$1" want
+  for want in "$V2R_MANIFEST_PATH" "$V2R_MANIFEST_ANCHOR"; do
+    [[ -n "$want" ]] && [[ "$dest" == "$(realpath -m -- "$want")" ]] && return 0
+  done
+  return 1
+}
+
+require_safe_manifest_destination() { # dest label
+  local dest="$1" mode
+  local owner
+  # S2a-1 fix r4-5: both stats must succeed and the mode must be valid octal; otherwise skip ONLY this destination.
+  if ! owner="$(stat -c '%u' -- "$dest" 2>/dev/null)" || ! mode="$(stat -c '%a' -- "$dest" 2>/dev/null)"; then
+    log "REFUSE $dest: could not read the reviewer manifest destination's owner and mode; leaving it in place"
+    return 1
+  fi
+  if [[ "$owner" != "$EUID" ]]; then
+    log "REFUSE $dest: the reviewer manifest destination must be owned by you; leaving it in place"
+    return 1
+  fi
+  if [[ ! "$mode" =~ ^[0-7]+$ ]]; then
+    log "REFUSE $dest: the reviewer manifest destination reported an invalid mode '$mode'; leaving it in place"
+    return 1
+  fi
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "REFUSE $dest: the reviewer manifest destination is group/other writable (mode 0${mode}); leaving it in place - correct its mode deliberately first"
+    return 1
+  fi
+  return 0
+}
+
 reverse_entry() { # dest
   local dest="$1" canon entry_schema entry_digest entry_backup entry_backup_digest live
   [[ -n "$dest" ]] || return 0
@@ -346,6 +445,9 @@ reverse_entry() { # dest
   if [[ "$live" != "$entry_digest" ]]; then
     log "DRIFT $dest: live bytes differ from the install journal digest; edited file left in place"
     return 0
+  fi
+  if [[ "$MODE" == "reviewer" ]] && reviewer_manifest_destination "$canon"; then
+    require_safe_manifest_destination "$dest" || return 0
   fi
   if [[ "$entry_schema" == "legacy" ]]; then
     # Legacy rows carry no backup column: removal only. A backup is NEVER guessed for them.
