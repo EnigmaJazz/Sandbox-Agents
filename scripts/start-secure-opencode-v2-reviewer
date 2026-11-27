@@ -281,6 +281,10 @@ require_owner_and_safe_mode "$PROFILE_FILE" 4 "nono profile"
 # systemd owns the mode of a LoadCredential runtime directory (0400 inside a 0700 root), so the owner/mode gate applies
 # only to the owner-provisioned file. Neither location is granted to the sandbox.
 POOL_KEY_SOURCE=""
+# IH-a (N-r2-1): credential locations are absolute. A relative path depends on the caller's cwd and would slip past the
+# readiness-overlap walk; refused before anything is stat-ed or read.
+[[ "$V2R_CREDENTIAL_FILE" == /* ]] || refuse 6 "Q178_REVIEWER_CREDENTIAL_FILE must be an absolute path (got $V2R_CREDENTIAL_FILE)"
+[[ -z "${CREDENTIALS_DIRECTORY:-}" || "$CREDENTIALS_DIRECTORY" == /* ]] || refuse 6 "CREDENTIALS_DIRECTORY must be an absolute path (got $CREDENTIALS_DIRECTORY)"
 if [[ -n "${CREDENTIALS_DIRECTORY:-}" && -f "$CREDENTIALS_DIRECTORY/pool-proxy-key" ]]; then
   POOL_KEY_SOURCE="$CREDENTIALS_DIRECTORY/pool-proxy-key"
   [[ ! -L "$POOL_KEY_SOURCE" ]] || refuse 6 "the LoadCredential pool-proxy-key must not be a symlink: $POOL_KEY_SOURCE"
@@ -846,17 +850,16 @@ refuse_input_in_readiness_grant() { # label path
   local label="$1" path="$2" cursor="" component candidate grant
   local -a candidates=() ancestors=() grants=()
   [[ -n "$path" ]] || return 0
+  [[ "$path" == /* ]] || refuse 3 "$label must be an absolute path (got $path)"
   grants=("$V2R_READINESS_DIR" "$(realpath -m -- "$V2R_READINESS_DIR")" "$V2R_READINESS_STAGING_DIR" "$(realpath -m -- "$V2R_READINESS_STAGING_DIR")")
   candidates=("$path" "$(realpath -m -- "$path")")
-  if [[ "$path" == /* ]]; then
-    local -a parts
-    IFS=/ read -r -a parts <<<"$path"
-    for component in "${parts[@]}"; do
-      [[ -n "$component" ]] || continue
-      cursor="$cursor/$component"
-      ancestors+=("$cursor" "$(realpath -m -- "$cursor")")
-    done
-  fi
+  local -a parts
+  IFS=/ read -r -a parts <<<"$path"
+  for component in "${parts[@]}"; do
+    [[ -n "$component" ]] || continue
+    cursor="$cursor/$component"
+    ancestors+=("$cursor" "$(realpath -m -- "$cursor")")
+  done
   for grant in "${grants[@]}"; do
     # The input itself and its full resolution: either may contain the other.
     for candidate in "${candidates[@]}"; do

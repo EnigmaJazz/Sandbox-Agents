@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 /**
  * Q178 S2 (spec r5 deltas a-d, r6 §S2, fix cycle 1 T4-C1..C3 / V01-V11 / MAJOR-2):
@@ -4626,6 +4626,76 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(existsSync(canonicalState(home))).toBe(false);
   });
 
+  // ── IH-a: state-directory hardening (item 2) and ordinary-copy recovery (item 1a) ──────────────────────────────────
+  const ihMainHome = (name: string) => {
+    const home = join(scratch, `o-inst-${name}`);
+    mkdirSync(home, { recursive: true });
+    chmodSync(home, 0o700);
+    return home;
+  };
+
+  test("IH3: state-directory components the installer creates never carry a group/other write bit, whatever the umask", () => {
+    const mainPluginsOf = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/plugins");
+    for (const [umask, expected] of [["0002", 0o755], ["0077", 0o700]] as const) {
+      const a = ihMainHome(`ih3-a-${umask}`);
+      expect(run([...underUmask(umask), INSTALL, "--mode", "main", "--apply"], { env: { HOME: a } }).code).toBe(0);
+      expect(statSync(join(a, ".local/state")).mode & 0o777).toBe(expected);
+      const b = ihMainHome(`ih3-b-${umask}`);
+      const alt = join(b, "alt/deep/state");
+      expect(run([...underUmask(umask), INSTALL, "--mode", "main", "--apply"], { env: { HOME: b, BROKER_STATE_DIR: alt } }).code).toBe(0);
+      for (const dir of [join(b, "alt"), join(b, "alt/deep")]) expect(statSync(dir).mode & 0o777).toBe(expected);
+      expect(statSync(alt).mode & 0o777).toBe(0o700);
+      expect(statSync(join(a, ".local/state/opencode-sandbox")).mode & 0o777).toBe(0o700);
+      expect(existsSync(join(alt, "install-journal-v2.tsv"))).toBe(true);
+      // Control (C3-T2): main DESTINATION directories still follow the caller's umask.
+      expect(statSync(mainPluginsOf(a)).mode & 0o777).toBe(umask === "0002" ? 0o775 : 0o700);
+    }
+  });
+
+  /** A sha256sum that fails only for the one path in SHIM_DEST and delegates everything else (including backups). */
+  const failHashFor = (name: string) => shimDir(name, "sha256sum",
+    'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 1; fi; done\nexec /usr/bin/sha256sum "$@"');
+  const rowsFor = (home: string, dest: string, journal = join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv")) =>
+    (existsSync(journal) ? readFileSync(journal, "utf8").split("\n") : []).filter((row) => row.split("\t")[2] === dest).length;
+
+  test("IH4: an ordinary copy that is replaced and then fails hashing is put back; no row is written", () => {
+    const home = ihMainHome("ih4-main");
+    const plan = run(["bash", INSTALL, "--mode", "main", "--list-plan"], { env: { HOME: home } });
+    const dest = plan.out.split("\n")[0].split("|")[1];
+    const shim = failHashFor("ih4-main");
+    const withShim = { HOME: home, PATH: pathWith(shim), SHIM_DEST: dest };
+    // (a) fresh destination: the new copy is removed.
+    const fresh = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: withShim });
+    expect(fresh.code).not.toBe(0);
+    expect(existsSync(dest)).toBe(false);
+    expect(rowsFor(home, dest, join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"))).toBe(0);
+    // (b) existing destination with OLD bytes: restored from its backup, the backup kept.
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, "old bytes\n");
+    chmodSync(dest, 0o644);
+    const replaced = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: withShim });
+    expect(replaced.code).not.toBe(0);
+    expect(replaced.err).toMatch(/restored from/);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(readdirSync(dirname(dest)).filter((n) => n.startsWith(`${basename(dest)}.bak-`))).toHaveLength(1);
+    expect(rowsFor(home, dest)).toBe(0);
+    // Positive control: without the shim the same apply succeeds and journals the destination.
+    expect(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }).code).toBe(0);
+    expect(rowsFor(home, dest)).toBe(1);
+    // Reviewer mode, existing fragment with old bytes.
+    const { home: rev } = installHome("ih4-reviewer");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(rev) }));
+    const fragment = join(rootOf(rev), "fragments/reviewer-relay-agents.jsonc");
+    writeFileSync(fragment, "old reviewer bytes\n");
+    chmodSync(fragment, 0o644);
+    const before = rowsFor(rev, fragment);
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(rev), PATH: pathWith(failHashFor("ih4-rev")), SHIM_DEST: fragment } });
+    expect(refused.code).not.toBe(0);
+    expect(readFileSync(fragment, "utf8")).toBe("old reviewer bytes\n");
+    expect(rowsFor(rev, fragment)).toBe(before);
+    expect(readdirSync(join(rootOf(rev), "backups")).some((n) => n.includes("reviewer-relay-agents.jsonc.bak-"))).toBe(true);
+  });
+
   for (const badMode of ["zz", ""]) {
     test(`RED r4-5: an invalid manifest-destination mode (${JSON.stringify(badMode)}) skips only that destination; the rest recovers`, () => {
       const { home } = installHome(`bad-mode-${badMode === "" ? "empty" : badMode}`);
@@ -5079,6 +5149,93 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     }
   });
 
+  // ── IH-a: absolute credential paths (item 4) and the readiness-overlap rows (item 5) ───────────────────────────────
+  test("IH5: a relative credential override or CREDENTIALS_DIRECTORY is refused with exit 6 before anything is read or spawned", () => {
+    const f = fixture("ih5", { readinessEntries: {}, stagingEntries: {} });
+    const keys = join(f.home, "creds");
+    mkdirSync(keys, { mode: 0o700 });
+    chmodSync(keys, 0o700);
+    writeFileSync(join(keys, "pool-proxy-key"), `${POOL}\n`);
+    chmodSync(join(keys, "pool-proxy-key"), 0o400);
+    const cases: Array<[string, Record<string, string>]> = [
+      ["file", { Q178_REVIEWER_CREDENTIAL_FILE: relative(f.cwd, f.credentialFile) }],
+      ["dir", { CREDENTIALS_DIRECTORY: relative(f.cwd, keys) }],
+    ];
+    for (const [id, extra] of cases) {
+      const r = launch(f, extra);
+      expect(`${id}:${r.code}`).toBe(`${id}:6`);
+      expect(r.err).toMatch(/absolute/);
+      expect(r.err + r.out).not.toContain(POOL);
+      expect(existsSync(f.log)).toBe(false);
+      expect(existsSync(nonoTouched(f))).toBe(false);
+    }
+    expect(launch(f, { Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile }).code).toBe(0); // positive control: absolute
+  });
+
+  test("IH6: a relative NONO_BIN is refused by the readiness-overlap check (defence in depth) and nothing is spawned", () => {
+    const f = fixture("ih6", { readinessEntries: {}, stagingEntries: {} });
+    const copy = join(f.home, "nono-copy");
+    copyFileSync(f.fakeNono, copy);
+    chmodSync(copy, 0o755);
+    const r = launch(f, { NONO_BIN: relative(f.cwd, copy) });
+    expect(r.code).toBe(3);
+    expect(r.err).toMatch(/the nono binary must be an absolute path/);
+    expect(existsSync(f.log)).toBe(false);
+    expect(existsSync(nonoTouched(f))).toBe(false);
+  });
+
+  test("IH7: the readiness-overlap table is exactly these 12 rows, all before the slot inspection and the first nono command", () => {
+    const text = readFileSync(LAUNCHER, "utf8");
+    const calls = [...text.matchAll(/^refuse_input_in_readiness_grant "[^"]*" "\$\{?(\w+)[^"]*"$/gm)];
+    expect(calls.map((m) => m[1])).toEqual([
+      "POOL_KEY_SOURCE", "V2R_CREDENTIAL_FILE", "CREDENTIALS_DIRECTORY", "V2R_BIN", "V2R_BIN_REAL", "V2R_BOOTSTRAP_PYTHON",
+      "V2R_BOOTSTRAP_PYTHON_REAL", "NONO_BIN", "V2R_CONFIG_FILE", "PROFILE_FILE", "V2R_PASSWORD_FILE", "V2R_PLUGINS_DIR",
+    ]);
+    const last = calls[calls.length - 1].index!;
+    expect(last).toBeLessThan(text.indexOf("\ninspect_readiness_slot\n"));
+    expect(last).toBeLessThan(text.indexOf('"$NONO_BIN" profile validate'));
+  });
+
+  test("IH8: inputs placed inside a readiness grant refuse with exit 3, naming the row, touching nothing", () => {
+    const cases: Array<[string, RegExp, (f: Fixture) => Record<string, string>]> = [
+      ["nono", /the nono binary overlaps a reviewer-writable readiness grant/, (f) => {
+        const copy = join(f.root, "readiness-staging/nono");
+        copyFileSync(f.fakeNono, copy);
+        chmodSync(copy, 0o755);
+        return { NONO_BIN: copy };
+      }],
+      ["credkey", /the POOL_PROXY_KEY credential source overlaps a reviewer-writable readiness grant/, (f) => {
+        const dir = join(f.root, "readiness-staging/creds");
+        mkdirSync(dir, { mode: 0o700 });
+        chmodSync(dir, 0o700);
+        writeFileSync(join(dir, "pool-proxy-key"), `${POOL}\n`);
+        chmodSync(join(dir, "pool-proxy-key"), 0o400);
+        return { CREDENTIALS_DIRECTORY: dir };
+      }],
+      ["creddir", /the systemd credentials directory overlaps a reviewer-writable readiness grant/, (f) => {
+        const dir = join(f.root, "readiness-staging/creds");
+        mkdirSync(dir, { mode: 0o700 });
+        chmodSync(dir, 0o700);
+        return { CREDENTIALS_DIRECTORY: dir };
+      }],
+      ["v2bin", /the pinned V2 binary overlaps a reviewer-writable readiness grant/, (f) => {
+        const link = join(f.root, "readiness-staging/opencode2");
+        symlinkSync(join(f.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2"), link);
+        return { OPENCODE_V2_BIN: link };
+      }],
+    ];
+    for (const [id, message, place] of cases) {
+      const f = fixture(`ih8-${id}`, { readinessEntries: {}, stagingEntries: {} });
+      const planted = place(f);
+      const r = launch(f, planted);
+      expect(`${id}:${r.code}`).toBe(`${id}:3`);
+      expect(r.err).toMatch(message);
+      expect(existsSync(nonoTouched(f))).toBe(false);
+      expect(readdirSync(join(f.root, "readiness-staging")).length).toBeGreaterThan(0);
+      expect(r.err + r.out).not.toContain(POOL);
+    }
+  });
+
   test("Q5: the operation lock comes first: a held lock refuses before anything is cleared", () => {
     const f = fixture("q5", { readinessEntries: { "ready.json": "file" } });
     const lock = join(f.home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
@@ -5182,5 +5339,45 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     const plan = run(["bash", INSTALL, "--mode", "reviewer", "--list-plan"], { env: env(home) });
     expect(plan.code).toBe(0);
     expect(plan.out).not.toContain("readiness");
+  });
+
+  test("IH1: an invalid reviewer plan writes zero bytes: no state directory, lock, readiness directory, plugin, manifest or journal", () => {
+    const planted = (home: string) => [join(rootOf(home), "fragments/reviewer-relay-agents.jsonc"), join(rootOf(home), "control/q178-reviewer-manifest-v1.json")];
+    for (const index of [0, 1]) {
+      const home = readyHome(`ih1-${index}`);
+      const dir = planted(home)[index];
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      const siblings = slotDirs(home).map(present);
+      const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+      expect(`${index}:${r.code === 0}`).toBe(`${index}:false`);
+      expect(r.err).toMatch(/not a regular file/);
+      expect(present(join(home, ".local/state/opencode-sandbox"))).toBe(false); // no state dir, so no lock or journal
+      expect(existsSync(join(rootOf(home), "config/opencode/plugins"))).toBe(false);
+      expect(slotDirs(home).map(present)).toEqual(siblings);
+      expect(siblings).toEqual([false, false]);
+      if (index === 0) nothingWritten(home, siblings);
+      else expect(statSync(dir).isDirectory()).toBe(true);
+      // Positive control: with the planted directory gone, the same apply succeeds.
+      rmSync(dir, { recursive: true });
+      expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+    }
+  });
+
+  test("IH2: source order: validate_plan runs before the lock and the --list-plan exit, again under the lock, before any write", () => {
+    const lines = readFileSync(INSTALL, "utf8").split("\n");
+    const at = (pred: (line: string) => boolean, from = 0) => lines.findIndex((line, i) => i >= from && pred(line));
+    const first = at((l) => l.trim() === "validate_plan");
+    const listPlan = at((l) => l === 'if [[ "$LIST_PLAN" == "1" ]]; then');
+    const lock = at((l) => l.trim() === "acquire_reviewer_operation_lock || exit 1");
+    const second = at((l) => l.trim() === "validate_plan", lock);
+    const mkdirProvision = at((l) => l.includes('mkdir -m 0700 -- "$_dest"'));
+    const installLoop = at((l) => l.includes('install_file "$_root" "$_src" "$_dest" 0644'));
+    for (const i of [first, listPlan, lock, second, mkdirProvision, installLoop]) expect(i).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(listPlan);
+    expect(listPlan).toBeLessThan(lock);
+    expect(lock).toBeLessThan(second);
+    expect(second).toBeLessThan(mkdirProvision);
+    expect(mkdirProvision).toBeLessThan(installLoop);
   });
 });
