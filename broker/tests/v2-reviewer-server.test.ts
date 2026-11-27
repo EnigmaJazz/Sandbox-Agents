@@ -1002,6 +1002,13 @@ function fixture(name: string, options: {
   passThroughNono?: boolean;
   /** S2A-2: on `serve` the fake binary records `env | sort` and its argv to <home>/server-env.log (0600) and exits 0. */
   serveRecorder?: boolean;
+  /** S2A-3: omit one of the two installer-provisioned readiness directories. */
+  noReadiness?: "readiness" | "staging";
+  /** S2A-3: the mode of readiness/ (default 0700). */
+  readinessMode?: number;
+  /** S2A-3: entries planted in readiness/ and readiness-staging/ (files 0600, directories 0700, dangling symlinks). */
+  readinessEntries?: Record<string, "file" | "dir" | "symlink">;
+  stagingEntries?: Record<string, "file" | "dir" | "symlink">;
 } = {}): Fixture {
   const home = join(scratch, name);
   const realRoot = join(home, ".local/share/opencode-v2-reviewer");
@@ -1011,6 +1018,18 @@ function fixture(name: string, options: {
   chmodSync(realRoot, 0o700);
   chmodSync(join(realRoot, "control"), 0o700);
   const root = realRoot;
+  // S2A-3: the installer provisions both readiness directories (0700); the launcher never creates them.
+  for (const [dirName, key, entries] of [["readiness", "readiness", options.readinessEntries], ["readiness-staging", "staging", options.stagingEntries]] as const) {
+    if (options.noReadiness === key) continue;
+    const dir = join(realRoot, dirName);
+    mkdirSync(dir, { recursive: true });
+    for (const [name, kind] of Object.entries(entries ?? {})) {
+      if (kind === "dir") { mkdirSync(join(dir, name)); chmodSync(join(dir, name), 0o700); }
+      else if (kind === "symlink") symlinkSync(join(realRoot, "no-such-target"), join(dir, name));
+      else { writeFileSync(join(dir, name), `stale-${name}\n`); chmodSync(join(dir, name), 0o600); }
+    }
+    chmodSync(dir, key === "readiness" ? (options.readinessMode ?? 0o700) : 0o700);
+  }
   if (options.symlinkRoot) symlinkSync(realRoot, join(home, "reviewer-symlink"));
   // V07: the `config` component of the launcher's own path is a symlink that still resolves INSIDE the reviewer root.
   // `realpath -m` hides it (it canonicalizes), so only a component walk can see it.
@@ -1156,7 +1175,7 @@ function fixture(name: string, options: {
   // `$*` is flattened to one line: the sandboxed wrapper is a multi-line literal, and a raw echo would split the
   // recorded argv. The environment dump follows, so both argv and env are inspectable.
   const tail = options.passThroughNono ? `while [ "$#" -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done\nexec "$@"\n` : "exit 0\n";
-  writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\n${tail}`);
+  writeFileSync(fakeNono, `#!/bin/sh\n: >> "${join(home, "nono-touched")}"\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\n${tail}`);
   chmodSync(fakeNono, 0o755);
   return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile, serverLog: join(home, "server-env.log") };
 }
@@ -2022,7 +2041,9 @@ describe("H. reviewer nono profile", () => {
 
   test("grants the reviewer writable storage and location, and excludes its secrets and credential directory", () => {
     const writable = [...profile.filesystem.allow, ...(profile.filesystem.allow_file ?? [])];
-    for (const dir of ["data", "state", "cache", "location", "control"]) expect(writable).toContain(`$HOME/.local/share/opencode-v2-reviewer/${dir}`);
+    for (const dir of ["data", "state", "cache", "location", "readiness", "readiness-staging"]) expect(writable).toContain(`$HOME/.local/share/opencode-v2-reviewer/${dir}`);
+    expect(writable).not.toContain("$HOME/.local/share/opencode-v2-reviewer/control");
+    expect(profile.filesystem.read).toContain("$HOME/.local/share/opencode-v2-reviewer/control");
     expect(writable.some((p: string) => p.includes("secrets"))).toBe(false);
     // The credential DIRECTORY is never granted; only the exact password file may be read.
     expect(grants(profile).some((p: string) => p.endsWith("opencode-v2-reviewer/credential"))).toBe(false);
@@ -2103,8 +2124,12 @@ describe("H. reviewer nono profile", () => {
     expect(profile.security).toEqual({ signal_mode: "isolated", process_info_mode: "isolated", capability_elevation: false });
   });
 
-  test("grants no readiness record path (S2a owns it, not S2)", () => {
-    expect(grants(profile).some((p: string) => p.includes("readiness"))).toBe(false);
+  test("grants exactly the two readiness directories, never a ready.json file grant and never a read_file on readiness", () => {
+    const base = "$HOME/.local/share/opencode-v2-reviewer";
+    expect(grants(profile).filter((p: string) => p.includes("readiness")).sort()).toEqual([`${base}/readiness`, `${base}/readiness-staging`]);
+    expect(profile.filesystem.allow).toContain(`${base}/readiness`);
+    expect(profile.filesystem.allow).toContain(`${base}/readiness-staging`);
+    expect([...(profile.filesystem.allow_file ?? []), ...profile.filesystem.read_file].some((p: string) => p.includes("readiness") || p.endsWith("ready.json"))).toBe(false);
   });
 
   const maybeNono = Bun.which("nono") ? test : test.skip;
@@ -3394,43 +3419,44 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
 
 // ── N. S2a-1 install-time guards: operational exclusion and checked publish ─────────────────────────────────────────
 
-describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)", () => {
-  /** A reviewer install home plus the private secrets/credential files the install path needs. */
-  function readyHome(name: string): string {
-    const home = join(scratch, `n-inst-${name}`);
-    mkdirSync(home, { recursive: true });
-    chmodSync(home, 0o700);
-    const root = join(home, ".local/share/opencode-v2-reviewer");
-    const configRoot = join(root, "config");
-    const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
-    mkdirSync(join(configRoot, "opencode"), { recursive: true });
-    mkdirSync(binDir, { recursive: true });
-    for (const dir of [".local", ".local/share", ".local/share/opencode-v2", ".local/share/opencode-v2/prefix", ".local/share/opencode-v2/prefix/node_modules"]) {
-      chmodSync(join(home, dir), 0o755);
-    }
-    chmodSync(root, 0o700);
-    chmodSync(configRoot, 0o700);
-    chmodSync(join(configRoot, "opencode"), 0o700);
-    chmodSync(binDir, 0o700);
-    writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
-    chmodSync(join(binDir, "opencode2"), 0o755);
-    // The S2w projection: the six real-prompt identities PLUS the seven pinned built-ins, each disabled.
-    writeFileSync(join(configRoot, "opencode/opencode.json"), JSON.stringify({ agent: projectedAgents(), plugins: ["./plugins/reviewer-server-isolation.ts"] }));
-    chmodSync(join(configRoot, "opencode/opencode.json"), 0o644);
-    writeFileSync(join(configRoot, "opencode/.q178-projection-anchor"), "q178-reviewer-projection/v1\n");
-    chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
-    const secrets = join(root, "secrets");
-    mkdirSync(secrets, { recursive: true });
-    chmodSync(secrets, 0o700);
-    writeFileSync(join(secrets, "server-password"), SEED);
-    chmodSync(join(secrets, "server-password"), 0o600);
-    const credentials = join(home, "credentials");
-    mkdirSync(credentials, { recursive: true });
-    chmodSync(credentials, 0o700);
-    writeFileSync(join(credentials, "pool-proxy-key"), `${POOL}\n`);
-    chmodSync(join(credentials, "pool-proxy-key"), 0o600);
-    return home;
+/** A reviewer install home plus the private secrets/credential files the install path needs. */
+function readyHome(name: string): string {
+  const home = join(scratch, `n-inst-${name}`);
+  mkdirSync(home, { recursive: true });
+  chmodSync(home, 0o700);
+  const root = join(home, ".local/share/opencode-v2-reviewer");
+  const configRoot = join(root, "config");
+  const binDir = join(home, ".local/share/opencode-v2/prefix/node_modules/.bin");
+  mkdirSync(join(configRoot, "opencode"), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  for (const dir of [".local", ".local/share", ".local/share/opencode-v2", ".local/share/opencode-v2/prefix", ".local/share/opencode-v2/prefix/node_modules"]) {
+    chmodSync(join(home, dir), 0o755);
   }
+  chmodSync(root, 0o700);
+  chmodSync(configRoot, 0o700);
+  chmodSync(join(configRoot, "opencode"), 0o700);
+  chmodSync(binDir, 0o700);
+  writeFileSync(join(binDir, "opencode2"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+  chmodSync(join(binDir, "opencode2"), 0o755);
+  // The S2w projection: the six real-prompt identities PLUS the seven pinned built-ins, each disabled.
+  writeFileSync(join(configRoot, "opencode/opencode.json"), JSON.stringify({ agent: projectedAgents(), plugins: ["./plugins/reviewer-server-isolation.ts"] }));
+  chmodSync(join(configRoot, "opencode/opencode.json"), 0o644);
+  writeFileSync(join(configRoot, "opencode/.q178-projection-anchor"), "q178-reviewer-projection/v1\n");
+  chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
+  const secrets = join(root, "secrets");
+  mkdirSync(secrets, { recursive: true });
+  chmodSync(secrets, 0o700);
+  writeFileSync(join(secrets, "server-password"), SEED);
+  chmodSync(join(secrets, "server-password"), 0o600);
+  const credentials = join(home, "credentials");
+  mkdirSync(credentials, { recursive: true });
+  chmodSync(credentials, 0o700);
+  writeFileSync(join(credentials, "pool-proxy-key"), `${POOL}\n`);
+  chmodSync(join(credentials, "pool-proxy-key"), 0o600);
+  return home;
+}
+
+describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)", () => {
   const manifestOf = (home: string) => join(home, ".local/share/opencode-v2-reviewer/control/q178-reviewer-manifest-v1.json");
   const anchorOfHome = (home: string) => join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
   const reviewerEnv = (home: string, pathPrefix?: string) => ({
@@ -4917,5 +4943,244 @@ describe("P. S2A-2 password derivation v1", () => {
     expect(r.code).toBe(8);
     expect(existsSync(f.log)).toBe(false);
     expect(existsSync(f.serverLog)).toBe(false);
+  });
+});
+
+// ── Q. S2A-3 reviewer write grants and readiness slot ───────────────────────────────────────────────────────────────
+
+describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
+  const BASE = "$HOME/.local/share/opencode-v2-reviewer";
+  const LOCK = "$HOME/.local/state/opencode-sandbox/q178-reviewer-apply.lock";
+  const writableOf = (p: any): string[] => [...(p.filesystem?.allow ?? []), ...(p.filesystem?.allow_file ?? [])];
+  const under = (a: string, b: string) => a === b || a.startsWith(`${b}/`);
+  const CHAIN = ["$HOME", "$HOME/.local", "$HOME/.local/share", BASE];
+  const PROTECTED = [`${BASE}/control`, `${BASE}/config`, `${BASE}/secrets`, `${BASE}/credential`, "$HOME/.local/share/opencode-v2/prefix",
+    "$HOME/.local/share/opencode-v2/config", "$HOME/.config/nono/profiles", "$HOME/.local/state/opencode-sandbox"];
+  /** Every writable grant that equals/contains a chain path or overlaps a protected tree in either direction. */
+  const writeConflicts = (p: any) => writableOf(p).filter((w) => CHAIN.some((c) => under(c, w)) || PROTECTED.some((x) => under(w, x) || under(x, w)));
+  const lockConflicts = (p: any) => writableOf(p).filter((w) => under(LOCK, w) || under(w, LOCK));
+  const reviewer = JSON.parse(readFileSync(PROFILE, "utf8"));
+  const withAllow = (extra: string[]) => ({ filesystem: { allow: [...reviewer.filesystem.allow, ...extra], allow_file: [] } });
+
+  test("Q1: the reviewer write surface is exactly four stores plus two readiness directories; control is read-only", () => {
+    expect([...reviewer.filesystem.allow].sort()).toEqual(["cache", "data", "location", "readiness", "readiness-staging", "state"].map((d) => `${BASE}/${d}`));
+    expect(reviewer.filesystem.read).toContain(`${BASE}/control`);
+    expect(writableOf(reviewer)).not.toContain(`${BASE}/control`);
+    expect(writeConflicts(reviewer)).toEqual([]);
+    // Positive controls: the checker flags a writable control and a writable reviewer root.
+    expect(writeConflicts(withAllow([`${BASE}/control`]))).toEqual([`${BASE}/control`]);
+    expect(writeConflicts(withAllow([BASE]))).toEqual([BASE]);
+  });
+
+  test("Q2: no profile grants write on the operation lock (the trusted launcher holds it)", () => {
+    const main = JSON.parse(readFileSync(join(ROOT, "nono/profile/opencode-v2-secure.json"), "utf8"));
+    expect(lockConflicts(reviewer)).toEqual([]);
+    expect(lockConflicts(main)).toEqual([]);
+    expect(reviewer.filesystem.deny).toContain("$HOME/.local/state/opencode-sandbox");
+    expect(lockConflicts(withAllow(["$HOME/.local/state/opencode-sandbox"]))).toEqual(["$HOME/.local/state/opencode-sandbox"]);
+  });
+
+  const listing = (dir: string) => readdirSync(dir).sort().map((n) => [n, lstatSync(join(dir, n)).isFile() ? readFileSync(join(dir, n), "utf8") : "non-file"]);
+  const slot = (f: Fixture) => [listing(join(f.root, "readiness")), listing(join(f.root, "readiness-staging"))];
+
+  test("Q3: the launcher clears a stale record and every staging entry, keeping both inodes", () => {
+    const f = fixture("q3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file", ".tmp-2": "file", dangling: "symlink" } });
+    const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
+    const r = launch(f);
+    expect(r.code).toBe(0);
+    expect(readFileSync(f.log, "utf8")).toContain("ARGS:");
+    expect(slot(f)).toEqual([[], []]);
+    expect(["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino)).toEqual(inodes);
+  });
+
+  // r1-N1/N2: the fake nono records ANY invocation in `nono-touched`, so "no profile operation ran" is observable: the
+  // read-only readiness checks must refuse BEFORE the first nono command.
+  const nonoTouched = (f: Fixture) => join(f.home, "nono-touched");
+  const dirSnapshot = (dir: string) => (existsSync(dir) ? listing(dir) : null);
+  test("Q4: unsafe or unexpected slot state refuses with exit 3 before any nono command and deletes nothing", () => {
+    const cases: Array<[string, Parameters<typeof fixture>[1], ((f: Fixture) => void)?]> = [
+      ["a", { readinessEntries: { "ready.json": "file", other: "file" } }],
+      ["b", { readinessEntries: { "ready.json": "dir" } }],
+      ["c", { readinessEntries: { "ready.json": "file" }, stagingEntries: { sub: "dir" } }],
+      ["d", { noReadiness: "readiness" }],
+      ["e", { noReadiness: "staging", readinessEntries: { "ready.json": "file" } }],
+      ["f", { readinessMode: 0o750 }],
+      ["g", {}, (f) => {
+        rmSync(join(f.root, "readiness"), { recursive: true });
+        mkdirSync(join(f.root, "real-readiness"), { mode: 0o700 });
+        chmodSync(join(f.root, "real-readiness"), 0o700);
+        symlinkSync(join(f.root, "real-readiness"), join(f.root, "readiness"));
+      }],
+    ];
+    for (const [id, options, mutate] of cases) {
+      const f = fixture(`q4-${id}`, { ...options, stagingEntries: { stale: "file", ...(options.stagingEntries ?? {}) } });
+      mutate?.(f);
+      const before = ["readiness", "readiness-staging"].map((d) => dirSnapshot(join(f.root, d)));
+      const r = launch(f);
+      expect(`${id}:${r.code}`).toBe(`${id}:3`);
+      expect(existsSync(f.log)).toBe(false);
+      expect(`${id}:${existsSync(nonoTouched(f))}`).toBe(`${id}:false`);
+      expect(["readiness", "readiness-staging"].map((d) => dirSnapshot(join(f.root, d)))).toEqual(before);
+      if (id === "a" || id === "c") expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(true);
+    }
+  });
+
+  // r1-B3 / r1-B1 harness: a `stat` shim that reports an impossible device (SHIM_MODE=bad) or fails with no output
+  // (SHIM_MODE=fail) for `stat -c %d` on any path containing SHIM_MATCH, and defers to the real stat otherwise.
+  const statShim = (name: string) => {
+    const shim = join(scratch, name);
+    mkdirSync(shim, { recursive: true });
+    writeFileSync(join(shim, "stat"), '#!/bin/sh\nlast=""; for a in "$@"; do last="$a"; done\nif [ -n "$SHIM_MATCH" ] && [ "$1" = "-c" ] && [ "$2" = "%d" ] && case "$last" in *"$SHIM_MATCH"*) true;; *) false;; esac; then\n  if [ "$SHIM_MODE" = "fail" ]; then exit 1; fi\n  echo 999999; exit 0\nfi\nexec /usr/bin/stat "$@"\n');
+    chmodSync(shim, 0o755);
+    chmodSync(join(shim, "stat"), 0o755);
+    return `${shim}:${stubBin}:${process.env.PATH ?? ""}`;
+  };
+
+  test("Q4b: an unreadable or mismatched readiness device refuses with exit 3 before nono, even when both stats fail alike", () => {
+    const shimPath = statShim("q4b-stat-shim");
+    for (const [id, mode] of [["both-fail", "fail"], ["mismatch", "bad"]] as const) {
+      const f = fixture(`q4b-${id}`, { readinessEntries: { "ready.json": "file" }, stagingEntries: { stale: "file" } });
+      // "both-fail" matches both directories; "mismatch" matches only the staging directory.
+      const r = launch(f, { PATH: shimPath, SHIM_MATCH: id === "both-fail" ? "readiness" : "readiness-staging", SHIM_MODE: mode });
+      expect(`${id}:${r.code}`).toBe(`${id}:3`);
+      expect(r.err).toMatch(/device|filesystem/);
+      expect(existsSync(f.log)).toBe(false);
+      expect(existsSync(nonoTouched(f))).toBe(false);
+      expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(true);
+      expect(existsSync(join(f.root, "readiness-staging/stale"))).toBe(true);
+    }
+  });
+
+  test("Q4c: a trusted credential source inside a readiness grant refuses with exit 3 and is neither read nor unlinked", () => {
+    const cases: Array<[string, (f: Fixture) => string]> = [
+      ["staging", (f) => join(f.root, "readiness-staging/pool-proxy-key")],
+      ["readiness", (f) => join(f.root, "readiness/pool-proxy-key")],
+      // The source is reached THROUGH a symlinked ancestor that resolves into the staging directory.
+      ["via-symlink-ancestor", (f) => {
+        symlinkSync(join(f.root, "readiness-staging"), join(f.home, "cred-link"));
+        return join(f.home, "cred-link/pool-proxy-key");
+      }],
+    ];
+    for (const [id, place] of cases) {
+      const f = fixture(`q4c-${id}`, { readinessEntries: {}, stagingEntries: {} });
+      const source = place(f);
+      const real = id === "via-symlink-ancestor" ? join(f.root, "readiness-staging/pool-proxy-key") : source;
+      writeFileSync(real, `${POOL}\n`);
+      chmodSync(real, 0o600);
+      const before = [readFileSync(real), lstatSync(real).ino, lstatSync(real).mtimeMs];
+      const r = launch(f, { Q178_REVIEWER_CREDENTIAL_FILE: source });
+      expect(`${id}:${r.code}`).toBe(`${id}:3`);
+      expect(r.err).toMatch(/(overlaps|resolves through) a reviewer-writable readiness grant/);
+      expect(r.err + r.out).not.toContain(POOL);
+      expect(existsSync(f.log)).toBe(false);
+      expect(existsSync(nonoTouched(f))).toBe(false);
+      expect(existsSync(real)).toBe(true);
+      expect([readFileSync(real), lstatSync(real).ino, lstatSync(real).mtimeMs]).toEqual(before);
+    }
+  });
+
+  test("Q5: the operation lock comes first: a held lock refuses before anything is cleared", () => {
+    const f = fixture("q5", { readinessEntries: { "ready.json": "file" } });
+    const lock = join(f.home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
+    mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(lock), 0o700);
+    const r = run(["bash", "-c", 'umask 077; exec 9>>"$1" || exit 97; flock -n 9 || exit 98; shift; exec "$@"', "bash", lock, "bash", defaultLauncher()],
+      { cwd: f.cwd, env: { HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile } });
+    expect(r.code).toBe(3);
+    expect(r.err).toMatch(/another reviewer operation/);
+    expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(true);
+  });
+
+  test("Q6: --dispatch exits 8 and never clears or mutates the slot", () => {
+    const f = fixture("q6", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file" } });
+    const before = slot(f);
+    const r = launch(f, {}, ["--dispatch"]);
+    expect(r.code).toBe(8);
+    expect(existsSync(f.log)).toBe(false);
+    expect(slot(f)).toEqual(before);
+  });
+
+  const env = (home: string, path?: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox"), ...(path === undefined ? {} : { PATH: path }) });
+  const rootOf = (home: string) => join(home, ".local/share/opencode-v2-reviewer");
+  const slotDirs = (home: string) => [join(rootOf(home), "readiness"), join(rootOf(home), "readiness-staging")];
+  const manifestOfHome = (home: string) => join(rootOf(home), "control/q178-reviewer-manifest-v1.json");
+  const present = (path: string) => { try { lstatSync(path); return true; } catch { return false; } };
+  /** r1-B2: a refused apply wrote NOTHING: no plugin, manifest, journal, state directory, lock, or missing sibling. */
+  const nothingWritten = (home: string, siblingsBefore?: boolean[]) => {
+    expect(existsSync(join(rootOf(home), "config/opencode/plugins"))).toBe(false);
+    expect(existsSync(manifestOfHome(home))).toBe(false);
+    expect(existsSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"))).toBe(false);
+    expect(present(join(home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock"))).toBe(false);
+    expect(present(join(home, ".local/state/opencode-sandbox"))).toBe(false);
+    if (siblingsBefore !== undefined) expect(slotDirs(home).map(present)).toEqual(siblingsBefore);
+  };
+  const provision = (home: string) => slotDirs(home).forEach((d) => { mkdirSync(d); chmodSync(d, 0o700); });
+
+  test("Q7: a fresh --apply creates both directories 0700 on one filesystem; a dry run creates neither", () => {
+    const dry = readyHome("q7-dry");
+    const d = run(["bash", INSTALL, "--mode", "reviewer"], { env: env(dry) });
+    expect(d.code).toBe(0);
+    for (const dir of slotDirs(dry)) expect(d.out).toContain(`would create ${dir} (0700)`);
+    expect(slotDirs(dry).some((dir) => existsSync(dir))).toBe(false);
+    const home = readyHome("q7");
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+    const stats = slotDirs(home).map((dir) => lstatSync(dir));
+    expect(stats.every((st) => st.isDirectory() && (st.mode & 0o777) === 0o700 && st.uid === process.getuid!())).toBe(true);
+    expect(stats[0].dev).toBe(stats[1].dev);
+  });
+
+  test("Q8: the installer never recreates or clears the slot", () => {
+    const home = readyHome("q8");
+    provision(home);
+    const record = join(slotDirs(home)[0], "ready.json");
+    writeFileSync(record, "{}\n");
+    chmodSync(record, 0o600);
+    const inodes = slotDirs(home).map((dir) => statSync(dir).ino);
+    for (let i = 0; i < 2; i++) expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+    expect(slotDirs(home).map((dir) => statSync(dir).ino)).toEqual(inodes);
+    expect(readFileSync(record, "utf8")).toBe("{}\n");
+  });
+
+  test("Q9: an unsafe existing readiness directory refuses before any write", () => {
+    const shimPath = statShim("q9-stat-shim");
+    const cases: Array<[string, (home: string) => void, Record<string, string>?]> = [
+      // Fresh apply: the state directory does not exist yet, and a mode-0755 readiness directory is already there.
+      ["a", (h) => { provision(h); chmodSync(slotDirs(h)[0], 0o755); }],
+      ["b", (h) => { mkdirSync(join(rootOf(h), "elsewhere"), { mode: 0o700 }); symlinkSync(join(rootOf(h), "elsewhere"), slotDirs(h)[1]); }],
+      ["c", (h) => { writeFileSync(slotDirs(h)[0], "x"); chmodSync(slotDirs(h)[0], 0o600); }],
+      ["d", provision, { SHIM_MATCH: "/readiness-staging", SHIM_MODE: "bad" }],
+      // One present with a 0755 mode and its sibling absent: the sibling must not be created.
+      ["e", (h) => { mkdirSync(slotDirs(h)[0], { mode: 0o755 }); chmodSync(slotDirs(h)[0], 0o755); }],
+      // One present on another device than the reviewer root, sibling absent: refused, sibling not created.
+      ["f", (h) => { mkdirSync(slotDirs(h)[0], { mode: 0o700 }); chmodSync(slotDirs(h)[0], 0o700); }, { SHIM_MATCH: "/readiness", SHIM_MODE: "bad" }],
+      // Device identity unreadable for BOTH directories: two failed stats must never compare equal.
+      ["g", provision, { SHIM_MATCH: "readiness", SHIM_MODE: "fail" }],
+    ];
+    for (const [id, setup, extra] of cases) {
+      const home = readyHome(`q9-${id}`);
+      setup(home);
+      const siblings = slotDirs(home).map(present);
+      const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...env(home, shimPath), ...extra } });
+      expect(`${id}:${r.code === 0}`).toBe(`${id}:false`);
+      nothingWritten(home, siblings);
+      if (id === "d" || id === "f" || id === "g") expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home, shimPath) }).code).toBe(0);
+    }
+  });
+
+  test("Q10: rollback and --list-plan never name or remove the readiness directories", () => {
+    const home = readyHome("q10");
+    provision(home);
+    expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+    const record = join(slotDirs(home)[0], "ready.json");
+    writeFileSync(record, "{}\n");
+    chmodSync(record, 0o600);
+    const inodes = slotDirs(home).map((dir) => statSync(dir).ino);
+    const r = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(r.code).toBe(0);
+    expect(slotDirs(home).map((dir) => statSync(dir).ino)).toEqual(inodes);
+    expect(readFileSync(record, "utf8")).toBe("{}\n");
+    const plan = run(["bash", INSTALL, "--mode", "reviewer", "--list-plan"], { env: env(home) });
+    expect(plan.code).toBe(0);
+    expect(plan.out).not.toContain("readiness");
   });
 });

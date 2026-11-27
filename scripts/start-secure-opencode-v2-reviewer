@@ -24,7 +24,7 @@
 # Exit codes: 3 unsafe start/root or an unavailable reviewer operation lock (S2a-1 r2-6), 4 missing or wrong
 # binary/profile, 5 unusable projection/isolation/config or a reviewer manifest v1 / launch-input mismatch (S2a-1),
 # 6 unsafe credential, 7 port already held (a squatter is never
-# offered the password), 8 no dispatch admission (the readiness record is S2a-3's and is not published here).
+# offered the password), 8 no dispatch admission (no readiness record is published here; the publisher is S2A-4 and the reader S3a).
 # `--dispatch` asks for DISPATCH admission instead of a service start: it still runs every artifact, credential, config
 # and isolation-module check AND the S2a-1 measured-launch gate, then refuses closed because no S2a readiness record
 # exists (V10 / BLOCKER-1). It never probes the location or the port, never creates a directory, never validates the
@@ -223,7 +223,7 @@ done
 # ── 3. Descendant confinement, both directions: every reviewer subtree must resolve inside the reviewer root ────────────
 # A single escaped descendant would give the server a root the profile and the isolation hook do not describe, so each
 # one is proven to resolve INSIDE the reviewer root, and the reviewer root is proven not to sit inside any of them.
-for subtree in "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_LOCATION" "$V2R_CONTROL_DIR" "$V2R_PLUGINS_DIR"; do
+for subtree in "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_LOCATION" "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_PLUGINS_DIR"; do
   SUBTREE_CANON="$(realpath -m "$subtree")"
   case "$SUBTREE_CANON" in
     "$ROOT_CANON"/*) ;;
@@ -562,9 +562,9 @@ open_reviewer_operation_lock() {
 # only inside the pinned closure; a dynamic specifier that is not a literal is refused as unresolved. The measured
 # inputs are never rewritten here: a mismatch refuses before the replacement point.
 #
-# The trusted anchor, not the reviewer-writable control copy, is the reference. Same-user owner replacement of the
+# The trusted anchor, not the control copy (read-only to the reviewer since S2A-3, but still an owner-replaceable copy), is the reference. Same-user owner replacement of the
 # inputs is OUT OF SCOPE (never a passing control); this is a local measurement under the trusted-owner model, and it
-# says nothing about a readiness record (that is S2a-3) or about hook registration or invocation.
+# says nothing about a readiness record (the publisher is S2A-4) or about hook registration or invocation.
 MEASURE_CHECK='
 const fs = require("node:fs");
 const crypto = require("node:crypto");
@@ -756,9 +756,9 @@ probe_pinned_binary_version() {
   BIN_VERSION="$("$V2R_BIN_REAL" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
   [[ -n "$BIN_VERSION" ]] || refuse 4 "the pinned V2 binary reported no version: $V2R_BIN_REAL"
   [[ "$BIN_VERSION" == "$V2R_EXPECTED_VERSION" ]] || refuse 4 "unsupported V2 binary version '$BIN_VERSION' (pinned $V2R_EXPECTED_VERSION)"
-  # S2a-1 producer map: `opencodeVersion` for the S2A-3 record is this ONE measured value. It is exported so the S2A-3
-  # record producer can forward it; S2a-1 deliberately does NOT add it to the `env -i` server allowlist (that transport
-  # belongs to S2A-3 together with its own test pin).
+  # S2a-1 producer map: `opencodeVersion` for the readiness record is this ONE measured value. It is exported so the
+  # S2A-4 record producer can forward it; it is deliberately NOT in the `env -i` server allowlist (that transport belongs
+  # to S2A-4 together with its own test pin).
   export BIN_VERSION
 }
 
@@ -766,10 +766,10 @@ probe_pinned_binary_version() {
 # Q178 S2 publishes NO readiness record: the per-start credential derivation is S2A-2 (the confined bootstrap in
 # section 13) and the readiness record itself is a later artifact. S2a-1 replaces the former `readiness_admits(){ return 1; }` stub with the REAL pre-serve
 # measurement above, but it publishes no record, so it still admits nothing: this function measures the launch inputs
-# and then returns 1 until S2a-3 replaces that final return with the published-record validation. No sentence here may
+# and then returns 1 until S2A-4 publishes a record and S3a reads it (the main-side reader); S2A-3 only clears the stale slot (section 12b). No sentence here may
 # claim attestation, and an upstream version string is never an admission decision.
 #
-# PRODUCER MAP handed to S2A-3 (the record fields, declared here and NOT implemented in S2a-1):
+# PRODUCER MAP for the S2A-4 record producer (S2A-3 only provisions and clears the empty slot; the fields are declared here and NOT implemented):
 #   opencodeVersion  <- $BIN_VERSION (measured above, exported; never re-probed)
 #   configSha256     <- sha256 of $V2R_CONFIG_FILE (bound in the manifest as `configSha256`)
 #   deniedBuiltins   <- the exact deny/disable ID set of the pinned policy projection, i.e. the non-reviewer rows this
@@ -833,13 +833,130 @@ if (exec 3<>"/dev/tcp/$V2R_HOSTNAME/$V2R_PORT") 2>/dev/null; then
   refuse 7 "something already holds $V2R_HOSTNAME:$V2R_PORT; refusing to present credentials to it"
 fi
 
-# ── 12. Roots and profile: create the reviewer tree with owner-only modes, then validate the profile ─────────────────
+# ── 12. Readiness grants vs trusted inputs, readiness layout, then roots and profile ─────────────────────────────────
+# Q178 S2A-3 fix r1-B1: the reviewer can write <root>/readiness/ and <root>/readiness-staging/, and the stale-slot cleanup
+# below UNLINKS every entry in them. So BEFORE the profile is touched and before anything is cleared, no trusted launch
+# input may sit inside either grant, and neither grant may sit inside an input path: the credential source (the owner
+# override and the systemd credential, each with its whole resolution chain), the pinned and resolved executables, the
+# bootstrap interpreter, the config, the profile and the seed. A hit refuses with exit 3 and touches nothing.
+path_overlaps() { # a b: equal, or either contains the other
+  [[ "$1" == "$2" || "$1" == "$2"/* || "$2" == "$1"/* ]]
+}
+refuse_input_in_readiness_grant() { # label path
+  local label="$1" path="$2" cursor="" component candidate grant
+  local -a candidates=() ancestors=() grants=()
+  [[ -n "$path" ]] || return 0
+  grants=("$V2R_READINESS_DIR" "$(realpath -m -- "$V2R_READINESS_DIR")" "$V2R_READINESS_STAGING_DIR" "$(realpath -m -- "$V2R_READINESS_STAGING_DIR")")
+  candidates=("$path" "$(realpath -m -- "$path")")
+  if [[ "$path" == /* ]]; then
+    local -a parts
+    IFS=/ read -r -a parts <<<"$path"
+    for component in "${parts[@]}"; do
+      [[ -n "$component" ]] || continue
+      cursor="$cursor/$component"
+      ancestors+=("$cursor" "$(realpath -m -- "$cursor")")
+    done
+  fi
+  for grant in "${grants[@]}"; do
+    # The input itself and its full resolution: either may contain the other.
+    for candidate in "${candidates[@]}"; do
+      if path_overlaps "$candidate" "$grant"; then
+        refuse 3 "$label overlaps a reviewer-writable readiness grant ($candidate vs $grant); refusing before anything is set up or cleared"
+      fi
+    done
+    # Each component of the resolution chain (a symlinked ancestor resolving INTO the grant): inside-or-equal only, since
+    # every ancestor of the input legitimately contains the reviewer root.
+    for candidate in "${ancestors[@]}"; do
+      if [[ "$candidate" == "$grant" || "$candidate" == "$grant"/* ]]; then
+        refuse 3 "$label resolves through a reviewer-writable readiness grant ($candidate vs $grant); refusing before anything is set up or cleared"
+      fi
+    done
+  done
+}
+refuse_input_in_readiness_grant "the POOL_PROXY_KEY credential source" "$POOL_KEY_SOURCE"
+refuse_input_in_readiness_grant "the owner credential override" "$V2R_CREDENTIAL_FILE"
+refuse_input_in_readiness_grant "the systemd credentials directory" "${CREDENTIALS_DIRECTORY:-}"
+refuse_input_in_readiness_grant "the pinned V2 binary" "$V2R_BIN"
+refuse_input_in_readiness_grant "the resolved V2 binary" "$V2R_BIN_REAL"
+refuse_input_in_readiness_grant "the bootstrap interpreter" "$V2R_BOOTSTRAP_PYTHON"
+refuse_input_in_readiness_grant "the resolved bootstrap interpreter" "$V2R_BOOTSTRAP_PYTHON_REAL"
+refuse_input_in_readiness_grant "the nono binary" "$NONO_BIN"
+refuse_input_in_readiness_grant "the reviewer config" "$V2R_CONFIG_FILE"
+refuse_input_in_readiness_grant "the nono profile" "$PROFILE_FILE"
+refuse_input_in_readiness_grant "the server seed" "$V2R_PASSWORD_FILE"
+refuse_input_in_readiness_grant "the plugin closure" "$V2R_PLUGINS_DIR"
+
+# The installer provisions readiness/ and readiness-staging/ (0700, same filesystem); this launcher NEVER creates,
+# chmods or removes them. These READ-ONLY checks run before the first nono command (r1-N1), so a malformed slot is a
+# deterministic exit 3 no matter what nono would say about a missing grant path. The clearing below re-checks them.
+check_readiness_dir() {
+  local dir="$1" parent
+  [[ -e "$dir" || -L "$dir" ]] || refuse 3 "missing reviewer readiness directory (the installer provisions it; the launcher never creates it): $dir"
+  if has_symlink_component "$dir"; then refuse 3 "a reviewer readiness directory has a symlinked component: $dir"; fi
+  [[ -d "$dir" && ! -L "$dir" ]] || refuse 3 "a reviewer readiness path is not a real directory: $dir"
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || refuse 3 "a reviewer readiness directory is not owned by you: $dir"
+  [[ "$(stat -c '%a' "$dir")" == "700" ]] || refuse 3 "a reviewer readiness directory must be exactly mode 0700: $dir"
+  parent="$(realpath -m -- "$dir/..")"
+  [[ "$parent" == "$ROOT_CANON" ]] || refuse 3 "a reviewer readiness directory is not directly under the reviewer root: $dir"
+}
+# Fix r1-B3: a device number is only evidence when stat SUCCEEDED and printed digits; two failed stats must not compare equal.
+check_readiness_devices() {
+  local dev_a dev_b
+  dev_a="$(stat -c '%d' -- "$V2R_READINESS_DIR" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness directory cannot be read: $V2R_READINESS_DIR"
+  dev_b="$(stat -c '%d' -- "$V2R_READINESS_STAGING_DIR" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness staging directory cannot be read: $V2R_READINESS_STAGING_DIR"
+  [[ "$dev_a" =~ ^[0-9]+$ && "$dev_b" =~ ^[0-9]+$ ]] || refuse 3 "a reviewer readiness device number is unavailable; refusing"
+  [[ "$dev_a" == "$dev_b" ]] || refuse 3 "the reviewer readiness directories are on different filesystems"
+}
+check_readiness_slot() {
+  check_readiness_dir "$V2R_READINESS_DIR"
+  check_readiness_dir "$V2R_READINESS_STAGING_DIR"
+  check_readiness_devices
+}
+# Stale-slot inspection and clearing (Q178 S2A-3), under the operation lock.
+# Every entry is inspected before anything is unlinked, so a refusal leaves the slot untouched. Nothing is deleted
+# recursively: a directory in the slot is a refusal. No record is published here.
+inspect_readiness_slot() { # read-only: fills V2R_STALE with every entry to clear, or refuses; unlinks nothing
+  local entry name
+  V2R_STALE=()
+  check_readiness_slot
+  shopt -s nullglob dotglob
+  for entry in "$V2R_READINESS_DIR"/*; do
+    name="${entry##*/}"
+    [[ "$name" == "ready.json" ]] || { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness directory holds an unexpected entry (refused, never deleted): $name"; }
+    [[ -d "$entry" && ! -L "$entry" ]] && { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness record is a directory (refused, never deleted): $entry"; }
+    V2R_STALE+=("$entry")
+  done
+  for entry in "$V2R_READINESS_STAGING_DIR"/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] && { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness staging directory holds a directory (refused, never deleted): ${entry##*/}"; }
+    V2R_STALE+=("$entry")
+  done
+  shopt -u nullglob dotglob
+}
+clear_readiness_slot() {
+  local entry
+  inspect_readiness_slot   # re-inspected under the lock, immediately before the first unlink
+  for entry in "${V2R_STALE[@]}"; do
+    rm -f -- "$entry" || refuse 3 "could not clear a stale readiness entry: ${entry##*/}"
+  done
+  shopt -s nullglob dotglob
+  for entry in "$V2R_READINESS_DIR"/* "$V2R_READINESS_STAGING_DIR"/*; do
+    shopt -u nullglob dotglob
+    refuse 3 "the reviewer readiness slot is not empty after clearing: ${entry##*/}"
+  done
+  shopt -u nullglob dotglob
+}
+# r1-N1: the full read-only inspection (layout, devices, entries) runs here, before the first nono command.
+inspect_readiness_slot
+
 # Explicit modes on every created parent (S2a-1 r1-2): `mkdir -p` alone would inherit the caller's umask, so a parent
 # created under umask 0002 could be group-writable and become a replacement point for the tree below it.
 mkdir -p -m 0700 "$V2R_CONTROL_DIR" "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_XDG_DATA_HOME/tmp" "$V2R_LOCATION"
 chmod 700 "$V2R_CONTROL_DIR" "$V2R_ROOT" "$V2R_XDG_DATA_HOME/tmp" 2>/dev/null || true
 "$NONO_BIN" profile validate "$PROFILE_FILE" >/dev/null
 "$NONO_BIN" run --dry-run --profile "$PROFILE_FILE" -- true >/dev/null
+
+# ── 12b. Clear the stale slot (Q178 S2A-3): after the profile checks, under the lock, before anything is spawned ──────
+clear_readiness_slot
 
 echo "starting the dedicated reviewer server at ${V2R_HOSTNAME}:${V2R_PORT} (profile: ${V2R_NONO_PROFILE})"
 echo "reviewer root: $V2R_ROOT (cwd: $PWD)"

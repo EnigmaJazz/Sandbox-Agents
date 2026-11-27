@@ -837,6 +837,49 @@ install_manifest() {
   rm -f -- "$tmp"
 }
 
+# Q178 S2A-3: the two readiness directories are created ONCE by this installer (0700, same filesystem) and are never
+# recreated, moved, chmod-ed or cleared here: the launcher clears the slot under the operation lock and rollback never
+# touches them. An EXISTING directory must already be exactly right; a wrong one is refused with a corrective
+# instruction, never repaired. This check is READ-ONLY and runs before the installer's first write (state directory,
+# lock, anything), then again under the lock before provisioning (fix r1-B2).
+# Fix r1-B3: a device number is only evidence when the stat SUCCEEDED and printed digits; two failed stats must never
+# compare equal as two empty strings.
+readiness_device() { # path -> prints the numeric device, fails when it cannot be read
+  local out
+  out="$(stat -c '%d' -- "$1" 2>/dev/null)" || return 1
+  [[ "$out" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$out"
+}
+validate_readiness_dirs() {
+  local dir root_canon mode dev_a dev_b dev_present dev_root present="" missing=""
+  root_canon="$(realpath -m -- "$V2R_ROOT")"
+  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR"; do
+    if [[ -e "$dir" || -L "$dir" ]]; then
+      present="$present $dir"
+    else
+      missing="$dir"
+      continue
+    fi
+    reject_symlink_path "$dir" || return 1
+    [[ -d "$dir" ]] || { log "error: a reviewer readiness path is not a directory: $dir; remove it so the installer can create the directory" >&2; return 1; }
+    [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the reviewer readiness directory is not owned by you: $dir" >&2; return 1; }
+    mode="$(stat -c '%a' "$dir")"
+    [[ "$mode" == "700" ]] || { log "error: the reviewer readiness directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself" >&2; return 1; }
+    [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$root_canon" ]] || { log "error: the reviewer readiness directory is not directly under the reviewer root: $dir" >&2; return 1; }
+  done
+  if [[ -d "$V2R_READINESS_DIR" && -d "$V2R_READINESS_STAGING_DIR" ]]; then
+    dev_a="$(readiness_device "$V2R_READINESS_DIR")" && dev_b="$(readiness_device "$V2R_READINESS_STAGING_DIR")" \
+      || { log "error: the device of a reviewer readiness directory cannot be read; refusing" >&2; return 1; }
+    [[ "$dev_a" == "$dev_b" ]] || { log "error: the reviewer readiness directories are on different filesystems; staging must share readiness' filesystem" >&2; return 1; }
+  elif [[ -n "$present" && -n "$missing" ]]; then
+    # One directory exists and its sibling does not: the sibling would be created on the reviewer root's filesystem.
+    dev_present="$(readiness_device "${present# }")" && dev_root="$(readiness_device "$V2R_ROOT")" \
+      || { log "error: the device of the reviewer readiness directory or the reviewer root cannot be read; refusing" >&2; return 1; }
+    [[ "$dev_present" == "$dev_root" ]] || { log "error: the existing reviewer readiness directory is on a different filesystem than the reviewer root, where $missing would be created" >&2; return 1; }
+  fi
+  return 0
+}
+
 # ── Build ONE plan for the selected root, then validate all of it before any write ──────────────────────────────────
 PLAN=()          # "root|src-abs|dest"
 if [[ "$MODE" == "main" ]]; then
@@ -914,15 +957,19 @@ else
     # instead of being discovered only after the loop created descendants. Missing components are created later, one at
     # a time, each verified before the next is created (ensure_owner_controlled_dir).
     for _dest in "$V2R_PLUGINS_DIR" "$V2R_ROOT/fragments" "$(dirname -- "$V2R_NONO_PROFILE_DEST")" \
-      "$V2R_CONTROL_DIR" "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "$STATE_DIR" "$REVIEWER_BACKUP_DIR" "$(dirname -- "$V2R_APPLY_LOCK")"; do
+      "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "$STATE_DIR" "$REVIEWER_BACKUP_DIR" "$(dirname -- "$V2R_APPLY_LOCK")"; do
       require_owner_controlled_chain "$_dest" "reviewer destination directory" || exit 1
     done
+    # Q178 S2A-3 fix r1-B2: read-only readiness preflight BEFORE the first write (state directory, lock, anything).
+    validate_readiness_dirs || exit 1
     # S2a-1 fix r7-A: create/verify the canonical state directory component by component (new components 0700, each
     # verified before the next is created) BEFORE the first reviewer state-directory write, the lock and the scratch mktemp.
     ensure_owner_controlled_dir "$STATE_DIR" "reviewer state directory" 0700 || exit 1
     # S2a-1 fix r2-6: the SAME lock the launcher holds for a start and the whole serving lifetime. A held lock refuses
     # the replacement (the probes below stay as ADDITIONAL evidence; nothing is ever stopped or waited for).
     acquire_reviewer_operation_lock || exit 1
+    # r1-B2: revalidate under the lock; the readiness layout may have changed since the preflight above.
+    validate_readiness_dirs || exit 1
     # S2a-1 fix r1-6: stop before replacing measured inputs. Operational exclusion is VERIFIED read-only (the pinned
     # unit is not active and nothing listens on the pinned endpoint); the installer never stops the owner's service and
     # an unavailable probe is a refusal, never an assumption.
@@ -1062,6 +1109,10 @@ if [[ "$MODE" == "reviewer" ]]; then
     || { log "error: the reviewer manifest v1 must live directly in the reviewer control directory: $V2R_MANIFEST_PATH" >&2; exit 1; }
   [[ "$(dirname -- "$(realpath -m "$V2R_MANIFEST_ANCHOR")")" == "$(realpath -m "$HOME/.local/share/opencode-v2/config/opencode")" ]] \
     || { log "error: the trusted reviewer manifest anchor must live directly in the MAIN V2 config root: $V2R_MANIFEST_ANCHOR" >&2; exit 1; }
+  # Q178 S2A-3: existing readiness directories are validated before the first write (never for --list-plan).
+  if [[ "$LIST_PLAN" != "1" ]]; then
+    validate_readiness_dirs || exit 1
+  fi
 fi
 
 if [[ "$LIST_PLAN" == "1" ]]; then
@@ -1073,6 +1124,27 @@ if [[ "$LIST_PLAN" == "1" ]]; then
     for _dest in "${MANIFEST_DESTS[@]}"; do printf '%s|%s\n' "-" "$_dest"; done
   fi
   exit 0
+fi
+
+if [[ "$MODE" == "reviewer" ]]; then
+  # Q178 S2A-3: provision the empty readiness slot once, after all validation and before the first plan write.
+  if [[ "$APPLY" == "1" ]]; then
+    ensure_owner_controlled_dir "$V2R_ROOT" "reviewer root" 0700 || exit 1
+    validate_readiness_dirs || exit 1   # r1-B2: revalidated under the lock immediately before provisioning
+  fi
+  for _dest in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR"; do
+    if [[ -e "$_dest" || -L "$_dest" ]]; then
+      log "readiness directory present and valid: $_dest"
+    elif [[ "$APPLY" == "1" ]]; then
+      mkdir -m 0700 -- "$_dest" || { log "error: could not create $_dest (0700)" >&2; exit 1; }
+      log "created $_dest (0700)"
+    else
+      log "would create $_dest (0700)"
+    fi
+  done
+  if [[ "$APPLY" == "1" ]]; then
+    validate_readiness_dirs || exit 1
+  fi
 fi
 
 for entry in "${PLAN[@]}"; do
