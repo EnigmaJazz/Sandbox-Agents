@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -31,6 +31,9 @@ const ROLLBACK = join(ROOT, "scripts/rollback-v2");
 
 const SECRET = "TESTSECRET-do-not-log-q178-7c1d";
 const POOL = "TESTPOOLKEY-do-not-log-q178-4b2e";
+// S2A-2: the reviewer password file is a 32-byte raw SEED (never a wire password). Synthetic, derived, never logged.
+const SEED = createHash("sha256").update("TESTSEED-do-not-log-q178-s2a2").digest();
+const SEED_HEX = SEED.toString("hex");
 
 // PART A harness: every fixture (file AND directory) states its own mode, so this focused suite must produce the same
 // result regardless of the invoking umask. Set Q178_TEST_UMASK=0002 (octal) to prove that from one environment; the
@@ -42,7 +45,7 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) {
   const proc = Bun.spawnSync(cmd, { cwd: opts.cwd, env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, ...opts.env }, stdin: "ignore" });
-  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString(), outBytes: Buffer.from(proc.stdout), errBytes: Buffer.from(proc.stderr) };
 }
 
 /**
@@ -945,6 +948,8 @@ interface Fixture {
   credentialFile: string;
   /** Set only when the fixture installed a fake JSON runtime: the environment IT observed (C2-2). */
   helperEnv?: string;
+  /** S2A-2: where a `serveRecorder` binary writes the environment and argv it was handed (synthetic values only). */
+  serverLog: string;
 }
 
 function fixture(name: string, options: {
@@ -991,6 +996,12 @@ function fixture(name: string, options: {
   aliasedBinary?: boolean;
   /** S2a-1 r1-9(c): a group/other-writable ANCESTOR of the trusted anchor/binary path (not the leaf). */
   unsafeAncestor?: string;
+  /** S2A-2: the exact bytes of the seed file (default: the 32-byte synthetic SEED). */
+  seedBytes?: Buffer;
+  /** S2A-2: the fake nono execs the argv after `--` (after logging it) instead of exiting, so the real bootstrap runs. */
+  passThroughNono?: boolean;
+  /** S2A-2: on `serve` the fake binary records `env | sort` and its argv to <home>/server-env.log (0600) and exits 0. */
+  serveRecorder?: boolean;
 } = {}): Fixture {
   const home = join(scratch, name);
   const realRoot = join(home, ".local/share/opencode-v2-reviewer");
@@ -1019,7 +1030,9 @@ function fixture(name: string, options: {
   chmodSync(binDir, 0o700);
   if (!options.noBinary) {
     const binTarget = join(binDir, "opencode2");
-    writeFileSync(binTarget, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\nexit 0\n`);
+    // The recorder is written BEFORE the manifest, so the manifest binds these exact bytes.
+    const recorder = options.serveRecorder ? `if [ "$1" = "serve" ]; then umask 077; { env | sort; printf 'ARGV: %s\\n' "$*"; } > "${join(home, "server-env.log")}"; exit 0; fi\n` : "";
+    writeFileSync(binTarget, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\n${recorder}exit 0\n`);
     chmodSync(binTarget, 0o755);
     if (options.aliasedBinary) {
       // The `.bin` entry becomes a SYMLINK to a real executable in a different directory, exactly like npm's layout.
@@ -1041,7 +1054,7 @@ function fixture(name: string, options: {
     chmodSync(secretsDir, options.secretsMode ?? 0o700);
   }
   if (!options.noPassword) {
-    writeFileSync(join(secretsDir, "server-password"), options.emptyPassword ? "" : `${SECRET}\n`);
+    writeFileSync(join(secretsDir, "server-password"), options.emptyPassword ? Buffer.alloc(0) : (options.seedBytes ?? SEED));
     chmodSync(join(secretsDir, "server-password"), options.passwordMode ?? 0o600);
   }
   const plugins = join(realRoot, "config/opencode/plugins");
@@ -1142,9 +1155,10 @@ function fixture(name: string, options: {
   const fakeNono = join(home, "nono");
   // `$*` is flattened to one line: the sandboxed wrapper is a multi-line literal, and a raw echo would split the
   // recorded argv. The environment dump follows, so both argv and env are inspectable.
-  writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\nexit 0\n`);
+  const tail = options.passThroughNono ? `while [ "$#" -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done\nexec "$@"\n` : "exit 0\n";
+  writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\n${tail}`);
   chmodSync(fakeNono, 0o755);
-  return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile };
+  return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile, serverLog: join(home, "server-env.log") };
 }
 
 /**
@@ -1220,8 +1234,8 @@ function defaultLauncher(): string {
   return defaultLauncherPath;
 }
 
-function launch(f: Fixture, extra: Record<string, string> = {}, args: string[] = []) {
-  return run(["bash", defaultLauncher(), ...args], {
+function launch(f: Fixture, extra: Record<string, string> = {}, args: string[] = [], launcher: string = defaultLauncher()) {
+  return run(["bash", launcher, ...args], {
     cwd: f.cwd,
     env: {
       HOME: f.home,
@@ -1278,6 +1292,7 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
       expect(r.err).toMatch(/^refusing: /m);
       expect(existsSync(f.log)).toBe(false);
       expect(r.out + r.err).not.toContain(SECRET);
+      expect(r.out + r.err).not.toContain(SEED_HEX);
     });
   }
 
@@ -1470,8 +1485,10 @@ describe("F. reviewer launcher positive control", () => {
     expect(args).toContain("prefix/node_modules/.bin/opencode2");
     // Neither secret VALUE reaches any argv element.
     expect(args).not.toContain(SECRET);
+    expect(args).not.toContain(SEED_HEX);
     expect(args).not.toContain(POOL);
     expect(r.out + r.err).not.toContain(SECRET);
+    expect(r.out + r.err).not.toContain(SEED_HEX);
     expect(r.out + r.err).not.toContain(POOL);
   });
 
@@ -1505,8 +1522,9 @@ describe("F. reviewer launcher positive control", () => {
     expect(args).toContain("OPENCODE_DISABLE_PROJECT_CONFIG=1");
     expect(args).toContain("OPENCODE_DISABLE_CLAUDE_CODE=1");
     expect(args).toContain("OPENCODE_DISABLE_AUTOUPDATE=1");
-    // No secret VALUE is in this environment: the wrapper reads them inside the sandbox instead.
+    // No secret VALUE is in this environment: the confined bootstrap derives/reads them inside the sandbox instead.
     expect(args).not.toContain(`OPENCODE_SERVER_PASSWORD=${SECRET}`);
+    expect(args).not.toContain(SEED_HEX);
     expect(args).not.toContain(`POOL_PROXY_KEY=${POOL}`);
   });
 
@@ -1520,13 +1538,15 @@ describe("F. reviewer launcher positive control", () => {
     expect(nonoEnv.length).toBeGreaterThan(5); // positive control: the environment dump is real
     for (const line of nonoEnv) {
       expect(line).not.toContain(SECRET);
+      expect(line).not.toContain(SEED_HEX);
       expect(line).not.toContain(POOL);
       expect(line.startsWith("OPENCODE_SERVER_PASSWORD=")).toBe(false);
       expect(line.startsWith("POOL_PROXY_KEY=")).toBe(false);
     }
-    // The password file is named by PATH (the profile's exact-file grant the wrapper reads inside).
+    // The seed file is named by PATH (the profile's exact-file grant the bootstrap reads inside).
     expect(args).toContain("secrets/server-password");
     expect(args).not.toContain(SECRET);
+    expect(args).not.toContain(SEED_HEX);
     // The pool key source is NEVER an argv element: the launcher reads it outside the sandbox and passes the VALUE on a
     // here-string, so neither its path nor its bytes reach any process's argv.
     expect(args).not.toContain("credentials/pool-proxy-key");
@@ -1575,10 +1595,19 @@ describe("F. reviewer launcher positive control", () => {
     expect(launch(f).code).toBe(0);
     expect(statSync(join(f.root, "control")).mode & 0o777).toBe(0o700);
     expect(statSync(join(f.root, "data/tmp")).mode & 0o777).toBe(0o700);
-    // The launcher never reads the secrets itself: the wrapper does, inside the sandbox.
+    // The launcher never reads the seed itself: the confined Python bootstrap does, inside the sandbox (S2A-2).
     const source = readFileSync(LAUNCHER, "utf8");
     expect(source).not.toMatch(/OPENCODE_SERVER_PASSWORD="\$\(</);
-    expect(source).toContain('OPENCODE_SERVER_PASSWORD="$(cat -- "$1")"');
+    for (const marker of ["q178-bootstrap-v1", "q178-kdf-v1"]) {
+      expect(source).toContain(`# >>> ${marker}\n`);
+      expect(source).toContain(`# <<< ${marker}\n`);
+    }
+    expect(source).not.toContain('cat -- "$1"');
+    expect(source).not.toContain("openssl");
+    expect(source).not.toMatch(/OPENCODE_SERVER_PASSWORD\s*=/);
+    const args = readFileSync(join(f.home, "nono.log"), "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
+    expect(args.indexOf(" -I -S -B -c ")).toBeGreaterThan(-1);
+    expect(args.indexOf("secrets/server-password")).toBeGreaterThan(args.indexOf(" -I -S -B -c "));
   });
 });
 
@@ -3337,7 +3366,7 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     const secrets = join(home, ".local/share/opencode-v2-reviewer/secrets");
     mkdirSync(secrets, { recursive: true });
     chmodSync(secrets, 0o700);
-    writeFileSync(join(secrets, "server-password"), `${SECRET}\n`);
+    writeFileSync(join(secrets, "server-password"), SEED);
     chmodSync(join(secrets, "server-password"), 0o600);
     expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: instEnv(home) }).code).toBe(0);
     const manifestPath = join(home, ".local/share/opencode-v2-reviewer/control/q178-reviewer-manifest-v1.json");
@@ -3393,7 +3422,7 @@ describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)",
     const secrets = join(root, "secrets");
     mkdirSync(secrets, { recursive: true });
     chmodSync(secrets, 0o700);
-    writeFileSync(join(secrets, "server-password"), `${SECRET}\n`);
+    writeFileSync(join(secrets, "server-password"), SEED);
     chmodSync(join(secrets, "server-password"), 0o600);
     const credentials = join(home, "credentials");
     mkdirSync(credentials, { recursive: true });
@@ -3702,7 +3731,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     chmodSync(join(configRoot, "opencode/.q178-projection-anchor"), 0o644);
     mkdirSync(join(root, "secrets"), { recursive: true, mode: 0o700 });
     chmodSync(join(root, "secrets"), 0o700);
-    writeFileSync(join(root, "secrets/server-password"), `${SECRET}\n`);
+    writeFileSync(join(root, "secrets/server-password"), SEED);
     chmodSync(join(root, "secrets/server-password"), 0o600);
     const credential = join(home, "credentials/pool-proxy-key");
     writeFileSync(credential, `${POOL}\n`);
@@ -4594,4 +4623,299 @@ describe("O. S2a-1 fix round 2 controls", () => {
       expect(existsSync(join(pluginsOf(home), "lib/reviewer-isolation-policy.ts"))).toBe(false);
     });
   }
+});
+
+// ── P. S2A-2 password derivation v1 and the confined credential bootstrap ───────────────────────────────────────────
+// The reviewer password file is a 32-byte SEED. A confined Python bootstrap (inside nono) derives a per-start password
+// from it and puts that password ONLY in the server's constructed environment. Every value below is synthetic.
+
+const KDF_FIXTURE = join(import.meta.dir, "fixtures/q178-reviewer-basic-v1.json");
+const PYTHON = "/usr/bin/python3";
+const BOOTSTRAP_REFUSAL = "refusing: the reviewer credential bootstrap failed\n";
+/** The independent TypeScript derivation: HMAC-SHA-256(seed, "q178-reviewer-basic/v1" 0x00 startID 0x00 manifestSha256). */
+const derivePassword = (seed: Buffer, startID: string, manifestSha256: string) =>
+  createHmac("sha256", seed).update(Buffer.from(`q178-reviewer-basic/v1\0${startID}\0${manifestSha256}`, "latin1")).digest("hex");
+const basicAuthorization = (password: string) => `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+
+/** The text between a marker pair in the launcher (the marker lines themselves excluded). */
+function markedBlock(name: string): string {
+  const text = readFileSync(LAUNCHER, "utf8");
+  const begin = `# >>> ${name}\n`;
+  const from = text.indexOf(begin);
+  const to = text.indexOf(`# <<< ${name}\n`);
+  if (from < 0 || to < from) throw new Error(`the launcher has no ${name} marker block`);
+  return text.slice(from + begin.length, to);
+}
+
+/** Runs python exactly as the launcher does (`-I -S -B -c`), with an explicit environment and stdin. */
+function py(script: string, args: string[], opts: { stdin?: Buffer; env?: Record<string, string> } = {}) {
+  const proc = Bun.spawnSync([PYTHON, "-I", "-S", "-B", "-c", script, ...args], { env: { PATH: "/usr/bin:/bin", ...opts.env }, stdin: opts.stdin ?? "ignore" });
+  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+}
+
+/** Files (by path) whose bytes contain any needle; the scan is meaningless without a positive detector, see P8. */
+const leaking = (files: string[], needles: Array<Buffer | string>) =>
+  files.filter((file) => { const bytes = readFileSync(file); return needles.some((needle) => bytes.includes(needle)); });
+
+/** A started P-fixture: the real launcher, real nono pass-through and the real bootstrap; only `serve` is a recorder. */
+function startReal(name: string, options: Partial<Parameters<typeof fixture>[1]> = {}, extra: Record<string, string> = {}) {
+  const f = fixture(name, { passThroughNono: true, serveRecorder: true, ...options });
+  const r = launch(f, extra);
+  return { f, r, env: dumpedEnv(f.serverLog) };
+}
+
+/** P5 (a)-(d): what the server was handed, verified against the independent derivation. Returns the password. */
+function expectServerCredentials(started: ReturnType<typeof startReal>): { startID: string; password: string } {
+  const { f, r, env } = started;
+  expect(r.code).toBe(0);
+  expect(env.size).toBeGreaterThan(5); // positive control: the recorder really dumped an environment
+  const startID = env.get("OPENCODE_V2_REVIEWER_START_ID")!;
+  expect(startID).toMatch(/^[0-9a-f]{32}$/);
+  const digest = createHash("sha256").update(readFileSync(fixtureAnchorPath(f.home))).digest("hex");
+  expect(env.get("OPENCODE_V2_REVIEWER_MANIFEST_SHA256")).toBe(digest);
+  const password = env.get("OPENCODE_SERVER_PASSWORD")!;
+  expect(password).toBe(derivePassword(SEED, startID, digest));
+  expect(env.get("POOL_PROXY_KEY")).toBe(POOL);
+  expect(env.has("OPENCODE_SERVER_USERNAME")).toBe(false);
+  expect(env.has("OPENCODE_PASSWORD")).toBe(false);
+  return { startID, password };
+}
+
+describe("P. S2A-2 password derivation v1", () => {
+  test("P1: the shared vector fixture is reproduced by an independent TypeScript derivation", () => {
+    const vector = JSON.parse(readFileSync(KDF_FIXTURE, "utf8"));
+    expect(Object.keys(vector).sort()).toEqual(["authorization", "kind", "manifestSha256", "password", "seedHex", "startID"]);
+    expect(vector.kind).toBe("q178-reviewer-basic/v1");
+    const password = derivePassword(Buffer.from(vector.seedHex, "hex"), vector.startID, vector.manifestSha256);
+    expect(password).toBe(vector.password);
+    expect(basicAuthorization(password)).toBe(vector.authorization);
+  });
+
+  test("P2: the launcher's KDF block reproduces the vector and refuses every malformed input", () => {
+    const vector = JSON.parse(readFileSync(KDF_FIXTURE, "utf8"));
+    const harness = `\nimport json, sys\nv = json.load(sys.stdin)\ntry:\n    print(q178_basic_password_v1(bytes.fromhex(v["seedHex"]), v["startID"], v["manifestSha256"]))\nexcept ValueError:\n    print("ValueError")\n`;
+    const derive = (over: Record<string, string>) => py(markedBlock("q178-kdf-v1") + harness, [], { stdin: Buffer.from(JSON.stringify({ ...vector, ...over })) });
+    const good = derive({});
+    expect(good.code).toBe(0);
+    expect(good.out.trim()).toBe(vector.password);
+    for (const over of [
+      { seedHex: vector.seedHex.slice(0, 62) }, { seedHex: `${vector.seedHex}00` },
+      { startID: vector.startID.toUpperCase() }, { startID: vector.startID.slice(0, 31) },
+      { manifestSha256: vector.manifestSha256.slice(0, 63) }, { manifestSha256: `${"g".repeat(64)}` },
+    ]) expect(derive(over).out.trim()).toBe("ValueError");
+  });
+
+  test("P3: the launcher refuses a seed that is not exactly 32 bytes (0, 31, 33, and a legacy text password)", () => {
+    // The old `${SECRET}\n` text happens to be exactly 32 bytes, which no size check can tell from a seed; so the legacy
+    // case uses a realistic longer text password instead.
+    const cases: Array<[string, Buffer]> = [
+      ["zero", Buffer.alloc(0)], ["31", SEED.subarray(0, 31)], ["33", Buffer.concat([SEED, Buffer.from([0x61])])],
+      ["legacy-text", Buffer.from(`${SECRET}-legacy-password\n`)],
+    ];
+    for (const [label, seedBytes] of cases) {
+      const f = fixture(`p3-${label}`, { seedBytes, passThroughNono: true, serveRecorder: true });
+      const r = launch(f);
+      expect(r.code).toBe(6);
+      expect(r.err).toMatch(/32 raw bytes/);
+      expect(existsSync(f.log)).toBe(false); // no ARGS line: nothing spawned
+      expect(r.out + r.err).not.toContain(SEED_HEX);
+      expect(r.out + r.err).not.toContain(SECRET);
+    }
+  });
+
+  test("P4: the bootstrap interpreter gate refuses a missing, group-writable or unsafely-placed interpreter (exit 4)", () => {
+    const place = (label: string, dirMode: number, fileMode: number) => {
+      const dir = join(scratch, `p4-interpreter-${label}`);
+      mkdirSync(dir, { recursive: true });
+      chmodSync(dir, dirMode);
+      const file = join(dir, "python3");
+      writeFileSync(file, "#!/bin/sh\nexit 0\n");
+      chmodSync(file, fileMode);
+      return { dir, file };
+    };
+    const refusing = (label: string, path: string) => {
+      const copy = reviewerRepoCopy(`p4-${label}`, (conf) => conf.replace('V2R_BOOTSTRAP_PYTHON="/usr/bin/python3"', `V2R_BOOTSTRAP_PYTHON="${path}"`));
+      const f = fixture(`p4-${label}`);
+      const r = launch(f, {}, [], copy.launcher);
+      expect(r.code).toBe(4);
+      expect(existsSync(f.log)).toBe(false);
+      return r.err;
+    };
+    expect(refusing("missing", join(scratch, "p4-no-such-python3"))).toMatch(/bootstrap interpreter/);
+    const groupWritable = place("gw-file", 0o755, 0o775);
+    expect(refusing("gw-file", groupWritable.file)).toMatch(/bootstrap interpreter must not be group\/other writable/);
+    const unsafeDir = place("gw-dir", 0o775, 0o755);
+    const unsafeErr = refusing("gw-dir", unsafeDir.file);
+    expect(unsafeErr).toContain("ancestor of the bootstrap interpreter");
+    expect(unsafeErr).toContain(unsafeDir.dir);
+    // Positive control: the default conf (/usr/bin/python3) starts.
+    expect(launch(fixture("p4-ok")).code).toBe(0);
+  });
+
+  test("RED N1: unreadable interpreter metadata refuses with exit 4 and spawns nothing", () => {
+    const shim = join(scratch, "n1-stat-shim");
+    mkdirSync(shim, { recursive: true });
+    chmodSync(shim, 0o755);
+    writeFileSync(join(shim, "stat"), '#!/bin/sh\ncase "$*" in *python3*) exit 1 ;; esac\nexec /usr/bin/stat "$@"\n');
+    chmodSync(join(shim, "stat"), 0o755);
+    const f = fixture("n1");
+    const r = launch(f, { PATH: `${shim}:${stubBin}:${process.env.PATH ?? ""}` });
+    expect(r.code).toBe(4);
+    expect(r.err).toMatch(/bootstrap interpreter/);
+    expect(existsSync(f.log)).toBe(false);
+  });
+
+  test("a malformed or duplicate Q178-MANIFEST-OK verdict refuses with exit 5 and spawns nothing", () => {
+    const original = readFileSync(LAUNCHER, "utf8");
+    const line = 'process.stdout.write("Q178-MANIFEST-OK " + crypto.createHash("sha256").update(manifestBytes).digest("hex") + "\\n");';
+    expect(original).toContain(line);
+    const good = 'const ok = "Q178-MANIFEST-OK " + crypto.createHash("sha256").update(manifestBytes).digest("hex") + "\\n";';
+    const variants: Record<string, string> = {
+      duplicate: `${good} process.stdout.write(ok + ok);`,
+      "short digest": 'process.stdout.write("Q178-MANIFEST-OK abc123\\n");',
+      "uppercase digest": `${good} process.stdout.write(ok.toUpperCase().replace("Q178-MANIFEST-OK", "Q178-MANIFEST-OK"));`,
+      "trailing text": `${good} process.stdout.write(ok.trimEnd() + " extra\\n");`,
+    };
+    for (const [label, replacement] of Object.entries(variants)) {
+      const name = `n5-${label.replace(/ /g, "-")}`;
+      const modified = original.replace(line, replacement);
+      const copy = repoCopyWith(name, modified, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8"));
+      // Bind the modified copy's hash in manifest AND anchor, so the measurement passes and the verdict reaches the parser.
+      const bound = createHash("sha256").update(modified).digest("hex");
+      const f = fixture(name, { manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; } });
+      const r = launch(f, {}, [], copy.launcher);
+      expect([label, r.code]).toEqual([label, 5]);
+      expect([label, r.err]).toEqual([label, expect.stringContaining("the reviewer launch measurement produced no verdict")]);
+      expect(existsSync(f.log)).toBe(false);
+    }
+  });
+
+  test("P5: the real bootstrap hands the server the derived password, the generation identity and the pool key", () => {
+    const started = startReal("p5");
+    const { password } = expectServerCredentials(started);
+    // (e) neither the nono log (argv and env) nor the launcher's output carries a secret.
+    const logs = [started.r.outBytes, started.r.errBytes, readFileSync(started.f.log)]; // raw captured bytes, not re-encoded text
+    for (const log of logs) for (const needle of [SEED, SEED_HEX, password, POOL]) expect(log.includes(needle)).toBe(false);
+    expect(readFileSync(started.f.log, "utf8")).toContain(" -I -S -B -c "); // positive control: the bootstrap was nono's argv
+    expect(readFileSync(started.f.serverLog, "utf8")).toContain("ARGV: serve --hostname 127.0.0.1 --port 4198");
+    expect(statSync(started.f.serverLog).mode & 0o777).toBe(0o600);
+  });
+
+  test("P6: every start derives a fresh start ID and password, and each verifies on its own", () => {
+    const f = fixture("p6", { passThroughNono: true, serveRecorder: true });
+    const seen: Array<{ startID: string; password: string }> = [];
+    for (let i = 0; i < 2; i += 1) {
+      rmSync(f.serverLog, { force: true });
+      const r = launch(f);
+      seen.push(expectServerCredentials({ f, r, env: dumpedEnv(f.serverLog) }));
+    }
+    expect(seen[0]!.startID).not.toBe(seen[1]!.startID);
+    expect(seen[0]!.password).not.toBe(seen[1]!.password);
+  });
+
+  describe("P7. bootstrap direct negatives", () => {
+    const work = join(scratch, "p7");
+    mkdirSync(work, { recursive: true });
+    chmodSync(work, 0o700);
+    const marker = join(work, "recorder-ran");
+    const recorder = join(work, "recorder");
+    writeFileSync(recorder, `#!/bin/sh\numask 077\n{ env | sort; printf 'ARGV: %s\\n' "$*"; } > "${marker}"\nexit 0\n`);
+    chmodSync(recorder, 0o755);
+    const digest = "ab".repeat(32);
+    const seedAt = (name: string, bytes: Buffer, mode = 0o600) => {
+      const path = join(work, name);
+      writeFileSync(path, bytes);
+      chmodSync(path, mode);
+      return path;
+    };
+    const goodSeed = seedAt("seed-good", SEED);
+    const bootstrap = (over: { seed?: string; digest?: string; binary?: string; stdin?: string; env?: Record<string, string> } = {}) => {
+      rmSync(marker, { force: true });
+      return py(markedBlock("q178-bootstrap-v1"), [over.seed ?? goodSeed, over.digest ?? digest, over.binary ?? recorder, "serve", "--port", "4198"], {
+        stdin: Buffer.from(over.stdin ?? `${POOL}\n`), env: over.env,
+      });
+    };
+    const symlinked = join(work, "seed-link");
+    symlinkSync(goodSeed, symlinked);
+    const hardlinkedPath = seedAt("seed-hardlinked", SEED);
+    linkSync(hardlinkedPath, join(work, "seed-second-link"));
+    const cases: Array<[string, Parameters<typeof bootstrap>[0]]> = [
+      ["a symlinked seed", { seed: symlinked }], ["a 0640 seed", { seed: seedAt("seed-0640", SEED, 0o640) }],
+      ["a 31-byte seed", { seed: seedAt("seed-31", SEED.subarray(0, 31)) }], ["a 33-byte seed", { seed: seedAt("seed-33", Buffer.concat([SEED, Buffer.from("a")])) }],
+      ["a seed with a second hard link", { seed: hardlinkedPath }],
+      ["an uppercase digest", { digest: "AB".repeat(32) }], ["a short digest", { digest: "ab".repeat(31) }], ["a non-hex digest", { digest: "zz".repeat(32) }],
+      ["a relative binary path", { binary: "recorder" }],
+      ["an empty pool key", { stdin: "\n" }], ["a two-line pool key", { stdin: `${POOL}\n${POOL}\n` }], ["a pool key with a carriage return", { stdin: `${POOL}\r\n` }],
+      ["a preset OPENCODE_SERVER_PASSWORD", { env: { OPENCODE_SERVER_PASSWORD: "preset-value" } }],
+    ];
+    for (const [label, over] of cases) {
+      test(`refuses ${label} (exit 6, fixed line, server never runs)`, () => {
+        const r = bootstrap(over);
+        expect(r.code).toBe(6);
+        expect(r.err).toBe(BOOTSTRAP_REFUSAL);
+        expect(r.out).toBe("");
+        expect(existsSync(marker)).toBe(false);
+      });
+    }
+    const atexitMarker = join(work, "atexit-ran");
+    // Registered BEFORE the bootstrap: it runs on sys.exit (interpreter shutdown) but never on a hard exit.
+    const atexitPrelude = `import atexit\natexit.register(lambda: open(${JSON.stringify(atexitMarker)}, "w").close())\n`;
+    test("RED B1: an unimportable bootstrap module still ends in the one content-free line and exit 6 (no traceback, nothing spawned, hard exit)", () => {
+      for (const mod of ["os", "re", "stat", "hashlib", "hmac"]) {
+        rmSync(marker, { force: true });
+        rmSync(atexitMarker, { force: true });
+        const block = `${atexitPrelude}import sys\nsys.modules[${JSON.stringify(mod)}] = None\n${markedBlock("q178-bootstrap-v1")}`;
+        const r = py(block, [goodSeed, digest, recorder, "serve", "--port", "4198"], { stdin: Buffer.from(`${POOL}\n`) });
+        expect([mod, r.code, r.err, r.out]).toEqual([mod, 6, BOOTSTRAP_REFUSAL, ""]);
+        expect(r.err).not.toContain("Traceback");
+        expect(existsSync(marker)).toBe(false);
+        // Hard exit: os._exit (or posix._exit when os cannot load) skips atexit; sys.exit would run it.
+        expect([mod, existsSync(atexitMarker)]).toEqual([mod, false]);
+      }
+    });
+    test("an ordinary refusal is a hard exit: the atexit hook registered before it never runs", () => {
+      rmSync(atexitMarker, { force: true });
+      const r = py(`${atexitPrelude}${markedBlock("q178-bootstrap-v1")}`, [goodSeed, "AB".repeat(32), recorder, "serve", "--port", "4198"], { stdin: Buffer.from(`${POOL}\n`) });
+      expect([r.code, r.err, r.out]).toEqual([6, BOOTSTRAP_REFUSAL, ""]);
+      expect(existsSync(atexitMarker)).toBe(false);
+    });
+    test("when neither os nor posix loads, the last-resort sys.exit(6) still refuses with the one line", () => {
+      const block = `import sys\nsys.modules["os"] = None\nsys.modules["posix"] = None\n${markedBlock("q178-bootstrap-v1")}`;
+      const r = py(block, [goodSeed, digest, recorder, "serve", "--port", "4198"], { stdin: Buffer.from(`${POOL}\n`) });
+      expect([r.code, r.err, r.out]).toEqual([6, BOOTSTRAP_REFUSAL, ""]);
+      expect(existsSync(marker)).toBe(false);
+    });
+    test("the credential recorder is created with an explicit restrictive mode", () => {
+      expect(bootstrap().code).toBe(0);
+      expect(statSync(marker).mode & 0o777).toBe(0o600);
+    });
+    test("a valid start execs the server with the derived password and the generation identity", () => {
+      const r = bootstrap();
+      expect(r.code).toBe(0);
+      const env = dumpedEnv(marker);
+      expect(env.get("OPENCODE_SERVER_PASSWORD")).toBe(derivePassword(SEED, env.get("OPENCODE_V2_REVIEWER_START_ID")!, digest));
+      expect(env.get("OPENCODE_V2_REVIEWER_MANIFEST_SHA256")).toBe(digest);
+      expect(env.get("POOL_PROXY_KEY")).toBe(POOL);
+      expect(readFileSync(marker, "utf8")).toContain("ARGV: serve --port 4198");
+    });
+  });
+
+  test("P8: no file under the fixture home holds the seed, the password or its Basic value (with a positive detector)", () => {
+    const started = startReal("p8");
+    const { password } = expectServerCredentials(started);
+    const needles = [SEED, SEED_HEX, password, Buffer.from(`opencode:${password}`).toString("base64")];
+    const exempt = new Set([join(started.f.root, "secrets/server-password"), started.f.serverLog]);
+    const files = walk(started.f.home);
+    expect(files.length).toBeGreaterThan(10); // positive control: the walk is real
+    expect(leaking(files.filter((file) => !exempt.has(file)), needles)).toEqual([]);
+    expect(leaking([started.f.serverLog], needles)).toEqual([started.f.serverLog]); // the detector does find a leak
+  });
+
+  test("P9: --dispatch still refuses with exit 8, spawns nothing and never runs the bootstrap", () => {
+    const f = fixture("p9", { passThroughNono: true, serveRecorder: true });
+    const r = launch(f, {}, ["--dispatch"]);
+    expect(r.code).toBe(8);
+    expect(existsSync(f.log)).toBe(false);
+    expect(existsSync(f.serverLog)).toBe(false);
+  });
 });

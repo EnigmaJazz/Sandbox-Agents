@@ -11,11 +11,13 @@
 # missing isolation module or an occupied port refuses BEFORE the server exists (fail closed).
 #
 # SECRETS never appear in any argv, in nono's environment, or in a parent environment:
-#   * the server password is read INSIDE the sandbox by the fixed wrapper from its EXACT 0600 file — the profile's one
-#     single-file read grant; the secrets DIRECTORY stays denied;
+#   * the secrets file is a 32-byte SEED, never a wire password. A fixed confined Python bootstrap reads it INSIDE the
+#     sandbox from its EXACT 0600 file — the profile's one single-file read grant; the secrets DIRECTORY stays denied —
+#     generates a fresh start ID, derives the per-start server password (Q178 S2A-2, HMAC-SHA-256) and puts it ONLY in
+#     the server's constructed environment before it execs the server;
 #   * POOL_PROXY_KEY has no grant in any form (a credential DIRECTORY is never granted), so the launcher reads it
-#     outside the sandbox and hands it to the wrapper on a here-string. A here-string is an in-process bash redirection,
-#     so the value never becomes an argv element of any process.
+#     outside the sandbox and hands it to the bootstrap on a here-string. A here-string is an in-process bash
+#     redirection, so the value never becomes an argv element of any process.
 # The sandboxed server gets a REBUILT environment (`env -i` plus the explicit allowlist below), so no ambient main
 # configuration, plugin variable, proxy setting or model selection reaches it.
 #
@@ -260,10 +262,11 @@ fi
 [[ -f "$PROFILE_FILE" && ! -L "$PROFILE_FILE" ]] || refuse 4 "reviewer nono profile missing in repo; cannot continue"
 require_owner_and_safe_mode "$PROFILE_FILE" 4 "nono profile"
 
-# ── 5. Server password: owner-only regular file, never generated, never echoed, never put in argv ─────────────────────
+# ── 5. Server seed: owner-only regular file of exactly 32 raw bytes, never generated, never echoed, never in argv ──────
 # The secrets directory is OWNER-provisioned: its mode and owner are verified, never repaired here, because silently
-# chmod-ing an owner directory would hide exactly the misconfiguration this check exists to catch. Only non-emptiness
-# is asserted here; the bytes are read inside the sandbox by the wrapper below.
+# chmod-ing an owner directory would hide exactly the misconfiguration this check exists to catch. Only the SIZE is
+# asserted here; the bytes are read (and the mode/owner/link count re-verified on the open descriptor) inside the sandbox
+# by the confined bootstrap below. The launcher never reads the seed.
 [[ -d "$V2R_SECRETS_DIR" ]] || refuse 6 "missing reviewer secrets directory (owner-provisioned, 0700): $V2R_SECRETS_DIR"
 [[ ! -L "$V2R_SECRETS_DIR" ]] || refuse 6 "the reviewer secrets directory must not be a symlink: $V2R_SECRETS_DIR"
 [[ "$(stat -c '%a' "$V2R_SECRETS_DIR")" == "700" ]] || refuse 6 "the reviewer secrets directory must have mode 0700: $V2R_SECRETS_DIR"
@@ -272,7 +275,7 @@ require_owner_and_safe_mode "$PROFILE_FILE" 4 "nono profile"
 [[ -f "$V2R_PASSWORD_FILE" && ! -L "$V2R_PASSWORD_FILE" ]] || refuse 6 "the server-password path must be a regular file, not a symlink: $V2R_PASSWORD_FILE"
 [[ "$(stat -c '%a' "$V2R_PASSWORD_FILE")" == "600" ]] || refuse 6 "the server-password file must have mode 0600: $V2R_PASSWORD_FILE"
 [[ "$(stat -c '%u' "$V2R_PASSWORD_FILE")" == "$EUID" ]] || refuse 6 "the server-password file must be owned by you: $V2R_PASSWORD_FILE"
-[[ -s "$V2R_PASSWORD_FILE" ]] || refuse 6 "the reviewer server-password file is empty; refusing to serve an unauthenticated port"
+[[ "$(stat -c '%s' "$V2R_PASSWORD_FILE")" == "32" ]] || refuse 6 "the reviewer server seed must be exactly 32 raw bytes (a text password is not a seed); reprovision it with the reviewer stopped: $V2R_PASSWORD_FILE"
 
 # ── 6. POOL_PROXY_KEY source: the systemd credential when present, else the owner-provisioned file ─────────────────────
 # systemd owns the mode of a LoadCredential runtime directory (0400 inside a 0700 root), so the owner/mode gate applies
@@ -289,6 +292,28 @@ else
   [[ "$(stat -c '%u' "$POOL_KEY_SOURCE")" == "$EUID" ]] || refuse 6 "the POOL_PROXY_KEY credential must be owned by you: $POOL_KEY_SOURCE"
   [[ -s "$POOL_KEY_SOURCE" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty"
 fi
+
+# ── 6b. Confined bootstrap interpreter (S2A-2): resolved and gated BEFORE measurement, nothing spawned on failure ────────
+# The conf names ONE literal interpreter (measured as part of the conf bytes). It is resolved here and the RESOLVED path
+# is what nono runs; the file and EVERY ancestor up to `/` must be owned by root or you with no group/other write bit.
+# There is no fallback interpreter: a missing or unsafe one refuses, it never runs the bootstrap unconfined.
+require_root_or_owner_unwritable() { # path label
+  local path="$1" label="$2" uid mode
+  uid="$(stat -c '%u' "$path" 2>/dev/null)" || refuse 4 "$label metadata cannot be read: $path"
+  mode="$(stat -c '%a' "$path" 2>/dev/null)" || refuse 4 "$label metadata cannot be read: $path"
+  [[ "$uid" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]+$ ]] || refuse 4 "$label metadata cannot be read: $path"
+  [[ "$uid" == "0" || "$uid" == "$EUID" ]] || refuse 4 "$label must be owned by root or you: $path"
+  (( (8#${mode} & 8#022) == 0 )) || refuse 4 "$label must not be group/other writable (mode 0${mode}): $path"
+}
+[[ "${V2R_BOOTSTRAP_PYTHON:-}" == /* ]] || refuse 4 "the bootstrap interpreter must be an absolute path: ${V2R_BOOTSTRAP_PYTHON:-unset}"
+V2R_BOOTSTRAP_PYTHON_REAL="$(realpath -- "$V2R_BOOTSTRAP_PYTHON" 2>/dev/null)" || refuse 4 "the bootstrap interpreter cannot be resolved: $V2R_BOOTSTRAP_PYTHON"
+[[ -f "$V2R_BOOTSTRAP_PYTHON_REAL" && -x "$V2R_BOOTSTRAP_PYTHON_REAL" ]] || refuse 4 "the bootstrap interpreter is not an executable regular file: $V2R_BOOTSTRAP_PYTHON_REAL"
+require_root_or_owner_unwritable "$V2R_BOOTSTRAP_PYTHON_REAL" "the bootstrap interpreter"
+_interp_dir="$V2R_BOOTSTRAP_PYTHON_REAL"
+while [[ "$_interp_dir" != "/" ]]; do
+  _interp_dir="$(dirname -- "$_interp_dir")"
+  require_root_or_owner_unwritable "$_interp_dir" "an ancestor of the bootstrap interpreter"
+done
 
 # ── 7. Projected config: STRUCTURAL checks, never a raw text search ──────────────────────────────────────────────────
 # One JSON-capable runtime performs every structural check in a single pass: valid JSON, the six required identities
@@ -681,7 +706,7 @@ for (const name of pinnedBuiltins) {
 }
 const deniedBuiltins = pinnedBuiltins.slice().sort();
 if (!Array.isArray(m.deniedBuiltins) || m.deniedBuiltins.some((value) => typeof value !== "string") || JSON.stringify(m.deniedBuiltins) !== JSON.stringify(deniedBuiltins)) fail("the reviewer manifest denied/disabled built-ins are not the exact pinned set");
-process.stdout.write("Q178-MANIFEST-OK\n");
+process.stdout.write("Q178-MANIFEST-OK " + crypto.createHash("sha256").update(manifestBytes).digest("hex") + "\n");
 '
 measure_reviewer_inputs() {
   local path_value anchor_dir verdict
@@ -711,7 +736,17 @@ measure_reviewer_inputs() {
     "$(realpath -m "$V2R_LOCATION")" "$(realpath -m "$V2R_CONTROL_DIR")" "$(realpath -m "$V2R_PLUGINS_DIR")" "$(realpath -m "$V2R_CONFIG_FILE")" \
     "$V2R_BIN_REAL" "$V2R_EXPECTED_VERSION" "$(realpath -m "$PROFILE_FILE")" "$(realpath -m "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf")" "$(realpath -m "$SCRIPT_DIR/secure-launcher.conf")" "$LAUNCHER_PATH" 2>&1)" \
     || { printf '%s\n' "$verdict" >&2; exit 5; }
-  [[ "$verdict" == *"Q178-MANIFEST-OK"* ]] || { printf '%s\n' "$verdict" >&2; refuse 5 "the reviewer launch measurement produced no verdict"; }
+  # S2A-2: the verdict line carries the SHA-256 of the exact manifest bytes the measurement just compared with the anchor;
+  # it is never recomputed from a second read or a reserialization. Exactly one well-formed line, or a refusal.
+  local line matched=0
+  V2R_MANIFEST_SHA256=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^Q178-MANIFEST-OK\ ([0-9a-f]{64})$ ]]; then
+      V2R_MANIFEST_SHA256="${BASH_REMATCH[1]}"
+      matched=$((matched + 1))
+    fi
+  done <<<"$verdict"
+  (( matched == 1 )) || { printf '%s\n' "$verdict" >&2; refuse 5 "the reviewer launch measurement produced no verdict"; }
 }
 
 # S2a-1 fix r1-1: the pinned executable is probed ONLY HERE, after `measure_reviewer_inputs` proved that its exact bytes
@@ -728,8 +763,8 @@ probe_pinned_binary_version() {
 }
 
 # ── 9. Dispatch admission: fail closed, unconditionally, in S2 ───────────────────────────────────────────────────────
-# Q178 S2 publishes NO readiness record: the per-start credential derivation and the readiness record itself are S2a-2
-# and S2a-3 artifacts. S2a-1 replaces the former `readiness_admits(){ return 1; }` stub with the REAL pre-serve
+# Q178 S2 publishes NO readiness record: the per-start credential derivation is S2A-2 (the confined bootstrap in
+# section 13) and the readiness record itself is a later artifact. S2a-1 replaces the former `readiness_admits(){ return 1; }` stub with the REAL pre-serve
 # measurement above, but it publishes no record, so it still admits nothing: this function measures the launch inputs
 # and then returns 1 until S2a-3 replaces that final return with the published-record validation. No sentence here may
 # claim attestation, and an upstream version string is never an admission decision.
@@ -741,9 +776,13 @@ probe_pinned_binary_version() {
 #                       manifest already binds as `deniedBuiltins` (measured, never re-derived from a second source)
 #   agents           <- the six bindings + promptSha256 in the manifest (`agents`)
 #   plugins          <- the pinned closure paths in the manifest (`plugins`)
-#   manifestSha256   <- lowercase hex SHA-256 of the EXACT manifest bytes measured here (S2A-2 derives it; the launcher
-#                       never self-digests, reserializes or re-writes the manifest)
-#   startID          <- S2A-2's fresh per-launch 16-byte CSPRNG value (32 lowercase hex), interface only; no KDF here
+#   manifestSha256   <- lowercase hex SHA-256 of the EXACT manifest bytes measured here: the measurement helper prints it on
+#                       its `Q178-MANIFEST-OK` line (S2A-2, $V2R_MANIFEST_SHA256); the launcher never re-reads, reserializes
+#                       or re-writes the manifest. The bootstrap hands it to the server as
+#                       OPENCODE_V2_REVIEWER_MANIFEST_SHA256, a non-secret generation identity
+#   startID          <- the confined bootstrap's fresh per-launch 16-byte CSPRNG value (32 lowercase hex), also handed to the
+#                       server as OPENCODE_V2_REVIEWER_START_ID and used (with the manifest digest) in the password KDF.
+#                       Nothing here publishes or attests either value: the readiness record is S2A-4
 # Main-side consumer and channel are S3a/S3b: S2a grants main nothing and dispatches nothing.
 #
 # Starting the process is not dispatching: the server may exist so the owner can inspect it and so the wire-level
@@ -816,8 +855,6 @@ for forbidden in "${V2R_FORBIDDEN_ROOTS[@]}"; do
   [[ -n "$DENY_ROOTS_JOINED" ]] && DENY_ROOTS_JOINED="$DENY_ROOTS_JOINED:"
   DENY_ROOTS_JOINED="$DENY_ROOTS_JOINED$(realpath -m "$forbidden")"
 done
-SANDBOX_SHELL="$(command -v bash 2>/dev/null || true)"
-[[ -n "$SANDBOX_SHELL" ]] || refuse 4 "no bash is available for the sandboxed wrapper"
 # The pool key is read HERE, outside the sandbox, because no credential directory is granted at all (and systemd's
 # LoadCredential directory is outside every reviewer grant). `$(<file)` is a bash builtin: no child process, so the
 # value never becomes an argv element. It is delivered on a here-string below — an in-process redirection, again no
@@ -831,19 +868,86 @@ read_pool_key() {
   [[ -n "$value" ]] || refuse 6 "the POOL_PROXY_KEY credential is empty"
   printf '%s' "$value"
 }
-# The wrapper is a FIXED literal with no interpolation: the password arrives as the exact file path the profile grants
-# read on, and the pool key on stdin, so no untrusted byte can become script text. It exports exactly the two secrets
-# and then execs the server.
-SANDBOX_WRAPPER='
-set -eu
-OPENCODE_SERVER_PASSWORD="$(cat -- "$1")"
-OPENCODE_SERVER_PASSWORD="${OPENCODE_SERVER_PASSWORD%$'"'"'\n'"'"'}"
-[ -n "$OPENCODE_SERVER_PASSWORD" ] || { echo "refusing: the reviewer server password is empty" >&2; exit 6; }
-IFS= read -r POOL_PROXY_KEY
-[ -n "$POOL_PROXY_KEY" ] || { echo "refusing: the POOL_PROXY_KEY credential is empty" >&2; exit 6; }
-export OPENCODE_SERVER_PASSWORD POOL_PROXY_KEY
-shift
-exec "$@"
+# S2A-2: the confined bootstrap is a FIXED literal with no interpolation and no single quote (so it cannot end the bash
+# literal). It receives the seed file PATH, the measured manifest digest and the server argv as arguments, and the pool key
+# on stdin (the here-string below), so no untrusted byte can become script text. It checks everything, reads the 32-byte
+# seed, generates the start ID, derives the password, builds the server's environment and execs the server. ANY failure
+# writes one fixed content-free line, exits 6 and never execs (no traceback, no unconfined fallback). Tests extract both
+# blocks by their marker lines.
+Q178_BOOTSTRAP='
+# >>> q178-bootstrap-v1
+import sys
+# >>> q178-kdf-v1
+def q178_basic_password_v1(seed, start_id, manifest_sha256):
+    import hashlib, hmac, re
+    if len(seed) != 32 or not re.fullmatch(r"[0-9a-f]{32}", start_id) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise ValueError("invalid input")
+    message = b"q178-reviewer-basic/v1\x00" + start_id.encode("ascii") + b"\x00" + manifest_sha256.encode("ascii")
+    return hmac.new(seed, message, hashlib.sha256).hexdigest()
+# <<< q178-kdf-v1
+try:
+    import os, re, stat
+    args = sys.argv[1:]
+    if len(args) < 5:
+        raise ValueError("arguments")
+    seed_path, manifest_sha256, binary = args[0], args[1], args[2]
+    if not seed_path.startswith("/") or not binary.startswith("/") or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise ValueError("arguments")
+    for name in (b"OPENCODE_SERVER_PASSWORD", b"OPENCODE_PASSWORD", b"OPENCODE_SERVER_USERNAME", b"POOL_PROXY_KEY", b"OPENCODE_V2_REVIEWER_START_ID", b"OPENCODE_V2_REVIEWER_MANIFEST_SHA256"):
+        if name in os.environb:
+            raise ValueError("inherited credential variable")
+    fd = os.open(seed_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size != 32:
+            raise ValueError("seed file")
+        seed = bytearray()
+        while len(seed) < 33:
+            chunk = os.read(fd, 33 - len(seed))
+            if not chunk:
+                break
+            seed += chunk
+        if len(seed) != 32:
+            raise ValueError("seed length")
+    finally:
+        os.close(fd)
+    pool = b""
+    while len(pool) <= 4096:
+        chunk = os.read(0, 4097 - len(pool))
+        if not chunk:
+            break
+        pool += chunk
+    if len(pool) < 2 or len(pool) > 4096 or pool[-1:] != b"\n" or b"\n" in pool[:-1] or b"\r" in pool:
+        raise ValueError("pool key")
+    start_id = os.urandom(16).hex()
+    password = q178_basic_password_v1(seed, start_id, manifest_sha256)
+    env = dict(os.environb)
+    env[b"OPENCODE_SERVER_PASSWORD"] = password.encode("ascii")
+    env[b"POOL_PROXY_KEY"] = pool[:-1]
+    env[b"OPENCODE_V2_REVIEWER_START_ID"] = start_id.encode("ascii")
+    env[b"OPENCODE_V2_REVIEWER_MANIFEST_SHA256"] = manifest_sha256.encode("ascii")
+    for index in range(len(seed)):
+        seed[index] = 0
+    os.execve(binary, [binary] + args[3:], env)
+except BaseException:
+    try:
+        sys.stderr.write("refusing: the reviewer credential bootstrap failed\n")
+        sys.stderr.flush()
+    except BaseException:
+        pass
+    # Hard exit (no interpreter shutdown, no atexit): os._exit when os loaded, else posix._exit (needs no os), else
+    # sys.exit as the last resort.
+    try:
+        os._exit(6)
+    except BaseException:
+        pass
+    try:
+        import posix
+        posix._exit(6)
+    except BaseException:
+        pass
+    sys.exit(6)
+# <<< q178-bootstrap-v1
 '
 # C2-2: the credential is read and validated HERE, in the parent, with an EXPLICIT failure check before `exec`. The
 # previous form put `$(read_pool_key ...)` inside the redirection of `exec`, where a failed read only failed a subshell:
@@ -884,7 +988,7 @@ trap 'forward_signal TERM' INT
   OPENCODE_V2_REVIEWER_LOCATION="$V2R_LOCATION" OPENCODE_V2_REVIEWER_DENY_ROOTS="$DENY_ROOTS_JOINED" \
   OPENCODE_V2_REVIEWER_CONFIG="$V2R_CONFIG_FILE" \
   OPENCODE_LOG_LEVEL="$V2R_LOG_LEVEL" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
-  "$SANDBOX_SHELL" -c "$SANDBOX_WRAPPER" bash "$V2R_PASSWORD_FILE" \
+  "$V2R_BOOTSTRAP_PYTHON_REAL" -I -S -B -c "$Q178_BOOTSTRAP" "$V2R_PASSWORD_FILE" "$V2R_MANIFEST_SHA256" \
   "$V2R_BIN_REAL" serve --hostname "$V2R_HOSTNAME" --port "$V2R_PORT" <<<"$POOL_KEY_VALUE" {V2R_LOCK_FD}>&- &
 V2R_CHILD_PID=$!
 set +e
