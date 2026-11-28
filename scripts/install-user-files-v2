@@ -917,10 +917,12 @@ if (binaryReal !== binaryPath) fail("the pinned V2 binary is not the resolved pa
 // dependencies). The four module-loading forms are collected; unsupported resolver forms are refused.
 const pinnedDependencies = {
   "lib/reviewer-isolation-policy.ts": ["node:crypto", "node:path"],
-  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts"],
+  // S2A-4b-1: the entry performs the measured init reads and the ONE staged write, so `node:fs` is its single reviewed
+  // filesystem exception (plan C5). Nothing else is added: no spawn, network, path or relay-core import.
+  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts", "node:fs"],
 };
 const pinnedPlugins = ["lib/reviewer-isolation-policy.ts", "reviewer-server-isolation.ts"];
-const nodeAllowlist = ["node:crypto", "node:path"];
+const nodeAllowlist = ["node:crypto", "node:path", "node:fs"];
 for (const relative of pinnedPlugins) {
   if (!Object.prototype.hasOwnProperty.call(pinnedDependencies, relative)) fail("the pinned file has no reviewed dependency inventory: " + relative);
   const expected = pinnedDependencies[relative];
@@ -955,8 +957,8 @@ for (const relative of pinnedPlugins) {
 // THESE two files only and is not a general closure proof: a later change to either reviewed file must update this pin
 // in the same commit.
 const pinnedSourceSha256 = {
-  "lib/reviewer-isolation-policy.ts": "7131e864d82685518fd6a1b95d2e5377ca551cd2314867cdf0aea7d8ba30741c",
-  "reviewer-server-isolation.ts": "f1baffebf9573db3377948e10a344e57468c6502f57cb0cc4bd27d0db7836c97",
+  "lib/reviewer-isolation-policy.ts": "309b4ca73211e156413bb7906d5c33cfd7ad365fdd87ef8b6c2026917aa4ce67",
+  "reviewer-server-isolation.ts": "098f8f7be49f813c8c2dc8d070ebb305d93ae76473ef4b19f2b42312e74a36ba",
 };
 for (const relative of pinnedPlugins) {
   if (digest(path.join(pluginsDir, relative)) !== pinnedSourceSha256[relative]) fail("the installed source of " + relative + " is not the independently pinned reviewed bytes");
@@ -1385,8 +1387,8 @@ validate_plan() {
     for entry in "${PLAN[@]}"; do
       IFS='|' read -r _root _src _dest <<<"$entry"
       case "${_dest##*/}" in
-        reviewer-server-isolation.ts) _pinned="f1baffebf9573db3377948e10a344e57468c6502f57cb0cc4bd27d0db7836c97" ;;
-        reviewer-isolation-policy.ts) _pinned="7131e864d82685518fd6a1b95d2e5377ca551cd2314867cdf0aea7d8ba30741c" ;;
+        reviewer-server-isolation.ts) _pinned="098f8f7be49f813c8c2dc8d070ebb305d93ae76473ef4b19f2b42312e74a36ba" ;;
+        reviewer-isolation-policy.ts) _pinned="309b4ca73211e156413bb7906d5c33cfd7ad365fdd87ef8b6c2026917aa4ce67" ;;
         *) continue ;;
       esac
       _actual="$(sha256sum -- "$_src")" || { log "error: could not hash the reviewer source $_src" >&2; exit 1; }

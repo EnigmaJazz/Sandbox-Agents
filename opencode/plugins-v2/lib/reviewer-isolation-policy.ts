@@ -59,6 +59,14 @@ export const REVIEWER_ENV_LOCATION = "OPENCODE_V2_REVIEWER_LOCATION";
 export const REVIEWER_ENV_DENY_ROOTS = "OPENCODE_V2_REVIEWER_DENY_ROOTS";
 /** Optional cross-check: the launcher's declared reviewer config path, which must agree with the derived one. */
 export const REVIEWER_ENV_CONFIG = "OPENCODE_V2_REVIEWER_CONFIG";
+/**
+ * S2A-4b: the three generation variables the launcher exports into the reviewer server. Each is validated against the
+ * control manifest before the isolation entry arms: the start ID for shape, the manifest digest for equality with the
+ * bytes on disk, the version for equality with the manifest's measured `binary.version`.
+ */
+export const REVIEWER_ENV_START_ID = "OPENCODE_V2_REVIEWER_START_ID";
+export const REVIEWER_ENV_MANIFEST_SHA256 = "OPENCODE_V2_REVIEWER_MANIFEST_SHA256";
+export const REVIEWER_ENV_VERSION = "OPENCODE_V2_REVIEWER_VERSION";
 
 /**
  * The six reviewer agent names the reviewer config MUST define before the server may bind. A config with a different
@@ -164,6 +172,13 @@ export const REVIEWER_IDENTITIES: readonly ReviewerIdentity[] = [
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const GENERATION_HEX_RE = /^[a-f0-9]{32}$/;
+
+/**
+ * The exact NON-reviewer agent rows the pinned reviewer policy projection must DISABLE (S2w). The set is measured, never
+ * re-derived from a second source: the installer and launcher both bind it, and a manifest naming any other set is refused
+ * before the isolation entry arms.
+ */
+export const PINNED_DENIED_BUILTINS: readonly string[] = ["build", "compaction", "explore", "general", "plan", "summary", "title"];
 
 /** A session record as the V2 `ctx.session.get` returns it (only the fields the binding reads). */
 export interface PersistedReviewerSession {
@@ -595,6 +610,18 @@ export function createIsolationGuard(options: IsolationGuardOptions = {}): Isola
 /** The ONE warm-up prompt literal, byte-equal to what the trusted launcher sends. */
 export const WARMUP_MARKER = "q178-reviewer-warm-up/v1";
 
+/**
+ * The ONE configured warm-up agent: one exact ID out of the six measured bindings. The launcher's
+ * `V2R_WARMUP_AGENT` must be this literal (S2A-4b-2 asserts the conf value equals it), so the guard's expectation is
+ * never "the binding of whichever agent the event names".
+ */
+export const WARMUP_AGENT = "asi-review-risk";
+
+/** Lowercase hex SHA-256 of the exact bytes (a string is hashed as UTF-8). The entry's only hashing primitive. */
+export function sha256Hex(bytes: string | Uint8Array): string {
+  return createHash("sha256").update(bytes as any).digest("hex");
+}
+
 /** The launcher-written generation binding a warm-up session is authenticated against. */
 export interface WarmupBindingRecord { schemaVersion: 1; startID: string; manifestSha256: string; sessionID: string }
 
@@ -924,4 +951,105 @@ export function matchesWarmupIdentity(event: unknown, expected: unknown): boolea
   const actual = parseEffectiveModel(event.model);
   if (!actual) return false;
   return actual.providerID === providerID && actual.model === id && actual.variant === variant;
+}
+
+// ── S2A-4b: the measured contract, extracted from a VALIDATED manifest copy ─────────────────────────────────────────
+
+/** The validated part of a control manifest the staged record's body is copied from. */
+export interface MeasuredManifest {
+  binary?: unknown;
+  configSha256?: unknown;
+  plugins?: unknown;
+  agents?: unknown;
+  deniedBuiltins?: unknown;
+}
+
+/**
+ * The measured body plus the measured version, extracted from a VALIDATED control manifest — never re-derived from a
+ * second source and never read from the ambient environment. Refuses (returns a string) a manifest whose binary version,
+ * config digest, plugin map, agent bindings or denied built-in set is not exactly the measured contract:
+ *
+ *  - `binary.version` is a nonempty string (the entry compares it with `OPENCODE_V2_REVIEWER_VERSION`);
+ *  - `configSha256` is 64 lowercase hex;
+ *  - `plugins` is a nonempty map of canonical relative paths to 64-lowercase-hex digests, and its key set is exactly the
+ *    two pinned plugin relative paths (a manifest naming any other closure is refused);
+ *  - `agents` carries EXACTLY the six reviewer IDs, each with providerID/id nonempty, a `null` or nonempty variant and a
+ *    64-lowercase-hex promptSha256;
+ *  - `deniedBuiltins` is exactly `PINNED_DENIED_BUILTINS`, without duplicates.
+ *
+ * Pure: no I/O, no environment, no clock. The returned maps are normal objects rebuilt from measured fields, so no
+ * supplied key can reach a prototype.
+ */
+export function measuredReadinessBody(manifest: unknown): { body: ReadinessBody; opencodeVersion: string; contract: ReadinessContract } | string {
+  if (!isRecord(manifest)) return "the control manifest is not a JSON object";
+  const binary = manifest.binary;
+  if (!isRecord(binary)) return "the control manifest carries no measured binary";
+  const opencodeVersion = nonEmptyString(binary.version);
+  if (opencodeVersion === null) return "the control manifest carries no measured binary version";
+  const configSha256 = hexOfWidth(manifest.configSha256, 64);
+  if (configSha256 === null) return "the control manifest config digest is not 64 lowercase hex";
+
+  const plugins = manifest.plugins;
+  if (!isRecord(plugins)) return "the control manifest carries no plugin map";
+  const pluginEntries: Array<readonly [string, string]> = [];
+  for (const [path, digest] of Object.entries(plugins)) {
+    if (RESERVED_MAP_KEYS.includes(path)) return "a control manifest plugin key is a reserved map key";
+    const canonical = relativePathForm(path);
+    if (canonical === null) return "a control manifest plugin path is not an exact relative path";
+    const sha = hexOfWidth(digest, 64);
+    if (sha === null) return "a control manifest plugin digest is not 64 lowercase hex";
+    pluginEntries.push([canonical, sha]);
+  }
+  const pinnedPlugins = ["reviewer-server-isolation.ts", "lib/reviewer-isolation-policy.ts"];
+  const pluginSetRefusal = exactSetRefusal(pluginEntries.map(([path]) => path), pinnedPlugins, "the control manifest plugin set");
+  if (pluginSetRefusal) return pluginSetRefusal;
+
+  const agents = manifest.agents;
+  if (!isRecord(agents)) return "the control manifest carries no agent map";
+  const agentEntries: Array<readonly [string, ReadinessAgentBinding]> = [];
+  for (const [agent, raw] of Object.entries(agents)) {
+    if (RESERVED_MAP_KEYS.includes(agent)) return "a control manifest agent key is a reserved map key";
+    if (!REVIEWER_REQUIRED_AGENTS.includes(agent)) return "a control manifest agent key is not a reviewer identity";
+    if (!isRecord(raw)) return "a control manifest agent entry is not an object";
+    const providerID = nonEmptyString(raw.providerID);
+    const id = nonEmptyString(raw.id);
+    const variant = raw.variant;
+    const promptSha256 = hexOfWidth(raw.promptSha256, 64);
+    if (providerID === null) return "a control manifest agent provider is empty";
+    if (id === null) return "a control manifest agent model id is empty";
+    if (!(variant === null || (typeof variant === "string" && variant.length > 0))) return "a control manifest agent variant is neither null nor a nonempty string";
+    if (promptSha256 === null) return "a control manifest agent prompt digest is not 64 lowercase hex";
+    agentEntries.push([agent, { providerID, id, variant, promptSha256 }]);
+  }
+  const agentSetRefusal = exactSetRefusal(agentEntries.map(([agent]) => agent), REVIEWER_REQUIRED_AGENTS, "the control manifest agent set");
+  if (agentSetRefusal) return agentSetRefusal;
+
+  const denied = manifest.deniedBuiltins;
+  if (!Array.isArray(denied)) return "the control manifest built-in set is not an array";
+  const builtinNames: string[] = [];
+  for (const name of denied) {
+    const builtin = nonEmptyString(name);
+    if (builtin === null) return "a control manifest built-in name is empty";
+    if (RESERVED_MAP_KEYS.includes(builtin)) return "a control manifest built-in name is a reserved map key";
+    if (builtinNames.includes(builtin)) return "the control manifest built-in set carries a duplicate";
+    builtinNames.push(builtin);
+  }
+  const builtinRefusal = exactSetRefusal(builtinNames, PINNED_DENIED_BUILTINS, "the control manifest built-in set");
+  if (builtinRefusal) return builtinRefusal;
+
+  return {
+    opencodeVersion,
+    body: {
+      configSha256,
+      plugins: nullPrototypeMap(pluginEntries),
+      agents: nullPrototypeMap(agentEntries),
+      deniedBuiltins: builtinNames,
+    },
+    // The contract BLOCKER 1's exact-set comparison runs against: the same measured sets this function just proved.
+    contract: {
+      plugins: pluginEntries.map(([path]) => path),
+      agents: agentEntries.map(([agent]) => agent),
+      deniedBuiltins: builtinNames.slice(),
+    },
+  };
 }

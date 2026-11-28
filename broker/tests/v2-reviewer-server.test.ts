@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync, chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -796,16 +796,45 @@ describe("D. every tool.execute.before throws", () => {
     expect(source).toMatch(/ctx\.session\.hook\(\s*["']context["']/);
     expect(source).toMatch(/ctx\.tool\.hook\(\s*["']execute\.before["']/);
     expect(source).not.toMatch(/ctx\.tool\.transform|ctx\.permission|execute\.after/);
-    // The entry imports ONLY the leaf.
+    // S2A-4b-1: the entry imports the leaf plus the ONE reviewed filesystem exception (node:fs, plan C5). No spawn, no
+    // network, no relay core, no broker client and no path module: every path is built from the canonical reviewer root.
     const specifiers = [...source.matchAll(/^\s*import[^"']*["']([^"']+)["']/gm)].map((match) => match[1]!);
-    expect(specifiers).toEqual(["./lib/reviewer-isolation-policy.ts"]);
+    expect(specifiers.sort()).toEqual(["./lib/reviewer-isolation-policy.ts", "node:fs"]);
     // The plugin path is the module's own directory, never the workspace and never a caller-supplied location.
     expect(source).toContain('typeof import.meta.dir === "string" ? import.meta.dir : ""');
     expect(source).not.toMatch(/pluginDirectory:\s*ctx\??\.location/);
-    expect(source).toContain("Bun.file(configPath).text()");
+    // The config bytes are read through the same bounded, no-follow reader the measured init uses.
+    expect(source).toContain("readBoundedFile(configPath");
   });
 
-  test("V07: an UNARMED setup FAILS instead of logging and serving: no hook is registered", async () => {
+  test("V07: a failed init keeps the denial contract: hooks ARE registered, arming is withheld, nothing stages", async () => {
+    const entry = (await import(ENTRY)).default;
+    const hooks: string[] = [];
+    let contextCallback: ((event: any) => Promise<never>) | null = null;
+    const ctx = {
+      location: { directory: REVIEW_ARM_DIR },
+      session: {
+        get: async () => persisted(),
+        hook: async (name: string, fn: (event: any) => Promise<never>) => { hooks.push(`session:${name}`); contextCallback = fn; },
+      },
+      tool: { hook: async (name: string) => { hooks.push(`tool:${name}`); } },
+    };
+    // This module is loaded from the repo, not from the reviewer arm directory, and no launcher variables are set, so the
+    // measured init cannot pass. S2A-4b REPLACES the old "zero hooks" expectation: the entry now registers deny-only
+    // FIRST and arms LAST, so both hooks exist and the surviving callback refuses everything without staging.
+    await expect(entry.setup(ctx)).rejects.toThrow(/reviewer isolation refused/);
+    expect(hooks).toEqual(["session:context", "tool:execute.before"]);
+    expect(contextCallback).not.toBeNull();
+    await expect(contextCallback!({ sessionID: "ses_warmup-1", agent: "asi-review-risk", messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1" }] }] })).rejects.toThrow(
+      /deny-only/,
+    );
+    expect(entry.id).toBe("reviewer-server-isolation");
+  });
+
+  test("V07: an ARMED setup proceeds and registers both hooks (positive control, real entry bytes)", async () => {
+    // S2A-4b-1: arming now requires the complete measured init, so the positive control lives in the W group below, where
+    // a full reviewer root (config, control manifest, binding, staging) is built and the same shipped bytes are loaded.
+    // The three-variable contract this test used to assert is gone: a THIRD variable is required and its absence refuses.
     const entry = (await import(ENTRY)).default;
     const hooks: string[] = [];
     const ctx = {
@@ -813,49 +842,18 @@ describe("D. every tool.execute.before throws", () => {
       session: { get: async () => persisted(), hook: async (name: string) => { hooks.push(`session:${name}`); } },
       tool: { hook: async (name: string) => { hooks.push(`tool:${name}`); } },
     };
-    // This module is loaded from the repo, not from the reviewer arm directory, and no launcher variables are set, so
-    // the guard cannot arm. `setup` must THROW — the previous revision only logged `armed=false` and registered both
-    // hooks, which is exactly the unisolated serve this plugin exists to prevent.
-    await expect(entry.setup(ctx)).rejects.toThrow(/reviewer isolation refused|not armed/);
-    expect(hooks).toEqual([]); // nothing registered: the failure is before hook registration, not after
-    expect(entry.id).toBe("reviewer-server-isolation");
-  });
-
-  test("V07: an ARMED setup proceeds and registers both hooks (positive control, real entry bytes)", async () => {
-    // The entry takes its evidence from `import.meta.dir`, so the only honest positive control is to load the SAME
-    // bytes from a directory that really is `<reviewer root>/config/opencode/plugins`. The copy is test scaffolding in a
-    // temporary root; the module source is copied verbatim, so what runs is the shipped entry and the shipped leaf.
-    const home = join(scratch, "v07-armed");
-    const armDir = join(home, ".local/share/opencode-v2-reviewer/config/opencode/plugins");
-    mkdirSync(join(armDir, "lib"), { recursive: true });
-    chmodSync(home, 0o700);
-    chmodSync(join(armDir, "lib"), 0o700);
-    chmodSync(armDir, 0o700);
-    writeFileSync(join(armDir, "reviewer-server-isolation.ts"), readFileSync(ENTRY, "utf8"));
-    writeFileSync(join(armDir, "lib/reviewer-isolation-policy.ts"), readFileSync(LEAF, "utf8"));
-    writeFileSync(join(armDir, "..", "opencode.json"), reviewerConfig());
-    chmodSync(join(armDir, "reviewer-server-isolation.ts"), 0o644);
-    chmodSync(join(armDir, "lib/reviewer-isolation-policy.ts"), 0o644);
-    chmodSync(join(armDir, "..", "opencode.json"), 0o644);
-    const entry = (await import(join(armDir, "reviewer-server-isolation.ts"))).default;
-    const hooks: string[] = [];
-    const ctx = {
-      location: { directory: armDir },
-      session: { get: async () => persisted(), hook: async (name: string) => { hooks.push(`session:${name}`); } },
-      tool: { hook: async (name: string) => { hooks.push(`tool:${name}`); } },
-    };
-    const root = realpathSync(join(home, ".local/share/opencode-v2-reviewer"));
     const saved = new Map<string, string | undefined>();
     for (const [key, value] of Object.entries({
-      OPENCODE_V2_REVIEWER_ROOT: root,
-      OPENCODE_V2_REVIEWER_ARM_DIR: `${root}/config/opencode/plugins`,
-      OPENCODE_V2_REVIEWER_LOCATION: `${root}/location`,
+      OPENCODE_V2_REVIEWER_ROOT: REVIEW_ROOT,
+      OPENCODE_V2_REVIEWER_ARM_DIR: REVIEW_ARM_DIR,
+      OPENCODE_V2_REVIEWER_LOCATION: REVIEW_LOCATION,
     })) {
       saved.set(key, process.env[key]);
       process.env[key] = value;
     }
     try {
-      await entry.setup(ctx);
+      // The third generation variable is ABSENT, so arming is withheld even though the root variables are canonical.
+      await expect(entry.setup(ctx)).rejects.toThrow(/reviewer isolation refused/);
     } finally {
       for (const [key, value] of saved) {
         if (value === undefined) delete process.env[key];
@@ -6698,8 +6696,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
 
   test("R9: the warm-up identity predicate matches ONLY the configured agent and ITS measured binding", async () => {
     const leaf = await loadLeaf();
-    const configured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), promptSha256: MANIFEST } };
-    const eventFor = (agent: string, model: unknown) => contextEvent({ agent, model });
+    const configured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), promptSha256: MANIFEST } };    const eventFor = (agent: string, model: unknown) => contextEvent({ agent, model });
     expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT)), configured)).toBe(true);
     // R9 fix-1: the `provider/model:variant` suffix rendering of the SAME identity also matches, because the parser
     // normalizes the `:variant` suffix carried inside the id into the variant (the warm-up adapter relies on that).
@@ -6746,5 +6743,899 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
       [eventFor(REVIEWER_AGENT, "openai/gpt-5.6-sol:high"), configured],
     ];
     for (const [event, expected] of malformed) expect(leaf.matchesWarmupIdentity(event, expected)).toBe(false);
+  });
+});
+
+// ── W. S2A-4b-1: deny-only start, measured arming and the ONE launcher warm-up stop ─────────────────────────────────
+// Every fixture is a PRIVATE temporary reviewer root carrying the shipped entry bytes, so `import.meta.dir` is the honest
+// evidence of where V2 loaded the plugin from. The launcher itself is never invoked here (S2A-4b-2 owns the driver).
+
+describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", () => {
+  const START = "d".repeat(32);
+  const VERSION = "2.3.2";
+  const WARMUP_SESSION = "ses_warmup-1";
+  let fixtureSequence = 0;
+
+  /** One complete reviewer root: plugins, config, control manifest, launcher binding and the two readiness directories. */
+  function warmupRoot(name: string, over: { config?: string; manifest?: (m: Record<string, any>) => Record<string, any> } = {}) {
+    fixtureSequence += 1;
+    const home = join(scratch, `w-${name}-${fixtureSequence}`);
+    const root = join(home, "reviewer");
+    const armDir = join(root, "config/opencode/plugins");
+    const configPath = join(root, "config/opencode/opencode.json");
+    const manifestPath = join(root, "control/q178-reviewer-manifest-v1.json");
+    const warmupDir = join(root, "control/warmup");
+    const stagingDir = join(root, "readiness-staging");
+    const readinessDir = join(root, "readiness");
+    for (const dir of [armDir, join(armDir, "lib"), dirname(manifestPath), warmupDir, stagingDir, readinessDir]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+    }
+    chmodSync(home, 0o700);
+    chmodSync(root, 0o700);
+    for (const [from, to] of [[ENTRY, join(armDir, "reviewer-server-isolation.ts")], [LEAF, join(armDir, "lib/reviewer-isolation-policy.ts")]]) {
+      writeFileSync(to, readFileSync(from, "utf8"));
+      chmodSync(to, 0o644);
+    }
+    const configText = over.config ?? reviewerConfig();
+    writeFileSync(configPath, configText);
+    chmodSync(configPath, 0o644);
+    const projected = projectedAgents();
+    const agents: Record<string, unknown> = {};
+    for (const agent of Object.keys(FRAGMENT_AGENTS)) {
+      const row = projected[agent] as { model: string; variant?: string; prompt: string };
+      const [providerID, id] = row.model.split("/");
+      agents[agent] = { providerID, id, variant: row.variant ?? null, promptSha256: sha256(row.prompt) };
+    }
+    let manifest: Record<string, any> = {
+      schemaVersion: 1,
+      kind: "q178-reviewer-manifest/v1",
+      binary: { version: VERSION },
+      configSha256: sha256(configText),
+      plugins: {
+        "reviewer-server-isolation.ts": sha256(readFileSync(join(armDir, "reviewer-server-isolation.ts"), "utf8")),
+        "lib/reviewer-isolation-policy.ts": sha256(readFileSync(join(armDir, "lib/reviewer-isolation-policy.ts"), "utf8")),
+      },
+      agents,
+      deniedBuiltins: PINNED_BUILTINS.slice().sort(),
+    };
+    if (over.manifest) manifest = over.manifest(manifest);
+    const manifestText = JSON.stringify(manifest, null, 2) + "\n";
+    writeFileSync(manifestPath, manifestText);
+    chmodSync(manifestPath, 0o600);
+    const binding = { schemaVersion: 1, startID: START, manifestSha256: sha256(manifestText), sessionID: WARMUP_SESSION };
+    const bindingPath = join(warmupDir, `${START}.binding.json`);
+    writeFileSync(bindingPath, JSON.stringify(binding) + "\n");
+    chmodSync(bindingPath, 0o600);
+    return { home, root, armDir, configPath, manifestPath, warmupDir, stagingDir, readinessDir, bindingPath, manifestSha256: sha256(manifestText) };
+  }
+
+  type Fixture = ReturnType<typeof warmupRoot>;
+
+  const envFor = (f: Fixture, over: Record<string, string | undefined> = {}) => {
+    const env: Record<string, string | undefined> = {
+      OPENCODE_V2_REVIEWER_ROOT: f.root,
+      OPENCODE_V2_REVIEWER_ARM_DIR: f.armDir,
+      OPENCODE_V2_REVIEWER_LOCATION: `${f.root}/location`,
+      OPENCODE_V2_REVIEWER_START_ID: START,
+      OPENCODE_V2_REVIEWER_MANIFEST_SHA256: f.manifestSha256,
+      OPENCODE_V2_REVIEWER_VERSION: VERSION,
+      ...over,
+    };
+    for (const [key, value] of Object.entries(over)) if (value === undefined) delete env[key];
+    return env as Record<string, string>;
+  };
+
+  /** The exact warm-up prompt the launcher sends: one user message, one text part, the marker and nothing else. */
+  const markerEvent = (over: Record<string, unknown> = {}) => ({
+    sessionID: WARMUP_SESSION,
+    agent: "asi-review-risk",
+    model: effectiveModel("asi-review-risk"),
+    messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1" }] }],
+    ...over,
+  });
+
+  /**
+   * The persisted warm-up session: the configured agent, no parent and NO relay metadata. The stop branch reads the
+   * LOCATION from the live context (`ctx.location.directory`), per the plan, so the persisted record does not carry one.
+   */
+  const warmupRecord = (over: Record<string, unknown> = {}) => ({ id: WARMUP_SESSION, agent: "asi-review-risk", parentID: null, ...over });
+
+  const stagedOf = (f: Fixture) => (existsSync(f.stagingDir) ? readdirSync(f.stagingDir) : []);
+
+  /**
+   * Loads the SHIPPED entry bytes from the fixture's arm directory and runs setup under the fixture's environment. The
+   * process environment is restored afterwards, so no test leaks a generation variable into another.
+   */
+  async function arm(
+    f: Fixture,
+    options: {
+      env?: Record<string, string | undefined>; session?: (id: string) => unknown; location?: string; noLocation?: boolean;
+      rejectTool?: boolean;
+      injection?: { afterDirectoryIdentity?: (directory: string) => void; afterStagedRecordCreate?: (path: string) => void };
+    } = {},
+  ) {
+    const env = envFor(f, options.env ?? {});
+    const saved = new Map<string, string | undefined>();
+    for (const [key, value] of Object.entries(env)) {
+      saved.set(key, process.env[key]);
+      process.env[key] = value;
+    }
+    const hooks: string[] = [];
+    let callback: ((event: any) => Promise<never>) | null = null;
+    const ctx = {
+      location: options.noLocation ? undefined : { directory: options.location ?? `${f.root}/location` },
+      session: {
+        get: async (input: { sessionID: string }) => (options.session ? options.session(input.sessionID) : warmupRecord()),
+        hook: async (name: string, fn: (event: any) => Promise<never>) => { hooks.push(`session:${name}`); callback = fn; },
+      },
+      tool: {
+        hook: async (name: string) => {
+          hooks.push(`tool:${name}`);
+          if (options.rejectTool) throw new Error("the tool veto registration rejected");
+        },
+      },
+    };
+    let failure: string | null = null;
+    try {
+      await (await import(join(f.armDir, "reviewer-server-isolation.ts"))).default.setup(ctx, options.injection ?? undefined);
+    } catch (error) {
+      failure = (error as Error).message;
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    return { failure, hooks, callback };
+  }
+
+  /** Runs one context event through the surviving callback and reports the throw message (or null). */
+  const runCallback = async (callback: ((event: any) => Promise<never>) | null, event: unknown): Promise<string | null> => {
+    if (!callback) return "no context callback was registered";
+    try {
+      await callback(event);
+      return null;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+
+  test("W0: a complete measured init arms, and the ONE warm-up event stages exactly one record then stops", async () => {
+    const f = warmupRoot("w0");
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    expect(armed.hooks).toEqual(["session:context", "tool:execute.before"]);
+    expect(stagedOf(f)).toEqual([]);
+    const message = await runCallback(armed.callback, markerEvent());
+    // The terminal stop, byte-exact: this is what the launcher consumes as proof.
+    expect(message).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+    const record = JSON.parse(readFileSync(join(f.stagingDir, `${START}.json`), "utf8"));
+    expect(record.schemaVersion).toBe(1);
+    expect(record.startID).toBe(START);
+    expect(record.manifestSha256).toBe(f.manifestSha256);
+    expect(record.opencodeVersion).toBe(VERSION);
+    expect(record.configSha256).toBe(sha256(readFileSync(f.configPath, "utf8")));
+    expect(Object.keys(record.plugins).sort()).toEqual(["lib/reviewer-isolation-policy.ts", "reviewer-server-isolation.ts"]);
+    expect(Object.keys(record.agents).sort()).toEqual(Object.keys(FRAGMENT_AGENTS).sort());
+    expect(record.deniedBuiltins).toEqual(PINNED_BUILTINS.slice().sort());
+    // W0 (fold-in): the full NESTED staged values are pinned to the fixture manifest — plugin digests and each agent
+    // binding, not merely the inventory key sets — so provenance is the manifest, never a re-derivation.
+    const fixtureManifest = JSON.parse(readFileSync(f.manifestPath, "utf8"));
+    expect(record.plugins).toEqual(fixtureManifest.plugins);
+    expect(record.agents).toEqual(fixtureManifest.agents);
+    const mode = statSync(join(f.stagingDir, `${START}.json`)).mode & 0o777;
+    expect(mode).toBe(0o600);
+    // NOTHING was published: the launcher is the sole committer (S2A-4b-2), and this slice creates no readiness content.
+    expect(readdirSync(f.readinessDir)).toEqual([]);
+    expect(existsSync(join(f.root, "readiness-commit"))).toBe(false);
+    // The stop is latched once: a second identical event refuses and stages nothing further.
+    expect(await runCallback(armed.callback, markerEvent())).toMatch(/already latched/);
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W3a: a MISSING ctx.location.directory refuses; the matched positive on the same fixture stages", async () => {
+    const f = warmupRoot("w3a");
+    // The ctx carries NO location object at all: the guard must refuse rather than treat absence as the fixed location.
+    const missing = await arm(f, { noLocation: true });
+    expect(missing.failure).toBeNull();
+    expect(await runCallback(missing.callback, markerEvent())).toMatch(/not the fixed reviewer location/);
+    expect(stagedOf(f)).toEqual([]);
+    // An EMPTY directory is the missing-FIELD case on a present location object.
+    const empty = await arm(f, { location: "" });
+    expect(await runCallback(empty.callback, markerEvent())).toMatch(/not the fixed reviewer location/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired positive: the same fixture, the same event, the fixed location present.
+    const control = await arm(f);
+    expect(await runCallback(control.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W3b: a WRONG ctx.location.directory refuses; the matched positive on the same fixture stages", async () => {
+    const f = warmupRoot("w3b");
+    const wrong = await arm(f, { location: "/home/owner/project" });
+    expect(wrong.failure).toBeNull();
+    expect(await runCallback(wrong.callback, markerEvent())).toMatch(/not the fixed reviewer location/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired positive: only the location differs, and the record appears.
+    const right = await arm(f);
+    expect(await runCallback(right.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W4: the marker on a DIFFERENT session with copied metadata stages nothing and never stops", async () => {
+    const f = warmupRoot("w4");
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    // A different session id, everything else identical: the generation binding does not name it.
+    const message = await runCallback(armed.callback, markerEvent({ sessionID: "ses_other1" }));
+    expect(message).toMatch(/not the launcher-bound session/);
+    expect(stagedOf(f)).toEqual([]);
+    // Copied relay metadata on the bound session is refused too: the warm-up session carries no relay binding.
+    const withMetadata = await arm(f, {
+      session: () => warmupRecord({ metadata: { expectedSha256: sha256("x"), relayOwner: "q178-reviewer-relay/v1", relayGeneration: "a".repeat(32), invocationID: "b".repeat(32) } }),
+    });
+    expect(await runCallback(withMetadata.callback, markerEvent())).toMatch(/must not carry relay metadata/);
+    expect(stagedOf(f)).toEqual([]);
+  });
+
+  test("W5: a marker altered by one byte, or carrying an extra part, stages nothing", async () => {
+    const f = warmupRoot("w5");
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    expect(await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v2" }] }] }))).toMatch(/exact marker/);
+    expect(await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1 " }] }] }))).toMatch(/exact marker/);
+    const twoParts = { role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1" }, { type: "text", text: "second part" }] };
+    expect(await runCallback(armed.callback, markerEvent({ messages: [twoParts] }))).toMatch(/exact marker/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired positive: the unaltered marker on the same fixture stages.
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W5b: another of the six identities, made CONSISTENT with the persisted agent, stages nothing", async () => {
+    const f = warmupRoot("w5b");
+    const other = "asi-review-validator";
+    // The swapped pair is internally consistent: the event names the other agent with ITS measured binding, and the
+    // persisted agent agrees. Only the exact configured warm-up agent check can refuse it.
+    const armed = await arm(f, { session: () => warmupRecord({ agent: other }) });
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent({ agent: other, model: effectiveModel(other) }));
+    expect(message).toMatch(/not the configured warm-up agent identity/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired positive: the configured warm-up agent publishes on the same fixture.
+    const control = await arm(f);
+    expect(await runCallback(control.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W6a: a failed init registers the hooks, withholds arming and stages nothing; the control arms", async () => {
+    // A manifest whose bytes do not hash to the generation digest: init must refuse (it never silently trusts the copy).
+    const f = warmupRoot("w6a", { manifest: (m) => ({ ...m, deniedBuiltins: m.deniedBuiltins }) });
+    const armed = await arm(f, { env: { OPENCODE_V2_REVIEWER_MANIFEST_SHA256: "0".repeat(64) } });
+    expect(armed.failure).toMatch(/control manifest bytes differ from the generation digest/);
+    // The DENIAL CONTRACT: both hooks are registered, and the surviving callback refuses without staging.
+    expect(armed.hooks).toEqual(["session:context", "tool:execute.before"]);
+    expect(await runCallback(armed.callback, markerEvent())).toMatch(/deny-only/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired control: the correct digest arms and the same event stages.
+    const control = await arm(warmupRoot("w6a-control"));
+    expect(control.failure).toBeNull();
+    expect(await runCallback(control.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+  });
+
+  test("W6b: malformed env, malformed manifest and a loaded-config mismatch each refuse, naming the failing check", async () => {
+    const rows: Array<[string, () => Promise<{ failure: string | null; callback: ((event: any) => Promise<never>) | null }>, RegExp]> = [
+      ["an uppercase start ID", async () => arm(warmupRoot("w6b-start"), { env: { OPENCODE_V2_REVIEWER_START_ID: START.toUpperCase() } }), /OPENCODE_V2_REVIEWER_START_ID is not 32 lowercase hex/],
+      ["a 63-character manifest digest", async () => arm(warmupRoot("w6b-digest"), { env: { OPENCODE_V2_REVIEWER_MANIFEST_SHA256: "a".repeat(63) } }), /OPENCODE_V2_REVIEWER_MANIFEST_SHA256 is not 64 lowercase hex/],
+      ["a missing version", async () => arm(warmupRoot("w6b-version"), { env: { OPENCODE_V2_REVIEWER_VERSION: undefined } }), /OPENCODE_V2_REVIEWER_VERSION is missing or empty/],
+      ["a version that differs from the manifest", async () => arm(warmupRoot("w6b-version2"), { env: { OPENCODE_V2_REVIEWER_VERSION: "9.9.9" } }), /differs from the measured manifest binary version/],
+      ["a manifest with a short config digest", async () => arm(warmupRoot("w6b-configdigest", { manifest: (m) => ({ ...m, configSha256: "abc" }) })), /control manifest config digest is not 64 lowercase hex/],
+      ["a manifest with an unmeasured plugin", async () => arm(warmupRoot("w6b-plugin", { manifest: (m) => ({ ...m, plugins: { ...m.plugins, "extra.ts": "a".repeat(64) } }) })), /control manifest plugin set is not the measured exact set/],
+      ["a manifest with a missing agent", async () => arm(warmupRoot("w6b-agent", { manifest: (m) => { const agents = { ...m.agents }; delete agents["asi-review-validator"]; return { ...m, agents }; } })), /control manifest agent set is not the measured exact set/],
+      ["a manifest with a wrong built-in set", async () => arm(warmupRoot("w6b-builtins", { manifest: (m) => ({ ...m, deniedBuiltins: m.deniedBuiltins.slice(1) }) })), /control manifest built-in set is not the measured exact set/],
+      ["a manifest with a wrong prompt digest", async () => arm(warmupRoot("w6b-prompt", { manifest: (m) => ({ ...m, agents: { ...m.agents, "asi-review-risk": { ...m.agents["asi-review-risk"], promptSha256: "b".repeat(64) } } }) })), /loaded reviewer identity differs from the measured manifest/],
+    ];
+    for (const [label, build, cause] of rows) {
+      const result = await build();
+      expect(`${label}:${cause.test(result.failure ?? "")}`).toBe(`${label}:true`);
+      // Every refusal is deny-only: the surviving callback stages nothing and never emits the special stop.
+      expect(await runCallback(result.callback, markerEvent())).toMatch(/deny-only/);
+    }
+    // Loaded-config mismatch: the config bytes differ from the manifest's configSha256 (the manifest digest is genuine).
+    const f = warmupRoot("w6b-configbytes");
+    writeFileSync(f.configPath, reviewerConfig({ plugins: [] }));
+    chmodSync(f.configPath, 0o644);
+    const mismatched = await arm(f);
+    expect(mismatched.failure).toMatch(/loaded reviewer config bytes differ from the manifest config digest/);
+    expect(await runCallback(mismatched.callback, markerEvent())).toMatch(/deny-only/);
+    // Paired control: an untouched fixture arms, so each refusal above is about its own check.
+    const control = await arm(warmupRoot("w6b-control"));
+    expect(control.failure).toBeNull();
+  });
+
+  test("W6c: a rejected tool-veto registration leaves the registered context callback deny-only; the armed sibling stages", async () => {
+    // NEGATIVE: the context guard registered, then the blanket veto registration rejects.
+    const rejected = warmupRoot("w6c-reject");
+    const negative = await arm(rejected, { rejectTool: true });
+    expect(negative.failure).toMatch(/tool veto registration rejected/);
+    expect(negative.hooks).toEqual(["session:context", "tool:execute.before"]);
+    // The surviving callback is invoked with a COMPLETE, otherwise-valid warm-up event: no stage, no special stop.
+    const message = await runCallback(negative.callback, markerEvent());
+    expect(message).not.toBe("reviewer isolation stopped: launcher warm-up");
+    expect(message).toMatch(/deny-only|refused/);
+    expect(stagedOf(rejected)).toEqual([]);
+    // POSITIVE SIBLING: the same fixture shape, both registrations succeed, and the SAME callback DOES stage. This is what
+    // makes the negative non-vacuous: the callback is capable, and it is the missing arming that withholds it.
+    const sibling = warmupRoot("w6c-armed");
+    const positive = await arm(sibling);
+    expect(positive.failure).toBeNull();
+    expect(positive.hooks).toEqual(negative.hooks);
+    expect(await runCallback(positive.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(sibling)).toEqual([`${START}.json`]);
+  });
+
+  test("W6d: all PRE-READINESS traffic is refused explicitly, never through an ordinary acceptance path", async () => {
+    const f = warmupRoot("w6d");
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    // An ordinary relay-shaped event (metadata binding, arbitrary prompt) is refused by name: no readiness is published.
+    // It names a DIFFERENT reviewer identity, so it is not even a warm-up attempt — it is plain pre-readiness traffic.
+    const relay = contextEvent({ sessionID: "ses_relay1", agent: "asi-review-validator", model: effectiveModel("asi-review-validator") });
+    expect(await runCallback(armed.callback, relay)).toMatch(/pre-readiness traffic is refused/);
+    // The reserved marker on a session that is NOT the warm-up session is refused, and never accepted as ordinary traffic.
+    expect(await runCallback(armed.callback, markerEvent({ sessionID: "ses_relay1" }))).toMatch(/not the launcher-bound session/);
+    // A relay-metadata-bearing event in the warm-up session is refused too (W4's second half, reached from this side).
+    expect(stagedOf(f)).toEqual([]);
+    expect(readdirSync(f.readinessDir)).toEqual([]);
+    // Positive control: the one accepted path still stages on the same instance.
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+  });
+
+  test("W6e: a partial or unreadable launcher binding is unauthorised: refusal, never staging", async () => {
+    const missing = warmupRoot("w6e-missing");
+    rmSync(missing.bindingPath);
+    const armedMissing = await arm(missing);
+    expect(armedMissing.failure).toBeNull();
+    expect(await runCallback(armedMissing.callback, markerEvent())).toMatch(/binding record is unreadable/);
+    expect(stagedOf(missing)).toEqual([]);
+    // A PARTIAL binding (truncated bytes) fails the strict 4a parse: unauthorised, so nothing is staged.
+    const partial = warmupRoot("w6e-partial");
+    writeFileSync(partial.bindingPath, JSON.stringify({ schemaVersion: 1, startID: START }));
+    chmodSync(partial.bindingPath, 0o600);
+    const armedPartial = await arm(partial);
+    expect(await runCallback(armedPartial.callback, markerEvent())).toMatch(/warm-up binding/);
+    expect(stagedOf(partial)).toEqual([]);
+    // A WORLD-READABLE binding is refused by the owner-private mode gate before its bytes are trusted.
+    const loose = warmupRoot("w6e-loose");
+    chmodSync(loose.bindingPath, 0o644);
+    const armedLoose = await arm(loose);
+    expect(await runCallback(armedLoose.callback, markerEvent())).toMatch(/binding record is unreadable/);
+    expect(stagedOf(loose)).toEqual([]);
+    // Paired control: the untouched fixture stages.
+    const control = warmupRoot("w6e-control");
+    const armedControl = await arm(control);
+    expect(await runCallback(armedControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+  });
+
+  test("W6f: the control manifest is read no-follow and bounded, and an oversized one is refused", async () => {
+    const f = warmupRoot("w6f");
+    const oversized = join(f.home, "huge.json");
+    writeFileSync(oversized, `{"pad":"${"x".repeat(70000)}"}`);
+    chmodSync(oversized, 0o600);
+    // Point the root's manifest name at an oversized regular file: the size bound refuses before any parse.
+    rmSync(f.manifestPath);
+    symlinkSync(oversized, f.manifestPath);
+    const armed = await arm(f);
+    expect(armed.failure).toMatch(/control manifest is unreadable/);
+    expect(await runCallback(armed.callback, markerEvent())).toMatch(/deny-only/);
+    expect(stagedOf(f)).toEqual([]);
+    // Paired control: an ordinary regular manifest at the same path arms.
+    const control = warmupRoot("w6f-control");
+    expect((await arm(control)).failure).toBeNull();
+  });
+
+  const sha256Bytes = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+  test("W7p: a FIFO planted at the real manifest path refuses PROMPTLY, under an external timeout", () => {
+    const f = warmupRoot("w7p");
+    rmSync(f.manifestPath, { force: true });
+    const made = run(["mkfifo", f.manifestPath]);
+    expect(made.code).toBe(0);
+    chmodSync(f.manifestPath, 0o600);
+    expect(lstatSync(f.manifestPath).isFIFO()).toBe(true);
+    // A synchronous open on a FIFO with no writer blocks the whole thread, so an in-process timer could never fire: the
+    // arm runs in a CHILD process under coreutils `timeout`, and a regression exits 124 instead of hanging the suite.
+    const harness = `
+      const armDir = process.env.Q178_TEST_ARM_DIR;
+      const hook = async () => {};
+      const ctx = {
+        location: { directory: process.env.OPENCODE_V2_REVIEWER_LOCATION },
+        session: { get: async () => ({ id: "ses_warmup-1", agent: "asi-review-risk", parentID: null }), hook },
+        tool: { hook },
+      };
+      try {
+        await (await import(armDir + "/reviewer-server-isolation.ts")).default.setup(ctx);
+        process.stdout.write("ARMED");
+      } catch (error) {
+        process.stdout.write("REFUSED " + String(error && error.message));
+      }
+    `;
+    const result = run(["timeout", "20", process.execPath, "-e", harness], {
+      env: { ...envFor(f), Q178_TEST_ARM_DIR: f.armDir },
+    });
+    // 124 is `timeout`'s hang signal: the refusal must arrive immediately, from the regular-file check after fstat.
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/REFUSED reviewer isolation refused: the control manifest is unreadable/);
+  }, 30000);
+
+  test("W7s: an OVERSIZED REGULAR file at the real manifest path refuses for SIZE (separately from the symlink case)", async () => {
+    const f = warmupRoot("w7s");
+    rmSync(f.manifestPath, { force: true });
+    writeFileSync(f.manifestPath, `{"pad":"${"x".repeat(70000)}"}`);
+    chmodSync(f.manifestPath, 0o600);
+    // A plain regular file, NOT a symlink: only the size bound after fstat can refuse it.
+    expect(lstatSync(f.manifestPath).isFile()).toBe(true);
+    const armed = await arm(f);
+    expect(armed.failure).toBe("reviewer isolation refused: the control manifest is unreadable");
+    expect(await runCallback(armed.callback, markerEvent())).toMatch(/deny-only/);
+    expect(stagedOf(f)).toEqual([]);
+    const control = warmupRoot("w7s-control");
+    expect((await arm(control)).failure).toBeNull();
+  });
+
+  test("W7d: the warm-up BINDING directory is revalidated at use; each mutation refuses and the control stages", async () => {
+    const cases: Array<[string, (f: Fixture) => void]> = [
+      ["a symlinked directory", (f) => {
+        const target = join(f.home, "binding-elsewhere");
+        mkdirSync(target, { recursive: true, mode: 0o700 });
+        chmodSync(target, 0o700);
+        renameSync(f.bindingPath, join(target, `${START}.binding.json`));
+        chmodSync(join(target, `${START}.binding.json`), 0o600);
+        rmSync(f.warmupDir, { recursive: true, force: true });
+        symlinkSync(target, f.warmupDir);
+      }],
+      ["mode 0750", (f) => chmodSync(f.warmupDir, 0o750)],
+      ["mode 0711", (f) => chmodSync(f.warmupDir, 0o711)],
+      // A TRUSTED COMPONENT above the leaf: the leaf itself stays exactly 0700, so only a component check refuses.
+      ["a control/ component at 0750", (f) => chmodSync(dirname(f.warmupDir), 0o750)],
+    ];
+    for (const [label, mutate] of cases) {
+      const f = warmupRoot("w7d");
+      const armed = await arm(f);
+      expect(armed.failure).toBeNull();
+      mutate(f);
+      const message = await runCallback(armed.callback, markerEvent());
+      expect(`${label}:${message}`).toBe(`${label}:reviewer isolation refused: the warm-up binding record is unreadable`);
+      expect(`${label}:${stagedOf(f).join(",")}`).toBe(`${label}:`);
+      // Matched control on the SAME fixture shape, untouched: the same callback path stages.
+      const control = warmupRoot("w7d-control");
+      const armedControl = await arm(control);
+      expect(await runCallback(armedControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+      expect(stagedOf(control)).toEqual([`${START}.json`]);
+    }
+    // The SWAP WINDOW: the directory is recorded, then replaced with an equally valid 0700 directory carrying a valid
+    // binding, then the file is opened. Only the recorded dev/ino re-check can refuse it, so the swap is injected at the
+    // exact point between the identity record and the open (V2 passes no second argument; this suite alone does).
+    const swapped = warmupRoot("w7d-swap");
+    const moved = join(swapped.home, "binding-moved");
+    let swapArmed = false;
+    const armedSwap = await arm(swapped, {
+      injection: {
+        afterDirectoryIdentity: (directory) => {
+          if (swapArmed || directory !== swapped.warmupDir) return;
+          swapArmed = true;
+          renameSync(directory, moved);
+          mkdirSync(directory, { mode: 0o700 });
+          chmodSync(directory, 0o700);
+          copyFileSync(join(moved, `${START}.binding.json`), join(directory, `${START}.binding.json`));
+          chmodSync(join(directory, `${START}.binding.json`), 0o600);
+        },
+      },
+    });
+    expect(armedSwap.failure).toBeNull();
+    expect(await runCallback(armedSwap.callback, markerEvent())).toBe("reviewer isolation refused: the warm-up binding record is unreadable");
+    expect(swapArmed).toBe(true);
+    expect(stagedOf(swapped)).toEqual([]);
+    const swapControl = warmupRoot("w7d-swap-control");
+    let controlHookRan = false;
+    const armedSwapControl = await arm(swapControl, { injection: { afterDirectoryIdentity: () => { controlHookRan = true; } } });
+    expect(await runCallback(armedSwapControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlHookRan).toBe(true);
+    expect(stagedOf(swapControl)).toEqual([`${START}.json`]);
+  });
+
+  test("W7w: the STAGING directory is revalidated at use and must be exactly 0700; each mutation refuses", async () => {
+    const cases: Array<[string, (f: Fixture) => void]> = [
+      ["a symlinked directory", (f) => {
+        const target = join(f.home, "staging-elsewhere");
+        mkdirSync(target, { recursive: true, mode: 0o700 });
+        chmodSync(target, 0o700);
+        rmSync(f.stagingDir, { recursive: true, force: true });
+        symlinkSync(target, f.stagingDir);
+      }],
+      ["mode 0750", (f) => chmodSync(f.stagingDir, 0o750)],
+      ["mode 0711", (f) => chmodSync(f.stagingDir, 0o711)],
+    ];
+    for (const [label, mutate] of cases) {
+      const f = warmupRoot("w7w");
+      const armed = await arm(f);
+      expect(armed.failure).toBeNull();
+      mutate(f);
+      const message = await runCallback(armed.callback, markerEvent());
+      expect(`${label}:${message}`).toBe(`${label}:reviewer isolation refused: the staged readiness record could not be written`);
+      expect(`${label}:${stagedOf(f).join(",")}`).toBe(`${label}:`);
+      // Matched control: an untouched staging directory on the same fixture shape takes the record.
+      const control = warmupRoot("w7w-control");
+      const armedControl = await arm(control);
+      expect(await runCallback(armedControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+      expect(stagedOf(control)).toEqual([`${START}.json`]);
+    }
+    // The STAGING swap window: recorded 0700 identity, replaced by another 0700 directory, then the exclusive create. The
+    // identity re-check is what refuses, so nothing is written into the replacement.
+    const swapped = warmupRoot("w7w-swap");
+    let swapArmed = false;
+    const armedSwap = await arm(swapped, {
+      injection: {
+        afterDirectoryIdentity: (directory) => {
+          if (swapArmed || directory !== swapped.stagingDir) return;
+          swapArmed = true;
+          renameSync(directory, join(swapped.home, "staging-moved"));
+          mkdirSync(directory, { mode: 0o700 });
+          chmodSync(directory, 0o700);
+        },
+      },
+    });
+    expect(armedSwap.failure).toBeNull();
+    // The create succeeds in the REPLACEMENT directory (the path now resolves there), then the identity re-check refuses
+    // and the record this call created is removed again — the refusal names that cleanup outcome.
+    expect(await runCallback(armedSwap.callback, markerEvent())).toBe(
+      "reviewer isolation refused: the staged readiness record could not be written (the staged record was removed)",
+    );
+    expect(swapArmed).toBe(true);
+    expect(stagedOf(swapped)).toEqual([]);
+    expect(readdirSync(join(swapped.home, "staging-moved"))).toEqual([]);
+    const swapControl = warmupRoot("w7w-swap-control");
+    let controlHookRan = false;
+    const armedSwapControl = await arm(swapControl, { injection: { afterDirectoryIdentity: () => { controlHookRan = true; } } });
+    expect(await runCallback(armedSwapControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlHookRan).toBe(true);
+    expect(stagedOf(swapControl)).toEqual([`${START}.json`]);
+  });
+
+  test("W7x: the WHOLE chain (reviewer ROOT included) is revalidated at use: symlinked root, ancestor swap, mode drift", async () => {
+    // 1. A SYMLINKED REVIEWER ROOT at USE time. The entry arms against the real root, then the root itself becomes a
+    //    symlink to that same directory: the leaf resolves to the SAME inode and the binding bytes are unchanged, so only
+    //    requiring the ROOT to be a real directory refuses it.
+    const linked = warmupRoot("w7x-root-link");
+    const armedLinked = await arm(linked);
+    expect(armedLinked.failure).toBeNull();
+    const rootTarget = join(linked.home, "reviewer-real");
+    renameSync(linked.root, rootTarget);
+    symlinkSync(rootTarget, linked.root);
+    expect(lstatSync(linked.root).isSymbolicLink()).toBe(true); // positive control: the root really is a symlink now
+    expect(lstatSync(linked.warmupDir).isDirectory()).toBe(true); // ...while the leaf still resolves to a real directory
+    expect(await runCallback(armedLinked.callback, markerEvent())).toMatch(/warm-up binding record is unreadable/);
+    expect(stagedOf(linked)).toEqual([]);
+    // Matched control: the same tree under a real root stages.
+    const linkedControl = warmupRoot("w7x-root-link-control");
+    expect(await runCallback((await arm(linkedControl)).callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(linkedControl)).toEqual([`${START}.json`]);
+  });
+
+  test("W7x2: an ANCESTOR swapped while the LEAF identity is unchanged refuses and stages nothing", async () => {
+    // 2. AN ANCESTOR SWAPPED while the LEAF's identity is UNCHANGED. `control/` is moved and replaced by a symlink to the
+    //    moved directory, so `control/warmup` still resolves to the SAME inode and the same binding bytes. A leaf-only
+    //    identity re-check cannot see this: only revalidating every recorded component refuses it.
+    const ancestor = warmupRoot("w7x-ancestor");
+    const controlDir = dirname(ancestor.warmupDir);
+    const leafBefore = statSync(ancestor.warmupDir);
+    let ancestorSwapped = false;
+    const armedAncestor = await arm(ancestor, {
+      injection: {
+        afterDirectoryIdentity: (directory) => {
+          if (ancestorSwapped || directory !== ancestor.warmupDir) return;
+          ancestorSwapped = true;
+          renameSync(controlDir, join(ancestor.home, "control-moved"));
+          symlinkSync(join(ancestor.home, "control-moved"), controlDir);
+        },
+      },
+    });
+    expect(armedAncestor.failure).toBeNull();
+    expect(await runCallback(armedAncestor.callback, markerEvent())).toMatch(/warm-up binding record is unreadable/);
+    expect(ancestorSwapped).toBe(true);
+    const leafAfter = statSync(ancestor.warmupDir);
+    expect([leafAfter.dev, leafAfter.ino]).toEqual([leafBefore.dev, leafBefore.ino]); // the LEAF identity never changed
+    expect(stagedOf(ancestor)).toEqual([]);
+  });
+
+  test("W7x3: a SAME-INODE mode change between check and use refuses and leaves no staged record", async () => {
+    // 3. A SAME-INODE MODE CHANGE between the check and the write, through the same seam: the staging directory keeps its
+    //    dev/ino and gains group bits, so only the re-checked MODE can refuse it, and nothing is left staged.
+    const drift = warmupRoot("w7x-mode-drift");
+    const driftBefore = statSync(drift.stagingDir);
+    let modeChanged = false;
+    const armedDrift = await arm(drift, {
+      injection: {
+        afterDirectoryIdentity: (directory) => {
+          if (modeChanged || directory !== drift.stagingDir) return;
+          modeChanged = true;
+          chmodSync(directory, 0o750);
+        },
+      },
+    });
+    expect(armedDrift.failure).toBeNull();
+    expect(await runCallback(armedDrift.callback, markerEvent())).toMatch(/staged readiness record could not be written/);
+    expect(modeChanged).toBe(true);
+    const driftAfter = statSync(drift.stagingDir);
+    expect([driftAfter.dev, driftAfter.ino]).toEqual([driftBefore.dev, driftBefore.ino]); // SAME inode: only the mode moved
+    expect(driftAfter.mode & 0o7777).toBe(0o750);
+    expect(stagedOf(drift)).toEqual([]); // no record survives a refusal
+  });
+
+  test("W7z1: an OCCUPIED staged-record name refuses and the existing regular file is preserved byte-for-byte", async () => {
+    // NEW-2: the staged record is created ONLY (O_EXCL). A regular file already sitting at the final record name makes the
+    // create fail instead of being replaced, so its bytes survive exactly and nothing is written beside it.
+    const f = warmupRoot("w7z-occupied");
+    const recordPath = join(f.stagingDir, `${START}.json`);
+    const existing = Buffer.from('{"schemaVersion":1,"startID":"a different generation"}\n');
+    writeFileSync(recordPath, existing);
+    chmodSync(recordPath, 0o600);
+    const before = statSync(recordPath);
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent());
+    expect(message).toBe("reviewer isolation refused: the staged record name is already occupied");
+    // Byte-for-byte preservation AND the same inode: the entry was neither rewritten nor replaced.
+    expect(readFileSync(recordPath).equals(existing)).toBe(true);
+    const after = statSync(recordPath);
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+    // Nothing ELSE appeared: no temp, no second record, only the entry that was already there.
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+    // The stop was NOT latched by the refused attempt: with the name cleared, the same callback stages.
+    rmSync(recordPath);
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+  });
+
+  test("W7z2: a SYMLINK at the staged-record name refuses, the link and its target are preserved", async () => {
+    // NEW-2, second shape: O_NOFOLLOW refuses a symlink at the final component, so the link is not followed and the record
+    // is not written through it or over it.
+    const f = warmupRoot("w7z-symlink");
+    const elsewhere = join(f.home, "staged-elsewhere.json");
+    const target = Buffer.from('{"schemaVersion":1}\n');
+    writeFileSync(elsewhere, target);
+    chmodSync(elsewhere, 0o600);
+    const recordPath = join(f.stagingDir, `${START}.json`);
+    symlinkSync(elsewhere, recordPath);
+    expect(lstatSync(recordPath).isSymbolicLink()).toBe(true); // positive control: the link is really planted
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    expect(await runCallback(armed.callback, markerEvent())).toMatch(/staged record name is already occupied/);
+    // The link is untouched and the file it points at is byte-for-byte unchanged: nothing was written through it.
+    expect(lstatSync(recordPath).isSymbolicLink()).toBe(true);
+    expect(readFileSync(elsewhere).equals(target)).toBe(true);
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+    // Matched control: the identical fixture with no planted entry stages exactly one record.
+    const control = warmupRoot("w7z-symlink-control");
+    expect(await runCallback((await arm(control)).callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("W7z3: chain drift AFTER the create refuses and leaves NO staged record", async () => {
+    // NEW-3: the record name is created first, then the WHOLE chain is re-checked from the descriptor's point of view
+    // before a single byte. A same-inode mode change in that window refuses, and the created record is removed again.
+    const drift = warmupRoot("w7z-drift-after-create");
+    const stagingBefore = statSync(drift.stagingDir);
+    let createRan = false;
+    let modeChanged = false;
+    const armed = await arm(drift, {
+      injection: {
+        afterStagedRecordCreate: (path) => {
+          if (createRan) return;
+          createRan = true;
+          expect(path).toBe(join(drift.stagingDir, `${START}.json`)); // the FINAL name, never a temp
+          expect(existsSync(path)).toBe(true); // positive control: the create really happened before the drift
+          chmodSync(drift.stagingDir, 0o750);
+          modeChanged = true;
+        },
+      },
+    });
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent());
+    expect(createRan).toBe(true);
+    expect(modeChanged).toBe(true);
+    // The refusal names the CLEANUP outcome: the created record was removed, not silently left behind.
+    expect(message).toBe("reviewer isolation refused: the staged readiness record could not be written (the staged record was removed)");
+    const stagingAfter = statSync(drift.stagingDir);
+    expect([stagingAfter.dev, stagingAfter.ino]).toEqual([stagingBefore.dev, stagingBefore.ino]); // SAME inode: mode only
+    expect(stagingAfter.mode & 0o7777).toBe(0o750);
+    expect(stagedOf(drift)).toEqual([]); // nothing staged, and no temp either
+    chmodSync(drift.stagingDir, 0o700);
+    // Matched control: the same seam without the mutation stages, so the refusal is about the injected drift.
+    const control = warmupRoot("w7z-drift-after-create-control");
+    let controlRan = false;
+    const armedControl = await arm(control, { injection: { afterStagedRecordCreate: () => { controlRan = true; } } });
+    expect(await runCallback(armedControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlRan).toBe(true);
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("W7z4: a FAILING cleanup is reported distinctly, never as a confirmed absence", async () => {
+    // NEW-3, third outcome: the create succeeded, the chain re-check refuses, and the removal itself fails. Removing the
+    // owner's write bit on the staging directory after the create makes unlink fail with EACCES, so the caller must hear
+    // `cleanup failed (unlink EACCES)` rather than `removed` — and the record really is still there.
+    if (typeof process.getuid === "function" && process.getuid() === 0) return; // root ignores the mode: no EACCES to observe
+    const f = warmupRoot("w7z-cleanup-fails");
+    let prepared = false;
+    const armed = await arm(f, {
+      injection: {
+        afterStagedRecordCreate: (path) => {
+          if (prepared) return;
+          prepared = true;
+          expect(existsSync(path)).toBe(true); // positive control: the record exists before the failure is injected
+          chmodSync(f.stagingDir, 0o500); // no write bit: unlink can no longer succeed
+        },
+      },
+    });
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent());
+    expect(prepared).toBe(true);
+    expect(message).toMatch(/could not be written \(cleanup failed \(unlink EACCES\)\)/);
+    // The report was HONEST: the record this call created is still on disk, so nothing claims a clean absence.
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+    chmodSync(f.stagingDir, 0o700);
+    // Matched control: the SAME fixture shape without the injected failure stages cleanly with no cleanup text at all.
+    const control = warmupRoot("w7z-cleanup-control");
+    const controlMessage = await runCallback((await arm(control)).callback, markerEvent());
+    expect(controlMessage).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlMessage).not.toMatch(/cleanup/);
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("W7z5: a FAILING fstat after the create closes the descriptor, does NOT unlink, and names the fstat", async () => {
+    // R4-1: the create succeeded, but the identity of the name is unproven until fstat returns it. Closing the descriptor
+    // before the real fstat makes that fstat fail with EBADF, exactly as a genuine descriptor error would, so the branch
+    // under test is the shipped one. The refusal must report the fstat cleanup outcome and must NOT unlink: removing the
+    // name would delete an entry this call cannot prove it created.
+    const f = warmupRoot("w7z-fstat-fails");
+    let closedDescriptor = false;
+    const armed = await arm(f, {
+      injection: {
+        afterCreatedRecordOpen: (fd) => {
+          if (closedDescriptor) return;
+          closedDescriptor = true;
+          closeSync(fd); // the REAL fstat on this descriptor now fails
+        },
+      },
+    });
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent());
+    expect(closedDescriptor).toBe(true);
+    expect(message).toMatch(/could not be written \(cleanup failed \(fstat EBADF\)\)/);
+    // Honest partial failure: nothing was unlinked, so the entry this call created is still there and no absence is claimed.
+    expect(stagedOf(f)).toEqual([`${START}.json`]);
+    // ...and the normal stop was NOT latched: with the name cleared, the same callback stages.
+    rmSync(join(f.stagingDir, `${START}.json`));
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    // Matched control: the same fixture without the injected failure stages with no cleanup text at all.
+    const control = warmupRoot("w7z-fstat-control");
+    const controlMessage = await runCallback((await arm(control)).callback, markerEvent());
+    expect(controlMessage).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlMessage).not.toMatch(/cleanup/);
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("W7z6: a MOVED staging directory after the create reports unconfirmed cleanup, never absence", async () => {
+    // R4-2: the record was created, then its whole directory moved. The create-only pathname is now gone, which is
+    // consistent with THIS call's record still sitting inside the moved directory, so the cleanup must not be reported as
+    // a confirmed absence. Nothing may be followed or deleted through the stale pathname.
+    const f = warmupRoot("w7z-dir-moved");
+    const moved = join(f.home, "staging-moved");
+    let relocated = false;
+    const armed = await arm(f, {
+      injection: {
+        afterStagedRecordCreate: (path) => {
+          if (relocated) return;
+          relocated = true;
+          expect(existsSync(path)).toBe(true); // positive control: the record exists before the drift
+          renameSync(f.stagingDir, moved); // the record travels WITH its directory
+        },
+      },
+    });
+    expect(armed.failure).toBeNull();
+    const message = await runCallback(armed.callback, markerEvent());
+    expect(relocated).toBe(true);
+    expect(message).toBe(
+      "reviewer isolation refused: the staged readiness record could not be written (cleanup could not be confirmed (directory changed))",
+    );
+    expect(readdirSync(moved)).toEqual([`${START}.json`]); // nothing was deleted through the stale pathname
+    // No normal stop latched: the next attempt refuses on the chain, never as an already-latched stop.
+    expect(await runCallback(armed.callback, markerEvent())).not.toMatch(/already latched/);
+    // Matched control: the same seam WITHOUT the move stages exactly one record.
+    const control = warmupRoot("w7z-dir-moved-control");
+    let controlRan = false;
+    const armedControl = await arm(control, { injection: { afterStagedRecordCreate: () => { controlRan = true; } } });
+    expect(await runCallback(armedControl.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(controlRan).toBe(true);
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("W7y1: an owner-private staging mode other than 0700 refuses, and 0700 on the same shape stages", async () => {
+    // 0500 is owner-PRIVATE (no group/other bit) but is not the provisioned mode: the requirement is EXACTLY 0700.
+    const privateOnly = warmupRoot("w7y-mode-0500");
+    chmodSync(privateOnly.stagingDir, 0o500);
+    expect((statSync(privateOnly.stagingDir).mode & 0o7777)).toBe(0o500);
+    const armedPrivate = await arm(privateOnly);
+    expect(armedPrivate.failure).toBeNull();
+    expect(await runCallback(armedPrivate.callback, markerEvent())).toMatch(/staged readiness record could not be written/);
+    expect(stagedOf(privateOnly)).toEqual([]);
+    // Matched control: mode 0700 on the same fixture shape takes the record.
+    const modeControl = warmupRoot("w7y-mode-control");
+    expect(await runCallback((await arm(modeControl)).callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(modeControl)).toEqual([`${START}.json`]);
+  });
+
+  test("W7y2: a BOM-prefixed binding (otherwise matching) refuses and stages nothing", async () => {
+    // NEW-1: a leading UTF-8 BOM is NOT stripped before the strict binding parse. These bytes are otherwise the launcher's
+    // own binding, so only the preserved BOM can refuse them — and nothing is staged.
+    const bom = warmupRoot("w7y-bom");
+    const bindingText = readFileSync(bom.bindingPath, "utf8");
+    expect(bindingText.startsWith("{")).toBe(true); // positive control: the fixture's own binding carries no BOM
+    writeFileSync(bom.bindingPath, `\uFEFF${bindingText}`);
+    chmodSync(bom.bindingPath, 0o600);
+    const armedBom = await arm(bom);
+    expect(armedBom.failure).toBeNull();
+    expect(await runCallback(armedBom.callback, markerEvent())).toMatch(/warm-up binding record is not valid JSON/);
+    expect(stagedOf(bom)).toEqual([]);
+    // Matched control: the SAME bytes without the BOM stage.
+    const bomControl = warmupRoot("w7y-bom-control");
+    expect(await runCallback((await arm(bomControl)).callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(bomControl)).toEqual([`${START}.json`]);
+  });
+
+  test("W7h: digests are over RAW bytes — changed bytes with an equal decoded text refuse, malformed UTF-8 refuses", async () => {
+    const f = warmupRoot("w7h");
+    const marker = "q178-reviewer-manifest/v1";
+    const rendered = JSON.stringify(JSON.parse(readFileSync(f.manifestPath, "utf8")), null, 2) + "\n";
+    // ONE invalid byte in a string position, written two ways: the two files DIFFER in raw bytes yet decode (with
+    // replacement) to the SAME text, so a text-hashing implementation could not tell them apart.
+    const withByte = (byte: number): Buffer => Buffer.from(rendered.replace(marker, String.fromCharCode(byte) + marker.slice(1)), "latin1");
+    const written = withByte(0x80);
+    expect(withByte(0x81).equals(written)).toBe(false);
+    expect(withByte(0x81).toString("utf8")).toBe(written.toString("utf8"));
+    writeFileSync(f.manifestPath, written);
+    chmodSync(f.manifestPath, 0o600);
+    // The digest of the DECODED TEXT is exactly what a replacement-decoding implementation would accept.
+    const armedText = await arm(f, { env: { OPENCODE_V2_REVIEWER_MANIFEST_SHA256: sha256(written.toString("utf8")) } });
+    expect(armedText.failure).toBe("reviewer isolation refused: the control manifest bytes differ from the generation digest");
+    expect(await runCallback(armedText.callback, markerEvent())).toMatch(/deny-only/);
+    // The RAW digest of these very bytes passes the digest gate, and the encoding is then refused separately.
+    const armedRaw = await arm(f, { env: { OPENCODE_V2_REVIEWER_MANIFEST_SHA256: sha256Bytes(written) } });
+    expect(armedRaw.failure).toBe("reviewer isolation refused: the control manifest is not valid UTF-8");
+    expect(stagedOf(f)).toEqual([]);
+    const control = warmupRoot("w7h-control");
+    expect((await arm(control)).failure).toBeNull();
+  });
+
+  test("W7b: the LOADED config's built-in policy is validated before arming, even with a matching config digest", async () => {
+    const cases: Array<[string, (rows: Record<string, unknown>) => void, RegExp]> = [
+      ["a missing denied built-in", (rows) => { delete rows.build; }, /the pinned built-in build is missing from the loaded reviewer config/],
+      ["a built-in without disable:true", (rows) => { rows.build = { hidden: true }; }, /the pinned built-in build is not disabled in the loaded reviewer config/],
+      ["an extra unrecognised row", (rows) => { rows.invented = { disable: true }; }, /the loaded reviewer config declares an unrecognised agent row: invented/],
+    ];
+    for (const [label, mutate, cause] of cases) {
+      const rows = projectedAgents();
+      mutate(rows);
+      // The fixture binds configSha256 over THESE bytes, so the digest check passes and only the policy check can refuse.
+      const f = warmupRoot("w7b", { config: JSON.stringify({ agent: rows }) });
+      const armed = await arm(f);
+      expect(`${label}:${cause.test(armed.failure ?? "")}`).toBe(`${label}:true`);
+      expect(await runCallback(armed.callback, markerEvent())).toMatch(/deny-only/);
+      expect(stagedOf(f)).toEqual([]);
+      // Matched control with the untouched projection on the same fixture shape: arms.
+      expect((await arm(warmupRoot("w7b-control"))).failure).toBeNull();
+    }
   });
 });

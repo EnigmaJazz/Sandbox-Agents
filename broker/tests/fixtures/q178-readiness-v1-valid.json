@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "startID": "0123456789abcdef0123456789abcdef",
+  "manifestSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "opencodeVersion": "2.3.2",
+  "configSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "plugins": {
+    "reviewer-server-isolation.ts": "3333333333333333333333333333333333333333333333333333333333333333",
+    "lib/reviewer-isolation-policy.ts": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "agents": {
+    "asi-review-risk": {
+      "providerID": "openai",
+      "id": "gpt-5.6-sol",
+      "variant": "high",
+      "promptSha256": "5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    "asi-review-resilience": {
+      "providerID": "openai",
+      "id": "gpt-5.6-luna",
+      "variant": "high",
+      "promptSha256": "6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    "asi-review-readability": {
+      "providerID": "openai",
+      "id": "gpt-5.6-luna",
+      "variant": "high",
+      "promptSha256": "7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    "asi-review-reliability": {
+      "providerID": "opencode-go",
+      "id": "glm-5.3-flash",
+      "variant": "high",
+      "promptSha256": "8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    "asi-review-refuter": {
+      "providerID": "opencode-go",
+      "id": "qwen3.7-plus",
+      "variant": "high",
+      "promptSha256": "9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    "asi-review-validator": {
+      "providerID": "opencode-go",
+      "id": "glm-5.3-flash",
+      "variant": "max",
+      "promptSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "deniedBuiltins": ["build", "compaction", "explore", "general", "plan", "summary", "title"]
+}

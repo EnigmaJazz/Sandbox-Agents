@@ -621,7 +621,7 @@ const walk = (directory, prefix, out) => {
 const discovered = walk(pluginsDir, "", []).sort();
 if (JSON.stringify(discovered) !== JSON.stringify(pinnedPlugins)) fail("the plugin discovery tree is not the exact pinned closure");
 for (const relative of pinnedPlugins) if (!isHex(m.plugins[relative]) || digest(path.join(pluginsDir, relative)) !== m.plugins[relative]) fail("a pinned plugin file differs from the reviewer manifest: " + relative);
-const nodeAllowlist = ["node:crypto", "node:path"];
+const nodeAllowlist = ["node:crypto", "node:path", "node:fs"];
 // S2a-1 fix r1-3: the closure authority is an EXPLICIT reviewed dependency inventory over the fixed approved bytes,
 // not a parser. Every SHA-pinned file declares its COMPLETE expected specifier list; an empty list is the explicit
 // "zero dependencies" assertion. All four module-loading forms (static import/export-from, bare import, literal
@@ -630,15 +630,17 @@ const nodeAllowlist = ["node:crypto", "node:path"];
 // resolver (createRequire/require.resolve/import.meta.resolve/process.binding) is refused as an unsupported form.
 const pinnedDependencies = {
   "lib/reviewer-isolation-policy.ts": ["node:crypto", "node:path"],
-  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts"],
+  // S2A-4b-1: `node:fs` is the ONE reviewed filesystem exception (plan C5) for the measured init reads and the single
+  // staged-record write. No spawn, network, path or relay-core import is added.
+  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts", "node:fs"],
 };
 // S2a-1 fix r2-3: the reviewed inventory is bound to INDEPENDENTLY PINNED SHA-256 digests of the two reviewed source
 // files (the narrow option for these two fixed files). The structural inventory above still runs; this outer binding
 // makes the exact reviewed BYTES authoritative instead of "whatever passes the heuristic". It pins THESE two files only
 // and is not a general closure proof: a later change to either reviewed file must update this pin in the same commit.
 const pinnedSourceSha256 = {
-  "lib/reviewer-isolation-policy.ts": "7131e864d82685518fd6a1b95d2e5377ca551cd2314867cdf0aea7d8ba30741c",
-  "reviewer-server-isolation.ts": "f1baffebf9573db3377948e10a344e57468c6502f57cb0cc4bd27d0db7836c97",
+  "lib/reviewer-isolation-policy.ts": "309b4ca73211e156413bb7906d5c33cfd7ad365fdd87ef8b6c2026917aa4ce67",
+  "reviewer-server-isolation.ts": "098f8f7be49f813c8c2dc8d070ebb305d93ae76473ef4b19f2b42312e74a36ba",
 };
 for (const relative of pinnedPlugins) {
   if (!Object.prototype.hasOwnProperty.call(pinnedDependencies, relative)) fail("the pinned file has no reviewed dependency inventory: " + relative);
