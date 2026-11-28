@@ -30,6 +30,660 @@
 # exists (V10 / BLOCKER-1). It never probes the location or the port, never creates a directory, never validates the
 # profile and never spawns a server.
 # NOT installed - S17: the OWNER reviews, commits and installs these bytes. No script here starts a service.
+#
+# S2A-4b-2a-1 (UNWIRED): the warm-up library lives immediately below. It is DEFINED here and the serve path never calls
+# it — S2A-4b-2a-2 owns the wiring. Every constant it needs arrives as a parameter, because the library never sources the
+# launcher config and never reads the environment.
+# >>> q178-warmup-library
+# ── Warm-up library: handoff reader, pinned transport, driver and version producer ─────────────────────────────────────
+# Sourcing this file defines only these functions and then returns: nothing is spawned, nothing is printed, no shell
+# option or umask changes, no `exit` is reachable and the source returns 0. Executing the file runs every statement in
+# its original order, because the guard below is then simply false.
+#
+# Two things get their own honest note here, because both look like they could have been done in bash:
+#   * the handoff reader runs in the SAME pinned interpreter as the transport. `read -n1`/`-N1` in bash silently DROPS a
+#     NUL byte and reports a newline as an empty character, so bash can neither see a NUL nor tell it from a terminator;
+#     a byte-exact refusal of an over-length, NUL-bearing or unclosed frame is only possible in an interpreter that
+#     reads bytes exactly.
+#   * the credential-bearing frame therefore never enters a shell regexp: the shell splits the interpreter's answer with
+#     parameter expansion only, so BASH_REMATCH stays empty and a refusal leaves no credential in any shell variable.
+#
+# The credential is NEVER an argv element, a file or a log line: the handoff reader writes it into a shell variable the
+# caller drops, and the transport receives it on stdin (a here-string is an in-process redirection).
+
+# ── PINNED V2 2.3.2 WIRE SHAPE (the ONLY block that names a status code or a JSON path) ──────────────────────────────
+# The driver accepts exactly these and nothing else: no non-2xx catch-all, no `data.` fallback, no plain-text body, and no
+# second observation route. Each field is compared as a PARSED JSON string by exact byte equality in the pinned
+# interpreter, never as shell-substituted text (command substitution would strip a trailing newline and make a different
+# message compare equal). The single point of correction is the owner activation probe S0e-a: when the owner measures the
+# pinned runtime's real shape, THIS block changes and nothing else does.
+V2R_WIRE_INFO_VERSION_PATH="version"
+V2R_WIRE_CREATE_ID_PATH="id"
+V2R_WIRE_STOP_STATUS="500"
+V2R_WIRE_STOP_PATH="message"
+V2R_WIRE_ABSENT_STATUS="404"
+V2R_WIRE_ABSENT_PATH="message"
+V2R_WIRE_ABSENT_TEXT="no session"
+
+# A JSON string literal for one already-validated value. Anything outside printable ASCII except the quote and backslash
+# is refused rather than escaped: these values are fixed paths, IDs and titles, so an escape would hide a defect.
+v2r_json_literal() { # value -> prints a JSON string literal, or fails
+  local value="${1:-}"
+  [[ -n "$value" ]] || return 1
+  [[ "$value" != *'"'* && "$value" != *\\* ]] || return 1
+  [[ "$value" != *[[:cntrl:]]* ]] || return 1
+  printf '"%s"' "$value"
+}
+
+# The exact `model` object of the create request: providerID, id and the variant the measured binding declares. A variant
+# that is ABSENT from the binding is omitted here too; it is never sent as null, empty or defaulted.
+v2r_warmup_model_json() { # providerID modelID variant -> prints the "model" object
+  local provider model variant
+  provider="$(v2r_json_literal "${1:-}")" || return 1
+  model="$(v2r_json_literal "${2:-}")" || return 1
+  if [[ -z "${3:-}" ]]; then
+    printf '{"id":%s,"providerID":%s}' "$model" "$provider"
+    return 0
+  fi
+  variant="$(v2r_json_literal "$3")" || return 1
+  printf '{"id":%s,"providerID":%s,"variant":%s}' "$model" "$provider" "$variant"
+}
+
+# The pinned create body: the fixed non-user title, the exact warm-up agent, the explicit model and the deny-only session
+# permission (the same wildcard pattern-map form the measured reviewer config uses). `parentID` is sent EXPLICITLY as
+# `null` (plan :98–102): the guard refuses any persisted parent, so the create states the contract on the wire instead of
+# relying on an unproven server-side default for an omitted key.
+v2r_warmup_create_json() { # location title agent modelJson -> prints the create body
+  local location title agent model
+  location="$(v2r_json_literal "${1:-}")" || return 1
+  title="$(v2r_json_literal "${2:-}")" || return 1
+  agent="$(v2r_json_literal "${3:-}")" || return 1
+  model="${4:-}"
+  [[ "$model" == \{*\} ]] || return 1
+  printf '{"agent":%s,"location":{"directory":%s},"model":%s,"parentID":null,"permission":{"*":"deny"},"title":%s}' \
+    "$agent" "$location" "$model" "$title"
+}
+
+# The launcher-written generation binding the plugin authenticates the warm-up session against (plan C4, closed key set).
+v2r_warmup_binding_json() { # startID manifestSha256 sessionID -> prints the binding record
+  [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]] || return 1
+  [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ "${3:-}" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || return 1
+  printf '{"manifestSha256":"%s","schemaVersion":1,"sessionID":"%s","startID":"%s"}' "$2" "$3" "$1"
+}
+
+# Publish the binding BEFORE the prompt: a private temp in the launcher-only warm-up directory, then ONE publish that
+# never replaces anything already at the final path. `ln -T` is the no-replace primitive used deliberately: `-T` treats
+# the final operand as a NAME, never as a directory, so an occupied name refuses whether it is a regular file, a SYMLINK
+# or a DIRECTORY (`ln` without `-T` would silently create `<dir>/<temp>` inside an existing directory and report
+# success, leaving no binding at the expected path). A partial binding is therefore never visible and a second run can
+# never overwrite the first run's binding. The temp cleanup runs on BOTH outcomes, and its failure is reported with its
+# OWN message: it is never folded into the publish result, because a caller that sees "published" must also know whether
+# a temp is still on disk.
+v2r_publish_warmup_binding() { # dir startID manifestSha256 sessionID -> 0/1, reason in V2R_BINDING_ERROR
+  local dir="${1:-}" start="${2:-}" payload temp final cleanup_failed=0
+  V2R_BINDING_ERROR=""
+  payload="$(v2r_warmup_binding_json "${2:-}" "${3:-}" "${4:-}")" || {
+    V2R_BINDING_ERROR="the warm-up binding record is not the closed v1 shape"
+    return 1
+  }
+  final="$dir/$start.binding.json"
+  temp="$dir/.$start.binding.tmp.$$"
+  # `set -C` refuses to reuse an existing temp name; the payload is written whole before anything is published.
+  if ! ( set -C; umask 077; printf '%s\n' "$payload" >"$temp" ); then
+    V2R_BINDING_ERROR="the warm-up binding temp could not be created"
+    return 1
+  fi
+  if ! ln -T -- "$temp" "$final" 2>/dev/null; then
+    rm -f -- "$temp" || cleanup_failed=1
+    if (( cleanup_failed )); then
+      V2R_BINDING_ERROR="the warm-up binding could not be published without replacement, and its temp could not be removed: $temp"
+    else
+      V2R_BINDING_ERROR="the warm-up binding could not be published without replacement (the final name could not be linked)"
+    fi
+    return 1
+  fi
+  # Published. The temp must go; if it cannot, the binding is visible but LEFTOVER STATE is reported rather than hidden.
+  if ! rm -f -- "$temp"; then
+    V2R_BINDING_ERROR="the warm-up binding was published but its temp could not be removed: $temp"
+    return 1
+  fi
+  return 0
+}
+
+# The pre-commit deadline is checked BETWEEN phases only, and an expiry names the phase that never started.
+v2r_warmup_phase() { # name deadlineAt -> 0 while the deadline holds, 1 (with V2R_WARMUP_ERROR) once it has passed
+  local name="${1:-}" at="${2:-0}"
+  if (( SECONDS > at )); then
+    V2R_WARMUP_ERROR="the reviewer warm-up deadline expired before the $name phase"
+    return 1
+  fi
+  return 0
+}
+
+# The pinned interpreter is passed in; `-I -S -B` isolates it, an argv vector carries the request, and the credential
+# arrives on stdin. One fixed client, so this function is the single point returning status + body. Authorization is
+# HTTP **Basic** with the reviewer username and that generation's bootstrapped password — never Bearer, never a query
+# string, never a second header.
+Q178_WARMUP_HTTP_CLIENT='
+import sys
+ORIGIN = "http://127.0.0.1:4198"
+MAX_BODY = 65536
+USER_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+def _main():
+    import base64
+    import json
+    import urllib.error
+    import urllib.request
+    # NOTHING crosses into the shell until the body is the COMPLETE document: one byte past the cap is read and refused,
+    # the decode is FATAL (never "replace"), a raw NUL is refused instead of being silently dropped by command
+    # substitution, and a non-empty body must parse as JSON. The return is the text on success and a DISTINCT code per
+    # refusal, so the shell reports a transport failure instead of handing a truncated or lossy body to a parser.
+    OVERSIZE, ENCODING, NUL, SHAPE = 5, 6, 7, 8
+    INCOMPLETE = 9
+    def framing(payload, headers):
+        # B3: an early close with an outstanding Content-Length yields a SHORT body without raising, so a syntactically
+        # complete JSON document is NOT proof that the HTTP message completed — an interrupted stop or absence reply
+        # could satisfy the exact status/message checks. Compare what ARRIVED with what was DECLARED. A missing
+        # declaration has nothing to compare (a close-delimited or chunked body is not "short"); a malformed or negative
+        # one is refused rather than read as permission to accept.
+        declared = headers.get("Content-Length") if headers is not None else None
+        if declared is None:
+            return True
+        try:
+            length = int(declared.strip())
+        except BaseException:
+            return False
+        if length < 0:
+            return False
+        return len(payload) >= length
+    def validate(payload):
+        if len(payload) > MAX_BODY:
+            return OVERSIZE
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return ENCODING
+        if "\x00" in text:
+            return NUL
+        if not text:
+            # An empty body belongs to the DELETE 204 alone: every other caller parses a document. "" is an ACCEPTED
+            # body (distinct from the integer refusal codes), and the caller still emits the status line.
+            return "" if method == "DELETE" else SHAPE
+        try:
+            json.loads(text)
+        except BaseException:
+            return SHAPE
+        return text
+    raw = sys.stdin.buffer.read(4097)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if len(raw) < 16 or len(raw) > 4096 or any(byte <= 32 or byte >= 127 for byte in raw):
+        return 3
+    password = raw.decode("ascii")
+    args = sys.argv[1:6]
+    if len(args) != 5:
+        return 3
+    origin, method, path, body, username = args
+    if origin != ORIGIN or not path.startswith("/api/") or method not in ("GET", "POST", "DELETE"):
+        return 3
+    # The username is a fixed configured literal with no separator in it, so the Basic value is unambiguous.
+    if not username or len(username) > 64 or not all(char in USER_ALLOWED for char in username):
+        return 3
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, msg, headers, newurl):
+            return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    request = urllib.request.Request(origin + path, method=method, data=None if body == "" else body.encode("utf-8"))
+    request.add_header("Authorization", "Basic " + base64.b64encode((username + ":" + password).encode("ascii")).decode("ascii"))
+    if body != "":
+        request.add_header("Content-Type", "application/json")
+    try:
+        response = opener.open(request, timeout=5)
+        status = response.status
+        headers = response.headers
+        payload = response.read(MAX_BODY + 1)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        headers = error.headers
+        payload = error.read(MAX_BODY + 1)
+    # Precedence is fixed on BOTH branches: cap FIRST (an over-cap body is never re-labelled incomplete), then framing,
+    # then decode/NUL/JSON — all before any status or body check.
+    if len(payload) > MAX_BODY:
+        return OVERSIZE
+    if not framing(payload, headers):
+        return INCOMPLETE
+    text = validate(payload)
+    if isinstance(text, int):
+        return text
+    sys.stdout.write(str(status) + "\n" + text)
+    return 0
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return 4
+sys.exit(main())
+'
+v2r_warmup_http() { # python origin method path body username (credential on stdin) -> V2R_HTTP_STATUS, V2R_HTTP_BODY
+  local python="${1:-}" origin="${2:-}" method="${3:-}" path="${4:-}" body="${5:-}" username="${6:-}" raw rc=0
+  V2R_HTTP_STATUS=""
+  V2R_HTTP_BODY=""
+  V2R_HTTP_REFUSAL=""
+  [[ -n "$username" ]] || return 1
+  # A body the client refused (over the cap, incomplete framing, undecodable, NUL-bearing or not a complete document)
+  # never becomes text here: the interpreter's DISTINCT code is kept in V2R_HTTP_REFUSAL and this returns failure, so the
+  # caller reports a transport failure instead of parsing a truncated or lossy body.
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "$origin" "$method" "$path" "$body" "$username")" || rc=$?
+  if (( rc != 0 )); then
+    V2R_HTTP_REFUSAL="$rc"
+    # The client's DISTINCT code is the function's own return too, so a caller that inspects the status sees which refusal
+    # happened (5 over-cap, 6 undecodable, 7 raw NUL, 8 not a complete document, 9 an incomplete declared body) rather
+    # than a single opaque failure.
+    return "$rc"
+  fi
+  V2R_HTTP_STATUS="${raw%%$'\n'*}"
+  if [[ "$raw" == *$'\n'* ]]; then
+    V2R_HTTP_BODY="${raw#*$'\n'}"
+  fi
+  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" != *[!0-9]* ]] || { V2R_HTTP_STATUS=""; V2R_HTTP_BODY=""; return 1; }
+  return 0
+}
+
+# ONE dotted-path field of a bounded JSON body, compared INSIDE the pinned interpreter. The field must exist, must be a
+# JSON STRING, and must be byte-equal to the expected value: the comparison never passes through shell command
+# substitution, so a trailing newline (or any other difference) cannot normalize away. Exit 0 means exact agreement and
+# nothing else; 1 means the path is absent, 2 means wrong type / unparseable body / malformed arguments. Nothing is
+# printed, so no body content can reach a log.
+Q178_WARMUP_JSON_FIELD='
+import sys
+def _main():
+    import json
+    args = sys.argv[1:3]
+    if len(args) != 2 or not args[0]:
+        return 2
+    path, expected = args
+    if len(expected) > 4096:
+        return 2
+    raw = sys.stdin.buffer.read(65537)
+    if len(raw) > 65536:
+        return 2
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return 2
+    for key in path.split("."):
+        if not isinstance(value, dict) or key not in value:
+            return 1
+        value = value[key]
+    if not isinstance(value, str) or len(value) > 4096:
+        return 2
+    return 0 if value == expected else 1
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return 2
+sys.exit(main())
+'
+v2r_json_string_equals() { # python json dottedPath expected -> 0 only on an exact JSON-string match
+  local python="${1:-}" json="${2:-}" path="${3:-}" expected="${4:-}"
+  [[ -n "$json" && ${#json} -le 65536 ]] || return 1
+  [[ -n "$path" ]] || return 2
+  "$python" -I -S -B -c "$Q178_WARMUP_JSON_FIELD" "$path" "$expected" <<<"$json"
+}
+
+# The server-allocated session ID from the PINNED create path, printed on stdout only after its shape is validated. There
+# is deliberately no alternate path and no `data.` fallback: the pinned create answer has exactly one place the ID can be,
+# and an answer without it is an ambiguous create (never a retry signal).
+Q178_WARMUP_JSON_ID='
+import sys
+ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+def _main():
+    import json
+    args = sys.argv[1:2]
+    if len(args) != 1 or not args[0]:
+        return 2
+    raw = sys.stdin.buffer.read(65537)
+    if len(raw) > 65536:
+        return 2
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return 2
+    for key in args[0].split("."):
+        if not isinstance(value, dict) or key not in value:
+            return 1
+        value = value[key]
+    if not isinstance(value, str) or not 1 <= len(value) <= 64 or any(char not in ID_ALLOWED for char in value):
+        return 2
+    sys.stdout.write(value)
+    return 0
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return 2
+sys.exit(main())
+'
+v2r_warmup_session_id() { # python json -> prints the validated session ID from the pinned path, or fails
+  local python="${1:-}" json="${2:-}"
+  [[ -n "$json" && ${#json} -le 65536 ]] || return 1
+  "$python" -I -S -B -c "$Q178_WARMUP_JSON_ID" "$V2R_WIRE_CREATE_ID_PATH" <<<"$json"
+}
+
+# The handoff: ONE framed line and its terminator, read from the caller's descriptor under ONE ABSOLUTE deadline that
+# covers the frame AND the EOF check. The read is done by the SAME pinned interpreter the transport uses (`-I -S -B`), for
+# one reason that cannot be worked around in bash: `read -n1`/`-N1` SILENTLY DROPS a NUL byte and reports a newline as an
+# EMPTY character, so a shell reader cannot distinguish a NUL from a terminator and can never refuse the byte where it
+# appears. The interpreter reads bytes exactly, so NUL, over-length, a missing terminator and trailing content are all
+# refused at the byte they occupy, and the bound is enforced while reading (an oversized sender never makes the reader
+# retain more than the cap).
+#
+# Nothing here uses `=~` or BASH_REMATCH: the interpreter never prints the credential into a regexp, and the shell splits
+# the answer with parameter expansion only. The caller's outputs are assigned only after every check has passed, so a
+# refused line leaves no credential in any shell variable.
+V2R_HANDOFF_MAX_BYTES=1024
+V2R_HANDOFF_PREFIX="q178-handoff/v1 "
+Q178_WARMUP_HANDOFF_READ='
+import os, select, sys, time
+
+MAX = 1024
+PREFIX = b"q178-handoff/v1 "
+# Spec r8 :155-161: the start ID is 32 lowercase hex, the manifest digest and the derived password are 64 lowercase hex.
+# The ALLOWED set is therefore the SIXTEEN lowercase hex digits, never "any lowercase letter": a same-width non-hex or
+# uppercase field is a malformed generation/credential and is refused at its own field.
+HEX = frozenset(b"0123456789abcdef")
+
+def emit(text):
+    sys.stdout.write(text + "\n")
+    return 0
+
+def refuse(token):
+    return emit("ERR " + token)
+
+def take(fd, end):
+    """One byte, or b"" at EOF, or None when the ONE absolute deadline expired first."""
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            ready = select.select([fd], [], [], remaining)[0]
+        except BaseException:
+            return None
+        if not ready:
+            return None
+        try:
+            chunk = os.read(fd, 1)
+        except OSError:
+            # A read ERROR is not an end of stream: reporting it as b"" would let a broken descriptor pass as a clean
+            # close. It has its OWN marker so the shell refuses with a read-failure message, never with a terminator one.
+            return "read-error"
+        return chunk
+
+def _main():
+    args = sys.argv[1:3]
+    if len(args) != 2:
+        return refuse("arguments")
+    try:
+        fd = int(args[0])
+        budget = float(args[1])
+    except BaseException:
+        return refuse("arguments")
+    if fd < 0 or not budget > 0:
+        return refuse("arguments")
+    end = time.monotonic() + budget
+
+    frame = bytearray()
+    while True:
+        byte = take(fd, end)
+        if byte is None:
+            return refuse("timeout")
+        if byte == "read-error":
+            return refuse("read-error")
+        if byte == b"":
+            return refuse("terminator")
+        if byte == b"\x00":
+            return refuse("nul")
+        if byte == b"\n":
+            break
+        if byte < b" " or byte > b"~":
+            return refuse("encoding")
+        frame += byte
+        # Refused AT the bound: no further byte is read once the cap is exceeded.
+        if len(frame) > MAX:
+            return refuse("oversize")
+
+    # The sender closes after its ONE line, so EOF must follow the terminator immediately. This read spends the SAME
+    # remaining budget: the frame and its EOF share ONE absolute deadline, never two.
+    byte = take(fd, end)
+    if byte is None:
+        return refuse("close")
+    if byte == "read-error":
+        return refuse("read-error")
+    if byte == b"\x00":
+        return refuse("nul")
+    if byte != b"":
+        return refuse("more-than-one-line")
+
+    if not frame.startswith(PREFIX):
+        return refuse("frame")
+    fields = frame[len(PREFIX):].split(b" ")
+    if len(fields) != 3:
+        return refuse("frame")
+    start, manifest, password = fields
+    if len(start) != 32 or not set(start) <= HEX:
+        return refuse("start-id")
+    if len(manifest) != 64 or not set(manifest) <= HEX:
+        return refuse("manifest")
+    if len(password) != 64 or not set(password) <= HEX:
+        return refuse("password")
+    sys.stdout.write("OK\n" + start.decode("ascii") + "\n" + manifest.decode("ascii") + "\n" + password.decode("ascii") + "\n")
+    return 0
+
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return refuse("internal")
+sys.exit(main())
+'
+# The refusal tokens the interpreter emits are the ONLY thing the shell turns into a message; the credential is never in
+# one. A token with no message here is reported as the generic malformed frame, so an unknown answer can never be read as
+# agreement.
+v2r_handoff_reason() { # token -> prints the refusal message for that token
+  case "${1:-}" in
+    terminator) printf '%s' "the warm-up handoff ended before its terminator" ;;
+    timeout) printf '%s' "the warm-up handoff did not arrive before its deadline" ;;
+    close) printf '%s' "the warm-up handoff did not close after its line" ;;
+    read-error) printf '%s' "the warm-up handoff descriptor failed while being read" ;;
+    nul) printf '%s' "the warm-up handoff contains a NUL byte" ;;
+    oversize) printf '%s' "the warm-up handoff exceeds 1024 bytes" ;;
+    more-than-one-line) printf '%s' "the warm-up handoff carries more than one line" ;;
+    start-id) printf '%s' "the warm-up handoff start ID is not a 32-hex generation" ;;
+    manifest) printf '%s' "the warm-up handoff manifest digest is not a 64-hex SHA-256" ;;
+    password) printf '%s' "the warm-up handoff password is not a 64-hex credential" ;;
+    *) printf '%s' "the warm-up handoff is not the framed q178-handoff/v1 line" ;;
+  esac
+}
+v2r_read_handoff() { # python fd expectedManifestSha256 deadlineSeconds startRef manifestRef passwordRef
+  local python="${1:-}" fd="${2:-}" expected="${3:-}" deadline="${4:-}"
+  local -n out_start="${5:-}" out_manifest="${6:-}" out_password="${7:-}"
+  # These names MUST differ from any caller reference the namerefs above bind: a local with the same name would make the
+  # nameref resolve to THIS frame instead of the caller's variable, and the outputs would be silently dropped.
+  local raw="" got_start="" got_manifest="" got_password="" token="" ok_prefix=""
+  V2R_HANDOFF_ERROR=""
+  out_start=""
+  out_manifest=""
+  out_password=""
+  [[ -n "$python" ]] || { V2R_HANDOFF_ERROR="the warm-up handoff needs the pinned interpreter"; return 1; }
+  case "$fd" in
+    '' | *[!0-9]*) V2R_HANDOFF_ERROR="the warm-up handoff descriptor is not a number"; return 1 ;;
+  esac
+  case "$deadline" in
+    '' | *[!0-9]*) V2R_HANDOFF_ERROR="the warm-up handoff deadline is not a number of seconds"; return 1 ;;
+  esac
+  (( deadline > 0 )) || { V2R_HANDOFF_ERROR="the warm-up handoff deadline must be positive"; return 1; }
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HANDOFF_READ" "$fd" "$deadline")" || {
+    V2R_HANDOFF_ERROR="the warm-up handoff reader failed"
+    return 1
+  }
+  ok_prefix="OK"$'\n'
+  case "$raw" in
+    "$ok_prefix"*) ;;
+    "ERR "*)
+      token="${raw#ERR }"
+      V2R_HANDOFF_ERROR="$(v2r_handoff_reason "$token")"
+      return 1
+      ;;
+    *)
+      V2R_HANDOFF_ERROR="$(v2r_handoff_reason "")"
+      return 1
+      ;;
+  esac
+  # `OK`, then exactly three fields. Splitting is pure parameter expansion; the credential is never matched by a regexp.
+  raw="${raw#"$ok_prefix"}"
+  [[ "$raw" == *$'\n'* ]] || { V2R_HANDOFF_ERROR="$(v2r_handoff_reason "")"; return 1; }
+  got_start="${raw%%$'\n'*}"
+  raw="${raw#*$'\n'}"
+  [[ "$raw" == *$'\n'* ]] || { V2R_HANDOFF_ERROR="$(v2r_handoff_reason "")"; return 1; }
+  got_manifest="${raw%%$'\n'*}"
+  got_password="${raw#*$'\n'}"
+  # Exactly three fields and no trailing fourth: the last one may not itself carry a newline.
+  [[ "$got_password" != *$'\n'* ]] || { V2R_HANDOFF_ERROR="$(v2r_handoff_reason "")"; return 1; }
+  # The ADOPTED generation is only usable if it is this launcher's measured manifest; a mismatch was never published.
+  [[ "$got_manifest" == "$expected" ]] || {
+    V2R_HANDOFF_ERROR="the warm-up handoff manifest digest differs from the launcher's measurement"
+    return 1
+  }
+  out_start="$got_start"
+  out_manifest="$got_manifest"
+  out_password="$got_password"
+  return 0
+}
+
+# The version producer for the staged record: the measured value IS the record value, never a re-probe, and it is emitted
+# only when it equals the pinned version. It prints the assignment; this slice does not add it to the rebuilt server
+# environment (that allowlist entry belongs to S2A-4b-2a-2).
+v2r_warmup_version_assignment() { # measuredVersion expectedVersion
+  local measured="${1:-}" expected="${2:-}"
+  [[ "$measured" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [[ "$measured" == "$expected" ]] || return 1
+  printf 'OPENCODE_V2_REVIEWER_VERSION=%s' "$measured"
+}
+
+# ── The driver: exactly ONE warm-up attempt, no retry of an ambiguous create or prompt, no second prompt ───────────────
+# Order: authenticated /api/info (pinned version) -> ONE create -> binding published BEFORE the prompt -> ONE prompt ->
+# the exact terminal stop -> DELETE -> a positive authenticated absence readback. The credential is a local: it is never
+# exported, never an argv element and dies with this function. Authorization is HTTP Basic with the configured reviewer
+# username and this generation's password (spec r8 :160).
+#
+# Terminal evidence (plan r5 :120) is accepted ONLY as the pinned stop status carrying the pinned message path whose
+# parsed JSON string is byte-equal to the refusal, and absence is accepted only as the pinned not-found status carrying
+# the pinned message. There is no `data.` fallback, no plain-text body, no "any non-2xx" and no "any 404".
+v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDir deadlineSeconds location startID password manifestSha256 version username
+  local python="${1:-}" origin="${2:-}" agent="${3:-}" model="${4:-}" title="${5:-}" marker="${6:-}" stop="${7:-}"
+  local warmup_dir="${8:-}" budget="${9:-0}" location="${10:-}" start_id="${11:-}"
+  local password="${12:-}" manifest="${13:-}" version="${14:-}" username="${15:-}"
+  local at session create_body
+  V2R_WARMUP_ERROR=""
+  V2R_WARMUP_SESSION=""
+  # B7: NO `=~` below. A regexp match stores the whole match in the shell-global BASH_REMATCH, so matching the
+  # credential published it to every later variable scan; LENGTH plus a NEGATED GLOB is the same shape and captures
+  # nothing. A caller-leftover match is cleared first, so no refusal here can return one.
+  unset BASH_REMATCH
+  [[ ${#start_id} -eq 32 && "$start_id" != *[!0-9a-f]* ]] || { V2R_WARMUP_ERROR="the warm-up start ID is not a 32-hex generation"; return 1; }
+  [[ ${#manifest} -eq 64 && "$manifest" != *[!0-9a-f]* ]] || { V2R_WARMUP_ERROR="the warm-up manifest digest is not a 64-hex SHA-256"; return 1; }
+  # Spec r8 :155-161 pins the derived password to 64 lowercase hex characters. This is the SAME exact shape the handoff
+  # reader enforces, not merely "non-empty": a malformed credential must never reach the transport.
+  [[ ${#password} -eq 64 && "$password" != *[!0-9a-f]* ]] || { V2R_WARMUP_ERROR="the warm-up password is not a 64-hex credential"; return 1; }
+  [[ -n "$warmup_dir" && -n "$location" && -n "$username" ]] || { V2R_WARMUP_ERROR="the warm-up inputs are incomplete"; return 1; }
+  [[ -n "$marker" && "$marker" != *[!a-z0-9./-]* ]] || { V2R_WARMUP_ERROR="the warm-up marker is not the pinned literal"; return 1; }
+  at=$(( SECONDS + budget ))
+
+  v2r_warmup_phase "info" "$at" || return 1
+  v2r_warmup_http "$python" "$origin" "GET" "/api/info" "" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the authenticated /api/info probe failed"
+    return 1
+  }
+  [[ "$V2R_HTTP_STATUS" == "200" ]] || { V2R_WARMUP_ERROR="the authenticated /api/info probe did not answer 200"; return 1; }
+  v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_INFO_VERSION_PATH" "$version" || {
+    V2R_WARMUP_ERROR="the authenticated server does not report the pinned version"
+    return 1
+  }
+
+  v2r_warmup_phase "create" "$at" || return 1
+  create_body="$(v2r_warmup_create_json "$location" "$title" "$agent" "$model")" || {
+    V2R_WARMUP_ERROR="the warm-up create body is not the closed pinned shape"
+    return 1
+  }
+  v2r_warmup_http "$python" "$origin" "POST" "/api/session" "$create_body" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the warm-up session create failed (an ambiguous create is never retried)"
+    return 1
+  }
+  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]] || { V2R_WARMUP_ERROR="the warm-up session create was not acknowledged (ambiguous create is not retried)"; return 1; }
+  session="$(v2r_warmup_session_id "$python" "$V2R_HTTP_BODY")" || {
+    V2R_WARMUP_ERROR="the warm-up session create returned no usable session ID"
+    return 1
+  }
+  V2R_WARMUP_SESSION="$session"
+
+  v2r_publish_warmup_binding "$warmup_dir" "$start_id" "$manifest" "$session" || {
+    # A publish OR cleanup failure at this point means the plugin has no usable binding, so the run must not continue to
+    # the prompt: there is nothing to warm up against, and a prompt without a binding could never produce a record.
+    V2R_WARMUP_ERROR="$V2R_BINDING_ERROR"
+    return 1
+  }
+
+  v2r_warmup_phase "prompt" "$at" || return 1
+  v2r_warmup_http "$python" "$origin" "POST" "/api/session/$session/prompt" "{\"text\":\"$marker\"}" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the warm-up prompt transport failed"
+    return 1
+  }
+  # A 2xx is a QUEUED prompt and queued is not proof, and any other status that is not the pinned stop status is a
+  # different failure. Only the pinned status carrying the pinned message counts as the terminal stop.
+  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_STOP_STATUS" ]] || {
+    if [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]]; then
+      V2R_WARMUP_ERROR="the warm-up prompt was answered 2xx (queued, not stopped); a queued reply is not the terminal stop"
+    else
+      V2R_WARMUP_ERROR="the warm-up prompt did not return the pinned terminal stop status"
+    fi
+    return 1
+  }
+  v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_STOP_PATH" "$stop" || {
+    V2R_WARMUP_ERROR="the warm-up prompt did not return the exact terminal stop message"
+    return 1
+  }
+
+  v2r_warmup_phase "delete" "$at" || return 1
+  v2r_warmup_http "$python" "$origin" "DELETE" "/api/session/$session" "" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the warm-up session delete transport failed"
+    return 1
+  }
+  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]] || { V2R_WARMUP_ERROR="the warm-up session delete failed after a proven stop"; return 1; }
+
+  v2r_warmup_phase "absence" "$at" || return 1
+  v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the warm-up session absence readback failed"
+    return 1
+  }
+  # Absence is the PINNED authenticated not-found shape on this bound session, never "any 404" (an unauthenticated or
+  # mismatched 404 is not proof) and never an unreadable body. A 401 here names an auth failure: it is never absence proof.
+  [[ "$V2R_HTTP_STATUS" != "401" ]] || { V2R_WARMUP_ERROR="the warm-up session absence readback was not authenticated"; return 1; }
+  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_ABSENT_STATUS" ]] || { V2R_WARMUP_ERROR="the warm-up session is still present after the delete"; return 1; }
+  v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_ABSENT_PATH" "$V2R_WIRE_ABSENT_TEXT" || {
+    V2R_WARMUP_ERROR="the warm-up session absence readback is not the pinned not-found response"
+    return 1
+  }
+  return 0
+}
+
+# Sourcing yields the library and nothing else; the prelude below runs only when this file is EXECUTED.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+# <<< q178-warmup-library
 set -euo pipefail
 umask 077
 

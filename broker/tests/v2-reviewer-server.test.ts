@@ -7639,3 +7639,1153 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
     }
   });
 });
+
+// ── X. S2A-4b-2a-1: the launcher warm-up library (sourced, UNWIRED) ─────────────────────────────────────────────────
+// The library is exercised by SOURCING the launcher: that defines the warm-up functions and returns, so these tests never
+// start a server, never write a readiness record and never touch the serve path (S2A-4b-2a-2 owns the wiring). The HTTP
+// sequence is a FUNCTION-LEVEL double of the ONE transport function, not a stub endpoint.
+
+describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
+  const START = "e".repeat(32);
+  const MANIFEST = "f".repeat(64);
+  const PASSWORD = "ab".repeat(32);
+  const VERSION = "2.3.2";
+  const STOP = "reviewer isolation stopped: launcher warm-up";
+  const MARKER = "q178-reviewer-warm-up/v1";
+  const ORIGIN = "http://127.0.0.1:4198";
+  const SESSION = "ses_warmup-1";
+  const PYTHON = /^V2R_BOOTSTRAP_PYTHON="([^"]+)"$/m.exec(readFileSync(CONF, "utf8"))![1]!;
+  /** The ONE configured reviewer username, read live from the conf so the pin and the test cannot drift apart. The read is
+   * deliberately non-fatal: a missing pin must fail the PIN test with its own message, not crash module load and hide every
+   * other row's reason. */
+  const confText = readFileSync(CONF, "utf8");
+  const USERNAME = /^V2R_WARMUP_USERNAME="([^"]+)"$/m.exec(confText)?.[1] ?? "";
+  /** The exact header a correct Basic request carries; `basicAuthorization` is the module-level independent derivation. */
+  const EXPECTED_AUTH = basicAuthorization(PASSWORD);
+  const FUNCTIONS = [
+    "v2r_json_literal", "v2r_warmup_model_json", "v2r_warmup_create_json", "v2r_warmup_binding_json",
+    "v2r_publish_warmup_binding", "v2r_warmup_phase", "v2r_warmup_http", "v2r_json_string_equals",
+    "v2r_warmup_session_id", "v2r_handoff_reason", "v2r_read_handoff", "v2r_warmup_driver",
+    "v2r_warmup_version_assignment",
+  ];
+  const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
+  let sequence = 0;
+
+  /** One private root: an owner-only control/warmup directory, the fixed location and a place for scripts. */
+  function libraryRoot(name: string) {
+    sequence += 1;
+    const home = join(scratch, `x-${name}-${sequence}`);
+    const root = join(home, "reviewer");
+    const control = join(root, "control");
+    const warmupDir = join(control, "warmup");
+    const location = join(root, "location");
+    for (const dir of [home, root, control, warmupDir, location]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    return { home, root, control, warmupDir, location };
+  }
+
+  type Root = ReturnType<typeof libraryRoot>;
+
+  /** A FIFO under the private root: a read-write open never reaches EOF, so only a deadline can end the read. */
+  function bindingFifo(root: Root, name = "handoff-held.fifo") {
+    const path = join(root.home, name);
+    const made = run(["mkfifo", "-m", "600", path]);
+    expect(made.code).toBe(0);
+    return path;
+  }
+
+  function shell(root: Root, name: string, body: string, env: Record<string, string> = {}) {
+    const file = join(root.home, `${name}.sh`);
+    writeFileSync(file, `source ${shq(LAUNCHER)}\n${body}\n`);
+    chmodSync(file, 0o600);
+    return run(["bash", file], { env: { HOME: root.home, ...env } });
+  }
+
+  /** The driver's constants exactly as S2A-4b-2a-2 will pass them from the conf. */
+  const driverCall = (root: Root) => [
+    "v2r_warmup_driver", `"${PYTHON}"`, `"${ORIGIN}"`, '"asi-review-risk"',
+    '"$(v2r_warmup_model_json "openai" "gpt-5.6-sol" "high")"',
+    '"q178-reviewer-warm-up"', `"${MARKER}"`, `"${STOP}"`,
+    shq(root.warmupDir), '"30"', shq(root.location), `"${START}"`, `"${PASSWORD}"`, `"${MANIFEST}"`, `"${VERSION}"`,
+    `"${USERNAME}"`,
+  ].join(" ");
+
+  /** `case` rows for the scripted transport double: "[METHOD PATH]", status and body, assigned to the SAME globals the
+   * shipped function fills — so the double runs in the driver's own shell (a `SECONDS` step in a row is observable). */
+  const answers = (...rows: Array<[string, string, string]>) =>
+    ['    case "$method $path" in', ...rows.map(([key, status, payload]) => `      ${JSON.stringify(key)}) V2R_HTTP_STATUS="${status}"; V2R_HTTP_BODY=${shq(payload)}; return 0 ;;`), "    esac"].join("\n");
+
+  /**
+   * Runs the driver against a scripted double of the ONE transport function. Every request the driver makes is logged
+   * as `METHOD|PATH|BODY|USERNAME`, so a zero/one-prompt assertion observes the wire sequence itself, not an internal
+   * counter.
+   */
+  function scripted(root: Root, name: string, responses: string) {
+    const log = join(root.home, `${name}.log`);
+    const body = [
+      `LOG=${shq(log)}`, ': > "$LOG"',
+      "v2r_warmup_http() {",
+      '  local method="$3" path="$4" body="$5" user="$6"',
+      '  V2R_HTTP_STATUS=""',
+      '  V2R_HTTP_BODY=""',
+      '  printf "%s|%s|%s|%s\\n" "$method" "$path" "$body" "$user" >>"$LOG"',
+      responses,
+      "  return 1",
+      "}",
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+      'printf "SESSION=%s\\n" "$V2R_WARMUP_SESSION"',
+    ].join("\n");
+    const result = shell(root, name, body);
+    const field = (key: string) => result.out.split("\n").find((entry) => entry.startsWith(`${key}=`))?.slice(key.length + 1) ?? "";
+    const requests = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((entry) => entry.length > 0).map((entry) => entry.split("|")) : [];
+    return { result, rc: field("RC"), error: field("ERROR"), session: field("SESSION"), requests };
+  }
+
+  const count = (requests: string[][], method: string, path: string) => requests.filter(([m, p]) => m === method && p === path).length;
+
+  /**
+   * A REAL loopback HTTP double: a Python `http.server` child bound to 127.0.0.1:4198, scripted per request, that records
+   * the method, path, body length, the Authorization SCHEME and a verdict comparing the received Basic value with the
+   * expected one. The credential itself is never recorded and never appears in the log: the expectation is computed here
+   * and delivered on the child's stdin, and the log carries only `MATCH`/`MISMATCH`.
+   *
+   * It also makes "the binding exists at the moment the prompt is served" part of the oracle: when it serves the prompt
+   * route it stats the binding path from its own plan and records the result, so a driver that published nothing (or
+   * published after the prompt) cannot pass.
+   */
+  const LOOPBACK_DOUBLE = `
+import json, os, sys, base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+plan_path, log_path = sys.argv[1], sys.argv[2]
+with open(plan_path, "r", encoding="utf-8") as handle:
+    plan = json.load(handle)
+expected_b64 = sys.stdin.readline().strip()
+binding_path = plan["bindingPath"]
+routes = plan["routes"]
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def log_message(self, *args):
+        return
+    def _serve(self, method):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        auth = self.headers.get("Authorization") or ""
+        route_expected = None
+        for route in routes:
+            if route["method"] == method and route["path"] == self.path and route.get("expected"):
+                route_expected = route["expected"]
+                break
+        wanted = expected_b64 if route_expected is None else route_expected
+        if auth.startswith("Basic "):
+            scheme, verdict = "Basic", ("MATCH" if auth[len("Basic "):] == wanted else "MISMATCH")
+        elif auth.startswith("Bearer "):
+            scheme, verdict = "Bearer", "WRONG-SCHEME"
+        elif auth == "":
+            scheme, verdict = "none", "ABSENT"
+        else:
+            scheme, verdict = auth.split(" ", 1)[0], "UNKNOWN-SCHEME"
+        binding = "-"
+        chosen = None
+        for route in routes:
+            if route["method"] != method or route["path"] != self.path:
+                continue
+            if route.get("once") and route.get("_used"):
+                continue
+            chosen = route
+            if route.get("once"):
+                route["_used"] = True
+            break
+        if chosen is not None and chosen.get("checkBinding"):
+            binding = "PRESENT" if os.path.isfile(binding_path) else "ABSENT"
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write("|".join([method, self.path, scheme, verdict, binding, str(len(body))]) + "\\n")
+        if verdict != "MATCH":
+            # The response is DECIDED by the Authorization actually received: a missing, wrong, Bearer or unknown-scheme
+            # credential gets 401 whatever the plan says, so a scripted 200 can never be observed on an unauthenticated
+            # request. 401 is therefore never a scripted absence answer either.
+            payload = b'{"message":"unauthorized"}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        status = 500 if chosen is None else chosen["status"]
+        if chosen is not None and "bodyB64" in chosen:
+            payload = base64.b64decode(chosen["bodyB64"])
+        else:
+            payload = b"" if chosen is None else chosen.get("body", "").encode("utf-8")
+        # B3: this route declares MORE than is written and then closes, so the client receives a syntactically complete
+        # body that is shorter than its own Content-Length — an interrupted message, not a different answer.
+        declared = len(payload) + (chosen.get("short", 0) if chosen is not None else 0)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(declared))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        self._serve("GET")
+    def do_POST(self):
+        self._serve("POST")
+    def do_DELETE(self):
+        self._serve("DELETE")
+
+server = HTTPServer(("127.0.0.1", 4198), Handler)
+open(plan["readyPath"], "w", encoding="utf-8").close()
+server.serve_forever()
+`;
+
+  interface DoubleRoute { method: string; path: string; status: number; body: string; bodyB64?: string; expected?: string; once?: boolean; checkBinding?: boolean; short?: number }
+
+  /** Waits for a child to EXIT (bounded), so its listener port is released before any later bind. A kill that is never
+   * reaped would leave 4198 held and make the NEXT double's bind fail for the wrong reason. The wait is a real
+   * `child.exited` await, never a blocking sleep loop: a blocked thread would also block the exit notification. */
+  async function reap(child: ReturnType<typeof Bun.spawn>, budgetMs = 5000) {
+    const winner = await Promise.race([
+      child.exited.then(() => "exited" as const),
+      Bun.sleep(budgetMs).then(() => "timeout" as const),
+    ]);
+    return winner === "exited";
+  }
+
+  /**
+   * Starts the loopback double, runs `body` (a shell script sourced against the launcher) while it is listening, and always
+   * tears the child down AND waits for it to exit. Fails the test if the double cannot bind 127.0.0.1:4198 rather than
+   * silently weakening the pinned origin.
+   */
+  function withLoopback(root: Root, name: string, routes: DoubleRoute[], body: string) {
+    return withLoopbackForcedExpectation(root, name, Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64"), routes, body);
+  }
+
+  /** The same double with an EXPLICIT expected Basic value, so a wrong-credential control can be run against it. */
+  async function withLoopbackForcedExpectation(root: Root, name: string, expected: string, routes: DoubleRoute[], body: string) {
+    const script = join(root.home, `${name}-double.py`);
+    const plan = join(root.home, `${name}-plan.json`);
+    const ready = join(root.home, `${name}-ready`);
+    const log = join(root.home, `${name}-http.log`);
+    writeFileSync(script, LOOPBACK_DOUBLE);
+    writeFileSync(log, "");
+    writeFileSync(plan, JSON.stringify({ bindingPath: join(root.warmupDir, `${START}.binding.json`), readyPath: ready, routes }));
+    const child = Bun.spawn([PYTHON, "-I", "-S", "-B", script, plan, log], { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
+    // The expectation may be a full header value (`Basic <b64>`) or bare base64; the double compares base64 only.
+    child.stdin.write(`${expected.replace(/^Basic /, "")}\n`);
+    child.stdin.end();
+    // Wait for the listener (or fail loudly: a double that never bound makes every assertion vacuous).
+    let bound = false;
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      if (existsSync(ready)) { bound = true; break; }
+      Bun.sleepSync(25);
+    }
+    if (!bound) {
+      child.kill();
+      await reap(child);
+      throw new Error("the loopback double could not bind 127.0.0.1:4198; the pinned origin is not weakened");
+    }
+    try {
+      return shell(root, name, body);
+    } finally {
+      child.kill();
+      // The child must be GONE before this helper returns: the next double binds the same literal port.
+      if (!(await reap(child))) throw new Error("the loopback double did not exit after termination; the next bind is not proven");
+    }
+  }
+
+  /** The recorded wire rows of the loopback double: `METHOD|PATH|SCHEME|VERDICT|BINDING|BYTES`. */
+  const wireOf = (root: Root, name: string) =>
+    readFileSync(join(root.home, `${name}-http.log`), "utf8").split("\n").filter((line) => line.length > 0).map((line) => line.split("|"));
+
+  test("source guard: sourcing defines the library only; the same bytes still refuse when executed", () => {
+    const root = libraryRoot("guard");
+    const sentinel = join(root.home, "spawned");
+    const stubs = join(root.home, "stub-bin");
+    mkdirSync(stubs, { recursive: true, mode: 0o700 });
+    for (const name of ["python3", "realpath", "stat", "mkdir", "chmod", "rm", "ln", "nono", "basename", "dirname", "head", "tr", "id", "cut", "grep", "wc"]) {
+      const stub = join(stubs, name);
+      writeFileSync(stub, `#!/bin/sh\nprintf '%s\\n' ${name} >> "$SENTINEL"\nexit 1\n`);
+      chmodSync(stub, 0o700);
+    }
+    const body = [
+      "umask 0022",
+      `source ${shq(LAUNCHER)}`,
+      ...FUNCTIONS.map((fn) => `declare -F ${fn} >/dev/null 2>&1 && printf 'FN %s\\n' ${fn}`),
+      "declare -F refuse >/dev/null 2>&1 && printf 'PRELUDE-RAN\\n'",
+      'printf "OPTS=%s UMASK=%s\\n" "$-" "$(umask)"',
+      'printf "AFTER\\n"',
+    ].join("\n");
+    const sourced = run(["bash", "-c", body], { env: { HOME: root.home, PATH: `${stubs}:/usr/bin:/bin`, SENTINEL: sentinel } });
+    expect(sourced.code).toBe(0);
+    expect(sourced.err).toBe("");
+    for (const fn of FUNCTIONS) expect(sourced.out).toContain(`FN ${fn}`);
+    expect(sourced.out).not.toContain("PRELUDE-RAN"); // the prelude never ran
+    const opts = /OPTS=([^ ]*) UMASK=([0-7]+)/.exec(sourced.out)!;
+    expect(opts[1]).not.toContain("e"); // no errexit added
+    expect(opts[1]).not.toContain("u"); // no nounset added
+    expect(opts[2]).toBe("0022"); // the caller's umask survives
+    expect(sourced.out).toContain("AFTER"); // sourcing never exits
+    expect(existsSync(sentinel)).toBe(false); // sourcing spawns nothing
+    // The SAME BYTES executed directly still run the prelude in its original order and refuse, and the assertion is now
+    // MODE-INDEPENDENT (Tier 2 suite finding B6: the checkout copy restored under umask 0002 is 0775, so executing the
+    // checkout file in place fired the launcher's own launcher-mode refusal first and masked everything else). The copy is
+    // private, fixed at 0755, and is the ONLY thing executed; nothing chmods the checkout and nothing relaxes the
+    // launcher's mode check.
+    const copyDir = join(root.home, "exec-copy");
+    mkdirSync(copyDir, { recursive: true, mode: 0o700 });
+    chmodSync(copyDir, 0o700);
+    const copy = join(copyDir, basename(LAUNCHER));
+    copyFileSync(LAUNCHER, copy);
+    chmodSync(copy, 0o755);
+    expect(readFileSync(copy)).toEqual(readFileSync(LAUNCHER)); // the executed bytes ARE the launcher's bytes
+    expect(statSync(copy).mode & 0o777).toBe(0o755); // mode-independent: never the checkout's mode
+    // The copy sits alone in a private directory, so the prelude reaches its FIRST source-file gate (both confs are absent
+    // beside it) and refuses with exit 3 — the same refusal the checkout would have produced under any umask, because the
+    // mode of the checkout is no longer an input. The start-directory refusal itself stays covered by the E-group launcher
+    // tests, which run the real checkout with its confs present.
+    const executed = run(["bash", copy], { cwd: root.home, env: { HOME: root.home } });
+    expect(executed.code).toBe(3);
+    expect(executed.err).toContain("the reviewer launcher config is not a regular file");
+    // Positive control for the mode-independence claim: the SAME copy at a group-writable mode refuses with the
+    // launcher-mode message instead — proving the earlier failure was the mode gate, not the bytes.
+    chmodSync(copy, 0o775);
+    const groupWritable = run(["bash", copy], { cwd: root.home, env: { HOME: root.home } });
+    expect(groupWritable.err).toContain("must not be group/other writable");
+    chmodSync(copy, 0o755);
+    const restored = run(["bash", copy], { cwd: root.home, env: { HOME: root.home } });
+    expect(restored.err).toContain("the reviewer launcher config is not a regular file");
+  });
+
+  test("the handoff reader accepts ONE framed line and refuses every other shape", () => {
+    const root = libraryRoot("handoff");
+    const line = (manifest: string, start: string, password: string) => `q178-handoff/v1 ${start} ${manifest} ${password}`;
+    const body = [
+      "ATTEMPT() {",
+      '  local start="" manifest="" password=""',
+      `  if v2r_read_handoff "${PYTHON}" 3 "$1" 5 start manifest password; then`,
+      '    printf "OK %s %s %s\\n" "$start" "$manifest" "${#password}"',
+      "  else",
+      '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
+      "  fi",
+      "}",
+      `exec 3<<<${shq(line(MANIFEST, START, PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START, PASSWORD).replace("q178-handoff/v1", "q178-handoff/v2"))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START.toUpperCase(), PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(`${line(MANIFEST, START, PASSWORD)}\n${line(MANIFEST, START, PASSWORD)}`)}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START, "a".repeat(66)))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line("a".repeat(64), START, PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START, "a".repeat(1100)))}; ATTEMPT ${shq(MANIFEST)}`,
+      // A fourth field is not the three-field frame, even when every field is well formed.
+      `exec 3<<<${shq(`${line(MANIFEST, START, PASSWORD)} extra`)}; ATTEMPT ${shq(MANIFEST)}`,
+      // B2: SAME WIDTH, NON-HEX. The old allowlist admitted any lowercase letter plus `-`, `_` and `.`, so each row is a
+      // malformed generation, digest or credential of exactly the right length that the old reader returned as success:
+      // one non-hex row PER FIELD, then one uppercase-hex row per field.
+      `exec 3<<<${shq(line(MANIFEST, "g".repeat(32), PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line("g".repeat(64), START, PASSWORD))}; ATTEMPT ${shq("g".repeat(64))}`,
+      `exec 3<<<${shq(line(MANIFEST, START, "g".repeat(64)))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START.toUpperCase(), PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST.toUpperCase(), START, PASSWORD))}; ATTEMPT ${shq(MANIFEST)}`,
+      `exec 3<<<${shq(line(MANIFEST, START, PASSWORD.toUpperCase()))}; ATTEMPT ${shq(MANIFEST)}`,
+    ].join("\n");
+    const result = shell(root, "handoff", body);
+    expect(result.err).toBe("");
+    expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
+      `OK ${START} ${MANIFEST} ${PASSWORD.length}`,
+      "REFUSE the warm-up handoff is not the framed q178-handoff/v1 line",
+      "REFUSE the warm-up handoff start ID is not a 32-hex generation",
+      "REFUSE the warm-up handoff carries more than one line",
+      "REFUSE the warm-up handoff password is not a 64-hex credential",
+      "REFUSE the warm-up handoff manifest digest differs from the launcher's measurement",
+      "REFUSE the warm-up handoff exceeds 1024 bytes",
+      "REFUSE the warm-up handoff is not the framed q178-handoff/v1 line",
+      "REFUSE the warm-up handoff start ID is not a 32-hex generation",
+      "REFUSE the warm-up handoff manifest digest is not a 64-hex SHA-256",
+      "REFUSE the warm-up handoff password is not a 64-hex credential",
+      "REFUSE the warm-up handoff start ID is not a 32-hex generation",
+      "REFUSE the warm-up handoff manifest digest is not a 64-hex SHA-256",
+      "REFUSE the warm-up handoff password is not a 64-hex credential",
+    ]);
+  });
+
+  test("the handoff reader refuses a NUL byte, a missing terminator and an unclosed frame before ONE absolute deadline", () => {
+    const root = libraryRoot("handoff-bytes");
+    const prefix = Buffer.from(`q178-handoff/v1 ${START} ${MANIFEST} `);
+    // A NUL in the credential is refused where it appears: `read -n1` reports it as an empty char with status 0.
+    const nul = Buffer.concat([prefix, Buffer.from("aa"), Buffer.from([0]), Buffer.from("bb\n")]);
+    const nulPath = join(root.home, "nul");
+    writeFileSync(nulPath, nul);
+    const attempt = (label: string, fd: string, budget: string) => [
+      `  printf '${label}: '`,
+      '  local start="" manifest="" password=""',
+      `  if v2r_read_handoff "${PYTHON}" ${fd} ${shq(MANIFEST)} ${budget} start manifest password; then`,
+      '    printf "OK %s %s %s\\n" "$start" "$manifest" "${#password}"',
+      "  else",
+      '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
+      "  fi",
+    ];
+    const body = [
+      "ATTEMPT_FILE() {",
+      ...attempt("NUL", "3", "3"),
+      "}",
+      "ATTEMPT_TRUNC() {",
+      ...attempt("TRUNC", "4", "3"),
+      "}",
+      "ATTEMPT_HELD() {",
+      ...attempt("HELD", "5", "1"),
+      "}",
+      `exec 3<${shq(nulPath)}; ATTEMPT_FILE`,
+      // NO TERMINATOR, then EOF: the frame ends without its newline, so the reader sees EOF where a terminator belongs.
+      `exec 4<${shq(join(root.home, "no-terminator"))}; ATTEMPT_TRUNC`,
+      // NO TERMINATOR AND NO EOF: a FIFO opened READ-WRITE never reaches EOF (the reader holds the write end), so the ONE
+      // absolute deadline is the only thing that can end this read — a per-read timeout restart would never fire.
+      `exec 5<>${shq(bindingFifo(root))}; printf '%s' ${shq(`${prefix}aa`)} >&5; ATTEMPT_HELD`,
+    ].join("\n");
+    writeFileSync(join(root.home, "no-terminator"), Buffer.concat([prefix, Buffer.from("aa")]));
+    const started = Date.now();
+    const result = shell(root, "handoff-bytes", body);
+    const elapsed = Date.now() - started;
+    expect(result.err).toBe("");
+    expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
+      "NUL: REFUSE the warm-up handoff contains a NUL byte",
+      "TRUNC: REFUSE the warm-up handoff ended before its terminator",
+      "HELD: REFUSE the warm-up handoff did not arrive before its deadline",
+    ]);
+    // The deadline really elapsed: the read blocked for its budget instead of returning at once.
+    expect(elapsed).toBeGreaterThanOrEqual(900);
+  });
+
+  test("B2: an unreadable descriptor refuses as a READ failure, distinctly from EOF", () => {
+    const root = libraryRoot("handoff-read-error");
+    // A WRITE-ONLY descriptor is readable by select() but os.read fails (EBADF). The old reader mapped that error to an
+    // empty read, which the EOF check accepted as a clean close: the run then continued on a frame that never arrived.
+    const sink = join(root.home, "write-only");
+    const body = [
+      "ATTEMPT() {",
+      '  local start="" manifest="" password=""',
+      `  if v2r_read_handoff "${PYTHON}" "$1" ${shq(MANIFEST)} 3 start manifest password; then`,
+      '    printf "OK\\n"',
+      "  else",
+      '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
+      "  fi",
+      "}",
+      `exec 3>${shq(sink)}; ATTEMPT 3`,
+    ].join("\n");
+    const result = shell(root, "handoff-read-error", body);
+    expect(result.err).toBe("");
+    expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
+      "REFUSE the warm-up handoff descriptor failed while being read",
+    ]);
+    // The refusal is NOT the EOF one: the two causes are reported apart.
+    expect(result.out).not.toContain("ended before its terminator");
+  });
+
+  test("B2: a valid terminated frame shares ONE deadline with its EOF check", () => {
+    const root = libraryRoot("handoff-shared-budget");
+    // DISCRIMINATING: the newline arrives only after a MEANINGFUL part of the budget is spent, and the writer's EOF is
+    // held until AFTER the original deadline — but INSIDE a fresh close budget from the terminator. A reader granting the
+    // close check its own budget would read that EOF as a clean close and ACCEPT; only a shared absolute deadline refuses.
+    //   budget 3s | newline at 2.0s | EOF at 4.0s | original deadline 3.0s | fresh close budget would end at 5.0s
+    const line = `q178-handoff/v1 ${START} ${MANIFEST} ${PASSWORD}`;
+    const body = [
+      "ATTEMPT() {",
+      '  local start="" manifest="" password=""',
+      `  if v2r_read_handoff "${PYTHON}" 3 ${shq(MANIFEST)} 3 start manifest password; then`,
+      '    printf "OK\\n"',
+      "  else",
+      '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
+      "  fi",
+      "}",
+      // A process-substitution pipe (never a read-write FIFO): the parent holds ONLY the read end, so the writer's exit is
+      // a REAL EOF. The frame goes out at once; the terminator lands at 2s and the writer exits at 4s.
+      `exec 3< <(printf '%s' ${shq(line)}; sleep 2; printf '\\n'; sleep 2)`,
+      "ATTEMPT",
+    ].join("\n");
+    const started = Date.now();
+    const result = shell(root, "handoff-shared-budget", body);
+    const elapsed = Date.now() - started;
+    expect(result.err).toBe("");
+    expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
+      "REFUSE the warm-up handoff did not close after its line",
+    ]);
+    // It gave up at the ORIGINAL deadline (~3s), not at the fresh close budget (~5s), and the frame phase really consumed
+    // the sender's delay: a reader that rejected the frame early would have finished long before.
+    expect(elapsed).toBeGreaterThanOrEqual(2800);
+    expect(elapsed).toBeLessThan(4600);
+  });
+
+  test("B2: an oversized frame refuses at the bound with NO terminator in the stream", () => {
+    const root = libraryRoot("handoff-oversize-open");
+    // 1100 good bytes and then nothing: the reader must refuse at byte 1025 rather than wait for a newline that never
+    // comes, and the sender's write end stays open so no EOF can end the read either.
+    const body = [
+      "ATTEMPT() {",
+      '  local start="" manifest="" password=""',
+      `  if v2r_read_handoff "${PYTHON}" 3 ${shq(MANIFEST)} 5 start manifest password; then`,
+      '    printf "OK\\n"',
+      "  else",
+      '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
+      "  fi",
+      "}",
+      `exec 3<>${shq(bindingFifo(root, "oversize-open.fifo"))}`,
+      `printf '%s' ${shq(`q178-handoff/v1 ${START} ${MANIFEST} ${"a".repeat(1100)}`)} >&3`,
+      "ATTEMPT",
+    ].join("\n");
+    const started = Date.now();
+    const result = shell(root, "handoff-oversize-open", body);
+    const elapsed = Date.now() - started;
+    expect(result.err).toBe("");
+    expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
+      "REFUSE the warm-up handoff exceeds 1024 bytes",
+    ]);
+    // At the BOUND, not at the deadline: a reader that waited for a terminator would have spent the whole budget.
+    expect(elapsed).toBeLessThan(3000);
+  });
+
+  /**
+   * B3: the pinned Python client refuses a body that is not the COMPLETE document BEFORE anything crosses into the shell.
+   * Every row drives the SHIPPED transport against a real loopback listener, so the assertion observes the wire: the body
+   * is over the cap, undecodable, NUL-bearing or not JSON, and `v2r_warmup_http` must fail with its refusal code kept
+   * apart — never hand a truncated or lossy body to a parser.
+   */
+  test("B3: the transport refuses an over-cap, undecodable, NUL-bearing or non-JSON body before the shell sees it", async () => {
+    const root = libraryRoot("b3-body");
+    const probe = [
+      `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" <<<"${PASSWORD}"; CALLRC=$?`,
+      `printf "CALLRC=%s CODE=[%s] STATUS=[%s] BODY_LEN=%s\\n" "$CALLRC" "\${V2R_HTTP_REFUSAL}" "\${V2R_HTTP_STATUS}" "\${#V2R_HTTP_BODY}"`,
+    ].join("\n");
+    // One route per run: each body must be refused on its own, and the listener is torn down between runs.
+    const rows: Array<[string, DoubleRoute, string]> = [
+      ["over the cap", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64") }, "CALLRC=5 CODE=[5] STATUS=[] BODY_LEN=0"],
+      ["undecodable UTF-8", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from([0x7b, 0x80, 0x7d]).toString("base64") }, "CALLRC=6 CODE=[6] STATUS=[] BODY_LEN=0"],
+      ["a raw NUL", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from('{"a":"\u0000"}').toString("base64") }, "CALLRC=7 CODE=[7] STATUS=[] BODY_LEN=0"],
+      ["a non-JSON body", { method: "GET", path: "/api/info", status: 200, body: "not json at all" }, "CALLRC=8 CODE=[8] STATUS=[] BODY_LEN=0"],
+      // B3: the body PARSES as a complete JSON document, but the response declared more bytes than it delivered and then
+      // closed. Rounding that up to "a body" would accept an interrupted message as a valid answer.
+      ["an incomplete declared body", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BODY_LEN=0"],
+      // The HTTPError branch feeds the SAME framing check: an incomplete non-2xx body is refused, not read as a status.
+      ["an incomplete non-2xx body", { method: "GET", path: "/api/info", status: 404, body: '{"name":"NotFound"}', short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BODY_LEN=0"],
+      // Precedence: the SAME response is ALSO over the cap, and over-cap wins. An under-delivery must never be re-labelled
+      // as incomplete when the bytes that did arrive already exceed the bound.
+      ["over the cap and short", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64"), short: 4096 }, "CALLRC=5 CODE=[5] STATUS=[] BODY_LEN=0"],
+      // Positive control: the SAME route and the SAME client accept a complete document, so the refusals above are
+      // about the body and nothing else.
+      ["a complete document", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` }, `CALLRC=0 CODE=[] STATUS=[200] BODY_LEN=${`{"version":"${VERSION}"}`.length}`],
+    ];
+    for (const [label, route, expected] of rows) {
+      const caseRoot = libraryRoot(`b3-body-${label.replace(/\W+/g, "-")}`);
+      const text = await withLoopback(caseRoot, "b3body", [route], probe);
+      const lines = text.out.split("\n").filter((entry) => entry.length > 0);
+      expect(`${label}:${lines.join(" ")}`).toBe(`${label}:${expected}`);
+      // The refusal never lands in a variable the shell would parse: the status is empty and the body is empty.
+      expect(`${label}:${text.err}`).toBe(`${label}:`);
+    }
+  });
+
+  /**
+   * B3: the double DECIDES its response from the Authorization it actually received, so an unauthenticated readback can
+   * never be observed as the scripted absence answer. Two shapes are exercised: the shipped driver presenting a credential
+   * the listener does not accept (401 at readback), and a request carrying NO Authorization header at all (401, recorded
+   * as ABSENT). Neither may be read as absence proof.
+   */
+  test("B3: an absent or invalid credential at the absence readback is never accepted as absence", async () => {
+    // Shape 1: invalid credential on the readback route. Every other route accepts the driver's real Basic value.
+    const root = libraryRoot("b3-readback-invalid");
+    const body = [
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const wrong = Buffer.from("opencode:not-the-password").toString("base64");
+    const invalid = await withLoopback(root, "b3ri", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}` },
+      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
+      // The readback route accepts a DIFFERENT Basic value, so the driver's own credential is a MISMATCH here.
+      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}', expected: wrong },
+    ], body);
+    expect(invalid.out).toContain("RC=1");
+    expect(invalid.out).toContain("ERROR=the warm-up session absence readback was not authenticated");
+    const wire = wireOf(root, "b3ri");
+    const readback = wire.filter(([method, path]) => `${method} ${path}` === `GET /api/session/${SESSION}`);
+    expect(readback).toHaveLength(1);
+    // The listener really answered 401 because the VALUE did not match: the scripted 404 never reached the client.
+    expect(readback[0]![2]).toBe("Basic");
+    expect(readback[0]![3]).toBe("MISMATCH");
+
+    // Shape 2: NO Authorization header at all. A raw request to the same route is answered 401 by the listener itself,
+    // which records the scheme as `none`: a scripted 404 is unreachable without a credential.
+    const rawRoot = libraryRoot("b3-readback-absent");
+    const script = join(rawRoot.home, "no-auth.py");
+    writeFileSync(script, [
+      "import sys, urllib.request",
+      "server, path = sys.argv[1], sys.argv[2]",
+      "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))",
+      "try:",
+      "    print(opener.open(server + path, timeout=5).status)",
+      "except Exception as error:",
+      "    print(getattr(error, 'code', 'ERR'))",
+    ].join("\n"));
+    const raw = await withLoopback(rawRoot, "b3ra", [
+      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+    ], `"${PYTHON}" -I -S -B ${shq(script)} "${ORIGIN}" "/api/session/${SESSION}"`);
+    expect(raw.out.trim()).toBe("401");
+    const rawWire = wireOf(rawRoot, "b3ra");
+    expect(rawWire).toHaveLength(1);
+    expect(rawWire[0]![2]).toBe("none"); // no credential was sent
+    expect(rawWire[0]![3]).toBe("ABSENT"); // ...and the listener saw that, not a MATCH
+  });
+
+  test("a refused handoff leaves no credential in ANY shell global, including BASH_REMATCH", () => {
+    const root = libraryRoot("handoff-globals");
+    const line = `q178-handoff/v1 ${START} ${MANIFEST} ${PASSWORD}`;
+    // The needle is delivered through the environment, so the script itself never contains the credential. Every variable
+    // name in the shell is then enumerated and its value tested for the needle, with a positive control proving the scan
+    // would have found it.
+    const scan = (extra: string[], skip = "_name|LEAKS|PASS_NEEDLE|_value|_hold") => [
+      ...extra,
+      'LEAKS=""',
+      'while read -r _name; do',
+      `  case "$_name" in ${skip}) continue ;; esac`,
+      // Indirect expansion: `${!_name}` reads the variable NAMED by `_name`. `_hold` is excluded because it holds that
+      // one borrowed value for a single iteration; the loop is how every OTHER name is inspected.
+      '  _hold="${!_name}"',
+      '  [[ "$_hold" == *"${PASS_NEEDLE}"* ]] && LEAKS="${LEAKS:+$LEAKS,}$_name"',
+      "done < <(compgen -v)",
+      'printf "LEAKS=[%s]\\n" "$LEAKS"',
+    ];
+    const body = [
+      "start=\"\" manifest=\"\" password=\"\"",
+      `exec 3<<<${shq(line)}`,
+      // A manifest MISMATCH is the case that previously captured the credential into BASH_REMATCH before refusing.
+      `v2r_read_handoff "${PYTHON}" 3 ${shq("a".repeat(64))} 5 start manifest password && printf 'UNEXPECTED-OK\\n'`,
+      'printf "START=[%s] MANIFEST=[%s] PASSWORD=[%s]\\n" "$start" "$manifest" "$password"',
+      // BASH_REMATCH must be empty: no regexp and no interpreter output ever reached it.
+      'printf "REMATCH_COUNT=%s\\n" "${#BASH_REMATCH[@]}"',
+      'printf "REMATCH=[%s]\\n" "${BASH_REMATCH[0]:-}"',
+      ...scan([]),
+    ].join("\n");
+    const result = shell(root, "handoff-globals", body, { PASS_NEEDLE: PASSWORD });
+    expect(result.err).toBe("");
+    expect(result.out).toContain("START=[] MANIFEST=[] PASSWORD=[]");
+    expect(result.out).toContain("REMATCH_COUNT=0");
+    expect(result.out).toContain("REMATCH=[]");
+    expect(result.out).toContain("LEAKS=[]");
+    // The positive control: the scan really detects a variable holding the needle, so LEAKS=[] means absent. HOLDER is
+    // deliberately NOT skipped here — the scan must name it.
+    const control = shell(root, "handoff-globals-control", scan([
+      'HOLDER="carrying ${PASS_NEEDLE} here"',
+      'printf "CONTROL_HOLDER_LEN=%s\\n" "${#HOLDER}"',
+    ]).join("\n"), { PASS_NEEDLE: PASSWORD });
+    expect(control.out).toContain("LEAKS=[HOLDER]");
+    // ...and the READER's own output, when it succeeds, also leaves nothing behind: the success path is scanned too.
+    const success = shell(root, "handoff-globals-success", [
+      "start=\"\" manifest=\"\" password=\"\"",
+      `exec 3<<<${shq(line)}`,
+      `v2r_read_handoff "${PYTHON}" 3 ${shq(MANIFEST)} 5 start manifest password || printf 'REFUSED\\n'`,
+      'printf "START=[%s] MANIFEST=[%s] PASSWORD_LEN=%s\\n" "$start" "$manifest" "${#password}"',
+      'printf "REMATCH_COUNT=%s\\n" "${#BASH_REMATCH[@]}"',
+      // The only holder is the caller's own output reference, which the caller is expected to drop; nothing else may
+      // carry it, so the scan excludes exactly that one documented holder.
+      ...scan([], "_name|LEAKS|PASS_NEEDLE|password|_value|_hold"),
+    ].join("\n"), { PASS_NEEDLE: PASSWORD });
+    expect(success.out).toContain(`START=[${START}] MANIFEST=[${MANIFEST}] PASSWORD_LEN=${PASSWORD.length}`);
+    expect(success.out).toContain("REMATCH_COUNT=0");
+    expect(success.out).toContain("LEAKS=[]");
+  });
+
+  test("B7: a refused driver leaves no generation credential in ANY shell global, including BASH_REMATCH", () => {
+    const root = libraryRoot("driver-globals");
+    // The driver's OWN incomplete-inputs refusal is the ordinary path: the password shape was matched FIRST, so a
+    // regexp-based match had already published the credential into BASH_REMATCH when the next check returned. Each row
+    // omits exactly ONE input, so the refusal comes from that check. The credential is never printed.
+    const call = (warmupDir: string, location: string, username: string) => [
+      "v2r_warmup_driver", `"${PYTHON}"`, `"${ORIGIN}"`, '"asi-review-risk"',
+      '"$(v2r_warmup_model_json "openai" "gpt-5.6-sol" "high")"',
+      '"q178-reviewer-warm-up"', `"${MARKER}"`, `"${STOP}"`,
+      shq(warmupDir), '"30"', shq(location), `"${START}"`, `"${PASSWORD}"`, `"${MANIFEST}"`, `"${VERSION}"`,
+      shq(username),
+    ].join(" ");
+    const scan = [
+      'LEAKS=""',
+      'while read -r _name; do',
+      // Every name is inspected, BASH_REMATCH included: the whole point is that no name may carry the needle.
+      '  case "$_name" in _name|LEAKS|PASS_NEEDLE|_value|_hold) continue ;; esac',
+      // Indirect expansion reads the variable NAMED by `_name`; `_hold` is the one borrowed value per iteration.
+      '  _hold="${!_name}"',
+      '  [[ "$_hold" == *"${PASS_NEEDLE}"* ]] && LEAKS="${LEAKS:+$LEAKS,}$_name"',
+      "done < <(compgen -v)",
+      'printf "LEAKS=[%s]\\n" "$LEAKS"',
+    ];
+    const rows: Array<[string, string, string, string]> = [
+      ["missing warm-up directory", "", root.location, USERNAME, "the warm-up inputs are incomplete"],
+      ["missing location", root.warmupDir, "", USERNAME, "the warm-up inputs are incomplete"],
+      ["missing username", root.warmupDir, root.location, "", "the warm-up inputs are incomplete"],
+    ];
+    let index = 0;
+    for (const [label, warmupDir, location, username, cause] of rows) {
+      index += 1;
+      const body = [
+        `${call(warmupDir, location, username)}; rc=$?`,
+        'printf "RC=%s\\n" "$rc"',
+        'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+        'printf "CRED_LEN=%s\\n" "${#PASS_NEEDLE}"',
+        // BASH_REMATCH must be empty. Its VALUE is never printed: only a count, and a boolean comparison against the
+        // needle, so a leaked credential cannot reach the test output even on a RED run.
+        'printf "REMATCH_COUNT=%s\\n" "${#BASH_REMATCH[@]}"',
+        'case "${BASH_REMATCH[0]:-}" in *"${PASS_NEEDLE}"*) printf "REMATCH_CLEAN=no\\n" ;; *) printf "REMATCH_CLEAN=yes\\n" ;; esac',
+        ...scan,
+      ].join("\n");
+      const result = shell(root, `driver-globals-${index}`, body, { PASS_NEEDLE: PASSWORD });
+      expect(`${label}:${result.err}`).toBe(`${label}:`);
+      expect(`${label}:${result.out}`).toContain("RC=1");
+      expect(`${label}:${result.out}`).toContain(`ERROR=${cause}`);
+      expect(`${label}:${result.out}`).toContain("REMATCH_COUNT=0");
+      expect(`${label}:${result.out}`).toContain("REMATCH_CLEAN=yes");
+      // The scan found NO name carrying the credential: the refused call left no copy behind.
+      expect(`${label}:${result.out}`).toContain("LEAKS=[]");
+      // ...and the credential was really present to be leaked, so an empty scan is not vacuous.
+      expect(`${label}:${result.out}`).toContain(`CRED_LEN=${PASSWORD.length}`);
+    }
+    // Positive control: the SAME scan names a variable that holds the needle, so `LEAKS=[]` above is an absence. HOLDER
+    // must exist BEFORE the scan body runs, so it is PREPENDED: appending it after the report line would inspect nothing.
+    const control = shell(root, "driver-globals-control", [
+      'HOLDER="carrying ${PASS_NEEDLE} here"',
+      'printf "CONTROL_HOLDER_LEN=%s\\n" "${#HOLDER}"',
+      ...scan,
+    ].join("\n"), { PASS_NEEDLE: PASSWORD });
+    expect(control.out).toContain("LEAKS=[HOLDER]");
+  });
+
+  test("positive control: info, ONE create, the binding, ONE prompt, the exact stop, delete and positive absence", () => {
+    const root = libraryRoot("positive");
+    const r = scripted(root, "positive", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+      [`DELETE /api/session/${SESSION}`, "204", ""],
+      [`GET /api/session/${SESSION}`, "404", '{"message":"no session"}'],
+    ));
+    expect(r.result.err).toBe("");
+    expect(r.rc).toBe("0");
+    expect(r.error).toBe("");
+    expect(r.session).toBe(SESSION);
+    expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info",
+      "POST /api/session",
+      `POST /api/session/${SESSION}/prompt`,
+      `DELETE /api/session/${SESSION}`,
+      `GET /api/session/${SESSION}`,
+    ]);
+    // Every driver request names the configured reviewer username: the transport cannot build Basic without it.
+    expect(r.requests.map(([, , , user]) => user)).toEqual([USERNAME, USERNAME, USERNAME, USERNAME, USERNAME]);
+    // The create is the pinned warm-up session: non-user title, exact agent, explicit model, EXPLICIT null parent.
+    const create = JSON.parse(r.requests[1]![2]!) as Record<string, unknown>;
+    expect(create).toEqual({
+      agent: "asi-review-risk",
+      location: { directory: root.location },
+      model: { id: "gpt-5.6-sol", providerID: "openai", variant: "high" },
+      parentID: null,
+      permission: { "*": "deny" },
+      title: "q178-reviewer-warm-up",
+    });
+    // Explicit presence, not a null that happens to be read as absent: the key is ON the wire.
+    expect(Object.hasOwn(create, "parentID")).toBe(true);
+    expect(r.requests[1]![2]).toContain('"parentID":null');
+    // The sole prompt text part is the marker, byte-equal and nothing else.
+    expect(JSON.parse(r.requests[2]![2]!)).toEqual({ text: MARKER });
+    // The binding was published BEFORE the prompt, whole, with the closed key set and no temp left behind.
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+    expect(JSON.parse(readFileSync(join(root.warmupDir, `${START}.binding.json`), "utf8"))).toEqual({
+      schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: SESSION,
+    });
+  });
+
+  test("B5: an occupied binding name refuses without a prompt, whether it is a file or a directory", () => {
+    for (const shape of ["file", "dir", "symlink"] as const) {
+      const root = libraryRoot(`b5-${shape}`);
+      const final = join(root.warmupDir, `${START}.binding.json`);
+      if (shape === "file") writeFileSync(final, "occupied\n");
+      else if (shape === "dir") mkdirSync(final, { recursive: true, mode: 0o700 });
+      else writeFileSync(join(root.home, "elsewhere"), "target\n"), symlinkSync(join(root.home, "elsewhere"), final);
+      const r = scripted(root, `b5-${shape}`, answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+        [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+      ));
+      expect(`${shape}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${shape}:refused`);
+      expect(`${shape}:${/could not be published without replacement/.test(r.error)}`).toBe(`${shape}:true`);
+      // ZERO prompts: the run never reaches the prompt without a binding.
+      expect(`${shape}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${shape}:0`);
+      // The occupied entry is untouched and no temp was left behind.
+      expect(`${shape}:${readdirSync(root.warmupDir).sort().join(",")}`).toBe(`${shape}:${`${START}.binding.json`}`);
+      // The directory case in particular never gained a child: `ln` without `-T` would have created one here.
+      if (shape === "dir") expect(`${shape}:${readdirSync(final).length}`).toBe(`${shape}:0`);
+      if (shape === "symlink") expect(`${shape}:${readFileSync(final, "utf8")}`).toBe(`${shape}:target\n`);
+      if (shape === "file") expect(`${shape}:${readFileSync(final, "utf8")}`).toBe(`${shape}:occupied\n`);
+    }
+  });
+
+  test("B5: a temp cleanup failure is reported with its OWN message, and the driver never continues to the prompt", () => {
+    const root = libraryRoot("b5-cleanup");
+    // The positive control first: this fixture publishes normally and runs to completion, so the shared warm-up dir is
+    // writable and the helper really does succeed on the ordinary path.
+    const r = scripted(root, "b5-cleanup", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+      [`DELETE /api/session/${SESSION}`, "204", ""],
+      [`GET /api/session/${SESSION}`, "404", '{"message":"no session"}'],
+    ));
+    expect(r.rc).toBe("0");
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+
+    // Now the cleanup-failure path: the publish fails (the final name is occupied) AND `rm` fails (a stub on PATH), so the
+    // temp really survives. Both facts are reported together and distinctly, never folded into a single "publish failed".
+    const blocked = libraryRoot("b5-cleanup-blocked");
+    const body = [
+      // A stub `rm` that always fails: in this helper `rm` is used for temp cleanup only, so this isolates that branch.
+      `STUB=${shq(join(blocked.home, "stub-bin"))}`,
+      'mkdir -p "$STUB" || exit 9',
+      'printf \'#!/bin/sh\\nexit 1\\n\' > "$STUB/rm" || exit 9',
+      'chmod 700 "$STUB/rm" || exit 9',
+      'PATH="$STUB:$PATH"',
+      // An occupied final name, so `ln -T` refuses and the cleanup branch is reached.
+      `printf 'pre\\n' > ${shq(join(blocked.warmupDir, `${START}.binding.json`))}`,
+      `if v2r_publish_warmup_binding ${shq(blocked.warmupDir)} ${shq(START)} ${shq(MANIFEST)} ${shq(SESSION)}; then`,
+      '  printf "PUBLISHED\\n"',
+      "else",
+      '  printf "REFUSED %s\\n" "$V2R_BINDING_ERROR"',
+      "fi",
+    ].join("\n");
+    const result = shell(blocked, "b5-cleanup-blocked", body);
+    expect(result.err).toBe("");
+    // The publish failure is named, and the failed cleanup is named SEPARATELY in the same message.
+    expect(result.out).toContain("REFUSED the warm-up binding could not be published without replacement");
+    expect(result.out).toContain("and its temp could not be removed");
+    expect(result.out).not.toContain("PUBLISHED");
+    // The occupied record is untouched and the temp really survived (which is why the message reports it).
+    expect(readFileSync(join(blocked.warmupDir, `${START}.binding.json`), "utf8")).toBe("pre\n");
+    expect(readdirSync(blocked.warmupDir).some((entry) => entry.startsWith(`.${START}.binding.tmp.`))).toBe(true);
+    // And the DRIVER, given the same occupied binding, sends no prompt: a cleanup failure after publish stops the run.
+    const driverRoot = libraryRoot("b5-cleanup-driver");
+    writeFileSync(join(driverRoot.warmupDir, `${START}.binding.json`), "pre\n");
+    const driverRun = scripted(driverRoot, "b5-cleanup-driver", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+    ));
+    expect(driverRun.rc).not.toBe("0");
+    expect(driverRun.error).toMatch(/could not be published without replacement/);
+    expect(count(driverRun.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+  });
+
+  test("B5: a temp cleanup failure AFTER a successful publish is reported, never hidden as success", () => {
+    const root = libraryRoot("b5-cleanup-after");
+    const body = [
+      // The publish succeeds, then `rm` fails only for the temp: the binding is visible but residue is reported.
+      `STUB=${shq(join(root.home, "stub-bin"))}`,
+      'mkdir -p "$STUB" || exit 9',
+      'printf \'#!/bin/sh\\nexit 1\\n\' > "$STUB/rm" || exit 9',
+      'chmod 700 "$STUB/rm" || exit 9',
+      'PATH="$STUB:$PATH"',
+      `if v2r_publish_warmup_binding ${shq(root.warmupDir)} ${shq(START)} ${shq(MANIFEST)} ${shq(SESSION)}; then`,
+      '  printf "PUBLISHED\\n"',
+      "else",
+      '  printf "REFUSED %s\\n" "$V2R_BINDING_ERROR"',
+      "fi",
+    ].join("\n");
+    const result = shell(root, "b5-cleanup-after", body);
+    expect(result.err).toBe("");
+    expect(result.out).toContain("REFUSED the warm-up binding was published but its temp could not be removed");
+    expect(result.out).not.toContain("PUBLISHED");
+    // The binding IS visible (the publish really happened) and the temp really survived.
+    expect(JSON.parse(readFileSync(join(root.warmupDir, `${START}.binding.json`), "utf8"))).toEqual({
+      schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: SESSION,
+    });
+    expect(readdirSync(root.warmupDir).some((entry) => entry.startsWith(`.${START}.binding.tmp.`))).toBe(true);
+  });
+
+  test("W7a: a post-submit failure never retries the prompt and never claims a stop", () => {
+    const cases: Array<[string, string, RegExp]> = [
+      ["a lost reply", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      ), /the warm-up prompt transport failed/],
+      ["a generic error", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+        [`POST /api/session/${SESSION}/prompt`, "500", '{"message":"UnknownError"}'],
+      ), /did not return the exact terminal stop message/],
+      ["a queued reply", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+        [`POST /api/session/${SESSION}/prompt`, "200", '{"id":"msg_1"}'],
+      ), /queued, not stopped/],
+    ];
+    for (const [label, responses, cause] of cases) {
+      const root = libraryRoot(`w7a-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "w7a", responses);
+      expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("W7b: an ambiguous create sends ONE create and ZERO prompts, and publishes no binding", () => {
+    const root = libraryRoot("w7b-create");
+    const r = scripted(root, "w7b", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "500", '{"message":"create failed"}'],
+    ));
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toMatch(/not acknowledged \(ambiguous create is not retried\)/);
+    expect(count(r.requests, "POST", "/api/session")).toBe(1);
+    expect(r.requests.filter(([, path]) => path!.endsWith("/prompt"))).toHaveLength(0);
+    expect(readdirSync(root.warmupDir)).toEqual([]);
+  });
+
+  test("W7c: a deadline that expires after its prerequisite phase names that phase and sends nothing more", () => {
+    const root = libraryRoot("w7c");
+    const responses = [
+      '    case "$method $path" in',
+      `      "GET /api/info") V2R_HTTP_STATUS="200"; V2R_HTTP_BODY=${shq(`{"version":"${VERSION}"}`)}; SECONDS=$((SECONDS+31)); return 0 ;;`,
+      "    esac",
+    ].join("\n");
+    const r = scripted(root, "w7c", responses);
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe("the reviewer warm-up deadline expired before the create phase");
+    expect(r.requests).toHaveLength(1); // the info probe was the ONLY request
+    expect(count(r.requests, "GET", "/api/info")).toBe(1);
+  });
+
+  /**
+   * B3: the terminal evidence matrix. Only the pinned status carrying the pinned parsed message is a stop. A different
+   * message, a trailing-newline difference (which shell command substitution would have erased), a generic 5xx and a
+   * non-pinned not-found all refuse — and a refusal after the prompt never sends a second prompt.
+   */
+  test("B3: terminal evidence is the pinned status + byte-equal message, and nothing else", () => {
+    const cases: Array<[string, string, string, RegExp]> = [
+      ["a different message", "500", '{"message":"reviewer isolation stopped: something else"}', /did not return the exact terminal stop message/],
+      ["a trailing newline", "500", `{"message":"${STOP}\\n"}`, /did not return the exact terminal stop message/],
+      ["a leading space", "500", `{"message":" ${STOP}"}`, /did not return the exact terminal stop message/],
+      ["a generic 5xx without the message", "500", '{"message":"UnknownError"}', /did not return the exact terminal stop message/],
+      ["the stop message at a non-pinned status", "503", `{"message":"${STOP}"}`, /did not return the pinned terminal stop status/],
+      ["the stop message nested under data (no fallback)", "500", `{"data":{"message":"${STOP}"}}`, /did not return the exact terminal stop message/],
+      ["a plain-text body", "500", STOP, /did not return the exact terminal stop message/],
+      ["a wrong-typed message", "500", `{"message":42}`, /did not return the exact terminal stop message/],
+    ];
+    for (const [label, status, payload, cause] of cases) {
+      const root = libraryRoot(`b3-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "b3", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+        [`POST /api/session/${SESSION}/prompt`, status, payload],
+        [`DELETE /api/session/${SESSION}`, "204", ""],
+      ));
+      expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      // Exactly one prompt, no retry, and no cleanup/readback after a refused stop.
+      expect(`${label}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("B3: absence requires the pinned authenticated not-found shape, not any 404", () => {
+    const cases: Array<[string, string, string, RegExp]> = [
+      ["a bare 404", "404", "", /not the pinned not-found response/],
+      ["a 404 with an unrelated message", "404", '{"message":"session is gone"}', /not the pinned not-found response/],
+      ["a 404 whose message is a prefix", "404", '{"message":"no session found"}', /not the pinned not-found response/],
+      ["a 404 with the message nested under data", "404", '{"data":{"message":"no session"}}', /not the pinned not-found response/],
+      ["a still-present session", "200", `{"id":"${SESSION}"}`, /still present after the delete/],
+      ["a non-pinned not-found status", "410", '{"message":"no session"}', /still present after the delete/],
+      // B3: an UNAUTHENTICATED 401 is never absence proof, whatever its body says.
+      ["an unauthenticated readback", "401", '{"message":"unauthorized"}', /absence readback was not authenticated/],
+    ];
+    for (const [label, status, payload, cause] of cases) {
+      const root = libraryRoot(`b3-absent-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "b3a", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+        [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+        [`DELETE /api/session/${SESSION}`, "204", ""],
+        [`GET /api/session/${SESSION}`, status, payload],
+      ));
+      expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+    }
+  });
+
+  /**
+   * B1 + B3 on a REAL loopback HTTP double: the shipped transport is exercised end to end, so the assertions observe the
+   * Authorization header a listener actually receives (never a source string), and the double proves the binding exists at
+   * the moment the prompt is served. The credential is compared inside the double and only MATCH/MISMATCH is logged.
+   */
+  test("B1: the shipped transport sends HTTP Basic, and the binding exists when the prompt is served", async () => {
+    const root = libraryRoot("b1-live");
+    const body = [
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const result = await withLoopback(root, "b1", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}`, checkBinding: true },
+      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+    ], body);
+    const wire = wireOf(root, "b1");
+    // B3: the FIVE-request sequence really SUCCEEDED. Asserting only the wire rows cannot catch a driver that finished
+    // every request and then failed: the shell result is checked here, so a refusal after the final readback fails.
+    expect(result.out).toContain("RC=0");
+    expect(result.out).toContain("ERROR=");
+    expect(result.out).not.toMatch(/^ERROR=.+/m);
+    expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info",
+      "POST /api/session",
+      `POST /api/session/${SESSION}/prompt`,
+      `DELETE /api/session/${SESSION}`,
+      `GET /api/session/${SESSION}`,
+    ]);
+    // EVERY request is authenticated with Basic and with the expected value: the independent derivation agrees.
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
+    expect(EXPECTED_AUTH.startsWith("Basic ")).toBe(true);
+    // The binding really existed at the moment the prompt was served (not merely after the driver returned).
+    expect(wire[2]![4]).toBe("PRESENT");
+    // Positive control for the double's own oracle: it reports ABSENT when the binding path does not exist. The request
+    // is made by the SHIPPED transport against the bound session's info route, so the row is real.
+    const absentRoot = libraryRoot("b1-oracle-control");
+    await withLoopback(absentRoot, "b1c", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, checkBinding: true },
+    ], [`v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" <<<"${PASSWORD}"`, 'printf "PROBE=%s\\n" "$V2R_HTTP_STATUS"'].join("\n"));
+    const control = wireOf(absentRoot, "b1c");
+    expect(control).toHaveLength(1);
+    expect(control[0]![4]).toBe("ABSENT"); // the oracle really distinguishes absent from present
+  });
+
+  test("B1: the double refuses a wrong credential, so the MATCH above is not vacuous", async () => {
+    const root = libraryRoot("b1-reject");
+    // Same driver, same password, but the double expects a DIFFERENT Basic value: it answers 401 and records MISMATCH.
+    const body = [
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const result = await withLoopbackForcedExpectation(root, "b1r", "Basic " + Buffer.from("opencode:not-the-password").toString("base64"), [
+      { method: "GET", path: "/api/info", status: 401, body: '{"message":"unauthorized"}' },
+    ], body);
+    const wire = wireOf(root, "b1r");
+    // The transport still SENT Basic, and the server refused the value: the scheme is right and the check is real.
+    expect(wire[0]![2]).toBe("Basic");
+    expect(wire[0]![3]).toBe("MISMATCH");
+    expect(result.out).toContain("RC=1");
+    expect(result.out).toContain("ERROR=the authenticated /api/info probe did not answer 200");
+  });
+
+  test("W8: a failed DELETE after a proven stop refuses without any success claim and without a readback", () => {
+    const root = libraryRoot("w8");
+    const r = scripted(root, "w8", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+      [`DELETE /api/session/${SESSION}`, "500", '{"message":"delete failed"}'],
+    ));
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe("the warm-up session delete failed after a proven stop");
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("W8b: a 2xx DELETE whose authenticated readback still finds the session fails the run", () => {
+    const root = libraryRoot("w8b");
+    const r = scripted(root, "w8b", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
+      [`DELETE /api/session/${SESSION}`, "204", ""],
+      [`GET /api/session/${SESSION}`, "200", `{"id":"${SESSION}"}`],
+    ));
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe("the warm-up session is still present after the delete");
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(1);
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
+  });
+
+  test("pins the conf warm-up constants to the leaf literals and the measured binding", async () => {
+    const leaf = await loadLeaf();
+    const conf = readFileSync(CONF, "utf8");
+    const value = (key: string) => new RegExp(`^${key}="([^"]+)"$`, "m").exec(conf)?.[1];
+    expect(leaf.WARMUP_AGENT).toBe("asi-review-risk");
+    expect(value("V2R_WARMUP_AGENT")).toBe(leaf.WARMUP_AGENT);
+    expect(value("V2R_WARMUP_MARKER")).toBe(leaf.WARMUP_MARKER);
+    const binding = FRAGMENT_AGENTS["asi-review-risk"]!;
+    const [providerID, id] = binding.model.split("/");
+    expect(value("V2R_WARMUP_PROVIDER_ID")).toBe(providerID);
+    expect(value("V2R_WARMUP_MODEL_ID")).toBe(id);
+    expect(value("V2R_WARMUP_VARIANT")).toBe(binding.variant);
+    expect(value("V2R_WARMUP_TITLE")).toBe("q178-reviewer-warm-up");
+    expect(value("V2R_WARMUP_TITLE")).not.toBe(leaf.WARMUP_AGENT); // never an agent name: not a user session
+    expect(value("V2R_WARMUP_ORIGIN")).toBe(ORIGIN);
+    expect(value("V2R_WARMUP_DEADLINE_SECONDS")).toMatch(/^[1-9][0-9]*$/);
+    expect(value("V2R_WARMUP_HANDOFF_DEADLINE_SECONDS")).toMatch(/^[1-9][0-9]*$/);
+    // B1: the ONE reviewer username, as spec r8 :160 pins it. A colon or space would make the Basic value ambiguous, so
+    // the shape is asserted here as well as inside the transport.
+    expect(value("V2R_WARMUP_USERNAME")).toBe("opencode");
+    expect(value("V2R_WARMUP_USERNAME")).not.toMatch(/[:\s]/);
+  });
+
+  test("pins the transport, the library boundary and the unwired version producer", () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    // No ambient proxy, no redirect following, the credential on stdin only, argv vector only.
+    expect(source).toContain("ProxyHandler({})");
+    expect(source).toContain("HTTPRedirectHandler");
+    expect(source).toContain("sys.stdin.buffer.read(");
+    expect(source).toContain('ORIGIN = "http://127.0.0.1:4198"');
+    expect(source).toContain('-I -S -B -c "$Q178_WARMUP_HTTP_CLIENT"');
+    expect(source).toContain('<<<"$password"');
+    // B1: HTTP Basic with the reviewer username — never a Bearer credential.
+    expect(source).toContain('"Basic " + base64.b64encode((username + ":" + password)');
+    expect(source).not.toContain('"Bearer "');
+    // B2: no regexp ever sees the credential-bearing line, and no capture array survives a refusal.
+    const handoff = source.slice(source.indexOf("v2r_read_handoff()"), source.indexOf("# The version producer"));
+    expect(handoff.length).toBeGreaterThan(0);
+    expect(handoff).not.toContain("BASH_REMATCH");
+    expect(handoff).not.toMatch(/=~/);
+    // B3: one pinned wire-shape block, and the driver reads only those paths (no `data.` fallback anywhere).
+    const wire = source.slice(source.indexOf("PINNED V2 2.3.2 WIRE SHAPE"), source.indexOf("v2r_json_literal()"));
+    expect(wire).toContain('V2R_WIRE_STOP_STATUS="500"');
+    expect(wire).toContain('V2R_WIRE_ABSENT_STATUS="404"');
+    const driver = source.slice(source.indexOf("v2r_warmup_driver()"), source.indexOf("# Sourcing yields the library"));
+    expect(driver.length).toBeGreaterThan(0);
+    expect(driver).not.toContain('"data.');
+    expect(driver).not.toContain("data.message");
+    expect(driver).not.toContain("data.id");
+    expect(driver).not.toContain("data.version");
+    // B5: the no-replace primitive is `ln -T`, so an occupied DIRECTORY cannot receive the temp as a child.
+    expect(source).toContain('ln -T -- "$temp" "$final"');
+    // The secret travels on stdin only: every transport call that names it names it on the here-string.
+    const secretCalls = source.split("\n").filter((line) => line.includes("v2r_warmup_http ") && line.includes("$password"));
+    expect(secretCalls.length).toBeGreaterThan(0); // positive control: the calls are really found
+    for (const line of secretCalls) expect(line).toContain('<<<"$password"');
+    // The source guard returns before every prelude statement (no option change, no source of a conf, no spawn).
+    const guard = source.indexOf('"${BASH_SOURCE[0]}" != "$0"');
+    expect(guard).toBeGreaterThan(0);
+    expect(guard).toBeLessThan(source.indexOf("set -euo pipefail"));
+    const library = source.slice(source.indexOf("# >>> q178-warmup-library"), source.indexOf("# <<< q178-warmup-library"));
+    expect(library.length).toBeGreaterThan(0);
+    for (const fn of FUNCTIONS) expect(library).toContain(`${fn}()`);
+    expect(library).not.toMatch(/^\s*source\s/m);
+    expect(library).not.toContain("secure-launcher-v2-reviewer.conf");
+    expect(library).not.toContain("NONO_BIN");
+    expect(library).not.toContain("PROFILE_FILE=");
+    // The version producer only PRINTS the assignment: it is not in the rebuilt server environment yet (2a-2 wires it).
+    expect(source).toContain("OPENCODE_V2_REVIEWER_VERSION=%s");
+    const serveEnv = source.slice(source.indexOf("-- env -i"), source.indexOf('<<<"$POOL_KEY_VALUE"'));
+    expect(serveEnv.length).toBeGreaterThan(0);
+    expect(serveEnv).not.toContain("OPENCODE_V2_REVIEWER_VERSION");
+  });
+});
