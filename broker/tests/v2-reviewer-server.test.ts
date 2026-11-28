@@ -6368,3 +6368,383 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     expect(mkdirProvision).toBeLessThan(installLoop);
   });
 });
+
+// ── R. S2A-4: warm-up and staged readiness helpers (pure, UNWIRED) ──────────────────────────────────────────────────
+// S2A-4a scope: the leaf's new pure helpers only. Nothing here wires the plugin entry, the launcher driver or the
+// readiness publication, and every constant below is synthetic (no secret, no real start ID, no real digest).
+
+describe("R. S2A-4 warm-up and readiness helpers", () => {
+  const START = "a".repeat(32);
+  const MANIFEST = "b".repeat(64);
+  const CONFIG = "c".repeat(64);
+  const REVIEWER_AGENT = "asi-review-risk";
+  const GENERATION = { startID: START, manifestSha256: MANIFEST, opencodeVersion: "2.3.2" };
+
+  const binding = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: "ses_warmup-1", ...over,
+  });
+  /** One of the six measured identities, as the manifest binds it. */
+  const measured = (agent: string): { providerID: string; id: string; variant: string } => {
+    const [providerID, id] = FRAGMENT_AGENTS[agent]!.model.split("/");
+    return { providerID: providerID!, id: id!, variant: FRAGMENT_AGENTS[agent]!.variant! };
+  };
+  /** One COMPLETE agent entry: the fragment's measured identity plus the declarative prompt digest. */
+  const entry = (agent: string): Record<string, unknown> => ({ ...measured(agent), promptSha256: MANIFEST });
+  /**
+   * The MEASURED contract the installer and launcher bind: the two pinned plugin paths, all six reviewer IDs and the
+   * seven disabled built-ins. Every fixture below is judged against THIS, so an incomplete inventory can never pass.
+   */
+  const CONTRACT = {
+    plugins: ["reviewer-server-isolation.ts", "lib/reviewer-isolation-policy.ts"],
+    agents: [
+      "asi-review-readability", "asi-review-refuter", "asi-review-reliability",
+      "asi-review-resilience", "asi-review-risk", "asi-review-validator",
+    ],
+    deniedBuiltins: PINNED_BUILTINS.slice().sort(),
+  };
+  /** All six measured agent entries: the complete inventory the contract requires. */
+  const measuredAgents = (): Record<string, unknown> => {
+    const agents: Record<string, unknown> = {};
+    for (const agent of CONTRACT.agents) agents[agent] = entry(agent);
+    return agents;
+  };
+  /** The same complete map with ONE agent's entry replaced, so a row's mutation is the only difference. */
+  const agentsWith = (agent: string, over: Record<string, unknown>): Record<string, unknown> => ({
+    ...measuredAgents(), [agent]: { ...entry(agent), ...over },
+  });
+  /** A COMPLETE v1 record; every negative below mutates exactly ONE thing away from here. */
+  const readiness = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    schemaVersion: 1, ...GENERATION, configSha256: CONFIG,
+    plugins: { "reviewer-server-isolation.ts": MANIFEST, "lib/reviewer-isolation-policy.ts": CONFIG },
+    agents: measuredAgents(),
+    deniedBuiltins: CONTRACT.deniedBuiltins,
+    ...over,
+  });
+
+  test("R1: pins the marker literal, and parses a complete binding record (positive control)", async () => {
+    const leaf = await loadLeaf();
+    expect(leaf.WARMUP_MARKER).toBe("q178-reviewer-warm-up/v1");
+    expect(leaf.parseWarmupBindingRecord(JSON.stringify(binding()))).toEqual({
+      schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: "ses_warmup-1",
+    });
+    // A 64-character session id is the longest accepted width.
+    expect(typeof leaf.parseWarmupBindingRecord(JSON.stringify(binding({ sessionID: "S".repeat(64) })))).not.toBe("string");
+  });
+
+  test("R3: every malformed binding record is a refusal string, never a throw", async () => {
+    const leaf = await loadLeaf();
+    const rows: Array<[string, unknown]> = [
+      ["upper-case startID hex", JSON.stringify(binding({ startID: START.toUpperCase() }))],
+      ["a 31-character startID", JSON.stringify(binding({ startID: "a".repeat(31) }))],
+      ["a 33-character startID", JSON.stringify(binding({ startID: "a".repeat(33) }))],
+      ["a 63-character manifest digest", JSON.stringify(binding({ manifestSha256: "b".repeat(63) }))],
+      ["upper-case manifest hex", JSON.stringify(binding({ manifestSha256: MANIFEST.toUpperCase() }))],
+      ["an empty sessionID", JSON.stringify(binding({ sessionID: "" }))],
+      ["a 65-character sessionID", JSON.stringify(binding({ sessionID: "S".repeat(65) }))],
+      ["a sessionID with a space", JSON.stringify(binding({ sessionID: "ses warmup" }))],
+      ["a sessionID with a dot", JSON.stringify(binding({ sessionID: "ses.warmup" }))],
+      ["a fifth key", JSON.stringify({ ...binding(), extra: "x" })],
+      ["a duplicate key", `{"schemaVersion":1,"startID":"${START}","startID":"${START}","manifestSha256":"${MANIFEST}","sessionID":"ses_warmup-1"}`],
+      ["schemaVersion 2", JSON.stringify(binding({ schemaVersion: 2 }))],
+      ["a stringly schemaVersion", JSON.stringify(binding({ schemaVersion: "1" }))],
+      ["a numeric startID", JSON.stringify(binding({ startID: 7 }))],
+      ["a non-object root", "[]"],
+      ["a null root", "null"],
+      ["truncated JSON", JSON.stringify(binding()).slice(0, 24)],
+      ["no bytes", ""],
+      ["not JSON", "not json"],
+      ["no bytes argument at all", undefined],
+      ["an already-parsed object", binding()],
+    ];
+    for (const [label, bytes] of rows) expect(`${label}:${typeof leaf.parseWarmupBindingRecord(bytes)}`).toBe(`${label}:string`);
+  });
+
+  test("R4: builds and validates a COMPLETE staged record against the measured contract (positive control)", async () => {
+    const leaf = await loadLeaf();
+    const complete = readiness();
+    const built = leaf.buildReadinessRecord(
+      GENERATION,
+      { configSha256: CONFIG, plugins: complete.plugins, agents: complete.agents, deniedBuiltins: CONTRACT.deniedBuiltins },
+      CONTRACT,
+    );
+    expect(typeof built).not.toBe("string");
+    expect(JSON.parse(JSON.stringify(built))).toEqual(JSON.parse(JSON.stringify(complete)));
+    // The validator accepts the typed record AND its serialized bytes.
+    expect(leaf.validateReadinessRecord(built, CONTRACT)).toEqual(built);
+    expect(leaf.validateReadinessRecord(JSON.stringify(built), CONTRACT)).toEqual(built);
+    // Rebuilt maps are null-prototype, so no supplied key can reach an object prototype.
+    expect(Object.getPrototypeOf(built.plugins)).toBeNull();
+    expect(Object.getPrototypeOf(built.agents)).toBeNull();
+    // Membership is what the contract fixes, not order: a permuted but complete inventory is the same set.
+    const permuted = readiness({
+      plugins: { "lib/reviewer-isolation-policy.ts": CONFIG, "reviewer-server-isolation.ts": MANIFEST },
+      deniedBuiltins: CONTRACT.deniedBuiltins.slice().reverse(),
+    });
+    expect(typeof leaf.validateReadinessRecord(permuted, CONTRACT)).not.toBe("string");
+    // The builder validates through the SAME contract path, so it cannot emit what the validator would refuse.
+    expect(typeof leaf.buildReadinessRecord(GENERATION, { ...complete, plugins: { "reviewer-server-isolation.ts": MANIFEST } }, CONTRACT)).toBe("string");
+    // The three generation fields come from the CALLER's arguments, never from the ambient environment.
+    const other = leaf.buildReadinessRecord(
+      { startID: "1".repeat(32), manifestSha256: "2".repeat(64), opencodeVersion: "9.9.9-caller" },
+      { configSha256: CONFIG, plugins: complete.plugins, agents: complete.agents, deniedBuiltins: CONTRACT.deniedBuiltins },
+      CONTRACT,
+    );
+    expect(other.startID).toBe("1".repeat(32));
+    expect(other.manifestSha256).toBe("2".repeat(64));
+    expect(other.opencodeVersion).toBe("9.9.9-caller");
+  });
+
+  test("R5: every malformed staged readiness record is a refusal string for its OWN reason", async () => {
+    const leaf = await loadLeaf();
+    const rows: Array<[string, unknown, RegExp]> = [
+      ["schemaVersion 2", readiness({ schemaVersion: 2 }), /not schema version 1/],
+      ["an upper-case startID", readiness({ startID: START.toUpperCase() }), /start ID is not 32 lowercase hex/],
+      ["a 32-character manifest digest", readiness({ manifestSha256: "b".repeat(32) }), /manifest digest is not 64 lowercase hex/],
+      ["a non-hex config digest", readiness({ configSha256: "z".repeat(64) }), /config digest is not 64 lowercase hex/],
+      ["an empty opencodeVersion", readiness({ opencodeVersion: "" }), /OpenCode version is empty/],
+      ["a numeric opencodeVersion", readiness({ opencodeVersion: 2.3 }), /OpenCode version is empty/],
+      ["an extra top-level key", { ...readiness(), extra: 1 }, /exact v1 key set/],
+      ["a missing field", (() => { const record = readiness(); delete record.deniedBuiltins; return record; })(), /exact v1 key set/],
+      ["plugins as an array", readiness({ plugins: [] }), /plugin map is not an object/],
+      ["plugins as a string", readiness({ plugins: "reviewer-server-isolation.ts" }), /plugin map is not an object/],
+      ["an incomplete plugin map", readiness({ plugins: { "reviewer-server-isolation.ts": MANIFEST } }), /plugin set is not the measured exact set/],
+      ["a plugin digest that is not 64 hex", readiness({ plugins: { "reviewer-server-isolation.ts": "abc" } }), /plugin digest is not 64 lowercase hex/],
+      ["an agent entry without a variant key", readiness({ agents: (() => { const a = measuredAgents(); const row = entry(REVIEWER_AGENT); delete row.variant; a[REVIEWER_AGENT] = row; return a; })() }), /agent entry is not the exact v1 set/],
+      ["an agent entry with an empty variant", readiness({ agents: agentsWith(REVIEWER_AGENT, { variant: "" }) }), /variant is neither null nor a nonempty string/],
+      ["an agent entry with a numeric variant", readiness({ agents: agentsWith(REVIEWER_AGENT, { variant: 7 }) }), /variant is neither null nor a nonempty string/],
+      ["an agent entry with an extra key", readiness({ agents: agentsWith(REVIEWER_AGENT, { extra: 1 }) }), /agent entry is not the exact v1 set/],
+      ["an agent entry with a short prompt digest", readiness({ agents: agentsWith(REVIEWER_AGENT, { promptSha256: "abc" }) }), /prompt digest is not 64 lowercase hex/],
+      ["an agent entry with an empty id", readiness({ agents: agentsWith(REVIEWER_AGENT, { id: "" }) }), /model id is empty/],
+      ["an unknown agent key", readiness({ agents: { ...measuredAgents(), "asi-review-unknown": entry(REVIEWER_AGENT) } }), /agent key is not a reviewer identity/],
+      ["deniedBuiltins with a duplicate", readiness({ deniedBuiltins: [...CONTRACT.deniedBuiltins, "build"] }), /built-in set carries a duplicate/],
+      ["deniedBuiltins with an empty entry", readiness({ deniedBuiltins: [...CONTRACT.deniedBuiltins, ""] }), /built-in name is empty/],
+      ["deniedBuiltins as a string", readiness({ deniedBuiltins: "build" }), /built-in set is not an array/],
+      ["a non-object root", "[]", /not a JSON object/],
+      ["truncated bytes", JSON.stringify(readiness()).slice(0, 40), /not valid JSON/],
+      [
+        "a duplicate top-level key in the bytes",
+        `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.3.2","opencodeVersion":"9.9.9","configSha256":"${CONFIG}","plugins":{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}"},"agents":{},"deniedBuiltins":${JSON.stringify(CONTRACT.deniedBuiltins)}}`,
+        /carries a duplicate key/,
+      ],
+    ];
+    for (const [label, value, cause] of rows) {
+      const result = leaf.validateReadinessRecord(value, CONTRACT);
+      expect(`${label}:${typeof result}`).toBe(`${label}:string`);
+      expect(`${label}:${cause.test(result as string)}`).toBe(`${label}:true`);
+    }
+    // Positive control: the unmodified record is accepted, so each refusal is about its own mutation only.
+    expect(typeof leaf.validateReadinessRecord(readiness(), CONTRACT)).not.toBe("string");
+  });
+
+  test("R6: a plugin key must be an exact relative path (no absolute, no '..' or '.' segment)", async () => {
+    const leaf = await loadLeaf();
+    // The COMPLETE path set is kept, with one measured path replaced by the tested spelling, so the PATH check is the
+    // only thing that can refuse: a shortened map would refuse for its inventory instead.
+    const record = (path: string) => readiness({ plugins: { [path]: MANIFEST, "lib/reviewer-isolation-policy.ts": CONFIG } });
+    for (const path of ["../escape.ts", "/etc/passwd", "lib/../escape.ts", "./reviewer-server-isolation.ts", "lib//leaf.ts", ""]) {
+      const label = JSON.stringify(path);
+      const result = leaf.validateReadinessRecord(record(path), CONTRACT);
+      expect(`${label}:${typeof result}`).toBe(`${label}:string`);
+      expect(`${label}:${/not an exact relative path/.test(result as string)}`).toBe(`${label}:true`);
+      // ...and the builder refuses the same path instead of serializing it.
+      const built = leaf.buildReadinessRecord(GENERATION, { configSha256: CONFIG, plugins: { [path]: MANIFEST, "lib/reviewer-isolation-policy.ts": CONFIG }, agents: measuredAgents(), deniedBuiltins: CONTRACT.deniedBuiltins }, CONTRACT);
+      expect(`${label}:${typeof built}`).toBe(`${label}:string`);
+    }
+    // Positive control: a name that merely CONTAINS dots is a legal relative path, so a contract naming it accepts it.
+    const dotted = { ...CONTRACT, plugins: ["reviewer-server-isolation.ts", "a.b.ts"] };
+    const ok = readiness({ plugins: { "reviewer-server-isolation.ts": MANIFEST, "a.b.ts": CONFIG } });
+    expect(typeof leaf.validateReadinessRecord(ok, dotted)).not.toBe("string");
+    expect(typeof leaf.validateReadinessRecord(ok, CONTRACT)).toBe("string"); // control: that key is not measured
+  });
+
+  test("R7: an agent's ABSENT variant is null, distinct from the refused empty string", async () => {
+    const leaf = await loadLeaf();
+    const accepted = leaf.validateReadinessRecord(readiness({ agents: agentsWith(REVIEWER_AGENT, { variant: null }) }), CONTRACT);
+    expect(typeof accepted).not.toBe("string");
+    expect(accepted.agents[REVIEWER_AGENT].variant).toBeNull();
+    // Every OTHER agent keeps a real variant, so the null is scoped to the one row that declares it.
+    expect(accepted.agents["asi-review-validator"].variant).toBe("max");
+    // Empty is not a variant, and a missing key is not absence either: absence has exactly ONE encoding.
+    expect(typeof leaf.validateReadinessRecord(readiness({ agents: agentsWith(REVIEWER_AGENT, { variant: "" }) }), CONTRACT)).toBe("string");
+    const missing = entry(REVIEWER_AGENT);
+    delete missing.variant;
+    expect(typeof leaf.validateReadinessRecord(readiness({ agents: { ...measuredAgents(), [REVIEWER_AGENT]: missing } }), CONTRACT)).toBe("string");
+  });
+
+  test("R8: refuses a record past the 64 KiB cap, measured in BYTES not UTF-16 units", async () => {
+    const leaf = await loadLeaf();
+    // The refused-for-SIZE rows keep the complete plugin and agent inventories: their size is the only reason left.
+    const big = Array.from({ length: 2100 }, (_, i) => `builtin-${i}-${"x".repeat(32)}`);
+    expect(Buffer.byteLength(JSON.stringify(readiness({ deniedBuiltins: big })))).toBeGreaterThan(65536);
+    const over = leaf.validateReadinessRecord(readiness({ deniedBuiltins: big }), CONTRACT);
+    expect(typeof over).toBe("string");
+    expect(over).toContain("exceeds 64 KiB");
+    const builtBig = leaf.buildReadinessRecord(GENERATION, { configSha256: CONFIG, plugins: readiness().plugins, agents: measuredAgents(), deniedBuiltins: big }, CONTRACT);
+    expect(typeof builtBig).toBe("string");
+    expect(builtBig).toContain("exceeds 64 KiB");
+    // The window where code units fit but UTF-8 bytes do not: two-byte characters only.
+    const wide = Array.from({ length: 1400 }, (_, i) => `b-${i}-${"é".repeat(24)}`);
+    const serialized = JSON.stringify(readiness({ deniedBuiltins: wide }));
+    expect(serialized.length).toBeLessThanOrEqual(65536);
+    expect(Buffer.byteLength(serialized)).toBeGreaterThan(65536);
+    expect(leaf.validateReadinessRecord(readiness({ deniedBuiltins: wide }), CONTRACT)).toContain("exceeds 64 KiB");
+    // Positive control: the same shape well under the cap reaches the INVENTORY check instead of the size refusal.
+    const small = Array.from({ length: 1200 }, (_, i) => `builtin-${i}-${"x".repeat(32)}`);
+    expect(Buffer.byteLength(JSON.stringify(readiness({ deniedBuiltins: small })))).toBeLessThanOrEqual(65536);
+    const under = leaf.validateReadinessRecord(readiness({ deniedBuiltins: small }), CONTRACT);
+    expect(under).toContain("built-in set is not the measured exact set");
+    expect(under).not.toContain("64 KiB");
+  });
+
+  /**
+   * S2A-4a fix-1 BLOCKER 1: the closed v1 inventory is the MEASURED contract. Every missing member, every extra member
+   * and every empty inventory is refused, and the refusal names the inventory it is about — so no row can pass for an
+   * unrelated reason. Reserved map keys are refusals, never silently dropped by an ordinary-object rebuild.
+   */
+  test("R10: the validator requires EXACT set equality with the measured contract for all three inventories", async () => {
+    const leaf = await loadLeaf();
+    const plugins = readiness().plugins as Record<string, string>;
+    const PLUGINS = JSON.stringify(plugins);
+    const AGENTS = JSON.stringify(measuredAgents());
+    const BUILTINS = JSON.stringify(CONTRACT.deniedBuiltins);
+    /** Complete raw v1 bytes with one inventory replaced, so an inventory is the only thing a row changes. */
+    const raw = (fragments: { plugins?: string; agents?: string; builtins?: string }) =>
+      `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.3.2","configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
+    const rows: Array<[string, unknown, RegExp, unknown?]> = [
+      ["a missing measured plugin", readiness({ plugins: { "reviewer-server-isolation.ts": MANIFEST } }), /plugin set is not the measured exact set/],
+      ["an extra unmeasured plugin", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}","extra.ts":"${MANIFEST}"}` }), /plugin set is not the measured exact set/],
+      ["an empty plugin map", readiness({ plugins: {} }), /plugin set is not the measured exact set/],
+      ["a missing measured agent", readiness({ agents: (() => { const a = measuredAgents(); delete a["asi-review-validator"]; return a; })() }), /agent set is not the measured exact set/],
+      ["an extra unmeasured agent row", readiness({ agents: { ...measuredAgents(), "asi-review-extra": entry(REVIEWER_AGENT) } }), /agent key is not a reviewer identity/],
+      ["an empty agent map", readiness({ agents: {} }), /agent set is not the measured exact set/],
+      ["a missing measured built-in", readiness({ deniedBuiltins: CONTRACT.deniedBuiltins.slice(1) }), /built-in set is not the measured exact set/],
+      ["an extra unmeasured built-in", readiness({ deniedBuiltins: [...CONTRACT.deniedBuiltins, "tool"] }), /built-in set is not the measured exact set/],
+      ["an empty denied set", readiness({ deniedBuiltins: [] }), /built-in set is not the measured exact set/],
+      // Prototype-reserved keys are REFUSED at each map position: an ordinary object rebuild would drop or rewrite them.
+      ["a __proto__ plugin key", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}","__proto__":"${MANIFEST}"}` }), /reserved map key/],
+      ["a constructor agent key", raw({ agents: `{"${REVIEWER_AGENT}":${JSON.stringify(entry(REVIEWER_AGENT))},"constructor":${JSON.stringify(entry("asi-review-validator"))}}` }), /reserved map key/],
+      ["a prototype built-in name", raw({ builtins: JSON.stringify([...CONTRACT.deniedBuiltins, "prototype"]) }), /reserved map key/],
+      // A malformed CONTRACT is a refusal in its own right, never an empty allowlist that blesses an empty record.
+      ["an empty contract", readiness(), /the measured readiness contract plugins set is empty/, { plugins: [], agents: [], deniedBuiltins: [] }],
+    ];
+    for (const [label, value, cause, contract] of rows) {
+      const result = leaf.validateReadinessRecord(value, (contract ?? CONTRACT) as any);
+      expect(`${label}:${typeof result}`).toBe(`${label}:string`);
+      expect(`${label}:${cause.test(result as string)}`).toBe(`${label}:true`);
+    }
+    // Positive control: the complete inventory is accepted, and so is a contract whose MEMBERS are the same set in a
+    // different order (order carries no meaning; membership is exact).
+    expect(typeof leaf.validateReadinessRecord(readiness(), CONTRACT)).not.toBe("string");
+    const reordered = {
+      plugins: CONTRACT.plugins.slice().reverse(),
+      agents: CONTRACT.agents.slice().reverse(),
+      deniedBuiltins: CONTRACT.deniedBuiltins.slice().reverse(),
+    };
+    expect(typeof leaf.validateReadinessRecord(readiness(), reordered)).not.toBe("string");
+    // The builder takes the SAME contract, so it cannot emit a record the validator would refuse.
+    const incomplete = leaf.buildReadinessRecord(
+      GENERATION,
+      { configSha256: CONFIG, plugins: plugins, agents: { [REVIEWER_AGENT]: entry(REVIEWER_AGENT) }, deniedBuiltins: CONTRACT.deniedBuiltins },
+      CONTRACT,
+    );
+    expect(typeof incomplete).toBe("string");
+    expect(incomplete).toContain("agent set is not the measured exact set");
+  });
+
+  /**
+   * S2A-4a fix-1 BLOCKER 2: v1 keys are CANONICAL spellings, because only our launcher and plugin write these records.
+   * A key carrying a backslash escape is refused at ANY depth, which makes the duplicate comparison exact at every depth
+   * (raw spelling == decoded name). Escapes inside string VALUES stay legal.
+   */
+  test("R11: escaped keys are refused at every depth; duplicates are detected at every depth; value escapes pass", async () => {
+    const leaf = await loadLeaf();
+    const PLUGINS = JSON.stringify(readiness().plugins);
+    const AGENTS = JSON.stringify(measuredAgents());
+    const BUILTINS = JSON.stringify(CONTRACT.deniedBuiltins);
+    const ENTRY = JSON.stringify(entry(REVIEWER_AGENT));
+    /** Complete raw v1 bytes with one fragment replaced, so every row differs from the accepted bytes in one place only. */
+    const raw = (fragments: { schema?: string; plugins?: string; agents?: string; builtins?: string; version?: string } = {}) =>
+      `{${fragments.schema ?? '"schemaVersion"'}:1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":${fragments.version ?? '"2.3.2"'},"configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
+    const rows: Array<[string, string, RegExp]> = [
+      // ESCAPED KEYS at each depth: top level, plugin map, agent map, inside an agent entry.
+      ["an escaped TOP-LEVEL key", raw({ schema: '"schema\\u0056ersion"' }), /key with a backslash escape/],
+      ["an escaped NESTED plugin key", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy\\u002ets":"${CONFIG}"}` }), /key with a backslash escape/],
+      ["an escaped NESTED agent key", raw({ agents: `{"asi-review-r\\u0069sk":${ENTRY},"asi-review-resilience":${JSON.stringify(entry("asi-review-resilience"))}}` }), /key with a backslash escape/],
+      ["an escaped key INSIDE an agent entry", raw({ agents: `{"${REVIEWER_AGENT}":{"pro\\u0076iderID":"openai","id":"gpt-5.6-sol","variant":"high","promptSha256":"${MANIFEST}"}}` }), /key with a backslash escape/],
+      // DUPLICATES at each depth: top level (already covered in R5), plugin map, agent map, agent entry.
+      ["a duplicate key in the plugin map", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}"}` }), /carries a duplicate key/],
+      ["a duplicate key in the agent map", raw({ agents: `{"${REVIEWER_AGENT}":${ENTRY},"${REVIEWER_AGENT}":${ENTRY}}` }), /carries a duplicate key/],
+      ["a duplicate key inside an agent entry", raw({ agents: `{"${REVIEWER_AGENT}":{"providerID":"openai","providerID":"openai","id":"gpt-5.6-sol","variant":"high","promptSha256":"${MANIFEST}"}}` }), /carries a duplicate key/],
+      // A name that COLLIDES only after decoding: with canonical spelling required, the escaped twin is refused outright.
+      ["a nested escape that collides with a plain twin", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}","lib/reviewer-isolation-policy\\u002ets":"${CONFIG}"}` }), /key with a backslash escape/],
+      // ARRAYS OF OBJECTS: the scan walks them too, so an escaped or repeated key inside an array element is caught as well.
+      ["an escaped key inside an OBJECT IN AN ARRAY", raw({ builtins: `[{"${CONTRACT.deniedBuiltins[0]}\\u0031":1}]` }), /key with a backslash escape/],
+      ["a duplicate key inside an OBJECT IN AN ARRAY", raw({ builtins: `[{"a":1,"a":2}]` }), /carries a duplicate key/],
+    ];
+    for (const [label, text, cause] of rows) {
+      const result = leaf.validateReadinessRecord(text, CONTRACT);
+      expect(`${label}:${typeof result}`).toBe(`${label}:string`);
+      expect(`${label}:${cause.test(result as string)}`).toBe(`${label}:true`);
+    }
+    // Positive control 1: the plain complete bytes are accepted, so each refusal above is about its own injection.
+    expect(typeof leaf.validateReadinessRecord(raw(), CONTRACT)).not.toBe("string");
+    // Positive control 2: a legal escape inside a string VALUE (newline and quote in the version) still passes, because
+    // the canonical-spelling rule is about KEYS only and never refuses an ordinary value.
+    const valueEscapes = raw({ version: JSON.stringify('v2.3.2\n"release"') });
+    expect(valueEscapes).toContain("\\n");
+    expect(valueEscapes).toContain('\\"');
+    expect(typeof leaf.validateReadinessRecord(valueEscapes, CONTRACT)).not.toBe("string");
+  });
+
+  test("R9: the warm-up identity predicate matches ONLY the configured agent and ITS measured binding", async () => {
+    const leaf = await loadLeaf();
+    const configured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), promptSha256: MANIFEST } };
+    const eventFor = (agent: string, model: unknown) => contextEvent({ agent, model });
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT)), configured)).toBe(true);
+    // R9 fix-1: the `provider/model:variant` suffix rendering of the SAME identity also matches, because the parser
+    // normalizes the `:variant` suffix carried inside the id into the variant (the warm-up adapter relies on that).
+    const suffixModel = `${measured(REVIEWER_AGENT).id}:${measured(REVIEWER_AGENT).variant}`;
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: measured(REVIEWER_AGENT).providerID, id: suffixModel }), configured)).toBe(true);
+    // Positive control for the normalization: a suffix with a DIFFERENT variant is a mismatch, so the suffix is read.
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: measured(REVIEWER_AGENT).providerID, id: `${measured(REVIEWER_AGENT).id}:other` }), configured)).toBe(false);
+    // ...and an OMITTED event variant matches a NULL expected variant (absence is one value, not a wildcard).
+    const nullConfigured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), variant: null, promptSha256: MANIFEST } };
+    const { providerID: nullProvider, id: nullId } = measured(REVIEWER_AGENT);
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId }), nullConfigured)).toBe(true);
+    // ...while an omitted variant does NOT match a nonempty expected one, and a nonempty one does not match null.
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId }), configured)).toBe(false);
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT)), nullConfigured)).toBe(false);
+    // Each identity component differs in turn: provider, model id, another variant, an ABSENT variant, an empty one.
+    const { providerID, id, variant } = measured(REVIEWER_AGENT);
+    const models: Array<[string, Record<string, unknown>]> = [
+      ["a different providerID", { providerID: "opencode-go", id, variant }],
+      ["a different model id", { providerID, id: "gpt-4.1", variant }],
+      ["a different variant", { providerID, id, variant: variant === "max" ? "high" : "max" }],
+      ["an absent variant", { providerID, id }],
+      ["an empty variant", { providerID, id, variant: "" }],
+    ];
+    for (const [label, model] of models) expect(`${label}:${leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, model), configured)}`).toBe(`${label}:false`);
+    // Another of the six, INTERNALLY CONSISTENT as a pair, still fails against the configured warm-up agent.
+    expect(leaf.REVIEWER_IDENTITIES).toHaveLength(6); // positive control: the six are really swept
+    for (const identity of leaf.REVIEWER_IDENTITIES as Array<{ agent: string; providerID: string; model: string; variant: string | null }>) {
+      const own = { agent: identity.agent, binding: { providerID: identity.providerID, id: identity.model, variant: identity.variant, promptSha256: MANIFEST } };
+      const ownEvent = eventFor(identity.agent, { providerID: identity.providerID, id: identity.model, ...(identity.variant === null ? {} : { variant: identity.variant }) });
+      expect(`${identity.agent}:${leaf.matchesWarmupIdentity(ownEvent, own)}`).toBe(`${identity.agent}:true`);
+      expect(`${identity.agent}:${leaf.matchesWarmupIdentity(ownEvent, configured)}`).toBe(`${identity.agent}:${identity.agent === REVIEWER_AGENT}`);
+    }
+    // The name alone is not authority, in either direction.
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured("asi-review-validator")), configured)).toBe(false);
+    expect(leaf.matchesWarmupIdentity(eventFor("asi-review-validator", measured(REVIEWER_AGENT)), configured)).toBe(false);
+    // A malformed expectation or event is false, never a throw.
+    const good = eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT));
+    const malformed: Array<[unknown, unknown]> = [
+      [undefined, configured],
+      [good, undefined],
+      [good, { agent: REVIEWER_AGENT }],
+      [good, { agent: REVIEWER_AGENT, binding: { providerID: "openai", id: "gpt-5.6-sol" } }],
+      [eventFor(REVIEWER_AGENT, undefined), configured],
+      [eventFor(REVIEWER_AGENT, "openai/gpt-5.6-sol:high"), configured],
+    ];
+    for (const [event, expected] of malformed) expect(leaf.matchesWarmupIdentity(event, expected)).toBe(false);
+  });
+});

@@ -587,3 +587,341 @@ export function createIsolationGuard(options: IsolationGuardOptions = {}): Isola
     },
   };
 }
+
+// ── S2A-4: launcher warm-up and staged readiness (pure, UNWIRED) ────────────────────────────────────────────────────
+// These helpers only PARSE, BUILD and COMPARE: no environment, filesystem, clock or network, and no entry point calls
+// them yet (S2A-4a). The three generation fields always arrive as caller-validated arguments, never re-derived here.
+
+/** The ONE warm-up prompt literal, byte-equal to what the trusted launcher sends. */
+export const WARMUP_MARKER = "q178-reviewer-warm-up/v1";
+
+/** The launcher-written generation binding a warm-up session is authenticated against. */
+export interface WarmupBindingRecord { schemaVersion: 1; startID: string; manifestSha256: string; sessionID: string }
+
+/** One measured reviewer agent as the staged record states it; `null` variant means the config declares none. */
+export interface ReadinessAgentBinding { providerID: string; id: string; variant: string | null; promptSha256: string }
+
+/** One complete staged readiness record (`readiness-staging/<startID>.json`), closed v1 key set. */
+export interface ReadinessRecord {
+  schemaVersion: 1; startID: string; manifestSha256: string; opencodeVersion: string; configSha256: string;
+  plugins: Record<string, string>; agents: Record<string, ReadinessAgentBinding>; deniedBuiltins: string[];
+}
+
+/** The three generation fields, supplied from CALLER-VALIDATED values (handoff, launcher env), never from here. */
+export interface ReadinessGeneration { startID: string; manifestSha256: string; opencodeVersion: string }
+
+/** The measured body of a staged record: copied from the validated manifest, never re-derived. */
+export interface ReadinessBody {
+  configSha256: string; plugins: Record<string, string>;
+  agents: Record<string, ReadinessAgentBinding>; deniedBuiltins: readonly string[];
+}
+
+/**
+ * The MEASURED contract a staged record is validated against: the exact plugin relative path set, the six reviewer
+ * agent IDs and the exact denied built-in ID set, as the installer and launcher independently bind them. It is an
+ * explicit parameter, never a default derived here — the validator has no ambient inventory of its own, so a record can
+ * only be accepted against an inventory the caller states.
+ */
+export interface ReadinessContract {
+  plugins: readonly string[];
+  agents: readonly string[];
+  deniedBuiltins: readonly string[];
+}
+
+const WARMUP_BINDING_KEYS: readonly string[] = ["manifestSha256", "schemaVersion", "sessionID", "startID"];
+const READINESS_KEYS: readonly string[] = [
+  "agents", "configSha256", "deniedBuiltins", "manifestSha256", "opencodeVersion", "plugins", "schemaVersion", "startID",
+];
+const READINESS_AGENT_KEYS: readonly string[] = ["id", "promptSha256", "providerID", "variant"];
+const READINESS_MAX_BYTES = 65536;
+
+/**
+ * Structural scan of the raw bytes for every object key at each depth: `JSON.parse` silently keeps only the last of two
+ * identical keys, so a duplicate is visible only here. It also flags any key written with a backslash escape and reports
+ * the top-level key list. Returns null for text it cannot walk (defensive; it runs after a successful parse).
+ *
+ * v1 CONTRACT — CANONICAL KEY SPELLING (S2A-4a fix-1, BLOCKER 2): only our own launcher and plugin write these records,
+ * and both emit keys through `JSON.stringify`, which never escapes a plain ASCII key. A key carrying a backslash escape
+ * is therefore out-of-contract at ANY depth and is refused rather than decoded. With that rule the raw spelling IS the
+ * decoded name, so the duplicate comparison is exact instead of comparing two spellings of one name.
+ */
+function scanJsonObjectKeys(text: string): { topLevel: string[]; duplicate: boolean; escapedKey: boolean } | null {
+  const stack: Array<{ object: boolean; keys: Set<string> }> = [];
+  const topLevel: string[] = [];
+  let duplicate = false;
+  let escapedKey = false;
+  let expectKey = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '"') {
+      let end = index + 1;
+      let value = "";
+      let escaped = false;
+      while (end < text.length && text[end] !== '"') {
+        if (text[end] === "\\") escaped = true;
+        const step = text[end] === "\\" ? 2 : 1;
+        value += text.slice(end, end + step);
+        end += step;
+      }
+      if (end >= text.length) return null;
+      const top = stack[stack.length - 1];
+      if (expectKey && top?.object) {
+        if (escaped) escapedKey = true;
+        if (top.keys.has(value)) duplicate = true;
+        top.keys.add(value);
+        if (stack.length === 1) topLevel.push(value);
+        expectKey = false;
+      }
+      index = end;
+    } else if (char === "{" || char === "[") {
+      stack.push({ object: char === "{", keys: new Set() });
+      expectKey = char === "{";
+    } else if (char === "}" || char === "]") {
+      stack.pop();
+      expectKey = false;
+    } else if (char === "," && stack.length > 0) {
+      expectKey = stack[stack.length - 1]!.object;
+    }
+  }
+  return { topLevel, duplicate, escapedKey };
+}
+
+/** Closed key set, with escapes and duplicates refused at EVERY depth: an extra, repeated or re-spelled key is never ignored. */
+function closedKeySetRefusal(text: string, expected: readonly string[], what: string): string | null {
+  const scan = scanJsonObjectKeys(text);
+  if (scan === null) return `${what} cannot be scanned`;
+  if (scan.escapedKey) return `${what} carries a key with a backslash escape (v1 keys are canonical spellings)`;
+  if (scan.duplicate) return `${what} carries a duplicate key`;
+  if (JSON.stringify(scan.topLevel.slice().sort()) !== JSON.stringify(expected.slice().sort())) return `${what} does not carry the exact v1 key set`;
+  return null;
+}
+
+/**
+ * Names that JavaScript treats specially on an object, so a map entry with one of them would either mutate the rebuilt
+ * object's prototype or collide with a built-in member. They are refused outright at every map position of a record.
+ */
+const RESERVED_MAP_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+
+/**
+ * EXACT SET equality: every measured member present, no extra, no missing. Order carries no meaning, so both sides are
+ * de-duplicated and sorted; membership is exact. An empty measured set is a contract refusal before it reaches here.
+ */
+function exactSetRefusal(actual: readonly string[], expected: readonly string[], what: string): string | null {
+  const left = Array.from(new Set(actual)).sort();
+  const right = Array.from(new Set(expected)).sort();
+  return JSON.stringify(left) === JSON.stringify(right) ? null : `${what} is not the measured exact set`;
+}
+
+/**
+ * The measured contract itself must be usable: three nonempty string lists, each free of empties, reserved map keys and
+ * duplicates. A malformed contract is a refusal, never an empty allowlist that would accept an empty record.
+ */
+function contractRefusal(contract: unknown): string | null {
+  if (!isRecord(contract)) return "the measured readiness contract is missing";
+  for (const field of ["plugins", "agents", "deniedBuiltins"] as const) {
+    const members = contract[field];
+    if (!Array.isArray(members) || members.length === 0) return `the measured readiness contract ${field} set is empty`;
+    for (const member of members) {
+      if (typeof member !== "string" || member.length === 0) return `the measured readiness contract ${field} set carries an empty member`;
+      if (RESERVED_MAP_KEYS.includes(member)) return `the measured readiness contract ${field} set carries a reserved map key`;
+    }
+    if (new Set(members).size !== members.length) return `the measured readiness contract ${field} set carries a duplicate`;
+  }
+  return null;
+}
+
+/** A rebuilt map whose own members can never reach an object prototype, whatever key the record used. */
+function nullPrototypeMap<V>(entries: ReadonlyArray<readonly [string, V]>): Record<string, V> {
+  const out = Object.create(null) as Record<string, V>;
+  for (const [key, value] of entries) out[key] = value;
+  return out;
+}
+
+/**
+ * A lowercase hex string of exactly `width` characters (null otherwise), and a nonempty string (null otherwise).
+ */
+const hexOfWidth = (value: unknown, width: number): string | null =>
+  typeof value === "string" && value.length === width && /^[a-f0-9]+$/.test(value) ? value : null;
+const nonEmptyString = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+
+/**
+ * Canonical RELATIVE path: nonempty, not absolute, no backslash, already normalized. Anything else is null rather than
+ * normalized, so `../x`, `/x`, `./x` and `a//b` can never be accepted as distinct aliases of one file.
+ */
+function relativePathForm(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 1024) return null;
+  if (posix.isAbsolute(value) || value.includes("\\")) return null;
+  if (posix.normalize(value) !== value) return null;
+  return value.split("/").some((segment) => segment === "" || segment === "." || segment === "..") ? null : value;
+}
+
+/**
+ * Parses the launcher's binding record bytes: the typed value or a refusal string, never a default and never a throw.
+ * The record is rebuilt field by field, so a prototype or extra key cannot reach the caller.
+ */
+export function parseWarmupBindingRecord(bytes: unknown): WarmupBindingRecord | string {
+  if (typeof bytes !== "string") return "the warm-up binding record bytes are missing";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes);
+  } catch {
+    return "the warm-up binding record is not valid JSON";
+  }
+  if (!isRecord(parsed)) return "the warm-up binding record is not a JSON object";
+  const keyRefusal = closedKeySetRefusal(bytes, WARMUP_BINDING_KEYS, "the warm-up binding record");
+  if (keyRefusal) return keyRefusal;
+  if (parsed.schemaVersion !== 1) return "the warm-up binding record is not schema version 1";
+  const startID = hexOfWidth(parsed.startID, 32);
+  const manifestSha256 = hexOfWidth(parsed.manifestSha256, 64);
+  const sessionID = typeof parsed.sessionID === "string" && SESSION_ID_RE.test(parsed.sessionID) ? parsed.sessionID : null;
+  if (startID === null) return "the warm-up binding start ID is not 32 lowercase hex";
+  if (manifestSha256 === null) return "the warm-up binding manifest digest is not 64 lowercase hex";
+  if (sessionID === null) return "the warm-up binding session ID is not 1-64 [A-Za-z0-9_-] characters";
+  return { schemaVersion: 1, startID, manifestSha256, sessionID };
+}
+
+/**
+ * Validates a staged readiness record given either its BYTES or an already-parsed object, against the MEASURED contract
+ * (`contract`). Both forms are serialized and re-parsed, so the duplicate-key scan and the 64 KiB BYTE cap apply
+ * identically — an object can never smuggle a field the bytes could not express.
+ *
+ * Inventory (S2A-4a fix-1, BLOCKER 1): the three measured inventories are compared for EXACT SET equality against the
+ * contract — every member present, none missing, none extra — and that comparison happens BEFORE the record is rebuilt.
+ * An empty map or an empty denied set therefore refuses, and an unmeasured plugin path, agent row or built-in ID never
+ * passes just because it happens to be well formed. Reserved map keys (`__proto__`, `constructor`, `prototype`) are
+ * refusals at every map position, and the rebuilt maps have a null prototype so no supplied key can reach one.
+ */
+export function validateReadinessRecord(value: unknown, contract: ReadinessContract): ReadinessRecord | string {
+  const contractFailure = contractRefusal(contract);
+  if (contractFailure) return contractFailure;
+  let text: string | undefined;
+  if (typeof value === "string") text = value;
+  else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      return "the staged readiness record cannot be serialized";
+    }
+  }
+  if (typeof text !== "string" || text.length === 0) return "the staged readiness record bytes are missing";
+  if (Buffer.byteLength(text, "utf8") > READINESS_MAX_BYTES) return "the staged readiness record exceeds 64 KiB";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return "the staged readiness record is not valid JSON";
+  }
+  if (!isRecord(parsed)) return "the staged readiness record is not a JSON object";
+  const keyRefusal = closedKeySetRefusal(text, READINESS_KEYS, "the staged readiness record");
+  if (keyRefusal) return keyRefusal;
+  if (parsed.schemaVersion !== 1) return "the staged readiness record is not schema version 1";
+  const startID = hexOfWidth(parsed.startID, 32);
+  const manifestSha256 = hexOfWidth(parsed.manifestSha256, 64);
+  const configSha256 = hexOfWidth(parsed.configSha256, 64);
+  const opencodeVersion = nonEmptyString(parsed.opencodeVersion);
+  if (startID === null) return "the staged readiness start ID is not 32 lowercase hex";
+  if (manifestSha256 === null) return "the staged readiness manifest digest is not 64 lowercase hex";
+  if (configSha256 === null) return "the staged readiness config digest is not 64 lowercase hex";
+  if (opencodeVersion === null) return "the staged readiness OpenCode version is empty";
+  if (!isRecord(parsed.plugins)) return "the staged readiness plugin map is not an object";
+  const pluginPairs: Array<readonly [string, string]> = [];
+  for (const [path, digest] of Object.entries(parsed.plugins)) {
+    if (RESERVED_MAP_KEYS.includes(path)) return "a staged readiness plugin key is a reserved map key";
+    const canonical = relativePathForm(path);
+    if (canonical === null) return "a staged readiness plugin path is not an exact relative path";
+    const sha = hexOfWidth(digest, 64);
+    if (sha === null) return "a staged readiness plugin digest is not 64 lowercase hex";
+    pluginPairs.push([canonical, sha]);
+  }
+  if (!isRecord(parsed.agents)) return "the staged readiness agent map is not an object";
+  const agentPairs: Array<readonly [string, ReadinessAgentBinding]> = [];
+  for (const [agent, raw] of Object.entries(parsed.agents)) {
+    // The agent key is an exact configured reviewer ID, never a wildcard, a reserved map key or an unknown row.
+    if (RESERVED_MAP_KEYS.includes(agent)) return "a staged readiness agent key is a reserved map key";
+    if (!REVIEWER_REQUIRED_AGENTS.includes(agent)) return "a staged readiness agent key is not a reviewer identity";
+    if (!isRecord(raw)) return "a staged readiness agent entry is not an object";
+    const entryKeys = Object.keys(raw).sort();
+    if (JSON.stringify(entryKeys) !== JSON.stringify(READINESS_AGENT_KEYS.slice().sort())) {
+      return "a staged readiness agent entry is not the exact v1 set";
+    }
+    const providerID = nonEmptyString(raw.providerID);
+    const id = nonEmptyString(raw.id);
+    const promptSha256 = hexOfWidth(raw.promptSha256, 64);
+    const variant = raw.variant;
+    if (providerID === null) return "a staged readiness agent provider is empty";
+    if (id === null) return "a staged readiness agent model id is empty";
+    // Absence has exactly ONE encoding: `null`. A missing key and an explicit "" are both refusals.
+    if (!(variant === null || (typeof variant === "string" && variant.length > 0))) return "a staged readiness agent variant is neither null nor a nonempty string";
+    if (promptSha256 === null) return "a staged readiness agent prompt digest is not 64 lowercase hex";
+    agentPairs.push([agent, { providerID, id, variant, promptSha256 }]);
+  }
+  if (!Array.isArray(parsed.deniedBuiltins)) return "the staged readiness built-in set is not an array";
+  const builtinNames: string[] = [];
+  for (const name of parsed.deniedBuiltins) {
+    const builtin = nonEmptyString(name);
+    if (builtin === null) return "a staged readiness built-in name is empty";
+    if (RESERVED_MAP_KEYS.includes(builtin)) return "a staged readiness built-in name is a reserved map key";
+    if (builtinNames.includes(builtin)) return "the staged readiness built-in set carries a duplicate";
+    builtinNames.push(builtin);
+  }
+  // BLOCKER 1: the closed v1 inventory is an EXACT SET equality against the measured contract, checked before any of it
+  // is rebuilt into the returned record. A missing member and an extra member are the same refusal.
+  const pluginRefusal = exactSetRefusal(pluginPairs.map(([path]) => path), contract.plugins, "the staged readiness plugin set");
+  if (pluginRefusal) return pluginRefusal;
+  const agentRefusal = exactSetRefusal(agentPairs.map(([agent]) => agent), contract.agents, "the staged readiness agent set");
+  if (agentRefusal) return agentRefusal;
+  const builtinRefusal = exactSetRefusal(builtinNames, contract.deniedBuiltins, "the staged readiness built-in set");
+  if (builtinRefusal) return builtinRefusal;
+  return {
+    schemaVersion: 1, startID, manifestSha256, opencodeVersion, configSha256,
+    plugins: nullPrototypeMap(pluginPairs),
+    agents: nullPrototypeMap(agentPairs),
+    deniedBuiltins: builtinNames,
+  };
+}
+/**
+ * Builds one staged readiness record from the three CALLER-VALIDATED generation fields and the measured body, then
+ * validates it THROUGH the same contract check the validator applies — so the builder cannot produce a record the
+ * validator would refuse. The builder never reads `process.env`, so no ambient variable can supply a generation field.
+ */
+export function buildReadinessRecord(
+  generation: ReadinessGeneration,
+  body: ReadinessBody,
+  contract: ReadinessContract,
+): ReadinessRecord | string {
+  return validateReadinessRecord({
+    schemaVersion: 1,
+    startID: generation.startID,
+    manifestSha256: generation.manifestSha256,
+    opencodeVersion: generation.opencodeVersion,
+    configSha256: body.configSha256,
+    plugins: body.plugins,
+    agents: body.agents,
+    deniedBuiltins: body.deniedBuiltins,
+  }, contract);
+}
+
+/** The configured warm-up agent and ITS measured binding. `promptSha256` is declarative: no event carries it. */
+export interface WarmupIdentityExpectation {
+  agent: string;
+  binding: { providerID: string; id: string; variant: string | null; promptSha256?: string };
+}
+
+/**
+ * Exact warm-up identity: the event's agent MUST equal the configured agent AND its effective model must equal THAT
+ * agent's measured binding — never "the binding of whichever agent the event names", or another of the six would
+ * qualify. An absent event variant is `null` and never matches a nonempty expected variant; malformed input is false.
+ */
+export function matchesWarmupIdentity(event: unknown, expected: unknown): boolean {
+  if (!isRecord(event) || !isRecord(expected)) return false;
+  if (typeof expected.agent !== "string") return false;
+  const binding = expected.binding;
+  if (!isRecord(binding)) return false;
+  const { providerID, id, variant } = binding;
+  if (typeof providerID !== "string" || typeof id !== "string") return false;
+  if (!(variant === null || typeof variant === "string")) return false;
+  if (event.agent !== expected.agent) return false;
+  const actual = parseEffectiveModel(event.model);
+  if (!actual) return false;
+  return actual.providerID === providerID && actual.model === id && actual.variant === variant;
+}
