@@ -35,6 +35,142 @@ const POOL = "TESTPOOLKEY-do-not-log-q178-4b2e";
 const SEED = createHash("sha256").update("TESTSEED-do-not-log-q178-s2a2").digest();
 const SEED_HEX = SEED.toString("hex");
 
+// ── S2A-4b-2a-2 harness: the fixed warm-up HTTP double the fake nono / recorder runs ─────────────────────────────────
+// It binds ONLY 127.0.0.1:4198 and serves the pinned five-request sequence the 2a-1 driver consumes. `mode` selects a
+// failure shape (`queued`, `generic`, `short`) and `no-handoff` is handled by the tail (no listener at all). The double
+// records every request so a test can prove the sequence ran and stopped. It is a TEST double, never a production path.
+const STUB_START = "e".repeat(32);
+const STUB_PASSWORD = "ab".repeat(32);
+const SERVE_STUB = `
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+log_path = sys.argv[1]
+mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
+gate = sys.argv[3] if len(sys.argv) > 3 else ""
+SESSION = "ses_warmup-1"
+STOP = "reviewer isolation stopped: launcher warm-up"
+# B2: the server records the NAMES (never the values) of the environment it was handed, so the harness can prove a
+# credential slot is absent without ever printing it.
+with open(log_path + ".env", "w", encoding="utf-8") as envlog:
+    for key in sorted(os.environ):
+        envlog.write(key + "\\n")
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def log_message(self, *args):
+        return
+    def _verdict(self):
+        # B4: the response is DECIDED by the Authorization actually received. Only a REDACTED verdict is recorded: the
+        # scheme and MATCH/MISMATCH/ABSENT, never the credential. The expected value is a fixed synthetic Basic value the
+        # fixed stub route uses; the real-bootstrap route only requires SOME Basic credential to have arrived.
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Basic "):
+            scheme = "Basic"
+            verdict = "MATCH" if auth[len("Basic "):] == expected else "MISMATCH"
+        elif auth == "":
+            scheme, verdict = "none", "ABSENT"
+        else:
+            scheme, verdict = auth.split(" ", 1)[0], "UNKNOWN-SCHEME"
+        return scheme, verdict
+    def _serve(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        scheme, verdict = self._verdict()
+        binding = "-"
+        if self.command == "POST" and self.path == "/api/session/" + SESSION + "/prompt":
+            # Binding presence is part of the oracle: a driver that published nothing cannot pass.
+            binding = "PRESENT" if os.path.isfile(binding_path) else "ABSENT"
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write("|".join([self.command, self.path, scheme, verdict, binding]) + "\\n")
+        if scheme != "Basic" or (expected and verdict != "MATCH"):
+            # No credential, a wrong one, or a non-Basic scheme gets 401 whatever the plan says: a scripted success can
+            # never be observed on an unauthenticated request, so the positive path is credential-contingent.
+            payload = b'{"message":"unauthorized"}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        status, payload, extra = 404, b'{"message":"no session"}', 0
+        prompt = "/api/session/" + SESSION + "/prompt"
+        session = "/api/session/" + SESSION
+        if self.command == "POST" and self.path == prompt and mode == "hold":
+            # 3c: the prompt response is HELD at a bounded gate until the test releases it. The test therefore observes
+            # the run while the driver is still inside the warm-up driver call - the only window where the launcher is
+            # provably serving and holding the lock. In 2a-2 these rows do NOT distinguish a forwarded signal from the
+            # ordinary shutdown TERM (both reach the same child after the driver returns); the trap-origin oracle is
+            # carried to 2b, where a signal must veto publication. Bounded, so a hung test cannot wait forever.
+            open(gate + ".entered", "w", encoding="utf-8").close()
+            import time as _time
+            _deadline = _time.monotonic() + 30
+            while not os.path.exists(gate) and _time.monotonic() < _deadline:
+                _time.sleep(0.02)
+            with open(log_path, "a", encoding="utf-8") as released:
+                released.write("|".join([self.command, self.path, scheme, verdict, "RELEASED"]) + "\\n")
+            status, payload = 200, b'{"id":"msg_1"}'
+        elif self.command == "GET" and self.path == "/api/info":
+            status, payload = 200, b'{"version":"2.3.2"}'
+        elif self.command == "POST" and self.path == "/api/session":
+            status, payload = 200, ('{"id":"' + SESSION + '"}').encode()
+        elif self.command == "POST" and self.path == prompt:
+            if mode == "queued":
+                status, payload = 200, b'{"id":"msg_1"}'
+            elif mode == "generic":
+                status, payload = 500, b'{"message":"UnknownError"}'
+            else:
+                status, payload = 500, ('{"message":"' + STOP + '"}').encode()
+                if mode == "short":
+                    extra = 4096
+        elif self.command == "DELETE" and self.path == session:
+            status, payload = 204, b""
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload) + extra))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+    do_GET = _serve
+    do_POST = _serve
+    do_DELETE = _serve
+HTTPServer_READY = log_path + ".ready"
+_server = HTTPServer(("127.0.0.1", 4198), H)
+with open(log_path + ".pid", "w", encoding="utf-8") as pidfile:
+    pidfile.write(str(os.getpid()) + "\\n")
+open(HTTPServer_READY, "w", encoding="utf-8").close()
+_server.serve_forever()
+`;
+function writeServeStub(home: string, options: { expectFixedCredential?: boolean; wrongCredential?: boolean } = {}): { script: string; log: string } {
+  const script = join(home, "serve-stub.py");
+  const log = join(home, "serve-stub.log");
+  // B4: `expected` is the fixed synthetic Basic value the FIXED stub route matches exactly. For the real-bootstrap route
+  // the double cannot know the bootstrap-derived password, so it is empty and only "a Basic credential arrived" is
+  // required — the exact-value proof for that route lives in describe X, where the derivation is known.
+  // `wrongCredential` forces a DIFFERENT expectation, proving the positive path is contingent on the real credential.
+  const expectedValue = options.wrongCredential === true
+    ? Buffer.from("opencode:not-the-frame-password").toString("base64")
+    : Buffer.from(`opencode:${STUB_PASSWORD}`).toString("base64");
+  const expected = options.expectFixedCredential === false ? "" : expectedValue;
+  const binding = join(home, ".local/share/opencode-v2-reviewer/control/warmup", `${STUB_START}.binding.json`);
+  writeFileSync(script, `expected = ${JSON.stringify(expected)}\nbinding_path = ${JSON.stringify(binding)}\n${SERVE_STUB}`);
+  chmodSync(script, 0o600);
+  writeFileSync(log, "");
+  chmodSync(log, 0o600);
+  return { script, log };
+}
+/** The fake-nono tail: emit the ONE framed handoff on fd 9, close it, then run the committed HTTP double. */
+function serveStubTail(home: string, stub: { script: string; log: string }, mode = "ok", gate = ""): string {
+  if (mode === "no-handoff") return "exec 9>&- || true\nexit 0";
+  const anchor = join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
+  const args = gate === "" ? `"${mode}"` : `"${mode}" "${gate}"`;
+  return [
+    `digest=$(sha256sum "${anchor}" | cut -d' ' -f1) || exit 8`,
+    `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
+    "exec 9>&-",
+    `exec "/usr/bin/python3" "${stub.script}" "${stub.log}" ${args}`,
+  ].join("\n");
+}
+
 // PART A harness: every fixture (file AND directory) states its own mode, so this focused suite must produce the same
 // result regardless of the invoking umask. Set Q178_TEST_UMASK=0002 (octal) to prove that from one environment; the
 // child launchers inherit the forced umask, and no fixture relies on it.
@@ -46,6 +182,18 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) {
   const proc = Bun.spawnSync(cmd, { cwd: opts.cwd, env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, ...opts.env }, stdin: "ignore" });
   return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString(), outBytes: Buffer.from(proc.stdout), errBytes: Buffer.from(proc.stderr) };
+}
+
+/**
+ * 3b: a serve-path SUCCESS control ends in the ONE publication refusal. Asserting the code alone cannot tell that
+ * contract apart from any other exit-8 path (a warm-up failure, a pipe diagnostic, a dispatch refusal), so every such
+ * control asserts the EXACT sentence as well. The result object is returned unchanged, so each row keeps its own
+ * argv/log/state assertions.
+ */
+function expectPublished<T extends { code: number; err: string }>(result: T): T {
+  expect(result.code).toBe(8);
+  expect(result.err).toContain("no S2a readiness record is published");
+  return result;
 }
 
 /**
@@ -1007,6 +1155,12 @@ function fixture(name: string, options: {
   /** S2A-3: entries planted in readiness/ and readiness-staging/ (files 0600, directories 0700, dangling symlinks). */
   readinessEntries?: Record<string, "file" | "dir" | "symlink">;
   stagingEntries?: Record<string, "file" | "dir" | "symlink">;
+  /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
+  serveStubGate?: string;
+  /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
+  serveStubMode?: "ok" | "queued" | "generic" | "short" | "no-handoff" | "hold";
+  /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
+  serveStubWrongCredential?: boolean;
 } = {}): Fixture {
   const home = join(scratch, name);
   const realRoot = join(home, ".local/share/opencode-v2-reviewer");
@@ -1048,7 +1202,12 @@ function fixture(name: string, options: {
   if (!options.noBinary) {
     const binTarget = join(binDir, "opencode2");
     // The recorder is written BEFORE the manifest, so the manifest binds these exact bytes.
-    const recorder = options.serveRecorder ? `if [ "$1" = "serve" ]; then umask 077; { env | sort; printf 'ARGV: %s\\n' "$*"; } > "${join(home, "server-env.log")}"; exit 0; fi\n` : "";
+    // The recorder runs AFTER the real confined bootstrap, so the double cannot know the derived password: it requires
+    // only that a Basic credential ARRIVED (exact-value proof for that route lives in describe X).
+    const stub = writeServeStub(home, { expectFixedCredential: false });
+    const recorder = options.serveRecorder
+      ? `if [ "$1" = "serve" ]; then umask 077; { env | sort; printf 'ARGV: %s\\n' "$*"; } > "${join(home, "server-env.log")}"; exec "/usr/bin/python3" "${stub.script}" "${stub.log}" "${options.serveStubMode ?? "ok"}"; fi\n`
+      : "";
     writeFileSync(binTarget, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\n${recorder}exit 0\n`);
     chmodSync(binTarget, 0o755);
     if (options.aliasedBinary) {
@@ -1172,7 +1331,14 @@ function fixture(name: string, options: {
   const fakeNono = join(home, "nono");
   // `$*` is flattened to one line: the sandboxed wrapper is a multi-line literal, and a raw echo would split the
   // recorded argv. The environment dump follows, so both argv and env are inspectable.
-  const tail = options.passThroughNono ? `while [ "$#" -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done\nexec "$@"\n` : "exit 0\n";
+  // S2A-4b-2a-2: every non-pass-through fixture now tails with the ONE framed handoff line on fd 9 plus the fixed HTTP
+  // double, because the serve path calls the driver after listen. A refusal that happens BEFORE the spawn still leaves
+  // `nono.log` absent (the fake nono is never invoked), so the zero-spawn assertions keep their meaning. `no-handoff`
+  // withholds the line so the handoff-failure path has a fixture.
+  const stub = writeServeStub(home, { expectFixedCredential: !options.passThroughNono, wrongCredential: options.serveStubWrongCredential === true });
+  const tail = options.passThroughNono
+    ? `while [ "$#" -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done\nexec "$@"\n`
+    : `${serveStubTail(home, stub, options.serveStubMode ?? "ok", options.serveStubGate ?? "")}\n`;
   writeFileSync(fakeNono, `#!/bin/sh\n: >> "${join(home, "nono-touched")}"\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\n${tail}`);
   chmodSync(fakeNono, 0o755);
   return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile, serverLog: join(home, "server-env.log") };
@@ -1320,7 +1486,11 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(r.err).toMatch(/127\.0\.0\.1/);
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the default loopback hostname starts.
-    expect(launch(fixture("hostname-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the serve path now drives the warm-up and this slice adds NO commit path, so a verified
+    // warm-up still refuses publication with the unchanged exit-8 sentence. B3: assert the EXACT reason, not the code.
+    const started = launch(fixture("hostname-ok"));
+    expect(started.code).toBe(8);
+    expect(started.err).toContain("no S2a readiness record is published");
   });
 
   test("structural config refusals: no agent map, a missing identity, a non-string variant, a foreign plugin", () => {
@@ -1342,10 +1512,17 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
 
   test("accepts a projection with an empty plugins array: local discovery needs no registration string", () => {
     const f = fixture("no-registration", { configBody: reviewerConfig({ plugins: [] }) });
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): serve drives the warm-up; this slice adds no commit path, so publication still refuses.
+    // B3: the EXACT refusal reason is asserted too, so a bare driver failure cannot pass as the publication refusal.
+    const published = launch(f);
+    expect(published.code).toBe(8);
+    expect(published.err).toContain("no S2a readiness record is published");
     expect(existsSync(f.log)).toBe(true);
     // An ABSENT plugins key is equally fine: discovery scans the directory either way.
-    expect(launch(fixture("no-plugins-key", { configBody: reviewerConfig() })).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): same reason as the row above.
+    const absentKey = launch(fixture("no-plugins-key", { configBody: reviewerConfig() }));
+    expect(absentKey.code).toBe(8);
+    expect(absentKey.err).toContain("no S2a readiness record is published");
   });
 
   test("refuses an unset or unknown {env:NAME} referenced ANYWHERE in the projected config (exhaustive scan)", () => {
@@ -1369,7 +1546,8 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(provided.log)).toBe(false);
     // Positive control: POOL_PROXY_KEY alone is accepted and the server starts.
     const okFixture = fixture("env-ok", { configObject: { agent: allAgents(), plugins: [], provider: { p: { k: "{env:POOL_PROXY_KEY}" } } } });
-    expect(launch(okFixture).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the accepted config reaches the warm-up, which still refuses publication.
+    expectPublished(launch(okFixture));
   });
 
   test("refuses when the reviewer root overlaps the main V2 root in either direction", () => {
@@ -1386,7 +1564,8 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: a disjoint root is accepted and spawns.
     const control = fixture("overlap-control");
-    expect(launch(control).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): it spawns AND warms up, then refuses publication because this slice has no commit path.
+    expectPublished(launch(control));
     expect(existsSync(control.log)).toBe(true);
   });
 
@@ -1439,7 +1618,8 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     writeFileSync(join(credDir, "pool-proxy-key"), `${POOL}\n`);
     chmodSync(join(credDir, "pool-proxy-key"), 0o400); // systemd owns this mode; a 0600 gate here would be wrong
     const r = launch(f, { CREDENTIALS_DIRECTORY: credDir, Q178_REVIEWER_CREDENTIAL_FILE: join(f.home, "credentials/absent") });
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the LoadCredential route is still accepted; publication still refuses in this slice.
+    expectPublished(r);
     expect(existsSync(f.log)).toBe(true);
     // Positive control: an EMPTY runtime credential is still refused (with a fresh fixture each time).
     const emptyDir = join(f.home, "run-credentials-empty");
@@ -1468,7 +1648,9 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(f.log)).toBe(false);
     // Identical artifacts, identical environment, only the flag differs.
     const r = launch(f);
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the same fixture starts and warms up; the exit-8 refusal is now the PUBLICATION stop.
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("no S2a readiness record is published");
     expect(existsSync(f.log)).toBe(true);
     expect(readFileSync(f.log, "utf8").split("ARGS: ")[1]).toContain("serve --hostname 127.0.0.1 --port 4198");
   });
@@ -1492,7 +1674,9 @@ describe("F. reviewer launcher positive control", () => {
   test("starts exactly once with the reviewer profile, port and isolated roots", () => {
     const f = fixture("ok");
     const r = launch(f);
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the single spawn still happens and the warm-up runs; publication refuses (no commit path).
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("no S2a readiness record is published");
     const text = readFileSync(f.log, "utf8");
     const argLines = text.split("\n").filter((line) => line.startsWith("ARGS: "));
     expect(argLines).toHaveLength(1); // exactly one spawn
@@ -1512,7 +1696,8 @@ describe("F. reviewer launcher positive control", () => {
   test("drops the ambient environment and re-adds only the explicit allowlist", () => {
     const f = fixture("env");
     const r = launch(f, { OPENCODE_MAIN_AMBIENT: "leaked", POOL_PROXY_KEY: POOL, OPENCODE_SERVER_PASSWORD: SECRET });
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the environment allowlist is unchanged in kind; publication still refuses.
+    expectPublished(r);
     const text = readFileSync(f.log, "utf8");
     const args = text.split("\n").find((line) => line.startsWith("ARGS: "))!;
     // The rebuilt environment is an `env -i` list: the marker is present and no ambient variable is carried.
@@ -1533,6 +1718,8 @@ describe("F. reviewer launcher positive control", () => {
       ["SQLITE_TMPDIR", join(f.root, "data/tmp")],
       ["npm_config_cache", join(f.root, "cache/npm-cache")],
       ["OPENCODE_LOG_LEVEL", "INFO"],
+      // S2A-4b-2a-2: the measured version joins the rebuilt allowlist; the plugin validates it at init.
+      ["OPENCODE_V2_REVIEWER_VERSION", "2.3.2"],
     ]) {
       expect(args).toContain(`${key}=${value}`);
     }
@@ -1547,7 +1734,8 @@ describe("F. reviewer launcher positive control", () => {
 
   test("never puts a secret in nono's own environment, and never in an argv position", () => {
     const f = fixture("ephemeral");
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the secret-handling contract is unchanged in kind; publication still refuses.
+    expectPublished(launch(f));
     const text = readFileSync(f.log, "utf8");
     const args = text.split("\n").find((line) => line.startsWith("ARGS: "))!;
     // nono's environment is every `KEY=value` line it prints; neither secret may appear there.
@@ -1572,7 +1760,8 @@ describe("F. reviewer launcher positive control", () => {
 
   test("scopes TMPDIR inside the reviewer data root instead of inheriting an ambient one", () => {
     const f = fixture("tmp");
-    expect(launch(f, { TMPDIR: "/home/owner/shared-tmp" }).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): TMPDIR scoping is unchanged; publication still refuses.
+    expectPublished(launch(f, { TMPDIR: "/home/owner/shared-tmp" }));
     const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     expect(args).toContain(`TMPDIR=${join(f.root, "data/tmp")}`);
     expect(args).not.toContain("/home/owner/shared-tmp");
@@ -1580,7 +1769,8 @@ describe("F. reviewer launcher positive control", () => {
 
   test("never grants the main V2 password or its roots; the only main paths it names are deny roots", () => {
     const f = fixture("disjoint");
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the grant boundary is unchanged; publication still refuses.
+    expectPublished(launch(f));
     const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     expect(args).not.toContain(join(f.home, ".local/share/opencode-v2/server-password"));
     const tokens = args.replace("ARGS: ", "").split(" ").filter((token) => token.length > 0);
@@ -1609,9 +1799,12 @@ describe("F. reviewer launcher positive control", () => {
 
   test("creates the reviewer directories with owner-only modes and no ambient credential grant", () => {
     const f = fixture("modes");
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the directory modes are unchanged; publication still refuses.
+    expectPublished(launch(f));
     expect(statSync(join(f.root, "control")).mode & 0o777).toBe(0o700);
     expect(statSync(join(f.root, "data/tmp")).mode & 0o777).toBe(0o700);
+    // S2A-4b-2a-2: the warm-up binding directory is created 0700 by the launcher, because the confined server cannot.
+    expect(statSync(join(f.root, "control/warmup")).mode & 0o777).toBe(0o700);
     // The launcher never reads the seed itself: the confined Python bootstrap does, inside the sandbox (S2A-2).
     const source = readFileSync(LAUNCHER, "utf8");
     expect(source).not.toMatch(/OPENCODE_SERVER_PASSWORD="\$\(</);
@@ -1665,7 +1858,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the identical fixture without the aliased component starts.
     const clean = fixture("symlinked-component-ok");
-    expect(launch(clean).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): accepted inputs still reach the warm-up; publication refuses because 2a has no commit path.
+    expectPublished(launch(clean));
     expect(existsSync(clean.log)).toBe(true);
   });
 
@@ -1681,7 +1875,11 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
       expect(existsSync(f.log)).toBe(false);
     }
     // Positive control: the owner-only modes (0600 files) start.
-    expect(launch(fixture("v07-mode-ok", { moduleMode: 0o600, configMode: 0o600 })).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): accepted modes still reach the warm-up; publication refuses in this slice.
+    // B3: the exact refusal reason, so an accepted tree is distinguished from a warm-up failure.
+    const accepted = launch(fixture("v07-mode-ok", { moduleMode: 0o600, configMode: 0o600 }));
+    expect(accepted.code).toBe(8);
+    expect(accepted.err).toContain("no S2a readiness record is published");
   });
 
   test("V07: the launcher and BOTH sourced confs are validated BEFORE the first source", () => {
@@ -1719,10 +1917,11 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     // Positive control: the unchanged repo copy starts exactly once.
     const good = reviewerRepoCopy("v07-presource-ok");
     const ok = fixture("v07-presource-ok-fixture");
-    expect(run(["bash", good.launcher], {
+    // S2A-4b-2a-2 (moved 0 -> 8): the repo-copy launcher runs the warm-up against the fixture's stub; publication refuses.
+    expectPublished(run(["bash", good.launcher], {
       cwd: ok.cwd,
       env: { HOME: ok.home, NONO_BIN: ok.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: ok.credentialFile },
-    }).code).toBe(0);
+    }));
     expect(readFileSync(ok.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
   });
 
@@ -1748,10 +1947,11 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     // Positive control: the explicit safe modes of the same copy start exactly once.
     const good = reviewerRepoCopy("part-a-ok");
     const ok = fixture("part-a-ok-fixture");
-    expect(run(["bash", good.launcher], {
+    // S2A-4b-2a-2 (moved 0 -> 8): the safe-mode copy starts and warms up; publication refuses in this slice.
+    expectPublished(run(["bash", good.launcher], {
       cwd: ok.cwd,
       env: { HOME: ok.home, NONO_BIN: ok.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: ok.credentialFile },
-    }).code).toBe(0);
+    }));
     expect(readFileSync(ok.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
   });
 
@@ -1771,7 +1971,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
       expect(existsSync(f.log)).toBe(false);
     }
     // Positive control: the same tree with owner-only 0700 directories starts.
-    expect(launch(fixture("v07-dirwrite-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): accepted directories still reach the warm-up; publication refuses in this slice.
+    expectPublished(launch(fixture("v07-dirwrite-ok")));
   });
 
   test("C2-1: an extra module whose NAME embeds a newline is REFUSED (direct pathname comparison, not line splitting)", () => {
@@ -1786,7 +1987,11 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(r.err).toMatch(/unexpected entry/);
     expect(existsSync(evil)).toBe(true); // refused, never deleted
     // Positive control: the clean tree starts.
-    expect(launch(fixture("newline-module-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the clean tree starts and warms up; publication refuses in this slice.
+    // B3: assert the exact reason, so a clean tree is not confused with a refused one.
+    const cleanNewline = launch(fixture("newline-module-ok"));
+    expect(cleanNewline.code).toBe(8);
+    expect(cleanNewline.err).toContain("no S2a readiness record is published");
   });
 
   test("C2-1: a valid plugins:[] projection with ONE extra on-disk module as the only change is REFUSED, never deleted", () => {
@@ -1807,7 +2012,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(existsSync(join(nested.root, "config/opencode/plugins/lib/extra-policy.ts"))).toBe(true);
     // Positive control: the clean tree, with the same plugins:[] projection, starts.
     const clean = fixture("extra-module-ok");
-    expect(launch(clean).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the clean tree starts and warms up; publication refuses in this slice.
+    expectPublished(launch(clean));
     expect(existsSync(clean.log)).toBe(true);
   });
 
@@ -1825,7 +2031,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(existsSync(jsonc)).toBe(true); // refused, never deleted
     // Positive control: the same tree without the extra source starts.
     const clean2 = fixture("extra-config-source-ok");
-    expect(launch(clean2).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the clean tree starts and warms up; publication refuses in this slice.
+    expectPublished(launch(clean2));
     expect(existsSync(clean2.log)).toBe(true);
   });
 
@@ -1862,7 +2069,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
   test("C2-2: inherited secrets never reach nono either, and the launcher's own env is not the channel", () => {
     const f = fixture("cred-env-nono");
     const r = launch(f, { POOL_PROXY_KEY: POOL, OPENCODE_SERVER_PASSWORD: SECRET, OPENCODE_PASSWORD: SECRET });
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the credential-dropping contract is unchanged; publication still refuses.
+    expectPublished(r);
     const nonoEnv = dumpedEnv(f.log);
     expect(nonoEnv.size).toBeGreaterThan(5); // positive control: the fake nono dumps a real environment
     expect(nonoEnv.get("POOL_PROXY_KEY")).toBeUndefined();
@@ -1887,7 +2095,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(existsSync(f.log)).toBe(false); // zero spawn: the server was never handed empty stdin
     // Positive control: a single-line key of the same length class starts exactly once.
     const ok = fixture("cred-multiline-ok");
-    expect(launch(ok).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): it starts once and warms up; publication refuses in this slice.
+    expectPublished(launch(ok));
     expect(readFileSync(ok.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
   });
 
@@ -1896,7 +2105,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(readFileSync(CONF, "utf8")).not.toContain("OPENCODE_V2_REVIEWER_PORT");
     const overridden = fixture("port-override");
     const r = launch(overridden, { OPENCODE_V2_REVIEWER_PORT: "4199" });
-    expect(r.code).toBe(0); // the override is IGNORED, not honoured
+    // S2A-4b-2a-2 (moved 0 -> 8): the override is still IGNORED (the pinned literal is used); publication refuses.
+    expectPublished(r); // the override is IGNORED, not honoured: the run reached the publication refusal
     expect(readFileSync(overridden.log, "utf8").split("ARGS: ")[1]).toContain("serve --hostname 127.0.0.1 --port 4198");
 
     // (b) Even an EDITED conf cannot select another endpoint: the launcher itself requires the literal before probing.
@@ -1915,10 +2125,11 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     // Positive control: the SAME copy with the literal intact starts exactly once.
     const good = reviewerRepoCopy("port-edited-ok");
     const ok = fixture("port-edited-ok-fixture");
-    expect(run(["bash", good.launcher], {
+    // S2A-4b-2a-2 (moved 0 -> 8): it starts once and warms up; publication refuses in this slice.
+    expectPublished(run(["bash", good.launcher], {
       cwd: ok.cwd,
       env: { HOME: ok.home, NONO_BIN: ok.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: ok.credentialFile },
-    }).code).toBe(0);
+    }));
     expect(readFileSync(ok.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
   });
 
@@ -1950,7 +2161,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     const omitted = fixture("r32-absent-variant", {
       configObject: { agent: absentVariantAgents("asi-review-risk"), plugins: [] },
     });
-    expect(launch(omitted).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the absent-variant fixture is accepted and warms up; publication refuses in this slice.
+    expectPublished(launch(omitted));
     expect(existsSync(omitted.log)).toBe(true);
   });
 });
@@ -2771,7 +2983,11 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(row[5]).toBe(sha256(readFileSync(backup, "utf8")));
     expect(statSync(join(f.root, "backups")).mode & 0o077).toBe(0); // owner-private store
     // A clean launch after the install proves the store is outside discovery.
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the store is still outside discovery (the launch spawns); publication refuses.
+    // B3: the exact reason, so "spawned but refused publication" is distinguishable from any other exit 8.
+    const cleanLaunch = launch(f);
+    expect(cleanLaunch.code).toBe(8);
+    expect(cleanLaunch.err).toContain("no S2a readiness record is published");
     // Rollback restores the recorded backup (the owner edit) and not a guessed one.
     expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(f.home) }).code).toBe(0);
     expect(readFileSync(isolation, "utf8")).toBe("// owner edit\n");
@@ -3030,7 +3246,9 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
   test("positive control: the exact pinned inputs are measured and admitted to serve", () => {
     const f = fixture("s2a-ok");
     const r = launch(f);
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the exact pinned inputs are still measured and admitted to serve; publication refuses.
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("no S2a readiness record is published");
     expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
     // The manifest v1 is byte-identical in both copies and carries NO self-digest.
     expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
@@ -3044,7 +3262,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r.err).toMatch(/byte-identical/);
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the untampered fixture starts.
-    expect(launch(fixture("s2a-byte-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the untampered fixture starts and warms up; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-byte-ok")));
   });
 
   test("RED: a manifest field mismatch in BOTH copies refuses (config digest)", () => {
@@ -3067,7 +3286,12 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the same prompt-bearing config with a CORRECT binding starts, and the manifest binds the bytes.
     const ok = fixture("s2a-prompt-ok", { configObject: { agent: agentsWithPrompts(), plugins: [] } });
-    expect(launch(ok).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the correct binding is still accepted and serves; publication refuses in this slice.
+    // B3: the EXACT refusal reason, not merely the code — every serve-path success ends in this one sentence.
+    const published = launch(ok);
+    expect(published.code).toBe(8);
+    expect(published.err).toContain("no S2a readiness record is published");
+    expect(published.err).toMatch(/^refusing: /m);
     expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"].promptSha256).toBe(sha256(raw["asi-review-risk"].prompt));
   });
 
@@ -3083,7 +3307,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the same config with the correct set starts, and the manifest binds exactly the pinned seven.
     const ok = fixture("s2a-builtin-ok", { configObject: builtinConfig });
-    expect(launch(ok).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the correct built-in set is accepted and serves; publication refuses in this slice.
+    expectPublished(launch(ok));
     expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).deniedBuiltins).toEqual(PINNED_BUILTINS.slice().sort());
   });
 
@@ -3096,7 +3321,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r.err).toMatch(/pinned built-in .* is missing/);
     expect(existsSync(absent.log)).toBe(false);
     // Positive control: the SAME identities with the pinned built-in policy present start.
-    expect(launch(fixture("s2a-builtin-present", { configObject: { agent: projectedAgents(), plugins: [] } })).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): accepted and warmed up; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-builtin-present", { configObject: { agent: projectedAgents(), plugins: [] } })));
   });
 
   test("RED: an unrecognised built-in row and a merely HIDDEN built-in are refused", () => {
@@ -3113,7 +3339,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r.err).toMatch(/is not disabled/);
     expect(existsSync(hidden.log)).toBe(false);
     // Positive control: `disable: true` for the same built-in is accepted.
-    expect(launch(fixture("s2a-builtin-disabled", { configObject: { agent: projectedAgents(), plugins: [] } })).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): accepted and warmed up; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-builtin-disabled", { configObject: { agent: projectedAgents(), plugins: [] } })));
   });
 
   test("RED: a missing prompt digest is refused, and null is only the ABSENT-VARIANT encoding", () => {
@@ -3139,7 +3366,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     const risk = FRAGMENT_AGENTS["asi-review-risk"]!;
     absentVariant["asi-review-risk"] = { model: risk.model, prompt: risk.prompt };
     const ok = fixture("s2a-noprompt-ok", { configObject: { agent: absentVariant, plugins: [] } });
-    expect(launch(ok).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the absent-variant binding is still accepted; publication refuses in this slice.
+    expectPublished(launch(ok));
     const bound = JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"];
     expect(bound.variant).toBeNull();
     expect(bound.promptSha256).toBe(sha256(risk.prompt!));
@@ -3185,7 +3413,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r3.err).toMatch(/template-literal|unresolved dynamic import/);
     expect(existsSync(template.log)).toBe(false);
     // Positive control: the shipped bytes (the exact reviewed inventory) measure and serve.
-    expect(launch(fixture("s2a-inventory-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): they still measure and serve; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-inventory-ok")));
   });
 
   test("RED: a symlink in the measured set refuses; the REAL entry/leaf bytes are admitted", () => {
@@ -3196,7 +3425,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(existsSync(f.log)).toBe(false);
     // The REAL shipped entry + leaf, copied into the arm, measure and serve (not a stub-only proof).
     const real = fixture("s2a-real", { realModules: true });
-    expect(launch(real).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the REAL entry/leaf bytes still measure and serve; publication refuses in this slice.
+    expectPublished(launch(real));
     expect(existsSync(real.log)).toBe(true);
   });
 
@@ -3217,7 +3447,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
       "reviewer-server-isolation.ts",
     ]);
     // Positive control: the same fixture without the extra file serves, so the extra module is the only difference.
-    expect(launch(fixture("s2a-extra-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): it serves and warms up; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-extra-ok")));
   });
 
   test("RED: a missing manifest v1 refuses before serve with zero spawn", () => {
@@ -3227,7 +3458,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r.err).toMatch(/missing reviewer manifest v1/);
     expect(existsSync(f.log)).toBe(false);
     // The same fixture DOES start once the manifest exists, so the refusal is the missing input, not something else.
-    expect(launch(fixture("s2a-missing-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): it starts and warms up; publication refuses in this slice.
+    expectPublished(launch(fixture("s2a-missing-ok")));
   });
 
   test("--dispatch measures the launch inputs BEFORE the readiness verdict (exit 5, never 8)", () => {
@@ -3267,7 +3499,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(statSync(fixtureManifestPath(f.home)).mode & 0o022).toBe(0);
     // Positive control: restoring the ancestor's owner-controlled mode makes the same fixture serve.
     chmodSync(join(f.home, ".local/share/opencode-v2/config"), 0o700);
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the corrected ancestor serves and warms up; publication refuses in this slice.
+    expectPublished(launch(f));
     expect(existsSync(f.log)).toBe(true);
   });
 
@@ -3278,7 +3511,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(r.err).toMatch(/ancestor of the reviewer V2 binary resolution path/i);
     expect(existsSync(f.log)).toBe(false);
     chmodSync(join(f.home, ".local/share/opencode-v2/prefix"), 0o700);
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the corrected ancestor serves and warms up; publication refuses in this slice.
+    expectPublished(launch(f));
   });
 
   // ── r1-1/r1-9(b): the VERIFIED executable is what actually serves ──────────────────────────────────────────────────
@@ -3290,7 +3524,11 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     expect(realpathSync(alias)).toBe(real);
     const r = launch(f);
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the resolved executable is still what serves; publication refuses in this slice.
+    // B3: the EXACT refusal reason proves the run reached publication rather than failing earlier, while the argv
+    // assertions below keep the resolved-binary-served proof intact.
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("no S2a readiness record is published");
     const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     // The handoff is the resolved file, and the alias is nowhere in the spawned argv.
     expect(args).toContain(`${real} serve --hostname 127.0.0.1 --port 4198`);
@@ -3323,14 +3561,16 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     const bytes = JSON.stringify(rebound, null, 2) + "\n";
     writeFileSync(fixtureManifestPath(re.home), bytes);
     writeFileSync(fixtureAnchorPath(re.home), bytes);
-    expect(launch(re).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the rebound binary runs (the probe log proves it) and publication refuses in this slice.
+    expectPublished(launch(re));
     expect(existsSync(join(re.home, "binary-probe.log"))).toBe(true);
   });
 
   // ── r1-9(a): LIVE-INPUT DRIFT — a measured input changed after install without rewriting the pair ──────────────────
   test("RED: a measured input mutated AFTER install (pair not rewritten) refuses the next launch", () => {
     const f = fixture("s2a-drift");
-    expect(launch(f).code).toBe(0); // the installed pair measures clean
+    // S2A-4b-2a-2 (moved 0 -> 8): the installed pair still measures clean; publication refuses in this slice.
+    expectPublished(launch(f)); // the installed pair measures clean
     rmSync(f.log);
     // Drift the CONFIG bytes only: the manifest and its anchor are untouched, so this is real post-install drift.
     const configFile = join(f.root, "config/opencode/opencode.json");
@@ -3347,12 +3587,18 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     // Restoring the measured bytes makes the SAME pair valid again: the refusal tracked the input, not a stale cache.
     writeFileSync(configFile, before);
     chmodSync(configFile, 0o644);
-    expect(launch(f).code).toBe(0);
+    // Fixture artefact: the fake nono hands off the FIXED stub startID, so a second clean launch in this home would meet
+    // the first run's binding (published without replacement). A real launch draws a fresh 128-bit startID, so the
+    // previous generation's binding never collides; binding retention/disposal is a 2b item.
+    rmSync(join(f.root, "control/warmup", `${STUB_START}.binding.json`));
+    // S2A-4b-2a-2 (moved 0 -> 8): the restored bytes are accepted again; publication refuses in this slice.
+    expectPublished(launch(f));
   });
 
   test("RED: a measured PLUGIN mutated after install refuses, and the manifest pair is left byte-identical", () => {
     const f = fixture("s2a-drift-plugin");
-    expect(launch(f).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the installed pair still measures clean; publication refuses in this slice.
+    expectPublished(launch(f));
     rmSync(f.log);
     const leaf = join(f.root, "config/opencode/plugins/lib/reviewer-isolation-policy.ts");
     const before = readFileSync(leaf, "utf8");
@@ -3379,7 +3625,10 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     const home = installHome("s2a-installer");
     const fakeLog = join(home, "nono.log");
     const fakeNono = join(home, "nono");
-    writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${fakeLog}"\nexit 0\n`);
+    // S2A-4b-2a-2: the fake nono must now hand the launcher a framed handoff line and LISTEN, because the serve path
+    // drives the warm-up before the publication refusal. The line's manifest digest is the anchor the real launcher measured.
+    const stub = writeServeStub(home);
+    writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${fakeLog}"\n${serveStubTail(home, stub)}\n`);
     chmodSync(fakeNono, 0o755);
     const credential = join(home, "credentials/pool-proxy-key");
     mkdirSync(join(home, "credentials"), { recursive: true });
@@ -3404,7 +3653,8 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
       cwd: join(home, ".local/share/opencode-v2-reviewer/control"),
       env: { HOME: home, NONO_BIN: fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: credential },
     });
-    expect(launched.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the REAL launcher still re-measures the installer's bytes and serves; publication refuses.
+    expectPublished(launched);
     expect(existsSync(fakeLog)).toBe(true);
     // Rollback is journalled for the two copies as reviewer-mode rows, so `--mode reviewer` can reverse them together.
     const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: instEnv(home) });
@@ -3587,8 +3837,15 @@ describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)",
     expect(bound.path).toBe(real);
     expect(bound.sha256).toBe(sha256File(real));
     // The REAL launcher then measures and serves that same resolved file.
+    // 3a: the alias row asserts the PUBLICATION refusal (the run reaches serve and refuses there), while the resolved
+    // executable proof stays: the installer checks above are untouched, and the spawn argv names the resolved file.
     const f = fixture("n-alias-launch", { aliasedBinary: true });
-    expect(launch(f).code).toBe(0);
+    const served = launch(f);
+    expect(served.code).toBe(8);
+    expect(served.err).toContain("no S2a readiness record is published");
+    const spawnArgs = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
+    expect(spawnArgs).toContain(`${realpathSync(join(f.home, "real-bin/opencode2-real"))} serve --hostname 127.0.0.1 --port 4198`);
+    expect(spawnArgs).not.toContain("/node_modules/.bin/opencode2");
   });
 });
 
@@ -3761,7 +4018,10 @@ describe("O. S2a-1 fix round 2 controls", () => {
     writeFileSync(credential, `${POOL}\n`);
     chmodSync(credential, 0o600);
     const nono = join(home, "nono");
-    writeFileSync(nono, `#!/bin/sh\nm=0\nfor a in "$@"; do\n  case "$a" in validate) : > "${nonoValidated(home)}"; m=1;; --dry-run) : > "${nonoDryRan(home)}"; m=1;; esac\ndone\n[ "$m" = 1 ] && exit 0\n: > "${nonoRan(home)}"\nexit 0\n`);
+    // S2A-4b-2a-2: the O-group fake nono must hand a framed line and LISTEN, because every `launchInstalled` below now
+    // reaches the warm-up before the publication refusal.
+    const stub = writeServeStub(home);
+    writeFileSync(nono, `#!/bin/sh\nm=0\nfor a in "$@"; do\n  case "$a" in validate) : > "${nonoValidated(home)}"; m=1;; --dry-run) : > "${nonoDryRan(home)}"; m=1;; esac\ndone\n[ "$m" = 1 ] && exit 0\n: > "${nonoRan(home)}"\n${serveStubTail(home, stub)}\n`);
     chmodSync(nono, 0o755);
     return { home, nono, credential };
   }
@@ -3846,7 +4106,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(refusedLaunch.err).toMatch(/independently pinned reviewed bytes/);
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the reviewed bytes in the same fixture serve.
-    expect(launch(fixture("o-pin-leaflaunch-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): they serve and warm up; publication refuses in this slice.
+    expectPublished(launch(fixture("o-pin-leaflaunch-ok")));
     // Installer side: the same drift in the SOURCE tree refuses BEFORE any write.
     const tree = treeCopy("pin", { leaf: driftedLeaf });
     const { home } = installHome("pin-inst");
@@ -3912,7 +4173,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(launcherRun.err).toMatch(/another reviewer operation/);
     expect(existsSync(nonoRan(home))).toBe(false);
     // Positive control: with the lock free the same launcher serves.
-    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the lock is released and the launcher serves + warms up; publication refuses.
+    expectPublished(launchInstalled(defaultLauncher(), home, nono, credential));
     expect(existsSync(nonoRan(home))).toBe(true);
   });
 
@@ -3936,7 +4198,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(probe).toContain("LAUNCH_EXIT=3"); // and the nested start was refused because of it
     expect(readFileSync(nestedErr, "utf8")).toMatch(/another reviewer operation/);
     // Positive control: after the transaction the same launcher serves (the lock was released) and the pair is installed.
-    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): it serves and warms up; publication refuses in this slice.
+    expectPublished(launchInstalled(defaultLauncher(), home, nono, credential));
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
 
@@ -4063,7 +4326,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     const { home, nono, credential } = installHome("launch-policy");
     ok(run(["bash", tree.install, "--mode", "reviewer", "--apply"], { env: env(home) }));
     expect(JSON.parse(readFileSync(manifestOf(home), "utf8")).launchPolicy.launcherSha256).toBe(sha256File(tree.launcher));
-    expect(launchInstalled(tree.launcher, home, nono, credential).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the measured launcher bytes are accepted and serve; publication refuses in this slice.
+    expectPublished(launchInstalled(tree.launcher, home, nono, credential));
     const before = readFileSync(manifestOf(home));
     const rowsBefore = pairRows(home).length;
     const reviewed = readFileSync(tree.launcher, "utf8");
@@ -4078,7 +4342,12 @@ describe("O. S2a-1 fix round 2 controls", () => {
     // Positive control: restoring the reviewed launcher bytes serves again against the SAME pair.
     writeFileSync(tree.launcher, reviewed);
     chmodSync(tree.launcher, 0o755);
-    expect(launchInstalled(tree.launcher, home, nono, credential).code).toBe(0);
+    // Fixture artefact: the fake nono hands off the FIXED stub startID, so a second clean launch in this home would meet
+    // the first run's binding (published without replacement). A real launch draws a fresh 128-bit startID, so the
+    // previous generation's binding never collides; binding retention/disposal is a 2b item.
+    rmSync(join(rootOf(home), "control/warmup", `${STUB_START}.binding.json`));
+    // S2A-4b-2a-2 (moved 0 -> 8): the restored bytes are accepted and serve; publication refuses in this slice.
+    expectPublished(launchInstalled(tree.launcher, home, nono, credential));
   });
 
   test("RED r3-6a: ONE canonical operation-lock path, never an ambient override; HOME relocation only", () => {
@@ -4129,8 +4398,12 @@ describe("O. S2a-1 fix round 2 controls", () => {
     const release = join(home, "nono-serve.release");
     const selfFds = join(home, "nono-self-fds.txt");
     const parentFds = join(home, "nono-parent-fds.txt");
-    // The fake nono models a serving generation: it records its own and its trusted parent's descriptors, signals
-    // readiness, then holds until released (bounded, so a hung test can never wait forever).
+    // S2A-4b-2a-2: the fake nono emits the handoff and serves the fixed HTTP double; the double answers in the background
+    // and THIS shell waits on `release`, which is where the generation is provably still serving. That is the boundary the
+    // row synchronises on: the launcher has spawned, is inside the driver, and must still hold the lock while the served
+    // child must not inherit it. Releasing interrupts the warm-up, which is refused (stop + reap + exit 8).
+    const stub = writeServeStub(home);
+    const gate = join(home, "nono-gate");
     writeFileSync(nono, [
       "#!/bin/sh",
       'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
@@ -4138,8 +4411,17 @@ describe("O. S2a-1 fix round 2 controls", () => {
       'ppid=$(sed -n \'s/^PPid:[[:space:]]*//p\' "/proc/$$/status")',
       `for fd in /proc/$ppid/fd/*; do readlink "$fd" 2>/dev/null; done > "${parentFds}"`,
       `: > "${ready}"`,
+      // The double answers the driver's requests in the BACKGROUND and then HOLDS the prompt at a bounded gate, so this
+      // shell keeps the serving role and the test can observe the live generation before releasing anything.
+      `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
+      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
+      "exec 9>&-",
+      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+      "stubpid=$!",
+      "trap 'kill -9 $stubpid 2>/dev/null' TERM INT",
       "i=0",
-      `while [ ! -e "${release}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 124; sleep 0.05; done`,
+      `while [ ! -e "${release}" ]; do i=$((i + 1)); [ "$i" -gt 1200 ] && { kill -9 $stubpid 2>/dev/null; exit 124; }; sleep 0.05; done`,
+      "kill -9 $stubpid 2>/dev/null",
       "exit 0",
     ].join("\n"));
     chmodSync(nono, 0o755);
@@ -4152,9 +4434,15 @@ describe("O. S2a-1 fix round 2 controls", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const deadline = Date.now() + 5000;
+      // B3-O / 3c: sync at the HELD prompt — the gate is still closed, so the generation is provably serving with the lock
+      // held. The earlier draft synced on the prompt log line while the double answered immediately.
+      const deadline = Date.now() + 15000;
       while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
       expect(existsSync(ready)).toBe(true);
+      while (!existsSync(`${gate}.entered`) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(`${gate}.entered`)).toBe(true);
+      expect(readFileSync(stub.log, "utf8")).not.toContain("RELEASED");
+      // The server is serving (the double is inside the held prompt) while THIS fake stays alive and the launcher waits.
       expect(child.exitCode).toBeNull();
       const childTargets = readFileSync(selfFds, "utf8");
       const parentTargets = readFileSync(parentFds, "utf8");
@@ -4170,6 +4458,10 @@ describe("O. S2a-1 fix round 2 controls", () => {
       driftMeasuredInput(home);
       const managedDrifted = managedSnapshot(home);
       const installer = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+      if (installer.code === 0) {
+        const alive = child.exitCode === null ? "alive" : `exit=${child.exitCode}`;
+        throw new Error(`installer was NOT refused while the generation served (launcher ${alive}); installer out=${installer.out} err=${installer.err}`);
+      }
       expect(installer.code).not.toBe(0);
       expect(installer.err).toMatch(/another reviewer operation/);
       expect(managedSnapshot(home)).toBe(managedDrifted); // refused: no managed destination changed (only the test's own drift)
@@ -4193,6 +4485,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--list-plan"], { env: env(home) }).code).toBe(0);
       expect(run(["bash", ROLLBACK, "--mode", "reviewer"], { env: env(home) }).code).toBe(0);
     } finally {
+      writeFileSync(gate, "release\n");
       writeFileSync(release, "release\n");
       if (child) {
         const deadline = Date.now() + 5000;
@@ -4202,7 +4495,12 @@ describe("O. S2a-1 fix round 2 controls", () => {
       }
     }
     // The child exited with its own status and released the lock; the SAME lock is re-acquirable.
-    expect(child!.exitCode).toBe(0);
+    // This row proves the LOCK's lifetime, not a verified warm-up: the held prompt answers a queued 200 and the fake kills
+    // the double at release, so the warm-up is interrupted and REFUSED (exit 8), never published.
+    expect(child!.exitCode).toBe(8);
+    const lifetimeErr = await new Response(child!.stderr as ReadableStream).text();
+    expect(lifetimeErr).not.toContain("no S2a readiness record is published");
+    expect(lifetimeErr).toMatch(/queued, not stopped|prompt transport failed/);
     const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
     expect(reacquire.code).toBe(0);
   });
@@ -4282,17 +4580,31 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
   });
 
-  test("RED r5-3: a child that exits 127 the moment the forwarded TERM lands still propagates 127 (not the interruption status)", async () => {
+  test("RED r5-3: TERM during warm-up: the child receives TERM and its OWN trap exit path is recorded (127 observable); the launcher stays at exit 8", async () => {
     const { home, nono, credential } = installHome("signal-immediate-127");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     const ready = join(home, "nono-serve.ready");
+    const received = join(home, "nono-signal.received");
+    const ownExit = join(home, "nono-own-exit");
+    const gate = join(home, "nono-gate");
+    // 3c: the prompt response is HELD at a bounded gate, so the test signals while the launcher is provably INSIDE the
+    // driver. The fake serves in the BACKGROUND and owns the trap, so the signal it records and the exit path it takes
+    // are its own evidence, not the launcher's status.
+    const stub = writeServeStub(home);
     writeFileSync(nono, [
       "#!/bin/sh",
       'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
-      "trap 'exit 127' TERM",
       `: > "${ready}"`,
+      `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
+      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
+      "exec 9>&-",
+      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+      "stubpid=$!",
+      `trap 'printf "TERM\\n" >> "${received}"; printf "trap-127\\n" > "${ownExit}"; kill -9 "$stubpid" 2>/dev/null; exit 127' TERM`,
       "i=0",
-      'while [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done',
+      'while [ "$i" -lt 1200 ]; do i=$((i + 1)); sleep 0.05; done',
+      "kill -9 $stubpid 2>/dev/null",
+      `printf 'timeout-124\\n' > "${ownExit}"`,
       "exit 124",
     ].join("\n"));
     chmodSync(nono, 0o755);
@@ -4302,18 +4614,26 @@ describe("O. S2a-1 fix round 2 controls", () => {
       stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     try {
-      let deadline = Date.now() + 5000;
+      let deadline = Date.now() + 15000;
       while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
       expect(existsSync(ready)).toBe(true);
+      // The double has ENTERED the prompt and is holding it: the driver is inside its run with the server live.
+      while (!existsSync(`${gate}.entered`) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(`${gate}.entered`)).toBe(true);
+      expect(readFileSync(stub.log, "utf8")).not.toContain("RELEASED"); // the gate is still closed
       child.kill("SIGTERM");
       deadline = Date.now() + 10000;
-      while (child.exitCode === null && Date.now() < deadline) await Bun.sleep(20);
-      expect(child.exitCode).toBe(127);
+      while (!existsSync(ownExit) && Date.now() < deadline) await Bun.sleep(20);
+      expect(readFileSync(received, "utf8").trim()).toBe("TERM");
+      expect(readFileSync(ownExit, "utf8").trim()).toBe("trap-127"); // NOT `timeout-124`
+      await Promise.race([child.exited, Bun.sleep(20000)]);
+      expect(child.exitCode).toBe(8);
     } finally {
+      writeFileSync(gate, "release\n");
       if (child.exitCode === null) child.kill("SIGKILL");
       await child.exited;
     }
-  });
+  }, 40000);
 
   test("RED r5-2: rollback --apply validates the EXISTING prefix before any mkdir; an unsafe ancestor with a missing descendant creates nothing", () => {
     const { home } = installHome("rollback-ancestor-missing");
@@ -4333,7 +4653,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
 
   // r5-3: 127 is a legitimate child status; the 127 case must propagate exactly like any other.
   for (const [signal, childStatus] of [["TERM", 37], ["INT", 37], ["TERM", 127]] as const) {
-    test(`RED r4-3/r4-6/r5-6: a forwarded ${signal} keeps the lock through the child's delayed exit and propagates its real status ${childStatus}`, async () => {
+    test(`RED r4-3/r4-6/r5-6: ${signal} during warm-up: the child receives TERM, completes its own ${childStatus} path, the lock is held until it is reaped, the launcher stays at exit 8`, async () => {
       const { home, nono, credential } = installHome(`signal-${signal.toLowerCase()}-${childStatus}`);
       ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
       const ready = join(home, "nono-serve.ready");
@@ -4341,19 +4661,35 @@ describe("O. S2a-1 fix round 2 controls", () => {
       const finish = join(home, "nono-serve.finish");
       const fds = join(home, "nono-self-fds.txt");
       const pidFile = join(home, "nono-serve.pid");
-      // The fake records WHICH signal reached it, then delays its exit until the test says so (bounded), then exits 37.
+      // S2A-4b-2a-2: the fake nono emits the handoff and serves the fixed double, so the driver is genuinely running when
+      // the test signals. The double answers in the BACKGROUND, which leaves THIS shell as the serving process: it keeps
+      // the trap, records which signal arrived, and records the exit path it CHOOSES — so `37`/`127` are observable in the
+      // child's own state rather than inferred from the launcher's status (which is the unchanged exit-8 contract).
+      const stub = writeServeStub(home);
+      const ownExit = join(home, "nono-own-exit");
+      const gate = join(home, "nono-gate");
       writeFileSync(nono, [
         "#!/bin/sh",
         'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
-        `trap 'echo TERM >> "${received}"' TERM`,
-        `trap 'echo INT >> "${received}"' INT`,
         `echo $$ > "${pidFile}"`,
         `for fd in /proc/$$/fd/*; do readlink "$fd" 2>/dev/null; done > "${fds}"`,
         `: > "${ready}"`,
+        `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
+        `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
+        "exec 9>&-",
+        // 3c: the prompt response is HELD at a bounded gate, so the test signals while the launcher is provably inside the
+        // driver. ONE trap per signal, each recording arrival AND the chosen exit
+        // status; the completed record is written atomically so the two lines cannot be sampled apart.
+        `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+        "stubpid=$!",
+        `trap 'printf "TERM\\n" >> "${received}"; printf "trap-%s\\n" ${childStatus} > "${ownExit}.tmp" && mv "${ownExit}.tmp" "${ownExit}"' TERM`,
+        `trap 'printf "INT\\n" >> "${received}"; printf "trap-%s\\n" ${childStatus} > "${ownExit}.tmp" && mv "${ownExit}.tmp" "${ownExit}"' INT`,
         "i=0",
-        `while [ ! -e "${received}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 124; sleep 0.05; done`,
+        `while [ ! -e "${received}" ]; do i=$((i + 1)); [ "$i" -gt 1200 ] && { kill -9 $stubpid 2>/dev/null; exit 124; }; sleep 0.05; done`,
         "i=0",
-        `while [ ! -e "${finish}" ]; do i=$((i + 1)); [ "$i" -gt 400 ] && exit 125; sleep 0.05; done`,
+        `while [ ! -e "${finish}" ]; do i=$((i + 1)); [ "$i" -gt 1200 ] && { kill -9 $stubpid 2>/dev/null; exit 125; }; sleep 0.05; done`,
+        "kill -9 $stubpid 2>/dev/null",
+        `printf "exit-%s\\n" ${childStatus} > "${ownExit}.tmp" && mv "${ownExit}.tmp" "${ownExit}"`,
         `exit ${childStatus}`,
       ].join("\n"));
       chmodSync(nono, 0o755);
@@ -4363,18 +4699,44 @@ describe("O. S2a-1 fix round 2 controls", () => {
         stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
       try {
-        let deadline = Date.now() + 5000;
+        let deadline = Date.now() + 15000;
         while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
         expect(existsSync(ready)).toBe(true);
         // The fake's real fd directory carries no lock descriptor.
         expect(readFileSync(fds, "utf8")).not.toContain(lockOf(home));
         const fakePid = readFileSync(pidFile, "utf8").trim();
+        // 3c: the driver entered its prompt and the gate is still CLOSED. What is provable BEFORE release: the gate is
+        // closed, the fake is alive, and the operation lock is still held (a nested installer refuses). The forwarded
+        // signal itself cannot ARRIVE before release — measured: bash defers a trap while a foreign foreground child runs
+        // (the driver's transport), so `forward_signal` executes only after the driver returns. Post-release arrival plus
+        // the fake's own trap path is therefore the strongest oracle available; the contested-lock check is what rules out
+        // a shutdown that happened before the test's signal. It does NOT tell forwarding from the ordinary shutdown TERM
+        // that follows the driver's return; that trap-origin oracle is carried to 2b.
+        while (!existsSync(`${gate}.entered`) && Date.now() < deadline) await Bun.sleep(20);
+        expect(existsSync(`${gate}.entered`)).toBe(true);
+        expect(readFileSync(stub.log, "utf8")).not.toContain("RELEASED");
+        expect(existsSync(`/proc/${fakePid}`)).toBe(true);
+        const preContended = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
+        expect(preContended.code).toBe(98); // the lock is held BEFORE the signal and before any release
         child.kill(signal === "TERM" ? "SIGTERM" : "SIGINT");
-        deadline = Date.now() + 5000;
+        // The trap cannot run while the driver blocks inside its transport (measured), so the gate is released here and
+        // the arrival is asserted AFTER it. The pre-release checks above already proved the live serving window: the gate
+        // was closed, the fake was alive, and the lock was held. The TERM recorded below may come from forwarding OR the
+        // ordinary stop_server TERM; this row does not claim which.
+        writeFileSync(gate, "release\n");
+        deadline = Date.now() + 15000;
         while (!existsSync(received) && Date.now() < deadline) await Bun.sleep(20);
         expect(existsSync(received)).toBe(true);
         // r4-3 documented disposition: the launcher forwards BOTH TERM and INT as TERM (INT is ignored in an async child).
-        expect(readFileSync(received, "utf8").trim().split("\n")).toEqual(["TERM"]);
+        // Forwarding followed by stop_server can deliver TERM twice, so every recorded line must be TERM (at least one).
+        const receivedLines = readFileSync(received, "utf8").trim().split("\n");
+        expect(receivedLines.length).toBeGreaterThan(0);
+        expect(receivedLines.every((line) => line === "TERM")).toBe(true);
+        // B3-O: the child's OWN exit path is recorded, so 37/127 are observable without relying on the launcher's status.
+        // Wait for the COMPLETED atomic record rather than sampling it the instant the signal line appears.
+        deadline = Date.now() + 15000;
+        while (!existsSync(ownExit) && Date.now() < deadline) await Bun.sleep(20);
+        expect(readFileSync(ownExit, "utf8").trim()).toBe(`trap-${childStatus}`);
         // DURING the delay: the child is still alive, the launcher is still alive, and the lock is still held.
         await Bun.sleep(300);
         expect(existsSync(`/proc/${fakePid}`)).toBe(true);
@@ -4384,12 +4746,18 @@ describe("O. S2a-1 fix round 2 controls", () => {
         const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
         expect(refused.code).not.toBe(0);
         expect(refused.err).toMatch(/another reviewer operation/);
-        // Let the child finish; the launcher must exit with ITS status, not an interruption status.
+        // Let the child finish. This slice has no commit path, so the honest terminal status is the exit-8 refusal; the
+        // point preserved here is that the LAUNCHER never reports an interruption status of its own.
+        writeFileSync(gate, "release\n");
         writeFileSync(finish, "finish\n");
-        deadline = Date.now() + 5000;
+        deadline = Date.now() + 15000;
         while (child.exitCode === null && Date.now() < deadline) await Bun.sleep(20);
-        expect(child.exitCode).toBe(childStatus);
+        // The launcher's contract is unchanged (exit 8 for this slice), and the child independently completed its own
+        // declared exit path — the two facts are asserted separately, never inferred from each other.
+        expect(child.exitCode).toBe(8);
+        expect(readFileSync(ownExit, "utf8").trim()).toBe(`exit-${childStatus}`);
       } finally {
+        writeFileSync(gate, "release\n");
         writeFileSync(finish, "finish\n");
         if (child.exitCode === null) child.kill("SIGKILL");
         await child.exited;
@@ -4398,7 +4766,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       expect(existsSync(`/proc/${readFileSync(pidFile, "utf8").trim()}`)).toBe(false);
       const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
       expect(reacquire.code).toBe(0);
-    });
+    }, 60000);
   }
 
   test("RED r4-4: a journal readback that exits non-zero with MATCHING bytes is refused; the pair is restored and the journal is unchanged", () => {
@@ -4550,7 +4918,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(existsSync(nonoValidated(home))).toBe(false); // r7-C: no profile validation ...
     expect(existsSync(nonoDryRan(home))).toBe(false); // ... and no dry-run
     // Positive control: the unpatched launcher passes the same gate and creates the runtime directories.
-    expect(launchInstalled(defaultLauncher(), home, nono, credential).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the gate is passed and the runtime dirs are created; publication refuses in this slice.
+    expectPublished(launchInstalled(defaultLauncher(), home, nono, credential));
     expect(existsSync(location)).toBe(true);
     expect(existsSync(nonoValidated(home))).toBe(true); // r7-C: the control really validates ...
     expect(existsSync(nonoDryRan(home))).toBe(true); // ... and dry-runs
@@ -5728,10 +6097,15 @@ function markedBlock(name: string): string {
   return text.slice(from + begin.length, to);
 }
 
-/** Runs python exactly as the launcher does (`-I -S -B -c`), with an explicit environment and stdin. */
-function py(script: string, args: string[], opts: { stdin?: Buffer; env?: Record<string, string> } = {}) {
-  const proc = Bun.spawnSync([PYTHON, "-I", "-S", "-B", "-c", script, ...args], { env: { PATH: "/usr/bin:/bin", ...opts.env }, stdin: opts.stdin ?? "ignore" });
-  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+/** Runs python exactly as the launcher does (`-I -S -B -c`), with an explicit environment and stdin. S2A-4b-2a-2: the
+ * bootstrap now WRITES the framed handoff on fd 9, so every direct call opens `handoff` (default: a temp file) as fd 9. */
+function py(script: string, args: string[], opts: { stdin?: Buffer; env?: Record<string, string>; handoff?: string } = {}) {
+  const target = opts.handoff ?? join(scratch, `handoff-${Math.random().toString(16).slice(2)}.txt`);
+  const proc = Bun.spawnSync(["bash", "-c", `exec "$@" 9>"$HANDOFF"`, "bash", PYTHON, "-I", "-S", "-B", "-c", script, ...args], {
+    env: { PATH: "/usr/bin:/bin", HANDOFF: target, ...opts.env },
+    stdin: opts.stdin ?? "ignore",
+  });
+  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString(), handoff: target };
 }
 
 /** Files (by path) whose bytes contain any needle; the scan is meaningless without a positive detector, see P8. */
@@ -5748,7 +6122,9 @@ function startReal(name: string, options: Partial<Parameters<typeof fixture>[1]>
 /** P5 (a)-(d): what the server was handed, verified against the independent derivation. Returns the password. */
 function expectServerCredentials(started: ReturnType<typeof startReal>): { startID: string; password: string } {
   const { f, r, env } = started;
-  expect(r.code).toBe(0);
+  // S2A-4b-2a-2 (moved 0 -> 8): the server is still handed the derived credential and identity; the run then refuses
+  // publication, because this slice adds no commit path.
+  expectPublished(r);
   expect(env.size).toBeGreaterThan(5); // positive control: the recorder really dumped an environment
   const startID = env.get("OPENCODE_V2_REVIEWER_START_ID")!;
   expect(startID).toMatch(/^[0-9a-f]{32}$/);
@@ -5830,7 +6206,8 @@ describe("P. S2A-2 password derivation v1", () => {
     expect(unsafeErr).toContain("ancestor of the bootstrap interpreter");
     expect(unsafeErr).toContain(unsafeDir.dir);
     // Positive control: the default conf (/usr/bin/python3) starts.
-    expect(launch(fixture("p4-ok")).code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the interpreter gate is passed and the warm-up runs; publication refuses in this slice.
+    expectPublished(launch(fixture("p4-ok")));
   });
 
   test("RED N1: unreadable interpreter metadata refuses with exit 4 and spawns nothing", () => {
@@ -6042,7 +6419,9 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     const f = fixture("q3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file", ".tmp-2": "file", dangling: "symlink" } });
     const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
     const r = launch(f);
-    expect(r.code).toBe(0);
+    // S2A-4b-2a-2 (moved 0 -> 8): the stale slot is still cleared and the server still spawns; publication refuses.
+    expectPublished(r);
+    expect(existsSync(f.log)).toBe(true);
     expect(readFileSync(f.log, "utf8")).toContain("ARGS:");
     expect(slot(f)).toEqual([[], []]);
     expect(["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino)).toEqual(inodes);
@@ -6154,7 +6533,8 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
       expect(existsSync(f.log)).toBe(false);
       expect(existsSync(nonoTouched(f))).toBe(false);
     }
-    expect(launch(f, { Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile }).code).toBe(0); // positive control: absolute
+    // S2A-4b-2a-2 (moved 0 -> 8): an absolute credential is still accepted; publication refuses in this slice.
+    expectPublished(launch(f, { Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile })); // positive control: absolute
   });
 
   test("IH6: a relative NONO_BIN is refused by the readiness-overlap check (defence in depth) and nothing is spawned", () => {
@@ -8736,6 +9116,493 @@ server.serve_forever()
     // the shape is asserted here as well as inside the transport.
     expect(value("V2R_WARMUP_USERNAME")).toBe("opencode");
     expect(value("V2R_WARMUP_USERNAME")).not.toMatch(/[:\s]/);
+    // S2A-4b-2a-2 fix 1: the terminal stop has ONE authority — `STOP_REFUSAL` in the isolation ENTRY. The conf's
+    // `V2R_WARMUP_STOP` copy is pinned to that declaration BY EXTRACTION, so a second, drifting sentence cannot pass.
+    // The extraction must FIND the declaration: a pin that finds nothing is vacuous, so an absent/changed declaration
+    // FAILS here instead of silently comparing `undefined`.
+    const entrySource = readFileSync(ENTRY, "utf8");
+    const declared = /^const STOP_REFUSAL = "([^"]+)";$/m.exec(entrySource);
+    expect(declared).not.toBeNull();
+    const stopLiteral = declared![1]!;
+    expect(stopLiteral.length).toBeGreaterThan(0);
+    // The pin: byte equality with the authority's own literal.
+    expect(value("V2R_WARMUP_STOP")).toBe(stopLiteral);
+    // Positive controls, neighbouring-pin style: the extraction really landed on the shipped sentence, and the conf
+    // value is a DISTINCT non-empty literal — never the marker, the agent ID or the session title.
+    expect(stopLiteral).toBe(STOP);
+    expect(value("V2R_WARMUP_STOP")!.length).toBeGreaterThan(0);
+    expect(value("V2R_WARMUP_STOP")).not.toBe(value("V2R_WARMUP_MARKER"));
+    expect(value("V2R_WARMUP_STOP")).not.toBe(value("V2R_WARMUP_AGENT"));
+    expect(value("V2R_WARMUP_STOP")).not.toBe(value("V2R_WARMUP_TITLE"));
+    expect(value("V2R_WARMUP_LISTEN_DEADLINE_SECONDS")).toMatch(/^[1-9][0-9]*$/);
+  });
+
+  // ── S2A-4b-2a-2: the serve path drives the warm-up and still publishes nothing ─────────────────────────────────────
+  test("the serve path calls the 2a-1 driver AFTER the listen wait, and the version joins the rebuilt allowlist", () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const serve = source.slice(source.indexOf("# ── 13a. Warm-up wiring"));
+    expect(serve.length).toBeGreaterThan(0);
+    // The CALL sites, searched from the end of the wiring header: the definitions live in the library above it.
+    const listen = serve.indexOf("v2r_wait_for_listen ");
+    const driver = serve.indexOf('v2r_warmup_driver "$V2R_BOOTSTRAP_PYTHON_REAL"');
+    const handoff = serve.indexOf('v2r_read_handoff "$V2R_BOOTSTRAP_PYTHON_REAL"');
+    expect(handoff).toBeGreaterThan(0);
+    // Order: handoff -> listen wait -> driver, each strictly after the previous one.
+    expect(listen).toBeGreaterThan(handoff);
+    expect(driver).toBeGreaterThan(listen);
+    // The version producer's output IS in the rebuilt environment now.
+    expect(serve).toContain('OPENCODE_V2_REVIEWER_VERSION="$BIN_VERSION"');
+    // B2 (fix 2): every terminal path routes through the ONE helper, which discards the credential FIRST and only then
+    // stops and reaps under the lock. The order is asserted structurally here and behaviourally below.
+    expect(serve).toContain("v2r_finish_warmup()");
+    expect((serve.match(/^  v2r_finish_warmup "/gm) ?? []).length).toBe(5); // 2 pipe branches, handoff, listen, driver
+    expect((serve.match(/^v2r_finish_warmup "/gm) ?? []).length).toBe(1); // plus the success path
+    const helper = serve.slice(serve.indexOf("v2r_finish_warmup()"), serve.indexOf("if [[ -z \"$V2R_HANDOFF_READ_FD\""));
+    expect(helper.indexOf("v2r_discard_warmup_secret")).toBeGreaterThan(0);
+    expect(helper.indexOf("stop_server")).toBeGreaterThan(helper.indexOf("v2r_discard_warmup_secret"));
+    // The confined bootstrap's own exit 6 is preserved instead of being folded into the warm-up failure.
+    expect(serve).toContain('if [[ "${V2R_SERVER_STATUS:-}" == "6" ]]; then exit 6; fi');
+    // The successful path STOPS and then refuses publication: no readiness write, no rename, no commit path.
+    expect(serve).toContain('v2r_finish_warmup "$V2R_READINESS_REFUSAL"');
+    expect(serve).not.toMatch(/ready\.json/);
+    expect(serve).not.toContain("readiness-commit");
+  });
+
+  test("the handoff is one inherited pipe on fd 9, made non-inheritable in the bootstrap before exec", () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const bootstrap = markedBlock("q178-bootstrap-v1");
+    // The bootstrap WRITES the framed line on the fixed fd and CLOSES it before building the server environment, so the
+    // serving process inherits no handoff descriptor.
+    const write = bootstrap.indexOf("os.write(9,");
+    const close = bootstrap.indexOf("os.close(9)");
+    const env = bootstrap.indexOf("env = dict(os.environb)");
+    expect(write).toBeGreaterThan(0);
+    expect(close).toBeGreaterThan(write);
+    expect(env).toBeGreaterThan(close);
+    expect(bootstrap).toContain("q178-handoff/v1 ");
+    // The launcher side: the coproc's descriptors are CAPTURED into plain variables immediately (bash clears the array on
+    // reap), the write end is closed in the parent BEFORE the read, and the reader receives the pipe at the CALL SITE
+    // (bash marks a coproc's own descriptors close-on-exec, so a persistent `exec 8<&` reaches no child).
+    const serve = source.slice(source.indexOf("# ── 13a. Warm-up wiring"));
+    const closeWrite = serve.indexOf("V2R_HANDOFF_WRITE_FD");
+    const readCall = serve.indexOf('0<&"$V2R_HANDOFF_READ_FD"');
+    expect(closeWrite).toBeGreaterThan(0);
+    expect(readCall).toBeGreaterThan(closeWrite);
+    expect(serve).toContain("exec 9>&1");
+    // B1: the descriptors are captured from the array, never re-read from it after the spawn.
+    expect(serve).toContain('V2R_HANDOFF_READ_FD="${V2R_HANDOFF[0]:-}"');
+    expect(serve).not.toContain('0<&"${V2R_HANDOFF[0]}"');
+    // S0e-b is OWNER evidence, never claimed here: the comment names the probe and disclaims it.
+    expect(serve).toContain("S0e-b (OWNER evidence, NOT claimed here)");
+  });
+
+  test("S2A-4b-2a-2: a verified warm-up publishes NOTHING and refuses with exit 8 (serve-path positive control)", () => {
+    const f = fixture("serve-ok");
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toMatch(/no S2a readiness record is published/);
+    // The driver really ran, and B4: every request carried an accepted Basic credential, with the binding PRESENT at the
+    // one prompt. The rows are `METHOD|PATH|SCHEME|VERDICT|BINDING` — redacted verdicts only, never the credential.
+    const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
+    expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info",
+      "POST /api/session",
+      "POST /api/session/ses_warmup-1/prompt",
+      "DELETE /api/session/ses_warmup-1",
+      "GET /api/session/ses_warmup-1",
+    ]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
+    // Binding presence at prompt time: a driver that published nothing, or published after the prompt, cannot pass.
+    expect(wire[2]![4]).toBe("PRESENT");
+    // Nothing was published and no staged record was written or touched by this slice.
+    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+    // The warm-up bound its ONE binding record for the adopted generation, and the server was stopped and reaped.
+    expect(readdirSync(join(f.root, "control/warmup"))).toEqual([`${STUB_START}.binding.json`]);
+    expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
+  });
+
+  test("S2A-4b-2a-2: a failed terminal stop stops and reaps the server, publishes nothing and refuses with exit 8", () => {
+    for (const [mode, cause] of [
+      ["queued", /queued, not stopped/],
+      ["generic", /did not return the exact terminal stop message/],
+      ["short", /the warm-up prompt transport failed/],
+    ] as const) {
+      const f = fixture(`serve-${mode}`, { serveStubMode: mode });
+      const r = launch(f);
+      expect(`${mode}:${r.code}`).toBe(`${mode}:8`);
+      expect(`${mode}:${cause.test(r.err)}`).toBe(`${mode}:true`);
+      // Exactly one prompt and NO cleanup/absence request after the refused stop.
+      const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
+      expect(`${mode}:${wire.filter(([, path]) => path!.endsWith("/prompt")).length}`).toBe(`${mode}:1`);
+      expect(`${mode}:${wire.filter(([method]) => method === "DELETE").length}`).toBe(`${mode}:0`);
+      // B4: the refusal happened on an AUTHENTICATED request — the credential was accepted, so the failure is the stop.
+      expect(`${mode}:${wire.filter(([, , scheme, verdict]) => scheme === "Basic" && verdict === "MATCH").length}`).toBe(`${mode}:${wire.length}`);
+      // Nothing published or staged, and the process really started (so the stop path ran against a live server).
+      expect(`${mode}:${readdirSync(join(f.root, "readiness")).length}`).toBe(`${mode}:0`);
+      expect(`${mode}:${readdirSync(join(f.root, "readiness-staging")).length}`).toBe(`${mode}:0`);
+      expect(`${mode}:${existsSync(f.log)}`).toBe(`${mode}:true`);
+    }
+  });
+
+  test("B2 (order): the credential is discarded AT the stop_server call, on every terminal path", () => {
+    // B2 fix 2 pins ORDERING, not eventual emptiness. The instrumented launcher copy prefixes `stop_server` so that the
+    // state of the credential slot is captured AT THE INSTANT stop_server is entered — the last moment before the
+    // stop/reap window. Eventual emptiness cannot satisfy this: the marker is written from inside the reap window.
+    const text = readFileSync(LAUNCHER, "utf8");
+    const needle = "stop_server() { # stop and reap the sandboxed server under the lock, on EVERY outcome\n";
+    expect(text).toContain(needle); // positive control: the probe target exists
+    const probe = [
+      "stop_server() { # stop and reap the sandboxed server under the lock, on EVERY outcome",
+      '  if declare -p V2R_WARMUP_PASSWORD >/dev/null 2>&1; then',
+      '    printf "set:%s exported:%s\\n" "${#V2R_WARMUP_PASSWORD}" "$(export -p | grep -c "^declare -x V2R_WARMUP_PASSWORD=" )" >> "${Q178_B2_MARKER:?}"',
+      "  else",
+      '    printf "unset\\n" >> "${Q178_B2_MARKER:?}"',
+      "  fi",
+      "",
+    ].join("\n");
+    const instrumented = text.replace(needle, probe);
+    expect(instrumented).not.toBe(text);
+    const copy = repoCopyWith("b2-order", instrumented, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+
+    /** Run one fixture path through the instrumented copy and return the marker's first line. */
+    const observe = (name: string, mode: "ok" | "generic" | "no-handoff", extra: Record<string, string> = {}) => {
+      const f = fixture(name, { serveStubMode: mode });
+      const marker = join(f.home, "b2-marker");
+      const bound = createHash("sha256").update(instrumented).digest("hex");
+      const boundFixture = fixture(`${name}-m`, { serveStubMode: mode, manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; } });
+      const result = launch(boundFixture, { ...extra, Q178_B2_MARKER: marker }, [], copy);
+      const lines = existsSync(marker) ? readFileSync(marker, "utf8").trim().split("\n") : [];
+      return { f: boundFixture, lines, result };
+    };
+
+    // (1) SUCCESS (verified warm-up + positive absence) and (2) DRIVER FAILURE: both discard BEFORE the stop window.
+    for (const [label, mode] of [["success", "ok"], ["driver-failure", "generic"]] as const) {
+      const seen = observe(`b2-order-${label}`, mode);
+      // Each probe asserts its OWN terminal branch, so an earlier failure that reaches the helper with no accepted
+      // credential cannot satisfy the marker.
+      if (label === "success") expectPublished(seen.result);
+      else expect(seen.result.err).toMatch(/did not return the exact terminal stop message/);
+      expect(`${label}:${seen.lines[0]}`).toMatch(new RegExp(`^${label}:(unset|set:0 exported:0)$`));
+    }
+    // (3) HANDOFF FAILURE: the no-handoff fixture never delivers a frame, so this row proves the handoff-failure path
+    // reaches the helper (and discards first); it does NOT exercise the listen wait. The listen-failure branch shares the
+    // same helper and is covered by the structural count/order checks above (a real no-listener fixture would cost the
+    // full listen deadline).
+    const listenFail = fixture("b2-order-listen", { serveStubMode: "no-handoff" });
+    const listenMarker = join(listenFail.home, "b2-marker");
+    const listenBound = createHash("sha256").update(instrumented).digest("hex");
+    const listenFixture = fixture("b2-order-listen-m", { serveStubMode: "no-handoff", manifestOverride: (m) => { m.launchPolicy.launcherSha256 = listenBound; return m; } });
+    const listenResult = launch(listenFixture, { Q178_B2_MARKER: listenMarker }, [], copy);
+    expect(listenResult.err).toMatch(/warm-up handoff failed/);
+    const listenLines = existsSync(listenMarker) ? readFileSync(listenMarker, "utf8").trim().split("\n") : [];
+    // The handoff never arrives on this fixture, so the record proves the handoff-failure path discards first too.
+    expect(listenLines[0]).toMatch(/^(unset|set:0 exported:0)$/);
+
+    // (4) NEGATIVE: the PRE-FIX order (stop_server, then discard) must be CAUGHT by the same probe — proving the
+    // assertion sees the defect rather than always reading `unset`.
+    const reversed = instrumented
+      .replace(
+        "  # 1. The credential is no longer needed: clear it BEFORE the stop/reap window opens.\n  v2r_discard_warmup_secret\n  # 2. Account for the sandboxed server under the operation lock.\n  stop_server",
+        "  # REVERSED (negative control): stop first, discard afterwards.\n  stop_server\n  v2r_discard_warmup_secret",
+      );
+    expect(reversed).not.toBe(instrumented); // positive control: the reversal applied ON TOP of the probe
+    const reversedCopy = repoCopyWith("b2-order-reversed", reversed, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+    const reversedBound = createHash("sha256").update(reversed).digest("hex");
+    const negFixture = fixture("b2-order-negative", { manifestOverride: (m) => { m.launchPolicy.launcherSha256 = reversedBound; return m; } });
+    const negMarker = join(negFixture.home, "b2-marker");
+    launch(negFixture, { Q178_B2_MARKER: negMarker }, [], reversedCopy);
+    const negLines = existsSync(negMarker) ? readFileSync(negMarker, "utf8").trim().split("\n") : [];
+    // The reversed order leaves the credential LIVE at the stop window, and the probe records its LENGTH.
+    expect(negLines.length).toBeGreaterThan(0);
+    expect(negLines[0]).toMatch(/^set:([1-9][0-9]*) exported:0$/);
+  }, 60000);
+
+  test("B2: the warm-up password is never exported into a HELPER child (the reader seam)", () => {
+    // The server environment is rebuilt by `env -i`, so it can never carry the slot — the real leak is into the helper
+    // children the launcher execs: the pinned handoff READER and the transport. `v2r_read_handoff` takes its interpreter
+    // as a PARAMETER, which is the honest seam: a recording interpreter stands in and dumps the NAMES it inherited.
+    const root = libraryRoot("b2-reader-seam");
+    const recorded = join(root.home, "reader-env.txt");
+    const interpreter = join(root.home, "reader-shim");
+    writeFileSync(interpreter, `#!/bin/sh\nenv | cut -d= -f1 | sort > "${recorded}"\nprintf 'ERR frame\\n'\n`);
+    chmodSync(interpreter, 0o700);
+    const body = [
+      'V2R_WARMUP_PASSWORD="deadbeefdeadbeef"',
+      'V2R_WARMUP_START=""',
+      'V2R_WARMUP_MANIFEST=""',
+      "export V2R_WARMUP_PASSWORD",
+      // Exactly the launcher's own names, so the reader's `export -n "$7"` targets the real slot.
+      `if v2r_read_handoff ${shq(interpreter)} 0 ${shq(MANIFEST)} 5 V2R_WARMUP_START V2R_WARMUP_MANIFEST V2R_WARMUP_PASSWORD 0<&0; then printf "UNEXPECTED-OK\\n"; fi`,
+      'printf "DONE\\n"',
+    ].join("\n");
+    const result = run(["bash", "-c", `source ${shq(LAUNCHER)}\n${body}`], { env: { HOME: root.home } });
+    expect(result.out).toContain("DONE");
+    const names = readFileSync(recorded, "utf8").split("\n").filter((line) => line.length > 0);
+    expect(names.length).toBeGreaterThan(3); // positive control: the shim really dumped an environment
+    // The credential NAME never reaches the helper, so its value cannot either.
+    expect(names).not.toContain("V2R_WARMUP_PASSWORD");
+  });
+
+  test("B2: without the export-n hardening the same helper DOES inherit the slot — the pin is not vacuous", () => {
+    // Same seam, with the one-line defence removed from a launcher copy: the shim now sees the name, so an empty result
+    // above is a real absence and not an artefact of the harness.
+    const text = readFileSync(LAUNCHER, "utf8");
+    const hardened = '  export -n "${7:-_v2r_none}" 2>/dev/null || true\n';
+    expect(text).toContain(hardened);
+    const copyDir = join(scratch, "b2-unhardened-copy");
+    mkdirSync(copyDir, { recursive: true, mode: 0o700 });
+    chmodSync(copyDir, 0o700);
+    const unhardened = join(copyDir, "launcher");
+    writeFileSync(unhardened, text.replace(hardened, ""));
+    chmodSync(unhardened, 0o755);
+    const root = libraryRoot("b2-reader-seam-unhardened");
+    const recorded = join(root.home, "reader-env.txt");
+    const interpreter = join(root.home, "reader-shim");
+    writeFileSync(interpreter, `#!/bin/sh\nenv | cut -d= -f1 | sort > "${recorded}"\nprintf 'ERR frame\\n'\n`);
+    chmodSync(interpreter, 0o700);
+    const body = [
+      'V2R_WARMUP_PASSWORD="deadbeefdeadbeef"',
+      'V2R_WARMUP_START=""',
+      'V2R_WARMUP_MANIFEST=""',
+      "export V2R_WARMUP_PASSWORD",
+      `if v2r_read_handoff ${shq(interpreter)} 0 ${shq(MANIFEST)} 5 V2R_WARMUP_START V2R_WARMUP_MANIFEST V2R_WARMUP_PASSWORD 0<&0; then printf "UNEXPECTED-OK\\n"; fi`,
+      'printf "DONE\\n"',
+    ].join("\n");
+    run(["bash", "-c", `source ${shq(unhardened)}\n${body}`], { env: { HOME: root.home } });
+    const names = readFileSync(recorded, "utf8").split("\n").filter((line) => line.length > 0);
+    expect(names.length).toBeGreaterThan(3);
+    expect(names).toContain("V2R_WARMUP_PASSWORD"); // the leak the shipped hardening prevents
+  });
+
+  test("B4: the serve positive is credential-contingent — a wrong expectation refuses as a warm-up failure", () => {
+    // The double answers from the Authorization it RECEIVES, so the fixed-stub positive path depends on the launcher
+    // threading the frame's password. Here the double expects a DIFFERENT value than the frame carries: every request is
+    // answered 401 and the run must fail at the authenticated probe, NOT reach the publication refusal.
+    const f = fixture("serve-wrong-credential", { serveStubWrongCredential: true });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toMatch(/the reviewer warm-up failed: the authenticated \/api\/info probe did not answer 200/);
+    // It is NOT the publication refusal: the warm-up itself failed on an unauthenticated request.
+    expect(r.err).not.toContain("no S2a readiness record is published");
+    const rows = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
+    // The verdict is recorded REDACTED: the credential was rejected, so the sequence stops at the first request.
+    expect(rows.map(([, , scheme, verdict]) => `${scheme}:${verdict}`)).toEqual(["Basic:MISMATCH"]);
+    expect(rows.map(([method, path]) => `${method} ${path}`)).toEqual(["GET /api/info"]);
+    // Nothing was published and no binding was adopted: the run never reached the create.
+    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "control/warmup"))).toEqual([]);
+  });
+
+  test("4: the launcher stops a LIVE listener and leaves no captured process behind (verified path)", async () => {
+    // Re-binding the port alone is insufficient: it proves the port is free, not that the run stopped the process it
+    // started. This row proves THREE things — a live listener BEFORE the terminal branch, its captured PID present while
+    // serving, and that PID GONE afterwards — on the VERIFIED path and on a REFUSED path.
+    const f = fixture("serve-teardown-live");
+    const stubPidFile = join(f.home, "serve-stub.log.pid");
+    const before = launch(f);
+    expectPublished(before);
+    // (2) The double reported its own PID when it bound; that exact process is GONE now. This is the captured-process
+    // proof the port rebound alone cannot give.
+    expect(existsSync(stubPidFile)).toBe(true);
+    const stubPid = readFileSync(stubPidFile, "utf8").trim();
+    expect(stubPid).toMatch(/^[0-9]+$/);
+    // Reap BEFORE report: `launch` is synchronous and the double is the launcher's waited child (reached by exec from
+    // the fake nono), so it must already be gone the instant the launcher returns: no grace poll.
+    expect(existsSync(`/proc/${stubPid}`)).toBe(false);
+    // (1) The harness can now bind the endpoint, so the SERVER's listener is really gone.
+    let rebound = false;
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      server = Bun.serve({ hostname: "127.0.0.1", port: 4198, fetch: () => new Response("released") });
+      rebound = true;
+    } catch {
+      rebound = false;
+    } finally {
+      server?.stop(true);
+    }
+    expect(rebound).toBe(true);
+  });
+
+  test("4: the same proof on a REFUSED path — no listener and no captured process survive", async () => {
+    // A refused warm-up (wrong credential) must also leave nothing running. The run stops the server it started before
+    // reporting, so the endpoint is free and the captured PID is gone even though no warm-up succeeded.
+    const f = fixture("serve-teardown-refused", { serveStubWrongCredential: true });
+    const stubPidFile = join(f.home, "serve-stub.log.pid");
+    const refused = launch(f);
+    expect(refused.code).toBe(8);
+    expect(refused.err).toMatch(/the authenticated \/api\/info probe did not answer 200/);
+    // The same captured-process proof on the refused path.
+    expect(existsSync(stubPidFile)).toBe(true);
+    const stubPid = readFileSync(stubPidFile, "utf8").trim();
+    // Reap BEFORE report: `launch` is synchronous and the double is the launcher's waited child (reached by exec from
+    // the fake nono), so it must already be gone the instant the launcher returns: no grace poll.
+    expect(existsSync(`/proc/${stubPid}`)).toBe(false);
+    let rebound = false;
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      server = Bun.serve({ hostname: "127.0.0.1", port: 4198, fetch: () => new Response("released") });
+      rebound = true;
+    } catch {
+      rebound = false;
+    } finally {
+      server?.stop(true);
+    }
+    expect(rebound).toBe(true);
+  });
+
+  test("4: a LIVE listener exists BEFORE the terminal branch (positive control for the proof above)", async () => {
+    // Without this, "the port is free afterwards" could be vacuous: a run that never bound would pass trivially. The
+    // double signals readiness exactly when it has bound, and the run is observed while still inside the driver.
+    const f = fixture("serve-teardown-live-check", { serveStubMode: "hold", serveStubGate: join(scratch, "teardown-gate") });
+    const gate = join(scratch, "teardown-gate");
+    rmSync(gate, { force: true });
+    rmSync(`${gate}.entered`, { force: true });
+    const r = Bun.spawn(["bash", defaultLauncher()], {
+      cwd: join(f.root, "control"),
+      env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      const deadline = Date.now() + 15000;
+      while (!existsSync(`${gate}.entered`) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(`${gate}.entered`)).toBe(true);
+      // A live listener RIGHT NOW: a connection is accepted while the run is still in flight.
+      let accepted = false;
+      try {
+        const probe = Bun.spawnSync(["bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/4198'], { env: {} });
+        accepted = probe.exitCode === 0;
+      } catch {
+        accepted = false;
+      }
+      expect(accepted).toBe(true);
+    } finally {
+      writeFileSync(gate, "release\n");
+      await Promise.race([r.exited, Bun.sleep(20000)]);
+      if (r.exitCode === null) r.kill("SIGKILL");
+      await r.exited;
+    }
+  }, 40000);
+
+  test("B4: teardown is proven separately — the double's port is released after the run (harness only)", () => {
+    // The run asserts that the launcher STOPPED the server, but a start alone does not prove the port was released. After
+    // a completed run the fixed endpoint must be free again: the harness binds it itself. This proves the HARNESS
+    // teardown only; real nono process behaviour is S0e-b OWNER evidence and is never claimed here.
+    const f = fixture("serve-teardown");
+    expectPublished(launch(f));
+    let rebound = false;
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      server = Bun.serve({ hostname: "127.0.0.1", port: 4198, fetch: () => new Response("released") });
+      rebound = true;
+    } catch {
+      rebound = false;
+    } finally {
+      server?.stop(true);
+    }
+    expect(rebound).toBe(true);
+  });
+
+  test("BASE-RED: the serve path has a warm-up driver at all (RED on the unwired base)", () => {
+    // On `c9186e2` the serve path never called the driver, so a fixture with no handoff line served and exited 0 (or the
+    // fake nono's status). The wired launcher must instead refuse with the warm-up failure sentence, and it must reach it
+    // WITHOUT a wire request: no credential means no request. This is the STATICALLY red row, distinct from the CARRY row.
+    const f = fixture("serve-base-red", { serveStubMode: "no-handoff" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the reviewer warm-up handoff failed");
+    // The base produced a bare serve; the wired path must not be satisfiable without a handoff.
+    expect(r.err).not.toContain("no S2a readiness record is published");
+  });
+
+  test("S2A-4b-2a-2: an absent handoff line is a warm-up failure (exit 8), never a silent bare serve", () => {
+    const f = fixture("serve-no-handoff", { serveStubMode: "no-handoff" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toMatch(/the reviewer warm-up handoff failed/);
+    // No request reached any endpoint: the driver never ran, because there was no credential to authenticate with.
+    expect(readFileSync(join(f.home, "serve-stub.log"), "utf8")).toBe("");
+    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "control/warmup"))).toEqual([]);
+  });
+
+  test("B1: an early-exiting bootstrap keeps exit 6 — the pipe-diagnostic branch never overwrites it", () => {
+    // The confined bootstrap refuses BEFORE writing any frame, so the pipe closes with no line and exits 6 fast enough
+    // that bash may already have reaped the coproc. Bash CLEARS the coproc array on reap, so a launcher that re-reads
+    // `V2R_HANDOFF[0]` AFTER the spawn would see an empty descriptor and report "pipe could not be created" with exit 8,
+    // replacing the real refusal. The captured descriptors + stop/reap ordering must keep the bootstrap's own status.
+    const f = fixture("serve-early-exit", { passThroughNono: true, serveRecorder: true });
+    linkSync(join(f.root, "secrets/server-password"), join(f.home, "second-link"));
+    const r = launch(f);
+    expect(r.code).toBe(6); // never 8, and never the pipe diagnostic
+    expect(r.err).toContain("refusing: the reviewer credential bootstrap failed");
+    expect(r.err).not.toMatch(/handoff pipe could not be created|handoff write end/);
+    // The child is accounted for: the launcher reported AFTER reaping it, and it never served.
+    expect(existsSync(f.serverLog)).toBe(false);
+  });
+
+  test("B1: an EXIT-6 bootstrap that also closes the pipe early still reports 6, repeatedly", () => {
+    // Repeated runs on fresh fixtures. LIMITATION: these rows (and the one above) prove exit 6, the bootstrap
+    // diagnostic and no serve; they do NOT show which descriptor branch ran, or that any run actually saw missing coproc
+    // descriptors. The missing-descriptor branch is covered by reading the launcher, not by a deterministic test.
+    for (const attempt of ["a", "b", "c"]) {
+      const f = fixture(`serve-early-exit-${attempt}`, { passThroughNono: true, serveRecorder: true });
+      linkSync(join(f.root, "secrets/server-password"), join(f.home, `second-link-${attempt}`));
+      const r = launch(f);
+      expect(`${attempt}:${r.code}`).toBe(`${attempt}:6`);
+      expect(`${attempt}:${r.err.includes("refusing: the reviewer credential bootstrap failed")}`).toBe(`${attempt}:true`);
+      expect(`${attempt}:${r.err.includes("handoff pipe could not be created")}`).toBe(`${attempt}:false`);
+    }
+  });
+
+  // ── The carried obligation: a full driver run whose non-2xx reply is INCOMPLETE ──────────────────────────────────
+  test("CARRY: a full driver run refuses an incomplete non-2xx reply and STOPS the request sequence", async () => {
+    // worker_done (distinct baselines, recorded): this row is BEHAVIOURAL and is NOT red on `c9186e2` — the 2a-1 commit
+    // already shipped both the library and the transport framing check, so the base behaves identically. Its RED evidence
+    // is a MUTATION: disabling the framing check (`if not framing(payload, headers)`) makes the short stop body pass the
+    // transport, so the run proceeds to the DELETE and fails there instead of at the prompt. The static row
+    // "an absent handoff line is a warm-up failure" is, by contrast, statically RED on the unwired base (no serve-path
+    // driver at all). Do not claim this row fails on `c9186e2`.
+    const root = libraryRoot("carry-incomplete");
+    const body = [
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    // The terminal stop's own 500 body is SHORT: it parses as a complete JSON document but arrives under its declared
+    // Content-Length, so the transport must refuse it rather than read the pinned message out of an interrupted message.
+    const result = await withLoopback(root, "carry", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}`, short: 4096 },
+    ], body);
+    expect(result.out).toContain("RC=1");
+    expect(result.out).toContain("ERROR=the warm-up prompt transport failed");
+    const wire = wireOf(root, "carry");
+    // The sequence STOPS at the refused prompt: one prompt, NO delete and NO absence readback.
+    expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info",
+      "POST /api/session",
+      `POST /api/session/${SESSION}/prompt`,
+    ]);
+    expect(wire.filter(([method, path]) => `${method} ${path}` === `DELETE /api/session/${SESSION}`)).toHaveLength(0);
+    expect(wire.filter(([method, path]) => `${method} ${path}` === `GET /api/session/${SESSION}`)).toHaveLength(0);
+    // Positive control: the SAME double and the SAME driver ACCEPT the complete body, so the refusal is about framing.
+    const controlRoot = libraryRoot("carry-control");
+    const controlBody = [
+      `${driverCall(controlRoot)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const control = await withLoopback(controlRoot, "carryc", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}` },
+      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+    ], controlBody);
+    expect(control.out).toContain("RC=0");
   });
 
   test("pins the transport, the library boundary and the unwired version producer", () => {
@@ -8782,10 +9649,11 @@ server.serve_forever()
     expect(library).not.toContain("secure-launcher-v2-reviewer.conf");
     expect(library).not.toContain("NONO_BIN");
     expect(library).not.toContain("PROFILE_FILE=");
-    // The version producer only PRINTS the assignment: it is not in the rebuilt server environment yet (2a-2 wires it).
+    // S2A-4b-2a-2: the version producer's assignment IS in the rebuilt server environment now, because the plugin
+    // validates OPENCODE_V2_REVIEWER_VERSION against the manifest at init.
     expect(source).toContain("OPENCODE_V2_REVIEWER_VERSION=%s");
     const serveEnv = source.slice(source.indexOf("-- env -i"), source.indexOf('<<<"$POOL_KEY_VALUE"'));
     expect(serveEnv.length).toBeGreaterThan(0);
-    expect(serveEnv).not.toContain("OPENCODE_V2_REVIEWER_VERSION");
+    expect(serveEnv).toContain('OPENCODE_V2_REVIEWER_VERSION="$BIN_VERSION"');
   });
 });
