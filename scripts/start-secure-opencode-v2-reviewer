@@ -690,6 +690,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
 fi
 # <<< q178-warmup-library
 set -euo pipefail
+shopt -u nocasematch nocaseglob  # the residue matchers must be case-sensitive whatever the inherited shell options
 umask 077
 
 # >>> uid-guard
@@ -882,7 +883,7 @@ done
 # ── 3. Descendant confinement, both directions: every reviewer subtree must resolve inside the reviewer root ────────────
 # A single escaped descendant would give the server a root the profile and the isolation hook do not describe, so each
 # one is proven to resolve INSIDE the reviewer root, and the reviewer root is proven not to sit inside any of them.
-for subtree in "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_LOCATION" "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_PLUGINS_DIR"; do
+for subtree in "$V2R_XDG_CONFIG_HOME" "$V2R_XDG_DATA_HOME" "$V2R_XDG_STATE_HOME" "$V2R_XDG_CACHE_HOME" "$V2R_LOCATION" "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" "$V2R_PLUGINS_DIR"; do
   SUBTREE_CANON="$(realpath -m "$subtree")"
   case "$SUBTREE_CANON" in
     "$ROOT_CANON"/*) ;;
@@ -1500,10 +1501,12 @@ fi
 
 # ── 12. Readiness grants vs trusted inputs, readiness layout, then roots and profile ─────────────────────────────────
 # Q178 S2A-3 fix r1-B1: the reviewer can write <root>/readiness/ and <root>/readiness-staging/, and the stale-slot cleanup
-# below UNLINKS every entry in them. So BEFORE the profile is touched and before anything is cleared, no trusted launch
-# input may sit inside either grant, and neither grant may sit inside an input path: the credential source (the owner
-# override and the systemd credential, each with its whole resolution chain), the pinned and resolved executables, the
-# bootstrap interpreter, the config, the profile and the seed. A hit refuses with exit 3 and touches nothing.
+# below UNLINKS every entry in them. S2A-4b-2b-1 fix cycle 2 (r2-B1) extends that to the two launcher-only namespaces it
+# also sweeps: <root>/readiness-commit/ and <root>/control/warmup/. So BEFORE the profile is touched and before anything is
+# cleared, no trusted launch input may sit inside either grant, and neither grant may sit inside an input path: the
+# credential source (the owner override and the systemd credential, each with its whole resolution chain), the pinned and
+# resolved executables, the bootstrap interpreter, the config, the profile and the seed. A hit refuses with exit 3 and
+# touches nothing.
 path_overlaps() { # a b: equal, or either contains the other
   [[ "$1" == "$2" || "$1" == "$2"/* || "$2" == "$1"/* ]]
 }
@@ -1512,7 +1515,11 @@ refuse_input_in_readiness_grant() { # label path
   local -a candidates=() ancestors=() grants=()
   [[ -n "$path" ]] || return 0
   [[ "$path" == /* ]] || refuse 3 "$label must be an absolute path (got $path)"
-  grants=("$V2R_READINESS_DIR" "$(realpath -m -- "$V2R_READINESS_DIR")" "$V2R_READINESS_STAGING_DIR" "$(realpath -m -- "$V2R_READINESS_STAGING_DIR")")
+  # S2A-4b-2b-1 fix cycle 2 (r2-B1): the launcher-only namespaces join the reviewer-writable grants, because the residue
+  # cleanup below UNLINKS entries in readiness-commit/ and control/warmup/ too. Each is listed in lexical AND resolved
+  # form, so neither a lexical hit nor a symlink-resolved hit can hide a trusted input inside a directory about to be swept.
+  grants=("$V2R_READINESS_DIR" "$(realpath -m -- "$V2R_READINESS_DIR")" "$V2R_READINESS_STAGING_DIR" "$(realpath -m -- "$V2R_READINESS_STAGING_DIR")" \
+    "$V2R_READINESS_COMMIT_DIR" "$(realpath -m -- "$V2R_READINESS_COMMIT_DIR")" "$V2R_WARMUP_DIR" "$(realpath -m -- "$V2R_WARMUP_DIR")")
   candidates=("$path" "$(realpath -m -- "$path")")
   local -a parts
   IFS=/ read -r -a parts <<<"$path"
@@ -1525,14 +1532,14 @@ refuse_input_in_readiness_grant() { # label path
     # The input itself and its full resolution: either may contain the other.
     for candidate in "${candidates[@]}"; do
       if path_overlaps "$candidate" "$grant"; then
-        refuse 3 "$label overlaps a reviewer-writable readiness grant ($candidate vs $grant); refusing before anything is set up or cleared"
+        refuse 3 "$label overlaps a readiness coordination namespace ($candidate vs $grant); refusing before anything is set up or cleared"
       fi
     done
     # Each component of the resolution chain (a symlinked ancestor resolving INTO the grant): inside-or-equal only, since
     # every ancestor of the input legitimately contains the reviewer root.
     for candidate in "${ancestors[@]}"; do
       if [[ "$candidate" == "$grant" || "$candidate" == "$grant"/* ]]; then
-        refuse 3 "$label resolves through a reviewer-writable readiness grant ($candidate vs $grant); refusing before anything is set up or cleared"
+        refuse 3 "$label resolves through a readiness coordination namespace ($candidate vs $grant); refusing before anything is set up or cleared"
       fi
     done
   done
@@ -1550,9 +1557,11 @@ refuse_input_in_readiness_grant "the nono profile" "$PROFILE_FILE"
 refuse_input_in_readiness_grant "the server seed" "$V2R_PASSWORD_FILE"
 refuse_input_in_readiness_grant "the plugin closure" "$V2R_PLUGINS_DIR"
 
-# The installer provisions readiness/ and readiness-staging/ (0700, same filesystem); this launcher NEVER creates,
-# chmods or removes them. These READ-ONLY checks run before the first nono command (r1-N1), so a malformed slot is a
-# deterministic exit 3 no matter what nono would say about a missing grant path. The clearing below re-checks them.
+# The installer provisions the four coordination directories (readiness/, readiness-staging/, readiness-commit/ and
+# control/warmup/) at exactly 0700; the same-filesystem device check covers ONLY the three readiness directories, not
+# warmup. This launcher NEVER creates, chmods or removes them. These READ-ONLY
+# checks run before the first nono command (r1-N1), so a malformed slot is a deterministic exit 3, and are re-checked under
+# the operation lock before anything is unlinked or spawned.
 check_readiness_dir() {
   local dir="$1" parent
   [[ -e "$dir" || -L "$dir" ]] || refuse 3 "missing reviewer readiness directory (the installer provisions it; the launcher never creates it): $dir"
@@ -1563,17 +1572,34 @@ check_readiness_dir() {
   parent="$(realpath -m -- "$dir/..")"
   [[ "$parent" == "$ROOT_CANON" ]] || refuse 3 "a reviewer readiness directory is not directly under the reviewer root: $dir"
 }
-# Fix r1-B3: a device number is only evidence when stat SUCCEEDED and printed digits; two failed stats must not compare equal.
+# Fix r1-B3: a device number is only evidence when stat SUCCEEDED and printed digits; two failed stats must not compare
+# equal. S2A-4b-2b-1: THREE directories — readiness-commit/ must share readiness/'s filesystem or the rename crosses a mount.
 check_readiness_devices() {
-  local dev_a dev_b
-  dev_a="$(stat -c '%d' -- "$V2R_READINESS_DIR" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness directory cannot be read: $V2R_READINESS_DIR"
-  dev_b="$(stat -c '%d' -- "$V2R_READINESS_STAGING_DIR" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness staging directory cannot be read: $V2R_READINESS_STAGING_DIR"
-  [[ "$dev_a" =~ ^[0-9]+$ && "$dev_b" =~ ^[0-9]+$ ]] || refuse 3 "a reviewer readiness device number is unavailable; refusing"
-  [[ "$dev_a" == "$dev_b" ]] || refuse 3 "the reviewer readiness directories are on different filesystems"
+  local reference dev
+  reference="$(stat -c '%d' -- "$V2R_READINESS_DIR" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness directory cannot be read: $V2R_READINESS_DIR"
+  [[ "$reference" =~ ^[0-9]+$ ]] || refuse 3 "the reviewer readiness device number is unavailable; refusing"
+  local dir
+  for dir in "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR"; do
+    dev="$(stat -c '%d' -- "$dir" 2>/dev/null)" || refuse 3 "the device of the reviewer readiness directory cannot be read: $dir"
+    [[ "$dev" =~ ^[0-9]+$ ]] || refuse 3 "a reviewer readiness device number is unavailable; refusing"
+    [[ "$dev" == "$reference" ]] || refuse 3 "the reviewer readiness directories are on different filesystems: $dir and $V2R_READINESS_DIR"
+  done
+}
+# The warm-up binding directory: installer-provisioned under control/ (read-only to the confined server), validated by the
+# same rules and never created here (S2A-4b-2b-1 item d).
+check_warmup_dir() {
+  local dir="$V2R_WARMUP_DIR"
+  [[ -e "$dir" || -L "$dir" ]] || refuse 3 "missing reviewer warm-up binding directory (the installer provisions it; the launcher never creates it): $dir"
+  if has_symlink_component "$dir"; then refuse 3 "the reviewer warm-up binding directory is reached through a symlinked path component: $SYMLINK_COMPONENT"; fi
+  [[ -d "$dir" && ! -L "$dir" ]] || refuse 3 "the reviewer warm-up binding directory is not a real directory: $dir"
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || refuse 3 "the reviewer warm-up binding directory is not owned by you: $dir"
+  [[ "$(stat -c '%a' "$dir")" == "700" ]] || refuse 3 "the reviewer warm-up binding directory must be exactly mode 0700: $dir"
 }
 check_readiness_slot() {
   check_readiness_dir "$V2R_READINESS_DIR"
   check_readiness_dir "$V2R_READINESS_STAGING_DIR"
+  check_readiness_dir "$V2R_READINESS_COMMIT_DIR"
+  check_warmup_dir
   check_readiness_devices
 }
 # Stale-slot inspection and clearing (Q178 S2A-3), under the operation lock.
@@ -1609,6 +1635,50 @@ clear_readiness_slot() {
   done
   shopt -u nullglob dotglob
 }
+# Launcher residue in its own namespace, cleared under the operation lock (S2A-4b-2b-1): ONLY the shapes this launcher can
+# create — `<V2R_COMMIT_TEMP_PREFIX><32 hex>.<digits>` regular files in readiness-commit/ and `<32 hex>.binding.json`
+# regular files in control/warmup/. Everything is inspected before anything is unlinked; any other name, or a symlink or
+# directory under either owned shape, is a FOREIGN entry (exit 8, never deleted). Nothing is recursive.
+inspect_launcher_residue() { # read-only: fills V2R_RESIDUE (own leftovers) or refuses on a foreign entry; unlinks nothing
+  local entry name
+  V2R_RESIDUE=()
+  check_readiness_slot
+  shopt -s nullglob dotglob
+  for entry in "$V2R_READINESS_COMMIT_DIR"/*; do
+    name="${entry##*/}"
+    # Own temp shape: the fixed prefix, a 32-hex generation and a positive integer. Only a REGULAR file may be swept.
+    if [[ "$name" =~ ^"$V2R_COMMIT_TEMP_PREFIX"[0-9a-f]{32}\.[1-9][0-9]*$ ]] && [[ -f "$entry" && ! -L "$entry" ]]; then
+      V2R_RESIDUE+=("$entry")
+      continue
+    fi
+    shopt -u nullglob dotglob
+    refuse 8 "the reviewer readiness commit directory holds a foreign entry (refused, never deleted): $name"
+  done
+  for entry in "$V2R_WARMUP_DIR"/*; do
+    name="${entry##*/}"
+    # Own binding shape: a stale, launcher-written generation binding. Again a REGULAR file only.
+    if [[ "$name" =~ ^[0-9a-f]{32}\.binding\.json$ ]] && [[ -f "$entry" && ! -L "$entry" ]]; then
+      V2R_RESIDUE+=("$entry")
+      continue
+    fi
+    shopt -u nullglob dotglob
+    refuse 8 "the reviewer warm-up binding directory holds a foreign entry (refused, never deleted): $name"
+  done
+  shopt -u nullglob dotglob
+}
+clear_launcher_residue() {
+  local entry
+  inspect_launcher_residue   # re-inspected immediately before the first unlink, under the same lock
+  for entry in "${V2R_RESIDUE[@]}"; do
+    rm -f -- "$entry" || refuse 3 "could not clear a reviewer launcher residue entry: ${entry##*/}"
+  done
+  shopt -s nullglob dotglob
+  for entry in "$V2R_READINESS_COMMIT_DIR"/*; do
+    shopt -u nullglob dotglob
+    refuse 8 "the reviewer readiness commit directory is not empty after clearing its residue: ${entry##*/}"
+  done
+  shopt -u nullglob dotglob
+}
 # r1-N1: the full read-only inspection (layout, devices, entries) runs here, before the first nono command.
 inspect_readiness_slot
 
@@ -1619,8 +1689,9 @@ chmod 700 "$V2R_CONTROL_DIR" "$V2R_ROOT" "$V2R_XDG_DATA_HOME/tmp" 2>/dev/null ||
 "$NONO_BIN" profile validate "$PROFILE_FILE" >/dev/null
 "$NONO_BIN" run --dry-run --profile "$PROFILE_FILE" -- true >/dev/null
 
-# ── 12b. Clear the stale slot (Q178 S2A-3): after the profile checks, under the lock, before anything is spawned ──────
+# ── 12b. Clear the stale slot and the launcher's own residue (Q178 S2A-3, S2A-4b-2b-1): under the lock, before any spawn.
 clear_readiness_slot
+clear_launcher_residue
 
 echo "starting the dedicated reviewer server at ${V2R_HOSTNAME}:${V2R_PORT} (profile: ${V2R_NONO_PROFILE})"
 echo "reviewer root: $V2R_ROOT (cwd: $PWD)"
@@ -1759,16 +1830,8 @@ fi
 # the read end (fd 8), so closing fd 9 in the bootstrap is observable EOF — there is no parent-held write end to leak.
 # S0e-b (OWNER evidence, NOT claimed here): real nono passes fd 9 through and the serving process inherits none of it.
 # The harness proves only the fake-nono route; nothing here claims the owner probe.
-V2R_WARMUP_DIR="$V2R_CONTROL_DIR/warmup"
-if [[ ! -e "$V2R_WARMUP_DIR" && ! -L "$V2R_WARMUP_DIR" ]]; then
-  mkdir -m 0700 -- "$V2R_WARMUP_DIR" || refuse 3 "could not create the reviewer warm-up binding directory: $V2R_WARMUP_DIR"
-fi
-if has_symlink_component "$V2R_WARMUP_DIR"; then
-  refuse 3 "the reviewer warm-up binding directory is reached through a symlinked path component: $SYMLINK_COMPONENT"
-fi
-[[ -d "$V2R_WARMUP_DIR" && ! -L "$V2R_WARMUP_DIR" ]] || refuse 3 "the reviewer warm-up binding directory is not a real directory: $V2R_WARMUP_DIR"
-require_owner_and_safe_mode "$V2R_WARMUP_DIR" 3 "warm-up binding directory"
-
+# S2A-4b-2b-1: the warm-up binding directory is installer-provisioned (0700, under control/) and validated by
+# `check_readiness_slot` above. The launcher never creates it: a missing one is an installer refusal, never a silent mkdir.
 v2r_wait_for_listen() { # host port deadlineAt -> 0 once a TCP connection is accepted
   local host="${1:-}" port="${2:-}" at="${3:-0}"
   [[ -n "$host" && -n "$port" ]] || { V2R_WARMUP_ERROR="the reviewer listen wait has no endpoint"; return 1; }

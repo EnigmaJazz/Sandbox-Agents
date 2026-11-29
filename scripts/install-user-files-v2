@@ -1167,11 +1167,12 @@ install_manifest() {
   rm -f -- "$tmp"
 }
 
-# Q178 S2A-3: the two readiness directories are created ONCE by this installer (0700, same filesystem) and are never
-# recreated, moved, chmod-ed or cleared here: the launcher clears the slot under the operation lock and rollback never
-# touches them. An EXISTING directory must already be exactly right; a wrong one is refused with a corrective
-# instruction, never repaired. This check is READ-ONLY and runs before the installer's first write (state directory,
-# lock, anything), then again under the lock before provisioning (fix r1-B2).
+# Q178 S2A-3 / S2A-4b-2b-1: the coordination directories (readiness/, readiness-staging/, readiness-commit/ and
+# control/warmup/) are created ONCE by this installer (0700; the same-device check covers only readiness/, readiness-staging/ and
+# readiness-commit/, not warmup) and never recreated, moved, chmod-ed or cleared
+# here: the launcher clears its own residue under the operation lock and rollback never touches them. An EXISTING directory
+# must already be exactly right; a wrong one is refused, never repaired. READ-ONLY, before the installer's first write,
+# then again under the lock before provisioning (fix r1-B2).
 # Fix r1-B3: a device number is only evidence when the stat SUCCEEDED and printed digits; two failed stats must never
 # compare equal as two empty strings.
 readiness_device() { # path -> prints the numeric device, fails when it cannot be read
@@ -1180,32 +1181,55 @@ readiness_device() { # path -> prints the numeric device, fails when it cannot b
   [[ "$out" =~ ^[0-9]+$ ]] || return 1
   printf '%s' "$out"
 }
+# S2A-4b-2b-1: ONE list, so the preflight, the provisioning loop and the plan exclusion can never disagree. It is defined
+# only in reviewer mode, because main mode never sources the reviewer conf these paths come from.
+if [[ "$MODE" == "reviewer" ]]; then
+  COORDINATION_DIRS=("$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" "$V2R_WARMUP_DIR")
+fi
 validate_readiness_dirs() {
-  local dir root_canon mode dev_a dev_b dev_present dev_root present="" missing=""
+  local dir root_canon mode reference="" dev_here dev_root present="" missing=""
   root_canon="$(realpath -m -- "$V2R_ROOT")"
-  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR"; do
+  for dir in "${COORDINATION_DIRS[@]}"; do
     if [[ -e "$dir" || -L "$dir" ]]; then
-      present="$present $dir"
+      # Only the three readiness namespaces decide the partial-layout fallback below: control/warmup/ keeps its own
+      # checks (real directory, owner, mode, placement) but its presence is not evidence about the publication rename.
+      [[ "$dir" == "$V2R_WARMUP_DIR" ]] || present="$present $dir"
     else
-      missing="$dir"
+      [[ "$dir" == "$V2R_WARMUP_DIR" ]] || missing="$dir"
       continue
     fi
     reject_symlink_path "$dir" || return 1
-    [[ -d "$dir" ]] || { log "error: a reviewer readiness path is not a directory: $dir; remove it so the installer can create the directory" >&2; return 1; }
-    [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the reviewer readiness directory is not owned by you: $dir" >&2; return 1; }
+    [[ -d "$dir" ]] || { log "error: a reviewer coordination path is not a directory: $dir; remove it so the installer can create the directory" >&2; return 1; }
+    [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the reviewer coordination directory is not owned by you: $dir" >&2; return 1; }
     mode="$(stat -c '%a' "$dir")"
-    [[ "$mode" == "700" ]] || { log "error: the reviewer readiness directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself" >&2; return 1; }
-    [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$root_canon" ]] || { log "error: the reviewer readiness directory is not directly under the reviewer root: $dir" >&2; return 1; }
+    [[ "$mode" == "700" ]] || { log "error: the reviewer coordination directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself" >&2; return 1; }
   done
-  if [[ -d "$V2R_READINESS_DIR" && -d "$V2R_READINESS_STAGING_DIR" ]]; then
-    dev_a="$(readiness_device "$V2R_READINESS_DIR")" && dev_b="$(readiness_device "$V2R_READINESS_STAGING_DIR")" \
-      || { log "error: the device of a reviewer readiness directory cannot be read; refusing" >&2; return 1; }
-    [[ "$dev_a" == "$dev_b" ]] || { log "error: the reviewer readiness directories are on different filesystems; staging must share readiness' filesystem" >&2; return 1; }
-  elif [[ -n "$present" && -n "$missing" ]]; then
-    # One directory exists and its sibling does not: the sibling would be created on the reviewer root's filesystem.
-    dev_present="$(readiness_device "${present# }")" && dev_root="$(readiness_device "$V2R_ROOT")" \
-      || { log "error: the device of the reviewer readiness directory or the reviewer root cannot be read; refusing" >&2; return 1; }
-    [[ "$dev_present" == "$dev_root" ]] || { log "error: the existing reviewer readiness directory is on a different filesystem than the reviewer root, where $missing would be created" >&2; return 1; }
+  # Placement: the three readiness namespaces sit DIRECTLY under the reviewer root; the warm-up binding directory sits
+  # directly in the READ control directory. Neither may be an aliased or nested stand-in.
+  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR"; do
+    [[ -e "$dir" || -L "$dir" ]] || continue
+    [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$root_canon" ]] \
+      || { log "error: the reviewer coordination directory is not directly under the reviewer root: $dir" >&2; return 1; }
+  done
+  if [[ -e "$V2R_WARMUP_DIR" || -L "$V2R_WARMUP_DIR" ]]; then
+    [[ "$(dirname -- "$(realpath -m -- "$V2R_WARMUP_DIR")")" == "$(realpath -m -- "$V2R_CONTROL_DIR")" ]] \
+      || { log "error: the reviewer warm-up binding directory must live directly in the reviewer control directory: $V2R_WARMUP_DIR" >&2; return 1; }
+  fi
+  # Three-way device equality (S2A-4b-2b-1, narrowed by fix cycle 2 r2-B2): readiness/, readiness-staging/ and
+  # readiness-commit/ must share one filesystem, so the single publication rename can never cross a mount. control/warmup/
+  # is deliberately NOT compared: no rename crosses into it (the binding is linked inside it), so its device is no evidence
+  # about publication, and refusing it would refuse a perfectly valid placement. Any unreadable device is still a refusal.
+  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR"; do
+    [[ -d "$dir" ]] || continue
+    dev_here="$(readiness_device "$dir")" || { log "error: the device of a reviewer coordination directory cannot be read ($dir); refusing" >&2; return 1; }
+    if [[ -z "$reference" ]]; then reference="$dev_here"; continue; fi
+    [[ "$dev_here" == "$reference" ]] || { log "error: the reviewer coordination directories are on different filesystems ($dir vs $V2R_READINESS_DIR); readiness-commit must share readiness' filesystem" >&2; return 1; }
+  done
+  # A partially provisioned slot: the missing siblings would be created on the reviewer root's filesystem.
+  if [[ -n "$present" && -n "$missing" ]]; then
+    dev_root="$(readiness_device "$V2R_ROOT")" || { log "error: the device of the reviewer root cannot be read; refusing" >&2; return 1; }
+    if [[ -z "$reference" ]]; then reference="$dev_root"; fi
+    [[ "$reference" == "$dev_root" ]] || { log "error: an existing reviewer coordination directory is on a different filesystem than the reviewer root, where $missing would be created" >&2; return 1; }
   fi
   return 0
 }
@@ -1287,7 +1311,7 @@ else
     # instead of being discovered only after the loop created descendants. Missing components are created later, one at
     # a time, each verified before the next is created (ensure_owner_controlled_dir).
     for _dest in "$V2R_PLUGINS_DIR" "$V2R_ROOT/fragments" "$(dirname -- "$V2R_NONO_PROFILE_DEST")" \
-      "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "$STATE_DIR" "$REVIEWER_BACKUP_DIR" "$(dirname -- "$V2R_APPLY_LOCK")"; do
+      "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" "$V2R_WARMUP_DIR" "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "$STATE_DIR" "$REVIEWER_BACKUP_DIR" "$(dirname -- "$V2R_APPLY_LOCK")"; do
       require_owner_controlled_chain "$_dest" "reviewer destination directory" || exit 1
     done
     # Q178 S2A-3 fix r1-B2: read-only readiness preflight BEFORE the first write (state directory, lock, anything).
@@ -1492,12 +1516,16 @@ if [[ "$APPLY" == "1" ]]; then
 fi
 
 if [[ "$MODE" == "reviewer" ]]; then
-  # Q178 S2A-3: provision the empty readiness slot once, after all validation and before the first plan write.
+  # Q178 S2A-3 / S2A-4b-2b-1: provision the four empty coordination directories once, after all validation and before the
+  # first plan write. They are NOT plan destinations: nothing is journaled for them and rollback-v2 only reverses journaled
+  # plan destinations, so it can never remove them. The launcher validates and uses them; it never creates them.
   if [[ "$APPLY" == "1" ]]; then
     ensure_owner_controlled_dir "$V2R_ROOT" "reviewer root" 0700 || exit 1
+    # The warm-up binding directory lives UNDER control/, so the control directory is provisioned first (0700, explicit).
+    ensure_owner_controlled_dir "$V2R_CONTROL_DIR" "reviewer control directory" 0700 || exit 1
     validate_readiness_dirs || exit 1   # r1-B2: revalidated under the lock immediately before provisioning
   fi
-  for _dest in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR"; do
+  for _dest in "${COORDINATION_DIRS[@]}"; do
     if [[ -e "$_dest" || -L "$_dest" ]]; then
       log "readiness directory present and valid: $_dest"
     elif [[ "$APPLY" == "1" ]]; then

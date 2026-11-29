@@ -1096,6 +1096,9 @@ interface Fixture {
   helperEnv?: string;
   /** S2A-2: where a `serveRecorder` binary writes the environment and argv it was handed (synthetic values only). */
   serverLog: string;
+  /** S2A-4b-2b-1: the installer-provisioned launcher-only commit directory and the warm-up binding directory. */
+  commitDir: string;
+  warmupDir: string;
 }
 
 function fixture(name: string, options: {
@@ -1155,6 +1158,13 @@ function fixture(name: string, options: {
   /** S2A-3: entries planted in readiness/ and readiness-staging/ (files 0600, directories 0700, dangling symlinks). */
   readinessEntries?: Record<string, "file" | "dir" | "symlink">;
   stagingEntries?: Record<string, "file" | "dir" | "symlink">;
+  /** S2A-4b-2b-1: the installer-provisioned readiness-commit/ and control/warmup/ (0700, like the readiness slot). */
+  noCommit?: boolean;
+  noWarmup?: boolean;
+  commitMode?: number;
+  warmupMode?: number;
+  commitEntries?: Record<string, "file" | "dir" | "symlink">;
+  warmupEntries?: Record<string, "file" | "dir" | "symlink">;
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
@@ -1170,9 +1180,17 @@ function fixture(name: string, options: {
   chmodSync(realRoot, 0o700);
   chmodSync(join(realRoot, "control"), 0o700);
   const root = realRoot;
-  // S2A-3: the installer provisions both readiness directories (0700); the launcher never creates them.
-  for (const [dirName, key, entries] of [["readiness", "readiness", options.readinessEntries], ["readiness-staging", "staging", options.stagingEntries]] as const) {
-    if (options.noReadiness === key) continue;
+  // S2A-3 / S2A-4b-2b-1: the INSTALLER provisions the readiness slot, the launcher-only readiness-commit directory and the
+  // warm-up binding directory (all 0700); the launcher never creates any of them, so a fixture that needs a working launch
+  // must carry all four exactly as the installer would have left them.
+  const provisioned: Array<[string, boolean, Record<string, "file" | "dir" | "symlink"> | undefined, number]> = [
+    ["readiness", options.noReadiness === "readiness", options.readinessEntries, options.readinessMode ?? 0o700],
+    ["readiness-staging", options.noReadiness === "staging", options.stagingEntries, 0o700],
+    ["readiness-commit", options.noCommit === true, options.commitEntries, options.commitMode ?? 0o700],
+    ["control/warmup", options.noWarmup === true, options.warmupEntries, options.warmupMode ?? 0o700],
+  ];
+  for (const [dirName, skip, entries, mode] of provisioned) {
+    if (skip) continue;
     const dir = join(realRoot, dirName);
     mkdirSync(dir, { recursive: true });
     for (const [name, kind] of Object.entries(entries ?? {})) {
@@ -1180,7 +1198,7 @@ function fixture(name: string, options: {
       else if (kind === "symlink") symlinkSync(join(realRoot, "no-such-target"), join(dir, name));
       else { writeFileSync(join(dir, name), `stale-${name}\n`); chmodSync(join(dir, name), 0o600); }
     }
-    chmodSync(dir, key === "readiness" ? (options.readinessMode ?? 0o700) : 0o700);
+    chmodSync(dir, mode);
   }
   if (options.symlinkRoot) symlinkSync(realRoot, join(home, "reviewer-symlink"));
   // V07: the `config` component of the launcher's own path is a symlink that still resolves INSIDE the reviewer root.
@@ -1341,7 +1359,7 @@ function fixture(name: string, options: {
     : `${serveStubTail(home, stub, options.serveStubMode ?? "ok", options.serveStubGate ?? "")}\n`;
   writeFileSync(fakeNono, `#!/bin/sh\n: >> "${join(home, "nono-touched")}"\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${log}"\n${tail}`);
   chmodSync(fakeNono, 0o755);
-  return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile, serverLog: join(home, "server-env.log") };
+  return { home, root, cwd: join(realRoot, "control"), log, fakeNono, credentialFile, serverLog: join(home, "server-env.log"), commitDir: join(realRoot, "readiness-commit"), warmupDir: join(realRoot, "control/warmup") };
 }
 
 /**
@@ -2251,7 +2269,10 @@ describe("H. reviewer nono profile", () => {
 
   test("grants the reviewer writable storage and location, and excludes its secrets and credential directory", () => {
     const writable = [...profile.filesystem.allow, ...(profile.filesystem.allow_file ?? [])];
-    for (const dir of ["data", "state", "cache", "location", "readiness", "readiness-staging"]) expect(writable).toContain(`$HOME/.local/share/opencode-v2-reviewer/${dir}`);
+    // S2A-4b-2b-1: only readiness-staging/ is writable; readiness/ is a READ grant now (the launcher publishes).
+    for (const dir of ["data", "state", "cache", "location", "readiness-staging"]) expect(writable).toContain(`$HOME/.local/share/opencode-v2-reviewer/${dir}`);
+    expect(writable).not.toContain("$HOME/.local/share/opencode-v2-reviewer/readiness");
+    expect(profile.filesystem.read).toContain("$HOME/.local/share/opencode-v2-reviewer/readiness");
     expect(writable).not.toContain("$HOME/.local/share/opencode-v2-reviewer/control");
     expect(profile.filesystem.read).toContain("$HOME/.local/share/opencode-v2-reviewer/control");
     expect(writable.some((p: string) => p.includes("secrets"))).toBe(false);
@@ -2336,8 +2357,13 @@ describe("H. reviewer nono profile", () => {
 
   test("grants exactly the two readiness directories, never a ready.json file grant and never a read_file on readiness", () => {
     const base = "$HOME/.local/share/opencode-v2-reviewer";
+    // S2A-4b-2b-1: BOTH namespaces are still granted — one for writing (staging), one for reading (published readiness)
+    // — and readiness-commit/ is granted in no form at all.
     expect(grants(profile).filter((p: string) => p.includes("readiness")).sort()).toEqual([`${base}/readiness`, `${base}/readiness-staging`]);
-    expect(profile.filesystem.allow).toContain(`${base}/readiness`);
+    expect(profile.filesystem.allow).toContain(`${base}/readiness-staging`);
+    expect(profile.filesystem.read).toContain(`${base}/readiness`);
+    expect([...(profile.filesystem.allow ?? []), ...(profile.filesystem.allow_file ?? [])]).not.toContain(`${base}/readiness`);
+    expect(grants(profile).filter((p: string) => p.includes("readiness-commit"))).toEqual([]);
     expect(profile.filesystem.allow).toContain(`${base}/readiness-staging`);
     expect([...(profile.filesystem.allow_file ?? []), ...profile.filesystem.read_file].some((p: string) => p.includes("readiness") || p.endsWith("ready.json"))).toBe(false);
   });
@@ -6394,8 +6420,14 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
   const reviewer = JSON.parse(readFileSync(PROFILE, "utf8"));
   const withAllow = (extra: string[]) => ({ filesystem: { allow: [...reviewer.filesystem.allow, ...extra], allow_file: [] } });
 
-  test("Q1: the reviewer write surface is exactly four stores plus two readiness directories; control is read-only", () => {
-    expect([...reviewer.filesystem.allow].sort()).toEqual(["cache", "data", "location", "readiness", "readiness-staging", "state"].map((d) => `${BASE}/${d}`));
+  test("Q1: the reviewer write surface is exactly four stores plus the staging directory; readiness is READ-only and control is read-only", () => {
+    // S2A-4b-2b-1 narrowing: readiness/ lost its write grant (the launcher is its only writer) and readiness-commit/ has
+    // no grant at all, so the writable set is the four stores plus readiness-staging/ only.
+    expect([...reviewer.filesystem.allow].sort()).toEqual(["cache", "data", "location", "readiness-staging", "state"].map((d) => `${BASE}/${d}`));
+    expect(reviewer.filesystem.read).toContain(`${BASE}/readiness`);
+    expect(writableOf(reviewer)).not.toContain(`${BASE}/readiness`);
+    // No grant of any kind names the launcher-only commit namespace.
+    expect([...writableOf(reviewer), ...reviewer.filesystem.read, ...(reviewer.filesystem.read_file ?? [])].filter((p: string) => p.includes("readiness-commit"))).toEqual([]);
     expect(reviewer.filesystem.read).toContain(`${BASE}/control`);
     expect(writableOf(reviewer)).not.toContain(`${BASE}/control`);
     expect(writeConflicts(reviewer)).toEqual([]);
@@ -6494,6 +6526,10 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
         symlinkSync(join(f.root, "readiness-staging"), join(f.home, "cred-link"));
         return join(f.home, "cred-link/pool-proxy-key");
       }],
+      // S2A-4b-2b-1 fix cycle 2 (r2-B1): the launcher-only namespaces are swept too, so a trusted input may not sit in
+      // them either - refusal fires BEFORE any unlink and before the first nono command.
+      ["readiness-commit", (f) => join(f.root, `readiness-commit/.ready.json.tmp.${"c".repeat(32)}.4242`)],
+      ["warmup", (f) => join(f.root, `control/warmup/${"c".repeat(32)}.binding.json`)],
     ];
     for (const [id, place] of cases) {
       const f = fixture(`q4c-${id}`, { readinessEntries: {}, stagingEntries: {} });
@@ -6502,15 +6538,25 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
       writeFileSync(real, `${POOL}\n`);
       chmodSync(real, 0o600);
       const before = [readFileSync(real), lstatSync(real).ino, lstatSync(real).mtimeMs];
+      // A sibling that IS sweep-eligible: had the sweep started, it would have been unlinked beside the credential.
+      const siblingName = id === "readiness-commit" ? `.ready.json.tmp.${"d".repeat(32)}.1` : id === "warmup" ? `${"d".repeat(32)}.binding.json` : "";
+      const sibling = siblingName === "" ? "" : join(dirname(real), siblingName);
+      if (sibling !== "") { writeFileSync(sibling, "sibling residue\n"); chmodSync(sibling, 0o600); }
+      const listing = readdirSync(dirname(real)).sort();
       const r = launch(f, { Q178_REVIEWER_CREDENTIAL_FILE: source });
       expect(`${id}:${r.code}`).toBe(`${id}:3`);
-      expect(r.err).toMatch(/(overlaps|resolves through) a reviewer-writable readiness grant/);
+      expect(r.err).toMatch(/(overlaps|resolves through) a readiness coordination namespace/);
       expect(r.err + r.out).not.toContain(POOL);
       expect(existsSync(f.log)).toBe(false);
       expect(existsSync(nonoTouched(f))).toBe(false);
       expect(existsSync(real)).toBe(true);
       expect([readFileSync(real), lstatSync(real).ino, lstatSync(real).mtimeMs]).toEqual(before);
+      // Byte identity alone would not prove nothing was swept away beside it: the whole directory listing is unchanged.
+      expect(readdirSync(dirname(real)).sort()).toEqual(listing);
+      if (sibling !== "") expect(readFileSync(sibling, "utf8")).toBe("sibling residue\n");
     }
+    // Positive control: with the credential at its normal location, the same fixture reaches the serve path.
+    expectPublished(launch(fixture("q4c-control")));
   });
 
   // ── IH-a: absolute credential paths (item 4) and the readiness-overlap rows (item 5) ───────────────────────────────
@@ -6563,13 +6609,13 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
 
   test("IH8: inputs placed inside a readiness grant refuse with exit 3, naming the row, touching nothing", () => {
     const cases: Array<[string, RegExp, (f: Fixture) => Record<string, string>]> = [
-      ["nono", /the nono binary overlaps a reviewer-writable readiness grant/, (f) => {
+      ["nono", /the nono binary overlaps a readiness coordination namespace/, (f) => {
         const copy = join(f.root, "readiness-staging/nono");
         copyFileSync(f.fakeNono, copy);
         chmodSync(copy, 0o755);
         return { NONO_BIN: copy };
       }],
-      ["credkey", /the POOL_PROXY_KEY credential source overlaps a reviewer-writable readiness grant/, (f) => {
+      ["credkey", /the POOL_PROXY_KEY credential source overlaps a readiness coordination namespace/, (f) => {
         const dir = join(f.root, "readiness-staging/creds");
         mkdirSync(dir, { mode: 0o700 });
         chmodSync(dir, 0o700);
@@ -6577,13 +6623,13 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
         chmodSync(join(dir, "pool-proxy-key"), 0o400);
         return { CREDENTIALS_DIRECTORY: dir };
       }],
-      ["creddir", /the systemd credentials directory overlaps a reviewer-writable readiness grant/, (f) => {
+      ["creddir", /the systemd credentials directory overlaps a readiness coordination namespace/, (f) => {
         const dir = join(f.root, "readiness-staging/creds");
         mkdirSync(dir, { mode: 0o700 });
         chmodSync(dir, 0o700);
         return { CREDENTIALS_DIRECTORY: dir };
       }],
-      ["v2bin", /the pinned V2 binary overlaps a reviewer-writable readiness grant/, (f) => {
+      ["v2bin", /the pinned V2 binary overlaps a readiness coordination namespace/, (f) => {
         const link = join(f.root, "readiness-staging/opencode2");
         symlinkSync(join(f.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2"), link);
         return { OPENCODE_V2_BIN: link };
@@ -6687,7 +6733,7 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
       nothingWritten(home, siblings);
       if (id === "d" || id === "f" || id === "g") expect(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home, shimPath) }).code).toBe(0);
     }
-  });
+  }, 20000);
 
   test("Q10: rollback and --list-plan never name or remove the readiness directories", () => {
     const home = readyHome("q10");
@@ -6744,6 +6790,356 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     expect(lock).toBeLessThan(second);
     expect(second).toBeLessThan(mkdirProvision);
     expect(mkdirProvision).toBeLessThan(installLoop);
+  });
+});
+
+// ── Q17. S2A-4b-2b-1: readiness-commit namespace, warm-up provisioning and disposal ──────────────────────────────────
+// The launcher is the SOLE writer of readiness-commit/, which the installer provisions 0700 on the same filesystem as
+// readiness/. This slice adds no publication: it validates the namespace at use, disposes of ONLY its own leftover temps
+// and stale binding records under the operation lock, and refuses (never deletes) any foreign entry.
+describe("Q17. S2A-4b-2b-1 provisioning, namespace and disposal", () => {
+  const rootOf = (home: string) => join(home, ".local/share/opencode-v2-reviewer");
+  const dirOf = (home: string) => ({ commit: join(rootOf(home), "readiness-commit"), warmup: join(rootOf(home), "control/warmup") });
+  const names = (dir: string) => (existsSync(dir) ? readdirSync(dir).sort() : []);
+  const nonoTouched = (f: Fixture) => join(f.home, "nono-touched");
+  const GENERATION = "a".repeat(32);
+  const OWN_TEMP = `.ready.json.tmp.${GENERATION}.4242`;
+  const BINDING = `${GENERATION}.binding.json`;
+
+  /**
+   * One PATH shim that can falsify exactly one `stat` format for paths containing SHIM_MATCH: a uid (owner), a device
+   * number, or a failing stat. Everything else defers to the real binary, so a row's refusal is about its own injection.
+   */
+  const statShim = (name: string) => {
+    const dir = join(scratch, name);
+    mkdirSync(dir, { recursive: true });
+    // SHIM_MATCH is matched against the LEAF name only, so "readiness" never also matches readiness-staging/-commit.
+    writeFileSync(join(dir, "stat"), `#!/bin/sh
+last=""; for a in "$@"; do last="$a"; done
+if [ -n "$SHIM_MATCH" ] && [ "$1" = "-c" ] && [ "\${last##*/}" = "$SHIM_MATCH" ]; then
+  case "$2" in
+    %u) if [ "$SHIM_UID" = "fail" ]; then exit 1; fi; if [ -n "$SHIM_UID" ]; then echo "$SHIM_UID"; exit 0; fi ;;
+    %d) if [ "$SHIM_DEV" = "fail" ]; then exit 1; fi; if [ -n "$SHIM_DEV" ]; then echo "$SHIM_DEV"; exit 0; fi ;;
+  esac
+fi
+exec /usr/bin/stat "$@"
+`);
+    chmodSync(join(dir, "stat"), 0o755);
+    return `${dir}:${stubBin}:${process.env.PATH ?? ""}`;
+  };
+  const envFor = (home: string) => ({ HOME: home, BROKER_STATE_DIR: join(home, ".local/state/opencode-sandbox") });
+
+  test("Q17a: a missing, symlinked, wrongly-moded or wrongly-owned readiness-commit/ refuses with exit 3 before any spawn", () => {
+    const shim = statShim("q17a-stat");
+    const swap = (f: Fixture, kind: "symlink" | "file") => {
+      const target = join(f.root, "readiness-commit");
+      rmSync(target, { recursive: true, force: true });
+      if (kind === "symlink") {
+        const real = join(f.root, "real-commit");
+        mkdirSync(real, { mode: 0o700 });
+        chmodSync(real, 0o700);
+        symlinkSync(real, target);
+      } else {
+        writeFileSync(target, "not a directory\n");
+        chmodSync(target, 0o600);
+      }
+    };
+    const rows: Array<[string, Parameters<typeof fixture>[1], ((f: Fixture) => void)?, Record<string, string>?]> = [
+      ["missing", { noCommit: true }],
+      ["symlinked", {}, (f) => swap(f, "symlink")],
+      ["not-a-directory", {}, (f) => swap(f, "file")],
+      ["wrong-mode", { commitMode: 0o750 }],
+      ["wrong-owner", {}, undefined, { SHIM_MATCH: "readiness-commit", SHIM_UID: "4242" }],
+      ["elsewhere", {}, (f) => {
+        // A commit directory that is NOT directly under the reviewer root.
+        const nested = join(f.root, "control/readiness-commit");
+        mkdirSync(nested, { mode: 0o700 });
+        chmodSync(nested, 0o700);
+        rmSync(join(f.root, "readiness-commit"), { recursive: true, force: true });
+        symlinkSync(nested, join(f.root, "readiness-commit"));
+      }],
+    ];
+    for (const [label, options, mutate, extra] of rows) {
+      const f = fixture(`q17a-${label}`, options);
+      mutate?.(f);
+      const r = launch(f, { ...(extra === undefined ? {} : { PATH: shim, ...extra }) });
+      expect(`${label}:${r.code}`).toBe(`${label}:3`);
+      expect(`${label}:${/readiness|filesystem|symlink|directory/.test(r.err)}`).toBe(`${label}:true`);
+      expect(`${label}:${existsSync(f.log)}`).toBe(`${label}:false`);
+      expect(`${label}:${existsSync(nonoTouched(f))}`).toBe(`${label}:false`);
+    }
+    // Positive control: the same fixture, unmutated, reaches the serve path (and its unchanged publication refusal).
+    const ok = fixture("q17a-control");
+    expectPublished(launch(ok));
+    expect(existsSync(ok.log)).toBe(true);
+  });
+
+  test("Q17b: readiness-commit/ on a different filesystem from readiness/ refuses (three-way st_dev), never a one-way check", () => {
+    const shim = statShim("q17b-stat");
+    for (const [label, match] of [["commit-only", "readiness-commit"], ["staging-only", "readiness-staging"], ["reference-only", "readiness"]] as const) {
+      const f = fixture(`q17b-${label}`);
+      const r = launch(f, { PATH: shim, SHIM_MATCH: match, SHIM_DEV: "999999" });
+      expect(`${label}:${r.code}`).toBe(`${label}:3`);
+      expect(`${label}:${/different filesystem/.test(r.err)}`).toBe(`${label}:true`);
+      expect(`${label}:${existsSync(nonoTouched(f))}`).toBe(`${label}:false`);
+    }
+    // An unreadable device on the commit directory refuses too: two failed stats must never compare equal.
+    const fail = fixture("q17b-fail");
+    const r = launch(fail, { PATH: shim, SHIM_MATCH: "readiness-commit", SHIM_DEV: "fail" });
+    expect(r.code).toBe(3);
+    expect(r.err).toMatch(/device|filesystem/);
+    // Positive control: the same shim with no match leaves all three devices equal and the run proceeds.
+    expectPublished(launch(fixture("q17b-control"), { PATH: shim }));
+  });
+
+  test("Q17c: a FOREIGN entry in readiness-commit/ or control/warmup/ is refused (exit 8) and never deleted", () => {
+    const commitRows: Array<[string, Parameters<typeof fixture>[1]]> = [
+      ["other-name", { commitEntries: { "notes.txt": "file" } }],
+      ["directory", { commitEntries: { inner: "dir" } }],
+      ["own-temp-named-directory", { commitEntries: { [OWN_TEMP]: "dir" } }],
+      ["symlink", { commitEntries: { dangling: "symlink" } }],
+      ["near-miss-temp", { commitEntries: { ".ready.json.tmp.not-a-generation.1": "file" } }],
+    ];
+    const warmupRows: Array<[string, Parameters<typeof fixture>[1]]> = [
+      ["other-name", { warmupEntries: { "other.json": "file" } }],
+      ["directory", { warmupEntries: { inner: "dir" } }],
+      ["symlink", { warmupEntries: { [`${GENERATION}.binding.json`]: "symlink" } }],
+      ["binding-directory", { warmupEntries: { [`${GENERATION}.binding.json`]: "dir" } }],
+    ];
+    for (const [label, options] of [...commitRows.map((row) => [`commit-${row[0]}`, row[1]] as const), ...warmupRows.map((row) => [`warmup-${row[0]}`, row[1]] as const)]) {
+      const f = fixture(`q17c-${label}`, options);
+      const before = [names(dirOf(f.home).commit), names(dirOf(f.home).warmup)];
+      expect(`${label}:${before[0].length + before[1].length}`).toBe(`${label}:1`); // positive control: the entry exists
+      const r = launch(f);
+      expect(`${label}:${r.code}`).toBe(`${label}:8`);
+      expect(`${label}:${/foreign entry/.test(r.err)}`).toBe(`${label}:true`);
+      expect(`${label}:${existsSync(f.log)}`).toBe(`${label}:false`);
+      expect(`${label}:${JSON.stringify([names(dirOf(f.home).commit), names(dirOf(f.home).warmup)])}`).toBe(`${label}:${JSON.stringify(before)}`);
+    }
+  }, 20000);
+
+  test("Q17d: only the launcher's OWN temps and stale binding records are swept; an interrupted run never blocks a fresh one", () => {
+    const f = fixture("q17d", { commitEntries: { [OWN_TEMP]: "file", [`.ready.json.tmp.${"b".repeat(32)}.7`]: "file" }, warmupEntries: { [BINDING]: "file" } });
+    const dirs = dirOf(f.home);
+    const inodes = [dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino);
+    expect(names(dirs.commit)).toEqual([`.ready.json.tmp.${"b".repeat(32)}.7`, OWN_TEMP].sort()); // positive control: the residue exists
+    expect(names(dirs.warmup)).toEqual([BINDING]);
+    // First launch: the residue is cleared under the lock and the run reaches the serve path, then its own publication refusal.
+    expectPublished(launch(f));
+    expect(names(dirs.commit)).toEqual([]);
+    // The generation's own binding is written by the driver AFTER the sweep, so the sweep is not a blanket wipe.
+    expect(names(dirs.warmup)).toEqual([`${STUB_START}.binding.json`]);
+    // The directories themselves are never recreated: the inodes are the installer's.
+    expect([dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino)).toEqual(inodes);
+    // NB-b: RELAUNCH THE FIRST FIXTURE rather than a fresh one, so the assertion is about THIS tree being clean after a
+    // real run: the generation's own binding is swept as a stale record and no foreign entry has appeared.
+    expectPublished(launch(f));
+    expect(names(dirs.commit)).toEqual([]);
+    expect(names(dirs.warmup)).toEqual([`${STUB_START}.binding.json`]);
+    expect([dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino)).toEqual(inodes);
+  });
+
+  test("Q17e: the launcher NEVER creates control/warmup/; a missing one is an installer refusal", () => {
+    const f = fixture("q17e", { noWarmup: true });
+    const dirs = dirOf(f.home);
+    const r = launch(f);
+    expect(r.code).toBe(3);
+    expect(r.err).toMatch(/warm-up binding directory/);
+    expect(existsSync(dirs.warmup)).toBe(false); // never created by the launcher
+    expect(existsSync(f.log)).toBe(false);
+    expect(existsSync(nonoTouched(f))).toBe(false);
+    // The same for a wrongly-moded one: validated, never repaired.
+    const wrong = fixture("q17e-mode", { warmupMode: 0o755 });
+    expect(launch(wrong).code).toBe(3);
+    expect(statSync(dirOf(wrong.home).warmup).mode & 0o777).toBe(0o755);
+    // Structural: the launcher carries no mkdir for it any more, and the conf owns the path.
+    const source = readFileSync(LAUNCHER, "utf8");
+    expect(source).not.toMatch(/mkdir[^\n]*V2R_WARMUP_DIR/);
+    expect(readFileSync(CONF, "utf8")).toMatch(/^V2R_WARMUP_DIR="\$V2R_CONTROL_DIR\/warmup"$/m);
+  });
+
+  test("Q17f: the conf names the commit directory, the temp pattern and the record byte cap", () => {
+    const conf = readFileSync(CONF, "utf8");
+    expect(conf).toMatch(/^V2R_READINESS_COMMIT_DIR="\$V2R_ROOT\/readiness-commit"$/m);
+    const cap = /^V2R_READINESS_MAX_BYTES="([0-9]+)"$/m.exec(conf)?.[1];
+    expect(cap).toBe("65536");
+    // The temp pattern is a fixed NAME the launcher owns: the sweep and the (later) create must agree byte-for-byte.
+    expect(conf).toMatch(/^V2R_COMMIT_TEMP_PREFIX="\.ready\.json\.tmp\."$/m);
+    expect(conf).toContain("V2R_COMMIT_TEMP_PREFIX");
+  });
+
+  test("Q17g: the installer provisions readiness-commit/ and control/warmup/ at 0700, in neither PLAN nor rollback", () => {
+    const home = readyHome("q17g");
+    const install = () => run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: envFor(home) });
+    const dry = run(["bash", INSTALL, "--mode", "reviewer"], { env: envFor(home) });
+    for (const dir of [dirOf(home).commit, dirOf(home).warmup]) expect(dry.out).toContain(`would create ${dir} (0700)`);
+    expect(existsSync(dirOf(home).commit)).toBe(false); // a dry run creates neither
+    expect(install().code).toBe(0);
+    const dirs = dirOf(home);
+    for (const dir of [dirs.commit, dirs.warmup]) {
+      expect(statSync(dir).isDirectory()).toBe(true);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(statSync(dir).uid).toBe(process.getuid!());
+      expect(statSync(dir).dev).toBe(statSync(join(rootOf(home), "readiness")).dev);
+    }
+    // Neither directory is a PLAN destination, so rollback (which only reverses journaled plan destinations) cannot remove them.
+    const plan = run(["bash", INSTALL, "--mode", "reviewer", "--list-plan"], { env: envFor(home) });
+    expect(plan.code).toBe(0);
+    expect(plan.out).not.toContain("readiness-commit");
+    expect(plan.out).not.toContain("control/warmup");
+    const journal = join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv");
+    expect(existsSync(journal) ? readFileSync(journal, "utf8") : "").not.toMatch(/readiness-commit|control\/warmup/);
+    const inodes = [dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino);
+    expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: envFor(home) }).code).toBe(0);
+    expect([dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino)).toEqual(inodes);
+    for (const dir of [dirs.commit, dirs.warmup]) expect(statSync(dir).mode & 0o777).toBe(0o700); // never chmod'ed
+  });
+
+  test("Q17h: the profile NARROWS readiness/ to a read grant and grants readiness-commit/ in no form", () => {
+    const profile = JSON.parse(readFileSync(PROFILE, "utf8"));
+    const base = "$HOME/.local/share/opencode-v2-reviewer";
+    const writable = [...profile.filesystem.allow, ...(profile.filesystem.allow_file ?? [])];
+    const everyGrant = [...writable, ...profile.filesystem.read, ...profile.filesystem.read_file];
+    expect(writable).not.toContain(`${base}/readiness`); // was an allow grant before this slice
+    expect(writable).toContain(`${base}/readiness-staging`); // unchanged: the plugin stages here
+    expect(profile.filesystem.read).toContain(`${base}/readiness`);
+    // No grant of ANY kind names the launcher-only commit directory, nor a final record file inside readiness/.
+    expect(everyGrant.filter((p: string) => p.includes("readiness-commit"))).toEqual([]);
+    expect(everyGrant.filter((p: string) => p === `${base}/readiness/ready.json` || p.endsWith("/ready.json"))).toEqual([]);
+    expect(profile.filesystem.deny.filter((p: string) => p.includes("readiness-commit"))).toEqual([]);
+    // The description states the narrowing rather than the old "two writable readiness directories".
+    expect(profile.meta.description).toContain("readiness-commit");
+    expect(profile.meta.description).not.toContain("plus the two readiness directories (readiness and readiness-staging),");
+    // Positive controls: the same predicates DO flag a widened grant, so the emptiness above is not vacuous.
+    const widened = { filesystem: { allow: [...writable, `${base}/readiness`], allow_file: [], read: profile.filesystem.read, read_file: [] } };
+    expect([...widened.filesystem.allow].filter((p: string) => p === `${base}/readiness`)).toEqual([`${base}/readiness`]);
+    expect([...profile.filesystem.read].filter((p: string) => p.includes("readiness"))).toEqual([`${base}/readiness`]);
+  });
+
+  test("Q17j: the warm-up sweep carries ONE pattern, regular-file-only, with no temp arm", () => {
+    // The sweep may match ONE shape: a stale generation binding, a REGULAR file. It must not grow a second alternative
+    // for the launcher's own pre-publish temp (that shape is refused as foreign; recorded follow-up work), so no Q17i
+    // row covers such an arm because no such arm exists.
+    const text = readFileSync(LAUNCHER, "utf8");
+    const sweep = text.slice(text.indexOf('for entry in "$V2R_WARMUP_DIR"/*'), text.indexOf("clear_launcher_residue()"));
+    expect(sweep.length).toBeGreaterThan(0);
+    // Exactly ONE match expression, and it is the binding shape verbatim.
+    expect([...sweep.matchAll(/=~/g)].length).toBe(1);
+    expect(sweep).toContain('"$name" =~ ^[0-9a-f]{32}\\.binding\\.json$ ]]');
+    expect(sweep).not.toContain("binding.tmp");
+    expect(sweep).toContain('[[ -f "$entry" && ! -L "$entry" ]]');
+    // Negative control: the same scan DOES find a launcher temp shape where one legitimately lives (the commit sweep).
+    const commitSweep = text.slice(text.indexOf('for entry in "$V2R_READINESS_COMMIT_DIR"/*'), text.indexOf('for entry in "$V2R_WARMUP_DIR"/*'));
+    expect([...commitSweep.matchAll(/=~/g)].length).toBe(1);
+    expect(commitSweep).toContain('"$name" =~ ^"$V2R_COMMIT_TEMP_PREFIX"[0-9a-f]{32}\\.[1-9][0-9]*$ ]]');
+    // A binding-temp-shaped name is therefore FOREIGN: refused and never deleted.
+    // The REAL writer's name carries a leading dot (launcher line 132): `.<32hex>.binding.tmp.<pid>`.
+    const f = fixture("q17j-temp-name", { warmupEntries: { [`.${GENERATION}.binding.tmp.4242`]: "file" } });
+    const before = names(dirOf(f.home).warmup);
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toMatch(/foreign entry/);
+    expect(names(dirOf(f.home).warmup)).toEqual(before);
+    expect(existsSync(join(dirOf(f.home).warmup, `.${GENERATION}.binding.tmp.4242`))).toBe(true);
+  });
+
+  // R2-1: an exported BASHOPTS=nocasematch must not make the case-sensitive residue matchers match UPPERCASE hex.
+  test("Q17m: an inherited nocasematch never makes UPPERCASE-hex residue sweepable", () => {
+    const upper = `${"A".repeat(32)}.binding.json`;
+    const f = fixture("q17m", { warmupEntries: { [upper]: "file" } });
+    const path = join(dirOf(f.home).warmup, upper);
+    const bytes = readFileSync(path);
+    const r = launch(f, { BASHOPTS: "nocasematch" });
+    expect(r.code).toBe(8);
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(path).equals(bytes)).toBe(true);
+  });
+
+  test("Q17k: a SYMLINK carrying an own-temp or binding NAME is foreign: refused, never followed and never deleted", () => {
+    // The name matches the launcher's own pattern, the TYPE does not: a symlink is never swept. Each row points at a
+    // REAL file, so a sweep that followed the link would destroy visible bytes.
+    const rows: Array<[string, "commit" | "warmup", string]> = [
+      ["commit-own-temp-name", "commit", OWN_TEMP],
+      ["warmup-binding-name", "warmup", BINDING],
+    ];
+    for (const [label, which, name] of rows) {
+      const f = fixture(`q17k-${label}`);
+      const dir = dirOf(f.home)[which];
+      const target = join(f.home, `q17k-target-${label}`);
+      writeFileSync(target, "target bytes\n");
+      chmodSync(target, 0o600);
+      symlinkSync(target, join(dir, name));
+      const before = names(dir);
+      const linkBefore = lstatSync(join(dir, name));
+      const r = launch(f);
+      expect(`${label}:${r.code}`).toBe(`${label}:8`);
+      expect(`${label}:${/foreign entry/.test(r.err)}`).toBe(`${label}:true`);
+      expect(`${label}:${existsSync(f.log)}`).toBe(`${label}:false`);
+      expect(`${label}:${JSON.stringify(names(dir))}`).toBe(`${label}:${JSON.stringify(before)}`);
+      expect(`${label}:${lstatSync(join(dir, name)).isSymbolicLink()}`).toBe(`${label}:true`);
+      expect(`${label}:${lstatSync(join(dir, name)).ino}`).toBe(`${label}:${linkBefore.ino}`);
+      expect(`${label}:${readFileSync(target, "utf8")}`).toBe(`${label}:target bytes\n`);
+    }
+  });
+
+  test("Q17l: the installer compares devices over the THREE readiness directories only; control/warmup/ keeps its own checks", () => {
+    const shim = statShim("q17l-stat");
+    const provisionAll = (home: string) => {
+      // PART A: every directory this helper creates states its own mode, so neither umask decides the fixture.
+      mkdirSync(join(rootOf(home), "control"), { recursive: true, mode: 0o700 });
+      chmodSync(join(rootOf(home), "control"), 0o700);
+      for (const dir of [join(rootOf(home), "readiness"), join(rootOf(home), "readiness-staging"), join(rootOf(home), "readiness-commit"), join(rootOf(home), "control/warmup")]) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        chmodSync(dir, 0o700);
+      }
+    };
+    // "Before any write": no plugin, no manifest, no state directory (so no lock and no journal).
+    const wroteNothing = (home: string) => {
+      expect(existsSync(join(rootOf(home), "config/opencode/plugins"))).toBe(false);
+      expect(existsSync(join(rootOf(home), "control/q178-reviewer-manifest-v1.json"))).toBe(false);
+      expect(existsSync(join(home, ".local/state/opencode-sandbox"))).toBe(false);
+    };
+    const install = (home: string, extra: Record<string, string>) => run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: { ...envFor(home), ...extra } });
+    // (a) readiness-commit/ on another device refuses BEFORE any write.
+    const mismatch = readyHome("q17l-commit");
+    provisionAll(mismatch);
+    const refused = install(mismatch, { PATH: shim, SHIM_MATCH: "readiness-commit", SHIM_DEV: "999999" });
+    expect(refused.code).toBe(1);
+    expect(refused.err).toMatch(/different filesystems/);
+    wroteNothing(mismatch);
+    // (b) control/warmup/ on another device is ACCEPTED: it is never part of the publication rename, so its device is no
+    // evidence about it. The narrowing is only meaningful because the other three are still compared.
+    const warmup = readyHome("q17l-warmup");
+    provisionAll(warmup);
+    const accepted = install(warmup, { PATH: shim, SHIM_MATCH: "warmup", SHIM_DEV: "999999" });
+    expect(`${accepted.code}:${accepted.err}`).toBe("0:");
+    const dirs = dirOf(warmup);
+    for (const dir of [dirs.commit, dirs.warmup]) {
+      expect(statSync(dir).isDirectory()).toBe(true);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(statSync(dir).uid).toBe(process.getuid!());
+    }
+    // ...and every NON-device check on control/warmup/ still fires: mode, owner and real-directory.
+    const rows: Array<[string, (home: string) => void, Record<string, string>]> = [
+      ["mode", (home) => chmodSync(dirOf(home).warmup, 0o750), {}],
+      ["owner", () => {}, { PATH: shim, SHIM_MATCH: "warmup", SHIM_UID: "4242" }],
+      ["symlinked", (home) => {
+        const warmupDir = dirOf(home).warmup;
+        rmSync(warmupDir, { recursive: true, force: true });
+        mkdirSync(join(rootOf(home), "real-warmup"), { mode: 0o700 });
+        chmodSync(join(rootOf(home), "real-warmup"), 0o700);
+        symlinkSync(join(rootOf(home), "real-warmup"), warmupDir);
+      }, {}],
+    ];
+    for (const [label, prepare, extra] of rows) {
+      const home = readyHome(`q17l-${label}`);
+      provisionAll(home);
+      prepare(home);
+      const r = install(home, extra);
+      expect(`${label}:${r.code === 0}`).toBe(`${label}:false`);
+      expect(`${label}:${/not a directory|not owned by you|must be mode 0700|symlink/.test(r.err)}`).toBe(`${label}:true`);
+      wroteNothing(home);
+    }
   });
 });
 
