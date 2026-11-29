@@ -684,6 +684,366 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
   return 0
 }
 
+# ── S2A-4b-2b-2: the ONE readiness commit (validated bytes only, never a second source) ───────────────────────────────
+# The filesystem half is ONE child of the pinned JSON runtime (same runtime that produces the manifest digest), because an
+# exclusive 0600 no-follow create, two fsyncs and a rename are not expressible in bash. Order:
+#   1. ONE bounded read: O_NOFOLLOW and a REGULAR-FILE fstat BEFORE any read (a FIFO/socket/device is refused rather than
+#      blocked on), cap enforced while reading.
+#   2. STRICT validation. JSON.parse keeps the LAST duplicate key, unescapes keys silently and accepts a valid prefix, so
+#      the scanner is written INDEPENDENTLY of the plugin leaf and refuses missing, empty, truncated, BOM-prefixed,
+#      wrong/partial key set, duplicate/escaped/reserved key and fatal UTF-8, at ANY depth.
+#   3. CONTRACT only from the anchor (re-hashed first), judged by exact set equality: a self-consistent record that
+#      disagrees with the anchor is refused.
+#   4. Validated BYTES to a private temp (O_EXCL/0600/no-follow), file then directory fsynced, so the rename cannot expose
+#      a name whose content is not durable.
+#   5. ONE PLAIN rename into readiness/ready.json. Safe by the checked-empty-slot argument: the caller holds the one
+#      reviewer operation lock (proven below), this launcher is the slot's only writer, and the slot is listed and found
+#      EMPTY immediately before the rename. link+unlink adds a second name and failure point; renameat2(RENAME_NOREPLACE)
+#      is unreachable (measured, S2A-4b-2b-1). `ln -T` above is precedent only for own-failure reporting, not this step.
+# Every input is a parameter, and the layout gates/residue sweep are REUSED through the caller's preflight, never
+# duplicated. UNREACHABLE from the serve path here: nothing can publish in this slice.
+Q178_READINESS_COMMIT='const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const [stagingPath, anchorPath, expectedManifest, expectedStart, commitDir, tempPath, capRaw, readinessDir] = process.argv.slice(-8);
+const CAP = Number(capRaw);
+const fail = (why) => { process.stderr.write("refusing: " + why + "\n"); process.exit(1); };
+const isHex = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const isStart = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+const isMap = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const sorted = (values) => [...values].sort();
+// A joined string is NOT set equality — a NUL-bearing member collides with the separator, so compare COUNT then each
+// member by exact string equality.
+const sameSet = (left, right) => {
+  if (left.length !== right.length) return false;
+  const other = sorted(right);
+  return sorted(left).every((value, index) => value === other[index]);
+};
+const exactKeys = (object, expected, label) => { if (!sameSet(Object.keys(object), expected)) fail("the " + label + " does not carry the exact v1 key set"); };
+// ONE bounded, no-follow read. The descriptor is inspected BEFORE the first byte, so a non-regular file is refused rather
+// than opened and blocked on, and the cap is enforced while reading rather than after allocation.
+function readBounded(file, label, exactMode) {
+  const flags = fs.constants;
+  let fd;
+  try { fd = fs.openSync(file, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK); }
+  catch (error) {
+    if (error && error.code === "ENOENT") fail("the " + label + " is missing: " + file);
+    if (error && error.code === "ELOOP") fail("the " + label + " is a symlink (refused, never followed): " + file);
+    fail("the " + label + " could not be opened: " + file);
+  }
+  const stat = fs.fstatSync(fd);
+  if (!stat.isFile()) { fs.closeSync(fd); fail("the " + label + " is not a regular file (refused before any read): " + file); }
+  // OWNERSHIP is proven on the OPENED DESCRIPTOR before the first byte: a stat of the NAME is a race the opener can lose.
+  if (stat.uid !== process.getuid()) { fs.closeSync(fd); fail("the " + label + " is not owned by the launching user (refused before any read): " + file); }
+  // The STAGED record must be EXACTLY 0600, including the special bits: masking with 0o777 would let 04600 pass.
+  if (exactMode) {
+    const mode = stat.mode & 0o7777;
+    if (mode !== 0o600) { fs.closeSync(fd); fail("the " + label + " must be exactly mode 0600 (found 0" + mode.toString(8) + ", refused before any read): " + file); }
+  }
+  if (stat.size > CAP) { fs.closeSync(fd); fail("the " + label + " exceeds the record cap of " + CAP + " bytes: " + file); }
+  const buffer = Buffer.alloc(CAP + 1);
+  let total = 0;
+  for (;;) {
+    const got = fs.readSync(fd, buffer, total, CAP + 1 - total, total);
+    if (got === 0) break;
+    total += got;
+  }
+  fs.closeSync(fd);
+  if (total > CAP) fail("the " + label + " exceeds the record cap of " + CAP + " bytes: " + file);
+  return buffer.subarray(0, total);
+}
+// A decode that REFUSES every invalid sequence (never replaces) and never strips a byte the caller must see.
+function decode(bytes, label) {
+  if (bytes.length === 0) fail("the " + label + " is empty");
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) fail("the " + label + " carries a UTF-8 BOM (never stripped)");
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { fail("the " + label + " is not valid UTF-8"); }
+}
+// A strict independent scanner: it records what JSON.parse discards (duplicate, escaped and reserved keys, at every depth)
+// and refuses a document that ends inside a value instead of accepting the valid prefix.
+function parseDocument(source, label) {
+  const ESCAPES = { "\"": "\"", "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+  const bad = (why) => fail("the " + label + " is " + why);
+  let at = 0;
+  const ws = () => { while (at < source.length && " \t\n\r".includes(source[at])) at += 1; };
+  const text = () => {
+    // The opening quote is REQUIRED: without it a malformed key is consumed as if the parser had stepped past a quote.
+    if (source[at] !== "\"") bad("not valid JSON (a string does not open with a quote)");
+    at += 1;
+    let value = "";
+    let escaped = false;
+    for (;;) {
+      if (at >= source.length) bad("truncated (a string never closes)");
+      const c = source[at];
+      if (c === "\"") { at += 1; return { value, escaped }; }
+      if (c === "\\") {
+        escaped = true;
+        at += 1;
+        const e = source[at];
+        if (at >= source.length) bad("truncated (an escape never completes)");
+        if (e === "u") {
+          const hex = source.slice(at + 1, at + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) bad("not valid JSON (a broken unicode escape)");
+          value += String.fromCharCode(parseInt(hex, 16));
+          at += 5;
+        } else {
+          if (!Object.prototype.hasOwnProperty.call(ESCAPES, e)) bad("not valid JSON (an unknown escape)");
+          value += ESCAPES[e];
+          at += 1;
+        }
+        continue;
+      }
+      if (c.charCodeAt(0) < 0x20) bad("not valid JSON (a raw control character in a string)");
+      value += c;
+      at += 1;
+    }
+  };
+  const value = (depth) => {
+    if (depth > 64) bad("nested past the depth bound");
+    ws();
+    if (at >= source.length) bad("truncated (it ends where a value was required)");
+    const c = source[at];
+    if (c === "\"") return text().value;
+    if (c === "{") {
+      at += 1;
+      const out = Object.create(null);
+      const seen = new Set();
+      ws();
+      if (source[at] === "}") { at += 1; return out; }
+      for (;;) {
+        ws();
+        const key = text();
+        if (key.escaped) bad("carrying an ESCAPED object key (refused at any depth)");
+        if (["__proto__", "constructor", "prototype"].includes(key.value)) bad("carrying a reserved map key (refused at any depth)");
+        if (seen.has(key.value)) bad("carrying a DUPLICATE object key (refused at any depth)");
+        seen.add(key.value);
+        ws();
+        if (source[at] !== ":") bad("not valid JSON (an object key without its colon)");
+        at += 1;
+        out[key.value] = value(depth + 1);
+        ws();
+        if (source[at] === ",") { at += 1; continue; }
+        if (source[at] === "}") { at += 1; return out; }
+        bad("truncated (an object never closes)");
+      }
+    }
+    if (c === "[") {
+      at += 1;
+      const out = [];
+      ws();
+      if (source[at] === "]") { at += 1; return out; }
+      for (;;) {
+        out.push(value(depth + 1));
+        ws();
+        if (source[at] === ",") { at += 1; continue; }
+        if (source[at] === "]") { at += 1; return out; }
+        bad("truncated (an array never closes)");
+      }
+    }
+    if (c === "t" && source.startsWith("true", at)) { at += 4; return true; }
+    if (c === "f" && source.startsWith("false", at)) { at += 5; return false; }
+    if (c === "n" && source.startsWith("null", at)) { at += 4; return null; }
+    const number = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/.exec(source.slice(at));
+    if (number === null) bad("not valid JSON (a malformed number or literal)");
+    at += number[0].length;
+    return Number(number[0]);
+  };
+  const root = value(0);
+  ws();
+  if (at !== source.length) bad("not a single JSON document (it carries trailing content)");
+  return root;
+}
+const RECORD_KEYS = ["agents", "configSha256", "deniedBuiltins", "manifestSha256", "opencodeVersion", "plugins", "schemaVersion", "startID"];
+const ENTRY_KEYS = ["id", "promptSha256", "providerID", "variant"];
+const relativePath = (value) => typeof value === "string" && value.length > 0 && !value.startsWith("/") && value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+function validateRecord(record) {
+  const label = "staged readiness record";
+  if (!isMap(record)) fail("the " + label + " is not a JSON object");
+  exactKeys(record, RECORD_KEYS, label);
+  if (record.schemaVersion !== 1) fail("the " + label + " is not schema version 1");
+  if (!isStart(record.startID) || record.startID !== expectedStart) fail("the " + label + " does not name the generation being committed");
+  if (!isHex(record.manifestSha256) || record.manifestSha256 !== expectedManifest) fail("the " + label + " does not carry the measured manifest digest");
+  if (!isHex(record.configSha256)) fail("the " + label + " does not carry a 64-hex config digest");
+  if (typeof record.opencodeVersion !== "string" || record.opencodeVersion.length === 0) fail("the " + label + " carries no OpenCode version");
+  if (!isMap(record.plugins) || !isMap(record.agents) || !Array.isArray(record.deniedBuiltins)) fail("the " + label + " does not carry its three inventories");
+  for (const name of Object.keys(record.plugins)) {
+    if (!relativePath(name)) fail("the " + label + " carries a plugin key that is not an exact relative path");
+    if (!isHex(record.plugins[name])) fail("the " + label + " does not carry a 64-hex digest for plugin " + name);
+  }
+  // ALL FOUR keys are required on EVERY agent entry, `variant` included: an absent variant is the explicit `null`
+  // encoding, never a shortened key set.
+  for (const name of Object.keys(record.agents)) {
+    const row = record.agents[name];
+    if (!isMap(row)) fail("the " + label + " carries an agent entry that is not an object: " + name);
+    exactKeys(row, ENTRY_KEYS, "agent entry");
+    if (typeof row.providerID !== "string" || row.providerID.length === 0) fail("the " + label + " carries an empty provider for an agent");
+    if (typeof row.id !== "string" || row.id.length === 0) fail("the " + label + " carries an empty model id for an agent");
+    if (!isHex(row.promptSha256)) fail("the " + label + " does not carry a 64-hex prompt digest for " + name);
+    if (row.variant !== null && (typeof row.variant !== "string" || row.variant.length === 0)) fail("the " + label + " carries a variant that is neither null nor a nonempty string");
+  }
+  const seen = new Set();
+  for (const name of record.deniedBuiltins) {
+    if (typeof name !== "string" || name.length === 0) fail("the " + label + " carries an empty denied built-in name");
+    if (seen.has(name)) fail("the " + label + " carries a duplicate denied built-in");
+    seen.add(name);
+  }
+  return record;
+}
+function main() {
+  const flags = fs.constants;
+  if (!isStart(expectedStart) || !isHex(expectedManifest) || !Number.isSafeInteger(CAP) || CAP <= 0) fail("the commit arguments are not the validated readiness inputs");
+  if (![stagingPath, anchorPath, tempPath, readinessDir, commitDir].every((value) => path.isAbsolute(value))) fail("the commit paths must be absolute");
+  // 1 + 2: ONE bounded read, then strict validation of exactly those bytes.
+  const bytes = readBounded(stagingPath, "staged readiness record", true);
+  const record = validateRecord(parseDocument(decode(bytes, "staged readiness record"), "staged readiness record"));
+  // 3: the CONTRACT SOURCE. The anchor is the authority, re-hashed before it is trusted for anything.
+  const anchorBytes = readBounded(anchorPath, "reviewer manifest anchor");
+  const anchor = parseDocument(decode(anchorBytes, "reviewer manifest anchor"), "reviewer manifest anchor");
+  if (crypto.createHash("sha256").update(anchorBytes).digest("hex") !== expectedManifest) fail("the reviewer manifest anchor does not re-hash to the measured digest");
+  if (!isMap(anchor) || !isMap(anchor.plugins) || !isMap(anchor.agents) || !Array.isArray(anchor.deniedBuiltins)) fail("the reviewer manifest anchor does not carry the three measured contract sets");
+  for (const name of anchor.deniedBuiltins) if (typeof name !== "string" || name.length === 0) fail("the reviewer manifest anchor carries an unusable denied built-in name");
+  // The anchor OWN measured scalars must be usable before they are compared against, or the binding below compares
+  // against nothing.
+  if (!isMap(anchor.binary) || typeof anchor.binary.version !== "string" || anchor.binary.version.length === 0) fail("the reviewer manifest anchor carries no measured binary version");
+  if (typeof anchor.configSha256 !== "string" || !isHex(anchor.configSha256)) fail("the reviewer manifest anchor carries no 64-hex config digest");
+  if (!sameSet(Object.keys(record.plugins), Object.keys(anchor.plugins))) fail("the staged readiness record plugin set is not the exact set the measured manifest anchor binds");
+  if (!sameSet(Object.keys(record.agents), Object.keys(anchor.agents))) fail("the staged readiness record agent set is not the exact set the measured manifest anchor binds");
+  if (!sameSet(record.deniedBuiltins, anchor.deniedBuiltins)) fail("the staged readiness record denied built-in set is not the exact set the measured manifest anchor binds");
+  // Set agreement alone lets a self-consistent record pass with DIFFERENT values, so every measured scalar the anchor
+  // binds is compared by exact equality: version, config digest, each plugin digest, each reviewer binding.
+  if (record.opencodeVersion !== anchor.binary.version) fail("the staged readiness record OpenCode version is not the version the measured manifest anchor binds");
+  if (record.configSha256 !== anchor.configSha256) fail("the staged readiness record config digest is not the config digest the measured manifest anchor binds");
+  for (const name of Object.keys(anchor.plugins)) {
+    if (record.plugins[name] !== anchor.plugins[name]) fail("the staged readiness record plugin digest differs from the measured manifest anchor for " + name);
+  }
+  for (const name of Object.keys(anchor.agents)) {
+    const bound = anchor.agents[name];
+    if (!isMap(bound)) fail("the reviewer manifest anchor carries an agent binding that is not an object: " + name);
+    const row = record.agents[name];
+    if (row.providerID !== bound.providerID || row.id !== bound.id || row.variant !== bound.variant) fail("the staged readiness record reviewer binding differs from the measured manifest anchor for " + name);
+    if (row.promptSha256 !== bound.promptSha256) fail("the staged readiness record prompt digest differs from the measured manifest anchor for " + name);
+  }
+  // 4: the VALIDATED bytes go to the private temp, then the file AND the directory are durable before the name appears.
+  let fd;
+  try { fd = fs.openSync(tempPath, flags.O_WRONLY | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW, 0o600); }
+  catch { fail("the readiness commit temp could not be created exclusively: " + tempPath); }
+  // The private mode is FORCED on the DESCRIPTOR, so neither an inherited umask nor a re-created name decides it.
+  try { fs.fchmodSync(fd, 0o600); } catch { fs.closeSync(fd); fail("the readiness commit temp mode could not be set to 0600: " + tempPath); }
+  try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  // `fail` EXITS, so it is only usable BEFORE the rename; a durability fault after the rename must be RETURNED, or the
+  // failure would be reported as a refusal of a commit that already happened.
+  const syncDirBefore = (dir, why) => {
+    let handle;
+    try { handle = fs.openSync(dir, flags.O_RDONLY | flags.O_DIRECTORY); } catch { fail(why); }
+    try { fs.fsyncSync(handle); } catch { fail(why); } finally { fs.closeSync(handle); }
+  };
+  const syncDirAfter = (dir) => {
+    try {
+      const handle = fs.openSync(dir, flags.O_RDONLY | flags.O_DIRECTORY);
+      try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); }
+    } catch (error) { return String((error && error.message) || error); }
+    return null;
+  };
+  syncDirBefore(commitDir, "the readiness commit directory could not be fsynced before the rename");  // 5: CHECKED EMPTY SLOT, then ONE plain rename under the caller operation lock (see the argument above the constant).
+  const present = fs.readdirSync(readinessDir);
+  if (present.length !== 0) fail("the reviewer readiness slot is not empty (refused, never replaced): " + present[0]);
+  fs.renameSync(tempPath, path.join(readinessDir, "ready.json"));
+  // ONCE THE RENAME SUCCEEDS THE RECORD IS PUBLISHED: a later directory-fsync failure is a DURABILITY warning about an
+  // already-visible record, never a refusal that pretends nothing was published.
+  let durabilityWarning = syncDirAfter(readinessDir);
+  const verdict = "Q178-READINESS-COMMIT " + crypto.createHash("sha256").update(bytes).digest("hex");
+  process.stdout.write(verdict + "\n");
+  if (durabilityWarning !== null) process.stdout.write("Q178-READINESS-DURABILITY " + durabilityWarning + "\n");
+}
+try { main(); } catch (error) { fail("the readiness commit could not complete: " + String((error && error.message) || error)); }
+'
+v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir commitDir anchor manifestSha256 startID tempPrefix maxBytes lockFd lockPath
+  local runtime="${1:-}" preflight="${2:-}" readiness_dir="${3:-}" staging_dir="${4:-}" commit_dir="${5:-}"
+  local anchor="${6:-}" manifest="${7:-}" start_id="${8:-}" prefix="${9:-}" cap="${10:-}" lock_fd="${11:-}"
+  local lock_path="${12:-${V2R_APPLY_LOCK:-}}" staging temp verdict line fd_target probe_rc=0 matched=0 cleanup_failed=0
+  local probe_fd
+  V2R_COMMIT_ERROR=""
+  V2R_COMMIT_SHA256=""
+  V2R_COMMIT_DURABILITY_WARNING=""
+  [[ -n "$runtime" ]] || { V2R_COMMIT_ERROR="the readiness commit needs the pinned JSON runtime"; return 1; }
+  # The generation names a PATH COMPONENT here, so its shape is checked before it can name a file; so is every other
+  # argument the child trusts. The commit is only ever made UNDER the operation lock, so a caller holding no descriptor is
+  # refused outright rather than publishing outside the exclusion.
+  [[ ${#start_id} -eq 32 && "$start_id" != *[!0-9a-f]* ]] || { V2R_COMMIT_ERROR="the readiness commit start ID is not a 32-hex generation"; return 1; }
+  [[ ${#manifest} -eq 64 && "$manifest" != *[!0-9a-f]* ]] || { V2R_COMMIT_ERROR="the readiness commit manifest digest is not a 64-hex SHA-256"; return 1; }
+  case "$cap" in '' | *[!0-9]*) V2R_COMMIT_ERROR="the readiness commit byte cap is not a number of bytes"; return 1 ;; esac
+  (( cap > 0 )) || { V2R_COMMIT_ERROR="the readiness commit byte cap must be positive"; return 1; }
+  case "$lock_fd" in '' | *[!0-9]*) V2R_COMMIT_ERROR="the readiness commit requires the reviewer operation lock"; return 1 ;; esac
+  [[ -n "$readiness_dir" && -n "$staging_dir" && -n "$commit_dir" && -n "$anchor" && -n "$prefix" ]] || { V2R_COMMIT_ERROR="the readiness commit inputs are incomplete"; return 1; }
+  # A HELD lock is TWO facts, and both are proven, because neither alone is exclusion:
+  #   (a) IDENTITY — the caller's descriptor must resolve to the expected lock file (readlink /proc/self/fd), so a
+  #       descriptor open on some OTHER locked file cannot stand in for the reviewer operation lock;
+  #   (b) OWNERSHIP — a CONFLICT is only CONTENTION: it proves SOME process holds the lock, never that the CALLER's
+  #       descriptor does. So STEP 1 opens the canonical path AGAIN (a new open file description) and flocks it
+  #       non-blocking, which MUST FAIL (a holder exists); STEP 2 flocks the CALLER's descriptor, which MUST SUCCEED.
+  #       An exclusive flock has exactly ONE holder, so both passing proves the holder IS the caller's description.
+  fd_target="$(readlink -f -- "/proc/self/fd/$lock_fd" 2>/dev/null)" || fd_target=""
+  [[ -n "$fd_target" ]] || { V2R_COMMIT_ERROR="the readiness commit requires a HELD reviewer operation lock, but descriptor $lock_fd is not open"; return 1; }
+  [[ -n "$lock_path" ]] || { V2R_COMMIT_ERROR="the readiness commit needs the expected reviewer operation lock path"; return 1; }
+  [[ "$fd_target" == "$(realpath -m -- "$lock_path")" ]] || {
+    V2R_COMMIT_ERROR="the readiness commit requires a HELD reviewer operation lock, but descriptor $lock_fd is open on $fd_target, not $lock_path"
+    return 1
+  }
+  # STEP 1: a SECOND open file description of the canonical path, flocked non-blocking, MUST conflict (exit 1).
+  # The redirections are SCOPED in a brace group: `exec {fd}<file 2>/dev/null` would permanently point THIS shell's
+  # stderr at /dev/null, and every later refusal (the caller's own messages included) would be silently discarded.
+  { exec {probe_fd}<"$fd_target"; } 2>/dev/null || {
+    V2R_COMMIT_ERROR="the readiness commit could not re-open the reviewer operation lock to prove ownership: $fd_target"
+    return 1
+  }
+  flock -n "$probe_fd" 2>/dev/null || probe_rc=$?
+  exec {probe_fd}<&-
+  if (( probe_rc != 1 )); then
+    V2R_COMMIT_ERROR="the readiness commit requires a HELD reviewer operation lock, but no process holds the lock on $lock_path (probe exit $probe_rc)"
+    return 1
+  fi
+  # STEP 2: the CALLER's descriptor must re-acquire its OWN exclusive flock, which SUCCEEDS only if it is the holder.
+  probe_rc=0
+  flock -n "$lock_fd" 2>/dev/null || probe_rc=$?
+  if (( probe_rc != 0 )); then
+    V2R_COMMIT_ERROR="the readiness commit requires a HELD reviewer operation lock, but descriptor $lock_fd is not the holder (probe exit $probe_rc)"
+    return 1
+  fi
+  # The caller's preflight: the installer layout/owner/device gates and the launcher-residue sweep, REUSED through the
+  # existing `clear_launcher_residue` -> `inspect_launcher_residue` -> `check_readiness_slot` chain, never duplicated.
+  if ! "$preflight"; then
+    V2R_COMMIT_ERROR="the readiness commit preflight refused (the slot, its layout or the launcher residue is not clean)"
+    return 1
+  fi
+  staging="$staging_dir/$start_id.json"
+  temp="$commit_dir/$prefix$start_id.$$"
+  verdict="$("$runtime" -e "$Q178_READINESS_COMMIT" "$staging" "$anchor" "$manifest" "$start_id" "$commit_dir" "$temp" "$cap" "$readiness_dir" 2>&1)" || {
+    # The child refused. Its sentence is the reason; the temp is OURS and goes, and ITS failure is reported on its own.
+    V2R_COMMIT_ERROR="${verdict%%$'\\n'*}"
+    V2R_COMMIT_ERROR="${V2R_COMMIT_ERROR#refusing: }"
+    [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the readiness commit child failed without a reason"
+    if ! rm -f -- "$temp"; then cleanup_failed=1; fi
+    if (( cleanup_failed )); then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and the readiness commit temp could not be removed: $temp"; fi
+    return 1
+  }
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^Q178-READINESS-COMMIT\ ([0-9a-f]{64})$ ]]; then
+      V2R_COMMIT_SHA256="${BASH_REMATCH[1]}"
+      matched=$((matched + 1))
+    elif [[ "$line" =~ ^Q178-READINESS-DURABILITY\ (.+)$ ]]; then
+      # The record IS published; this line is the DISTINCT durability warning, never a refusal.
+      V2R_COMMIT_DURABILITY_WARNING="${BASH_REMATCH[1]}"
+    fi
+  done <<<"$verdict"
+  # Exactly ONE well-formed verdict line, or the commit is not reported as made (and our temp never survives a refusal).
+  if (( matched != 1 )); then
+    V2R_COMMIT_ERROR="the readiness commit produced no verdict"
+    rm -f -- "$temp" || V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and the readiness commit temp could not be removed: $temp"
+    return 1
+  fi
+  return 0
+}
+
 # Sourcing yields the library and nothing else; the prelude below runs only when this file is EXECUTED.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0

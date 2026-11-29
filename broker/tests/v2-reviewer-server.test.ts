@@ -8442,7 +8442,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
     "v2r_json_literal", "v2r_warmup_model_json", "v2r_warmup_create_json", "v2r_warmup_binding_json",
     "v2r_publish_warmup_binding", "v2r_warmup_phase", "v2r_warmup_http", "v2r_json_string_equals",
     "v2r_warmup_session_id", "v2r_handoff_reason", "v2r_read_handoff", "v2r_warmup_driver",
-    "v2r_warmup_version_assignment",
+    "v2r_warmup_version_assignment", "v2r_publish_readiness_record",
   ];
   const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
   let sequence = 0;
@@ -10051,5 +10051,481 @@ server.serve_forever()
     const serveEnv = source.slice(source.indexOf("-- env -i"), source.indexOf('<<<"$POOL_KEY_VALUE"'));
     expect(serveEnv.length).toBeGreaterThan(0);
     expect(serveEnv).toContain('OPENCODE_V2_REVIEWER_VERSION="$BIN_VERSION"');
+  });
+});
+
+// ── Y. S2A-4b-2b-2: the ONE readiness commit, from validated bytes only ────────────────────────────────────────────────
+// The commit is exercised by SOURCING the launcher and then defining the SHIPPED prelude helpers it reuses (sliced out of
+// the same file, never re-implemented), so the reuse chain is the real one: `clear_launcher_residue` ->
+// `inspect_launcher_residue` -> `check_readiness_slot`. No server is spawned and the serve path is never reached.
+describe("Y. S2A-4b-2b-2 readiness commit from validated bytes", () => {
+  const text = readFileSync(LAUNCHER, "utf8");
+  /** The REAL prelude helper, sliced by name, so the commit runs against the shipped gates and not a stand-in. */
+  const fn = (name: string) => {
+    const from = text.indexOf(`\n${name}() {`);
+    if (from < 0) throw new Error(`the launcher does not define ${name}`);
+    const line = text.slice(from + 1, text.indexOf("\n", from + 1));
+    return line.trimEnd().endsWith("}") ? line : text.slice(from + 1, text.indexOf("\n}\n", from) + 2);
+  };
+  const PRELUDE = ["refuse", "has_symlink_component", "check_readiness_dir", "check_readiness_devices", "check_warmup_dir", "check_readiness_slot", "inspect_readiness_slot", "clear_readiness_slot", "inspect_launcher_residue", "clear_launcher_residue"].map(fn).join("\n");
+  const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
+  const START = "c".repeat(32);
+  const HEX = "1".repeat(64);
+  const RUNTIME = Bun.which("bun") ?? Bun.which("node") ?? "bun";
+  const AGENTS = Object.keys(FRAGMENT_AGENTS).sort();
+  const entryOf = (name: string) => {
+    const [providerID, id] = FRAGMENT_AGENTS[name]!.model.split("/");
+    return { providerID: providerID!, id: id!, variant: FRAGMENT_AGENTS[name]!.variant ?? null, promptSha256: HEX };
+  };
+  let seq = 0;
+  /** One private root: the four installer-provisioned directories, a trusted anchor OUTSIDE it and a lock file. */
+  function store(over: { agents?: string[]; builtins?: string[]; plugins?: string[] } = {}) {
+    seq += 1;
+    const home = join(scratch, `y-${seq}`);
+    const dirs = { root: join(home, "reviewer"), anchor: join(home, "manifest-anchor.json"), lock: join(home, "lock") };
+    const paths = { ready: join(dirs.root, "readiness"), staging: join(dirs.root, "readiness-staging"), commit: join(dirs.root, "readiness-commit"), warmup: join(dirs.root, "control/warmup") };
+    for (const dir of [dirs.root, ...Object.values(paths)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    const plugins = Object.fromEntries((over.plugins ?? ["reviewer-server-isolation.ts", "lib/reviewer-isolation-policy.ts"]).map((name) => [name, HEX]));
+    const agents = Object.fromEntries((over.agents ?? AGENTS).map((name) => [name, entryOf(name)]));
+    // fix cycle 1 (4): the anchor carries the MEASURED version and config digest the record is bound to, not only its
+    // three contract sets — a record that merely agrees with itself must not pass.
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: over.builtins ?? PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
+    writeFileSync(dirs.anchor, anchorText);
+    writeFileSync(dirs.lock, "");
+    for (const path of [dirs.anchor, dirs.lock]) chmodSync(path, 0o600);
+    return { home, ...dirs, ...paths, staged: join(paths.staging, `${START}.json`), digest: sha256(anchorText) };
+  }
+  type Store = ReturnType<typeof store>;
+  /** A COMPLETE v1 record. Every negative below changes exactly one thing away from here. */
+  const record = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    schemaVersion: 1, startID: START, manifestSha256: "", opencodeVersion: "2.3.2", configSha256: HEX,
+    plugins: { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX },
+    agents: Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)])),
+    deniedBuiltins: PINNED_BUILTINS.slice().sort(), ...over,
+  });
+  const bytesFor = (s: Store, over: Record<string, unknown> = {}) => JSON.stringify(record({ manifestSha256: s.digest, ...over }));
+  /** Runs the SHIPPED commit against `s` under the SHIPPED preflight, printing RC / ERROR / SHA. */
+  function commit(s: Store, over: { digest?: string; noLock?: boolean; unlockedDescriptor?: boolean; lockTarget?: string; runtime?: string; env?: Record<string, string> } = {}) {
+    const script = join(s.home, "commit.sh");
+    writeFileSync(script, [
+      "set -euo pipefail", `source ${shq(LAUNCHER)}`, PRELUDE,
+      ...Object.entries({ V2R_READINESS_DIR: s.ready, V2R_READINESS_STAGING_DIR: s.staging, V2R_READINESS_COMMIT_DIR: s.commit, V2R_WARMUP_DIR: s.warmup }).map(([key, value]) => `${key}=${shq(value)}`),
+      'V2R_COMMIT_TEMP_PREFIX=".ready.json.tmp."', `ROOT_CANON=$(realpath -m ${shq(s.root)})`,
+      'SYMLINK_COMPONENT=""', "V2R_STALE=()", "V2R_RESIDUE=()", `exec 7>>${shq(over.lockTarget ?? s.lock)}`,
+      // A SUCCESS row must hold the REAL lock. `noLock`/`unlockedDescriptor` leave descriptor 7 OPEN but never flock it
+      // (the valid-format-but-unlocked case); `lockTarget` opens a DIFFERENT file so identity cannot match.
+      ...(over.noLock || over.unlockedDescriptor ? [] : ["flock -n 7"]),
+      `if v2r_publish_readiness_record "${over.runtime ?? RUNTIME}" clear_launcher_residue ${shq(s.ready)} ${shq(s.staging)} \\`,
+      `    ${shq(s.commit)} ${shq(s.anchor)} ${shq(over.digest ?? s.digest)} ${shq(START)} ".ready.json.tmp." 65536 7 ${shq(s.lock)}; then`,
+      '  printf "RC=0\\n"', "else", '  printf "RC=1\\n"', "fi",
+      'printf "ERROR=%s\\n" "${V2R_COMMIT_ERROR:-}"', 'printf "SHA=%s\\n" "${V2R_COMMIT_SHA256:-}"',
+      'printf "DURABILITY=%s\\n" "${V2R_COMMIT_DURABILITY_WARNING:-}"',
+    ].join("\n"));
+    chmodSync(script, 0o600);
+    return run(["bash", script], { env: { HOME: s.home, ...(over.env ?? {}) } });
+  }
+  const field = (out: string, key: string) => new RegExp(`^${key}=(.*)$`, "m").exec(out)?.[1] ?? "";
+  const listing = (dir: string) => readdirSync(dir).sort();
+  const planted = (s: Store, value: string | Uint8Array) => { writeFileSync(s.staged, value); chmodSync(s.staged, 0o600); };
+  /**
+   * fix cycle 1 fault harness: a runtime WRAPPER that preloads a hook, so a row can inject a fault inside the shipped child.
+   * The hook fires on the FIRST fsync/close of `Q178_TARGET`, records that it ran to a marker, and throws (or tampers first).
+   */
+  function hookFor(s: Store, over: { on: "fsync" | "close"; target: string; fault?: boolean; tamper?: string }) {
+    const hook = join(s.home, `hook-${over.on}.mjs`);
+    const marker = join(s.home, `marker-${over.on}.txt`);
+    writeFileSync(hook, [
+      'import { createRequire } from "node:module";',
+      'import { writeFileSync, readlinkSync } from "node:fs";',
+      'const fs = createRequire(import.meta.url)("node:fs");',
+      'const target = process.env.Q178_TARGET, marker = process.env.Q178_MARKER;',
+      'const tamper = process.env.Q178_TAMPER, fault = process.env.Q178_FAULT === "1";',
+      `const original = fs.${over.on}Sync;`,
+      'let fired = false;',
+      `fs.${over.on}Sync = function (fd) {`,
+      '  let path = ""; try { path = readlinkSync("/proc/self/fd/" + fd); } catch {}',
+      '  if (!fired && path === target) { fired = true; writeFileSync(marker, "fired\\n");',
+      '    if (tamper) writeFileSync(tamper, "{\\"tampered\\":true}\\n");',
+      '    if (fault) { const e = new Error("injected durability fault"); e.code = "EIO"; throw e; } }',
+      '  return original.call(fs, fd);',
+      '};',
+    ].join("\n"));
+    const wrapper = join(s.home, `wrapped-${over.on}.sh`);
+    writeFileSync(wrapper, `#!/usr/bin/env bash\nexec ${RUNTIME} --preload ${hook} "$@"\n`);
+    chmodSync(wrapper, 0o755);
+    const env: Record<string, string> = { Q178_TARGET: over.target, Q178_MARKER: marker, Q178_FAULT: over.fault ? "1" : "0" };
+    if (over.tamper) env.Q178_TAMPER = over.tamper;
+    return { runtime: wrapper, env, marker };
+  }
+
+  test("Y1: each malformed staged record is REFUSED, publishes nothing and leaves no temp", () => {
+    const rows: Array<[string, (s: Store) => void, RegExp]> = [
+      ["missing", () => {}, /is missing/],
+      ["empty", (s) => planted(s, ""), /is empty/],
+      ["truncated", (s) => planted(s, bytesFor(s).slice(0, 40)), /truncated|not valid JSON/],
+      ["BOM", (s) => planted(s, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(bytesFor(s))])), /carries a UTF-8 BOM/],
+      ["fatal-utf8", (s) => planted(s, Buffer.concat([Buffer.from('{"schemaVersion":1,"startID":"'), Buffer.from([0xc3, 0x28])])), /not valid UTF-8/],
+      ["extra-key", (s) => planted(s, bytesFor(s, { extra: 1 })), /does not carry the exact v1 key set/],
+      ["partial-entry", (s) => {
+        const agents = Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)]));
+        const row: Record<string, unknown> = entryOf(AGENTS[0]!);
+        delete row.promptSha256;
+        agents[AGENTS[0]!] = row;
+        planted(s, bytesFor(s, { agents }));
+      }, /agent entry does not carry the exact v1 key set/],
+      ["duplicate-key", (s) => planted(s, bytesFor(s).replace(`"startID":"${START}"`, `"startID":"${START}","startID":"${START}"`)), /DUPLICATE object key/],
+      ["escaped-key", (s) => planted(s, bytesFor(s).replace('"schemaVersion"', '"\\u0073chemaVersion"')), /ESCAPED object key/],
+    ];
+    for (const [label, plant, cause] of rows) {
+      const s = store();
+      plant(s);
+      const r = commit(s);
+      expect(`${label}:${field(r.out, "RC")}:${cause.test(field(r.out, "ERROR"))}`).toBe(`${label}:1:true`);
+      expect(`${label}:${listing(s.ready).length}:${listing(s.commit).length}`).toBe(`${label}:0:0`);
+    }
+    // POSITIVE CONTROL on the same fixture shape: the untouched record publishes, and it publishes THESE bytes.
+    const control = store();
+    planted(control, bytesFor(control));
+    const ok = commit(control);
+    expect(field(ok.out, "RC")).toBe("0");
+    expect(field(ok.out, "ERROR")).toBe("");
+    expect(field(ok.out, "SHA")).toBe(sha256(bytesFor(control)));
+    expect(listing(control.ready)).toEqual(["ready.json"]);
+  });
+
+  test("Y2: CONTRACT-SOURCE is the anchor, proven by ONE record shape under three disagreeing anchors", () => {
+    // Each store hashes its OWN anchor, so the staged bytes differ, and so does the record's `manifestSha256`: the child
+    // re-hashes the anchor and refuses a digest mismatch BEFORE any set comparison, so a record can only ever reach the
+    // sets bound to its own anchor. What stays IDENTICAL across the three rows is the record's three contract sets (always
+    // the full sets); each row's ANCHOR is the one shortened by a single member. So each row refuses, and the refusal
+    // names the section that row's anchor shortened — the verdicts track the ANCHOR, not the record. A record that
+    // supplied its own contract would pass all three rows, which is what makes the outcome set non-tautological. The
+    // anchor is also the source of every MEASURED value (version, config digest, plugin digests, agent bindings): these
+    // three rows isolate the SET comparison, and Y8 isolates the value binding.
+    for (const [label, over, cause] of [
+      ["agents", { agents: AGENTS.slice(1) }, /agent set is not the exact set the measured manifest anchor binds/],
+      ["plugins", { plugins: ["reviewer-server-isolation.ts"] }, /plugin set is not the exact set the measured manifest anchor binds/],
+      ["builtins", { builtins: PINNED_BUILTINS.slice(1) }, /denied built-in set is not the exact set the measured manifest anchor binds/],
+    ] as const) {
+      const s = store(over);
+      planted(s, bytesFor(s));
+      const r = commit(s);
+      expect(`${label}:${field(r.out, "RC")}:${cause.test(field(r.out, "ERROR"))}`).toBe(`${label}:1:true`);
+      expect(`${label}:${listing(s.ready).length}`).toBe(`${label}:0`);
+    }
+    const agreeing = store();
+    planted(agreeing, bytesFor(agreeing));
+    expect(field(commit(agreeing).out, "RC")).toBe("0");
+    expect(listing(agreeing.ready)).toEqual(["ready.json"]);
+  });
+  test("Y3 (W9): a fault AFTER temp creation publishes nothing and leaves no temp anywhere", () => {
+    // The 2b-2 row injected the fault BEFORE temp creation (a wrong anchor digest), so "no temp" was trivially true and not
+    // the claim W9 makes. Here the record VALIDATES and the temp exists before the commit directory fsync faults.
+    const s = store();
+    planted(s, bytesFor(s));
+    const hook = hookFor(s, { on: "fsync", target: s.commit, fault: true });
+    const r = commit(s, hook);
+    expect(field(r.out, "RC")).toBe("1");
+    // The fault PROVABLY ran: without this the row would pass on a run that never reached the fault at all.
+    expect(readFileSync(hook.marker, "utf8")).toBe("fired\n");
+    expect(field(r.out, "ERROR")).toMatch(/could not be fsynced before the rename/);
+    // No temp survives in EITHER own directory, and the slot holds no record.
+    expect(`${listing(s.ready).length}:${listing(s.commit).length}:${listing(s.staging).length}`).toBe("0:0:1");
+    expect(existsSync(join(s.ready, "ready.json"))).toBe(false);
+    // Positive control: the SAME staging bytes, without the fault, publish.
+    const agreeing = store();
+    planted(agreeing, bytesFor(agreeing));
+    expect(field(commit(agreeing).out, "RC")).toBe("0");
+  });
+
+  test("Y4 (W10c): the slot holds exactly the VALIDATED bytes, never a re-serialization", () => {
+    const s = store();
+    // Pretty-printed: JSON.parse plus JSON.stringify (no indent) yields DIFFERENT bytes for the same value.
+    const pretty = JSON.stringify(record({ manifestSha256: s.digest }), null, 2) + "\n";
+    expect(pretty).not.toBe(bytesFor(s));
+    expect(JSON.stringify(JSON.parse(pretty))).not.toBe(pretty);
+    planted(s, pretty);
+    const r = commit(s);
+    expect(field(r.out, "RC")).toBe("0");
+    expect(field(r.out, "SHA")).toBe(sha256(pretty));
+    expect(readFileSync(join(s.ready, "ready.json"), "utf8")).toBe(pretty);
+  });
+
+  test("Y4b (W10c, fix cycle 1): bytes changed AFTER the first read but BEFORE the rename still publish the ORIGINAL", () => {
+    // The 2b-2 row changed the staging file only after the whole run had finished, so it proved "no second read" by
+    // sequencing — not the claim W10c makes. Here the change lands INSIDE the run and is PROVEN by an observable marker.
+    const s = store();
+    const original = JSON.stringify(record({ manifestSha256: s.digest }), null, 2) + "\n";
+    planted(s, original);
+    // The tamper is anchored on the CLOSE of the staged descriptor: `readBounded` has finished reading, validation and the
+    // rename have not started.
+    const hook = hookFor(s, { on: "close", target: s.staged, tamper: s.staged });
+    const r = commit(s, hook);
+    expect(field(r.out, "RC")).toBe("0");
+    // The fault RAN: without this marker the row would pass on a staging file that was simply never touched.
+    expect(readFileSync(hook.marker, "utf8")).toBe("fired\n");
+    // The staging file really was replaced on disk...
+    expect(readFileSync(s.staged, "utf8")).toBe('{"tampered":true}\n');
+    // ...and the slot still holds the ORIGINAL validated bytes, byte for byte.
+    expect(readFileSync(join(s.ready, "ready.json"), "utf8")).toBe(original);
+    expect(field(r.out, "SHA")).toBe(sha256(original));
+  });
+
+  test("Y4c (fix cycle 1): the published file is exactly mode 0600 even under a permissive umask", () => {
+    const s = store();
+    planted(s, bytesFor(s));
+    const r = commit(s);
+    expect(field(r.out, "RC")).toBe("0");
+    expect(statSync(join(s.ready, "ready.json")).mode & 0o777).toBe(0o600);
+  });
+
+  test("Y5 (W10d): an unexpected entry in readiness/ is refused, disposed only by the checked cleanup, never replaced", () => {
+    const s = store();
+    planted(s, bytesFor(s));
+    const foreign = join(s.ready, "someone-elses-record.json");
+    const foreignBytes = Buffer.from('{"schemaVersion":1}\n');
+    writeFileSync(foreign, foreignBytes);
+    chmodSync(foreign, 0o600);
+    const r = commit(s);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/readiness slot is not empty \(refused, never replaced\)/);
+    // Checked disposal: the foreign entry survives byte-for-byte, ready.json was never created, and OUR temp is gone.
+    expect(readFileSync(foreign)).toEqual(foreignBytes);
+    expect(listing(s.ready)).toEqual(["someone-elses-record.json"]);
+    expect(existsSync(join(s.ready, "ready.json"))).toBe(false);
+    expect(listing(s.commit).length).toBe(0);
+  });
+  test("Y7 (fix cycle 1, blockers 1/2/3): a MALFORMED key, a MISSING variant key and a NUL-bearing name are all refused", () => {
+    // (1) The key parser must REQUIRE the opening quote. ONLY the opening quote is removed and the CLOSING quote kept,
+    // so the refusal is the missing opener and not some other malformed-JSON shape.
+    const malformed = store();
+    // The opener is REPLACED by a stray character (xK" for "K"): the OLD scanner skipped one character and read the VALID
+    // key `schemaVersion`, so it would ACCEPT this record; only the new opening-quote check refuses it.
+    const opened = bytesFor(malformed).replace('"schemaVersion"', 'xschemaVersion"');
+    expect(opened).toContain('xschemaVersion"');
+    expect(opened).not.toContain('"schemaVersion"');
+    planted(malformed, opened);
+    const m = commit(malformed);
+    expect(field(m.out, "RC")).toBe("1");
+    expect(field(m.out, "ERROR")).toMatch(/not valid JSON \(a string does not open with a quote\)/);
+    expect(field(m.out, "ERROR")).not.toMatch(/exact v1 key set/);
+    expect(`${listing(malformed.ready).length}:${listing(malformed.commit).length}`).toBe("0:0");
+
+    // (2) ALL FOUR agent-entry keys are required. `variant` may be null, but it may not be ABSENT.
+    const missing = store();
+    const agentsMissing = Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)]));
+    const row: Record<string, unknown> = entryOf(AGENTS[0]!);
+    delete row.variant;
+    agentsMissing[AGENTS[0]!] = row;
+    planted(missing, bytesFor(missing, { agents: agentsMissing }));
+    const mv = commit(missing);
+    expect(field(mv.out, "RC")).toBe("1");
+    expect(field(mv.out, "ERROR")).toMatch(/agent entry does not carry the exact v1 key set/);
+    expect(listing(missing.ready).length).toBe(0);
+    // Positive control for (2): the SAME entry with an explicit `variant: null` publishes, so the refusal is the MISSING
+    // key and not the null variant.
+    const nullVariant = store();
+    const agentsNull = Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)]));
+    agentsNull[AGENTS[0]!] = { ...entryOf(AGENTS[0]!), variant: null };
+    // The anchor must bind the same null variant, or (4) correctly refuses the disagreement.
+    const nullAnchor = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins: { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX }, agents: agentsNull, deniedBuiltins: PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
+    writeFileSync(nullVariant.anchor, nullAnchor);
+    planted(nullVariant, bytesFor(nullVariant, { agents: agentsNull, manifestSha256: sha256(nullAnchor) }));
+    const rn0 = commit(nullVariant, { digest: sha256(nullAnchor) });
+    expect(`${field(rn0.out, "RC")}:${field(rn0.out, "ERROR")}`).toBe("0:");
+
+    // (3) Set comparison is COUNT plus each member, never a joined string. The colliding shape is in `deniedBuiltins`,
+    // the one string ARRAY: two adjacent members replaced by a single NUL-bearing member produce the SAME joined string
+    // as the anchor's set while being a different set. The scanner accepts it (a NUL is legal in an array string as
+    // `\u0000`; only OBJECT keys are refused when escaped), so `sameSet` is the only thing that can refuse.
+    const nul = store();
+    const pinned = PINNED_BUILTINS.slice().sort();
+    const merged = `${pinned[0]}\u0000${pinned[1]}`;
+    const colliding = [merged, ...pinned.slice(2)];
+    // The collision is real under the OLD implementation: the joined strings are identical.
+    const join = (values: string[]) => [...values].sort().join("\u0000");
+    expect(colliding.length).not.toBe(pinned.length);
+    expect(join(colliding)).toBe(join(pinned));
+    planted(nul, bytesFor(nul, { deniedBuiltins: [...colliding].sort() }));
+    const rn = commit(nul);
+    expect(field(rn.out, "RC")).toBe("1");
+    expect(field(rn.out, "ERROR")).toMatch(/denied built-in set is not the exact set the measured manifest anchor binds/);
+    expect(`${listing(nul.ready).length}:${listing(nul.commit).length}`).toBe("0:0");
+  });
+
+  test("Y8 (fix cycle 1, blocker 4): each MEASURED value the anchor binds is verified by exact equality", () => {
+    // Every row keeps the record self-consistent and only disagrees with the ANCHOR, so only value binding can refuse.
+    const cases: Array<[string, (r: Record<string, unknown>) => void, RegExp]> = [
+      ["version", (r) => { r.opencodeVersion = "9.9.9"; }, /OpenCode version is not the version the measured manifest anchor binds/],
+      ["config", (r) => { r.configSha256 = "9".repeat(64); }, /config digest is not the config digest the measured manifest anchor binds/],
+      ["plugin", (r) => { (r.plugins as Record<string, string>)["reviewer-server-isolation.ts"] = "9".repeat(64); }, /plugin digest differs from the measured manifest anchor for reviewer-server-isolation\.ts/],
+      ["agent-binding", (r) => { (r.agents as Record<string, Record<string, unknown>>)[AGENTS[0]!]!.id = "different-model"; }, /reviewer binding differs from the measured manifest anchor/],
+    ];
+    for (const [label, mutate, cause] of cases) {
+      const s = store();
+      const value = record({ manifestSha256: s.digest });
+      mutate(value);
+      planted(s, JSON.stringify(value));
+      const r = commit(s);
+      expect(`${label}:${field(r.out, "RC")}:${cause.test(field(r.out, "ERROR"))}`).toBe(`${label}:1:true`);
+      expect(`${label}:${listing(s.ready).length}:${listing(s.commit).length}`).toBe(`${label}:0:0`);
+    }
+    // Positive control: the untouched record publishes, so the four refusals above are about the value, not the shape.
+    const agreeing = store();
+    planted(agreeing, bytesFor(agreeing));
+    expect(field(commit(agreeing).out, "RC")).toBe("0");
+  });
+
+  test("Y9 (fix cycle 1, blockers 5/6/7): mode, held lock and post-rename durability are each proven", () => {
+    // (5) The STAGED file must be EXACTLY 0600, checked on the opened descriptor before the first byte.
+    const loose = store();
+    writeFileSync(loose.staged, bytesFor(loose));
+    chmodSync(loose.staged, 0o644);
+    const r5 = commit(loose);
+    expect(field(r5.out, "RC")).toBe("1");
+    expect(field(r5.out, "ERROR")).toMatch(/staged readiness record must be exactly mode 0600/);
+    expect(`${listing(loose.ready).length}:${listing(loose.commit).length}`).toBe("0:0");
+    // (5b) The mode is the FULL 12-bit value: 04600 masks to 0600 under 0o777, so a special-bit mode must still refuse.
+    // The probe uses the EXTERNAL chmod because Bun's chmodSync drops the special bits it is given (observed here), which
+    // would make the fixture silently identical to the 0600 positive control.
+    const special = store();
+    writeFileSync(special.staged, bytesFor(special));
+    expect(run(["chmod", "4600", special.staged]).code).toBe(0);
+    expect(statSync(special.staged).mode & 0o7777).toBe(0o4600); // the fixture really carries the special bit
+    expect(statSync(special.staged).mode & 0o777).toBe(0o600); // ...and the old 0o777 mask cannot see it
+    const r5b = commit(special);
+    expect(field(r5b.out, "RC")).toBe("1");
+    expect(field(r5b.out, "ERROR")).toMatch(/staged readiness record must be exactly mode 0600/);
+    expect(`${listing(special.ready).length}:${listing(special.commit).length}`).toBe("0:0");
+
+    // (6a) A NO-LOCK caller with a VALID-FORMAT descriptor is refused: the digit alone is not exclusion.
+    const unlocked = store();
+    planted(unlocked, bytesFor(unlocked));
+    const r6 = commit(unlocked, { noLock: true });
+    expect(field(r6.out, "RC")).toBe("1");
+    expect(field(r6.out, "ERROR")).toMatch(/requires a HELD reviewer operation lock/);
+    expect(`${listing(unlocked.ready).length}:${listing(unlocked.commit).length}`).toBe("0:0");
+    // (6b) A descriptor LOCKED on a DIFFERENT file is refused: lockedness without identity is not the reviewer lock.
+    const wrongFile = store();
+    const decoy = join(wrongFile.home, "not-the-reviewer-lock");
+    writeFileSync(decoy, "");
+    chmodSync(decoy, 0o600);
+    planted(wrongFile, bytesFor(wrongFile));
+    const r6b = commit(wrongFile, { lockTarget: decoy });
+    expect(field(r6b.out, "RC")).toBe("1");
+    expect(field(r6b.out, "ERROR")).toMatch(/is open on .*not-the-reviewer-lock, not/);
+    expect(`${listing(wrongFile.ready).length}:${listing(wrongFile.commit).length}`).toBe("0:0");
+    // (6c) Positive control: the SAME fixture with the REAL lock held publishes, so the refusal is the lock.
+    const locked = store();
+    planted(locked, bytesFor(locked));
+    expect(field(commit(locked).out, "RC")).toBe("0");
+    expect(listing(locked.ready)).toEqual(["ready.json"]);
+
+    // (7) A directory-fsync failure AFTER a successful rename publishes the record AND reports a DISTINCT warning.
+    const durable = store();
+    planted(durable, bytesFor(durable));
+    // Only readiness/ is fsynced AFTER the rename, so this hook fires on the post-commit durability path.
+    const hook = hookFor(durable, { on: "fsync", target: durable.ready, fault: true });
+    const r7 = commit(durable, hook);
+    expect(readFileSync(hook.marker, "utf8")).toBe("fired\n");
+    // PUBLISHED, not refused: success plus a distinct warning, and no temp left behind.
+    expect(field(r7.out, "RC")).toBe("0");
+    expect(field(r7.out, "ERROR")).toBe("");
+    expect(field(r7.out, "SHA")).toBe(sha256(bytesFor(durable)));
+    expect(field(r7.out, "DURABILITY")).toMatch(/injected durability fault/);
+    expect(readFileSync(join(durable.ready, "ready.json"), "utf8")).toBe(bytesFor(durable));
+    expect(listing(durable.commit).length).toBe(0);
+  });
+
+  test("Y11 (fix cycle 2, blocker A): OWNERSHIP of the locked description, never mere contention", async () => {
+    // (b) A DIFFERENT process holds the lock while the caller's descriptor is OPEN but UNLOCKED on the same file. Mere
+    // contention passes here (SOME process holds it); only step 2 can show that holder is not the caller's description.
+    const other = store();
+    planted(other, bytesFor(other));
+    const ready = join(other.home, "holder-ready");
+    // The holder keeps the lock until its stdin reaches EOF (the test signals release); no fixed sleep.
+    const holder = Bun.spawn(["flock", "-n", other.lock, "sh", "-c", `echo held > ${shq(ready)}; cat >/dev/null`], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    try {
+      for (let i = 0; i < 250 && !existsSync(ready); i += 1) await Bun.sleep(20);
+      expect(existsSync(ready)).toBe(true); // the OTHER process provably holds it before the caller runs
+      const r = commit(other, { unlockedDescriptor: true });
+      expect(field(r.out, "RC")).toBe("1");
+      expect(field(r.out, "ERROR")).toMatch(/descriptor 7 is not the holder/);
+      expect(`${listing(other.ready).length}:${listing(other.commit).length}`).toBe("0:0");
+      expect(existsSync(join(other.ready, "ready.json"))).toBe(false);
+    } finally {
+      try { holder.stdin.end(); } catch { /* already closed */ }
+      holder.kill();
+      await holder.exited;
+    }
+
+    // (c) NOBODY holds it: step 1 MUST succeed, so a caller whose descriptor merely EXISTS is refused.
+    const lonely = store();
+    planted(lonely, bytesFor(lonely));
+    const rc = commit(lonely, { unlockedDescriptor: true });
+    expect(field(rc.out, "RC")).toBe("1");
+    expect(field(rc.out, "ERROR")).toMatch(/no process holds the lock/);
+    expect(`${listing(lonely.ready).length}:${listing(lonely.commit).length}`).toBe("0:0");
+
+    // (a) Positive control: the SAME fixture with the caller's descriptor REALLY held publishes.
+    const owned = store();
+    planted(owned, bytesFor(owned));
+    expect(field(commit(owned).out, "RC")).toBe("0");
+    expect(listing(owned.ready)).toEqual(["ready.json"]);
+  });
+
+  test("Y12 (fix cycle 2, blocker B): an ANCHOR whose bytes moved under the SAME measured digest is refused", () => {
+    // The staged record AND the measured digest stay EXACTLY as measured; only the anchor's bytes change.
+    const s = store();
+    planted(s, bytesFor(s));
+    appendFileSync(s.anchor, "\n");
+    expect(sha256(readFileSync(s.anchor, "utf8"))).not.toBe(s.digest); // the anchor really moved, the digest did not
+    const r = commit(s);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/does not re-hash to the measured digest/);
+    expect(`${listing(s.ready).length}:${listing(s.commit).length}`).toBe("0:0");
+    expect(existsSync(join(s.ready, "ready.json"))).toBe(false);
+    // Positive control: the SAME record and the SAME digest, anchor untouched, publish.
+    const agreeing = store();
+    planted(agreeing, bytesFor(agreeing));
+    expect(field(commit(agreeing).out, "RC")).toBe("0");
+  });
+
+  test("Y10 (fix cycle 1, W10d addition): a PRE-EXISTING ready.json is refused, bytes unchanged and no temp left", () => {
+    const s = store();
+    planted(s, bytesFor(s));
+    const existing = join(s.ready, "ready.json");
+    const existingBytes = Buffer.from('{"schemaVersion":1,"startId":"previous"}\n');
+    writeFileSync(existing, existingBytes);
+    chmodSync(existing, 0o600);
+    const r = commit(s);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/readiness slot is not empty \(refused, never replaced\)/);
+    // Byte-for-byte unchanged, nothing else created, and OUR temp is gone.
+    expect(readFileSync(existing)).toEqual(existingBytes);
+    expect(listing(s.ready)).toEqual(["ready.json"]);
+    expect(listing(s.commit).length).toBe(0);
+  });
+
+  test("Y6 (W10e): launcher residue is cleared before a fresh generation publishes; a foreign entry refuses", () => {
+    const s = store(); // (a) OWN residue only: a stale commit temp and a stale binding, swept by the SHIPPED preflight.
+    const staleTemp = join(s.commit, `.ready.json.tmp.${"b".repeat(32)}.4242`);
+    const staleBinding = join(s.warmup, `${"b".repeat(32)}.binding.json`);
+    for (const path of [staleTemp, staleBinding]) { writeFileSync(path, "stale\n"); chmodSync(path, 0o600); }
+    planted(s, bytesFor(s));
+    expect(field(commit(s).out, "RC")).toBe("0");
+    expect(listing(s.ready)).toEqual(["ready.json"]);
+    expect(`${listing(s.commit).length}:${existsSync(staleTemp)}:${existsSync(staleBinding)}`).toBe("0:false:false");
+    // (b) A FOREIGN entry refuses with the reused inspection's exit 8, and is never deleted or replaced.
+    const foreign = store();
+    const plantedForeign = join(foreign.commit, "not-a-launcher-temp");
+    writeFileSync(plantedForeign, "keep me\n");
+    chmodSync(plantedForeign, 0o600);
+    planted(foreign, bytesFor(foreign));
+    const refused = commit(foreign);
+    expect(refused.code).toBe(8);
+    expect(refused.err).toContain("the reviewer readiness commit directory holds a foreign entry (refused, never deleted)");
+    expect(readFileSync(plantedForeign, "utf8")).toBe("keep me\n");
+    expect(listing(foreign.ready).length).toBe(0);
   });
 });
