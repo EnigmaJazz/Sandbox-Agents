@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -10527,5 +10527,668 @@ describe("Y. S2A-4b-2b-2 readiness commit from validated bytes", () => {
     expect(refused.err).toContain("the reviewer readiness commit directory holds a foreign entry (refused, never deleted)");
     expect(readFileSync(plantedForeign, "utf8")).toBe("keep me\n");
     expect(listing(foreign.ready).length).toBe(0);
+  });
+});
+
+// ── Z. S2A-4b-2b-3a: the prepare / admission / commit boundary, sourced and UNWIRED ──────────────────────────────────
+// 3a builds the boundary ONLY: the serve path never calls the publisher in this slice, so nothing can publish from serve.
+// Every row SOURCES the launcher and defines the shipped prelude helpers it reuses (sliced from the same file), so the reuse
+// chain is the real one (`check_readiness_slot` -> `inspect_readiness_slot` -> `inspect_launcher_residue`), no stand-in decides a check, and each seam run carries its OWN `timeout` (A11).
+describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, unwired)", () => {
+  const text = readFileSync(LAUNCHER, "utf8");
+  /** The REAL prelude helper, sliced by name, so the publisher runs against the shipped gates and not a stand-in. */
+  const fn = (name: string) => {
+    const from = text.indexOf(`\n${name}() {`);
+    if (from < 0) throw new Error(`the launcher does not define ${name}`);
+    const line = text.slice(from + 1, text.indexOf("\n", from + 1));
+    return line.trimEnd().endsWith("}") ? line : text.slice(from + 1, text.indexOf("\n}\n", from) + 2);
+  };
+  const PRELUDE = ["refuse", "has_symlink_component", "check_readiness_dir", "check_readiness_devices", "check_warmup_dir", "check_readiness_slot", "inspect_readiness_slot", "clear_readiness_slot", "inspect_launcher_residue", "clear_launcher_residue"].map(fn).join("\n");
+  const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
+  const START = "d".repeat(32);
+  const HEX = "1".repeat(64);
+  const RUNTIME = Bun.which("bun") ?? Bun.which("node") ?? "bun";
+  const AGENTS = Object.keys(FRAGMENT_AGENTS).sort();
+  const plugins = { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX };
+  const agents = Object.fromEntries(AGENTS.map((name) => {
+    const [providerID, id] = FRAGMENT_AGENTS[name]!.model.split("/");
+    return [name, { providerID: providerID!, id: id!, variant: FRAGMENT_AGENTS[name]!.variant ?? null, promptSha256: HEX }];
+  }));
+  const builtins = PINNED_BUILTINS.slice().sort();
+  let seq = 0;
+  /** One private root: the four installer-provisioned directories, a trusted anchor OUTSIDE it and a lock file. */
+  function store() {
+    seq += 1;
+    const home = join(scratch, `z-${seq}`);
+    const root = join(home, "reviewer");
+    const anchor = join(home, "manifest-anchor.json");
+    const lock = join(home, "lock");
+    const paths = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
+    for (const dir of [root, join(root, "control"), ...Object.values(paths)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
+    writeFileSync(anchor, anchorText);
+    writeFileSync(lock, "");
+    for (const path of [anchor, lock]) chmodSync(path, 0o600);
+    return { home, root, anchor, lock, ...paths, staged: join(paths.staging, `${START}.json`), digest: sha256(anchorText), anchorLen: anchorText.length };
+  }
+  type Store = ReturnType<typeof store>;
+  /** A COMPLETE v1 record: the exact contract PREPARE compares against the re-hashed anchor. */
+  const bytesFor = (s: Store) => JSON.stringify({
+    schemaVersion: 1, startID: START, manifestSha256: s.digest, opencodeVersion: "2.3.2", configSha256: HEX,
+    plugins, agents, deniedBuiltins: builtins,
+  });
+  const planted = (s: Store) => { writeFileSync(s.staged, bytesFor(s)); chmodSync(s.staged, 0o600); };
+  const field = (out: string, key: string) => new RegExp(`^${key}=(.*)$`, "m").exec(out)?.[1] ?? "";
+  const listing = (dir: string) => readdirSync(dir).sort();
+  const entryPath = (s: Store) => join(s.ready, "ready.json");
+  /** The publisher as production calls it, under the real lock on descriptor 7; `runtime` may be a seam wrapper and `cap`
+   *  overrides the byte cap so a row can prove the cap is the ARGUMENT and not a fixed literal. */
+  const publish = (s: Store, preflight = "v2r_commit_preflight", runtime = RUNTIME, cap = "65536") => [
+    `if v2r_publish_readiness_record ${shq(runtime)} ${preflight} ${shq(s.ready)} ${shq(s.staging)} ${shq(s.commit)} ${shq(s.anchor)} ${shq(s.digest)} ${shq(START)} ".ready.json.tmp." ${cap} 7 ${shq(s.lock)}; then printf "RC=0\\n"; else printf "RC=1\\n"; fi`,
+    'printf "ERROR=%s\\n" "${V2R_COMMIT_ERROR:-}"',
+    'printf "SHA=%s\\n" "${V2R_COMMIT_SHA256:-}"',
+    'printf "PREPARE=%s\\n" "${V2R_COMMIT_PREPARE_SHA256:-}"',
+    'printf "DURABILITY=%s\\n" "${V2R_COMMIT_DURABILITY_WARNING:-}"',
+  ];
+  /** A sourced seam run: the shipped library plus the shipped prelude, under the real lock and its OWN time limit. */
+  function seam(s: Store, name: string, lines: string[], over: { env?: Record<string, string>; timeout?: number } = {}) {
+    const script = join(s.home, `${name}.sh`);
+    writeFileSync(script, [
+      "set -euo pipefail", `source ${shq(LAUNCHER)}`, PRELUDE,
+      ...Object.entries({ V2R_READINESS_DIR: s.ready, V2R_READINESS_STAGING_DIR: s.staging, V2R_READINESS_COMMIT_DIR: s.commit, V2R_WARMUP_DIR: s.warmup }).map(([key, value]) => `${key}=${shq(value)}`),
+      'V2R_COMMIT_TEMP_PREFIX=".ready.json.tmp."', 'V2R_READINESS_MAX_BYTES="65536"', `ROOT_CANON=$(realpath -m ${shq(s.root)})`, 'SYMLINK_COMPONENT=""', "V2R_STALE=()", "V2R_RESIDUE=()",
+      `exec 7>>${shq(s.lock)}`, "flock -n 7", ...lines,
+    ].join("\n"));
+    chmodSync(script, 0o600);
+    const result = run(["timeout", String(over.timeout ?? 120), "bash", script], { env: { HOME: s.home, ...(over.env ?? {}) } });
+    expect(result.code).not.toBe(124); // the bound was never hit: the run finished, it did not hang
+    return result;
+  }
+  /** The ONE seam wrapper. PREPARE and the recovery VERIFY always run for real and unchanged; ONLY the short commit child
+   *  (the single program carrying the REFUSE token) is intercepted by default. `hook` is `--preload`ed into every real program
+   *  so a probe can fire inside PREPARE (A9) or change a descriptor's reported metadata (A5c); `prologue` runs AT the commit
+   *  seam before the rename (A10); `silent` makes the commit child produce NO verdict and `plant` runs there first (A5);
+   *  `verify` replaces the recovery VERIFY program (F3). */
+  function seamRuntime(s: Store, over: { hook?: string; prologue?: string[]; plant?: string[]; silent?: boolean; verify?: string[] } = {}) {
+    const env: Record<string, string> = {};
+    let runtime = shq(RUNTIME);
+    if (over.hook) {
+      Object.assign(env, { Q178_PREFIX: join(s.commit, ".ready.json.tmp."), Q178_MARKER: join(s.home, "probe.txt"), Q178_LOCK: s.lock, Q178_ENTRY: entryPath(s) });
+      runtime += ` --preload ${shq(over.hook)}`;
+    }
+    const silent = over.silent ?? over.plant !== undefined;
+    const wrapper = join(s.home, `seam-${(seq += 1)}.sh`);
+    const real = `exec ${runtime} "$@"`;
+    const commitBranch = [...(over.prologue ?? []), ...(over.plant ?? []), silent ? "exit 0" : real];
+    // `$2` is the program SOURCE, and each program carries its own unique token, so the branches cannot overlap.
+    writeFileSync(wrapper, ["#!/usr/bin/env bash", 'case "$2" in',
+      `  *Q178-READINESS-REFUSE*)`, ...commitBranch.map((line) => `    ${line}`), "    ;;",
+      `  *Q178-READINESS-ABSENT*)`, ...(over.verify ?? [real]).map((line) => `    ${line}`), "    ;;",
+      `  *) ${real} ;;`, "esac", ""].join("\n"));
+    chmodSync(wrapper, 0o755);
+    return { runtime: wrapper, env };
+  }
+  /** A5c's wrong-owner case: the descriptor's REPORTED metadata is changed by a `--preload`, with no privileges and no
+   *  file mutation at all — the type, mode and bytes on disk stay exactly as they were, so the refusal can only come from
+   *  the descriptor check and the entry is provably untouched. */
+  function ownerHook(s: Store) {
+    const hook = join(s.home, "owner.mjs");
+    writeFileSync(hook, [
+      'import { createRequire } from "node:module";', 'import { readlinkSync } from "node:fs";',
+      'const fs = createRequire(import.meta.url)("node:fs");',
+      'const entry = process.env.Q178_ENTRY;',
+      "const original = fs.fstatSync;",
+      "fs.fstatSync = function (fd) {",
+      "  const stat = original.call(fs, fd);",
+      '  let path = ""; try { path = readlinkSync("/proc/self/fd/" + fd); } catch {}',
+      "  if (path !== entry) return stat;",
+      "  const clone = Object.create(stat);",
+      '  Object.defineProperty(clone, "uid", { value: stat.uid + 1 });',
+      "  return clone;",
+      "};",
+    ].join("\n"));
+    return hook;
+  }
+  /** A9's hook: the SAME preload technique as `hookFor`, with a bounded `flock -n <path> <command>` probe fired on the FIRST
+   *  fsync of a temp under readiness-commit/ (PREPARE's file fsync) — inside the window the operation lock must be held.
+   *  The probe carries a COMMAND, because `flock -n <path>` without one is a USAGE error whose status would be read as
+   *  contention. The raw status is recorded, so a spawn error or any status other than the expected one fails the row. */
+  function lockProbeHook(s: Store) {
+    const hook = join(s.home, "probe.mjs");
+    writeFileSync(hook, [
+      'import { createRequire } from "node:module";', 'import { writeFileSync, readlinkSync } from "node:fs";', 'import { spawnSync } from "node:child_process";',
+      'const fs = createRequire(import.meta.url)("node:fs");',
+      'const prefix = process.env.Q178_PREFIX, marker = process.env.Q178_MARKER, lock = process.env.Q178_LOCK;',
+      "const original = fs.fsyncSync; let fired = false;",
+      "fs.fsyncSync = function (fd) {",
+      '  let path = ""; try { path = readlinkSync("/proc/self/fd/" + fd); } catch {}',
+      '  if (!fired && path.startsWith(prefix)) { fired = true;',
+      '    const probe = spawnSync("flock", ["-n", lock, "true"], { stdio: "ignore" });',
+      '    writeFileSync(marker, String(probe.status === null ? "spawn-error" : probe.status) + "\\n"); }',
+      "  return original.call(fs, fd); };",
+    ].join("\n"));
+    return hook;
+  }
+  /** A10's bounded COMMIT seam prologue: at ENTRY to the short commit child — after admission, before the verdict and the
+   *  rename — the lock is probed with the SAME `flock -n <path> <command>` form (a command is REQUIRED: the bare form is a
+   *  usage error), the slot is recorded, and a bounded delay lets the commit window pass. The RAW status is recorded, so a
+   *  spawn error or any status other than 1 fails the row. */
+  const seamPrologue = (s: Store, delay = 3) => [
+    `probe=0; flock -n ${shq(s.lock)} true 2>/dev/null || probe=$?`,
+    `if [[ -e ${shq(entryPath(s))} ]]; then slot="OCCUPIED"; else slot="EMPTY"; fi`,
+    `printf '%s:%s\\n' "$probe" "$slot" > ${shq(join(s.home, "seam.txt"))}`,
+    `sleep ${delay}`,
+    `date +%s > ${shq(join(s.home, "seam-at.txt"))}`,
+  ];
+
+  test("A1 (RED, method: original callback — the base publishes with no PREPARE marker): with NO admission input a 2b-2 row still publishes, and PREPARE now runs", () => {
+    // ADDITIVITY, asserted as ONE row: this call is the EXACT 2b-2 call site (twelve arguments, the shipped deleting preflight,
+    // neither admission global set), so the Y rows keep working unchanged. Only the split boundary's own marker is new.
+    const s = store();
+    planted(s);
+    const r = seam(s, "a1", publish(s, "clear_launcher_residue"));
+    expect(field(r.out, "RC")).toBe("0");
+    expect(field(r.out, "ERROR")).toBe("");
+    expect(field(r.out, "PREPARE")).toBe(sha256(bytesFor(s))); // the split boundary really ran
+    expect(field(r.out, "SHA")).toBe(sha256(bytesFor(s)));
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+    expect(listing(s.commit).length).toBe(0);
+  });
+
+  test("A2 (RED, method: original callback — the base publishes with no veto): a sticky interruption vetoes ADMISSION, removes OUR temp and leaves the staged record", () => {
+    const s = store();
+    planted(s);
+    const r = seam(s, "a2", ["V2R_WARMUP_INTERRUPTED=1", ...publish(s, "clear_launcher_residue")]);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/interrupted, so the publication phase never opened/);
+    // The PREPARE digest is PRESENT, which proves the refusal happened AFTER PREPARE ran (the veto is the admission
+    // decision, not an early argument check).
+    expect(field(r.out, "PREPARE")).toBe(sha256(bytesFor(s)));
+    expect(listing(s.ready)).toEqual([]);
+    expect(listing(s.commit)).toEqual([]); // PREPARE's temp is OURS and goes
+    expect(listing(s.staging)).toEqual([`${START}.json`]); // the terminal (3b) owns the staged record
+    expect(readFileSync(s.staged, "utf8")).toBe(bytesFor(s)); // and the publisher did not modify its BYTES either
+    // Structural: both sticky flags are declared ONCE and NEVER cleared, unlike V2R_SIGNALLED (reset by reap_server at the top
+    // of every loop), and both are SET where they belong: the veto in the TERM/INT trap, the exit status only on a SUCCESSFUL kill.
+    expect(text.match(/^V2R_WARMUP_INTERRUPTED=0$/gm) ?? []).toHaveLength(1);
+    expect(text.match(/^V2R_STOP_FORWARDED=0$/gm) ?? []).toHaveLength(1);
+    expect(text.match(/^\s*V2R_SIGNALLED=0$/gm) ?? []).toHaveLength(2); // declaration + the reap loop's reset
+    expect(text).toContain("V2R_WARMUP_INTERRUPTED=1");
+    expect(text).toMatch(/if kill -s "\$1" "\$V2R_CHILD_PID" 2>\/dev\/null; then V2R_STOP_FORWARDED=1; fi/);
+  });
+
+  test("A3 (RED, method: original callback — the base publishes with no deadline check): a passed commit deadline refuses before admission with the phase sentence", () => {
+    const s = store();
+    planted(s);
+    const r = seam(s, "a3", ["V2R_COMMIT_AT=$((SECONDS + 1))", "sleep 2", ...publish(s, "clear_launcher_residue")]);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/deadline passed before admission, so the publication phase never opened/);
+    // PREPARE ran BEFORE the deadline was consulted, so the refusal is the admission decision and not a pre-PREPARE argument one.
+    expect(field(r.out, "PREPARE")).toBe(sha256(bytesFor(s)));
+    expect(listing(s.ready)).toEqual([]);
+    expect(listing(s.commit)).toEqual([]);
+    expect(listing(s.staging)).toEqual([`${START}.json`]);
+  });
+
+  test("A4 (RED, two methods: the original callback on base, which emits no PREPARE marker; and COMMIT bypassed on the candidate): admitted, COMMIT publishes exactly the PREPARE digest", () => {
+    // B7: on the BASE `3dfcb78b` the publisher has no PREPARE marker, so the `PREPARE=` assertion below fails. On the
+    // candidate with COMMIT bypassed, nothing is renamed, so the publication assertions (`RC`, `SHA`, the slot) fail.
+    const s = store();
+    planted(s);
+    // The seam prologue records the lock and the slot at ENTRY to the commit child: the slot is still EMPTY at that instant.
+    const r = seam(s, "a4", ["V2R_COMMIT_AT=$((SECONDS + 3600))", ...publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue: seamPrologue(s, 0) }).runtime)]);
+    expect(field(r.out, "RC")).toBe("0");
+    const prepared = field(r.out, "PREPARE");
+    expect(prepared).toBe(sha256(bytesFor(s)));
+    expect(field(r.out, "SHA")).toBe(prepared); // ONE digest carried PREPARE -> COMMIT -> the slot
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+    expect(listing(s.commit).length).toBe(0); // the temp BECAME the published name
+    expect(listing(s.ready)).toEqual(["ready.json"]);
+    // The BEFORE-RENAME empty-slot assertion lives here as well as in A10: at the commit seam the lock is held and the slot
+    // is empty, so the rename below is never a replacement.
+    expect(readFileSync(join(s.home, "seam.txt"), "utf8")).toBe("1:EMPTY\n");
+  });
+
+  test("A5a (RED, method: named mutation — recovery dispatch removed on the candidate): result (a) published, with the durability-not-confirmed warning", () => {
+    const s = store();
+    planted(s);
+    const runtime = seamRuntime(s, { plant: [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`] }).runtime;
+    const r = seam(s, "a5a", publish(s, "v2r_commit_preflight", runtime));
+    expect(field(r.out, "RC")).toBe("0");
+    expect(field(r.out, "ERROR")).toBe("");
+    expect(field(r.out, "SHA")).toBe(sha256(bytesFor(s)));
+    expect(field(r.out, "DURABILITY")).toMatch(/durability is not confirmed/);
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+  });
+
+  test("A5b (RED, method: named mutation — recovery dispatch removed on the candidate): result (b) confirmed ABSENT refuses, and its filesystem effects follow", () => {
+    const s = store();
+    planted(s);
+    const r = seam(s, "a5b", publish(s, "v2r_commit_preflight", seamRuntime(s, { silent: true }).runtime)); // the slot is empty
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/produced no verdict and the slot is confirmed absent/);
+    expect(listing(s.ready)).toEqual([]); // not published
+    expect(listing(s.commit)).toEqual([]); // OUR temp is removed
+    expect(listing(s.staging)).toEqual([`${START}.json`]);
+  });
+
+  test("A5c (RED, method: named mutation per case — the matching entry refusal bypassed on the candidate): result (c) — a digest mismatch or ANY failed entry check refuses, entry unchanged", () => {
+    // SEC1: the `nlink` row is the EQUAL-BYTES control — the entry carries the validated bytes with one extra link and must
+    // still be REFUSED, left exactly as it was. Every row asserts (c) and NOT (d), that OUR temp is gone, and that the shape
+    // is unchanged: B5 requires the retained TYPE, the EXACT mode and the LINK COUNT, each by lstat (a symlink is never followed),
+    // and the bytes OR the symlink target in every case.
+    const mode = (s: Store) => lstatSync(entryPath(s)).mode & 0o7777;
+    const regular = (s: Store, bits: number, links = 1) => { expect(`${bits}:${lstatSync(entryPath(s)).isFile()}`).toBe(`${bits}:true`); expect(mode(s)).toBe(bits); expect(lstatSync(entryPath(s)).nlink).toBe(links); };
+    const rows: Array<[string, (s: Store) => string[], RegExp, (s: Store) => void]> = [
+      ["digest", (s) => [`printf '%s' 'other bytes' > ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`], /does not carry the validated bytes/, (s) => {
+        regular(s, 0o600);
+        expect(readFileSync(entryPath(s), "utf8")).toBe("other bytes");
+      }],
+      ["mode", (s) => [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 644 ${shq(entryPath(s))}`], /not exactly mode 0600/, (s) => {
+        regular(s, 0o644);
+        expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+      }],
+      ["symlink", (s) => [`ln -s ${shq(s.staged)} ${shq(entryPath(s))}`, `stat -c %a ${shq(entryPath(s))} > ${shq(join(s.home, "symlink-mode.txt"))}`], /is a symlink/, (s) => {
+        expect(lstatSync(entryPath(s)).isSymbolicLink()).toBe(true);
+        expect(mode(s)).toBe(parseInt(readFileSync(join(s.home, "symlink-mode.txt"), "utf8").trim(), 8)); // the planted link's own mode, unchanged
+        expect(lstatSync(entryPath(s)).nlink).toBe(1);
+        expect(readlinkSync(entryPath(s))).toBe(s.staged); // the TARGET is the prepared staged record, unchanged
+      }],
+      // A NON-REGULAR entry in the slot: the checked open succeeds (a FIFO opens non-blocking), and the descriptor TYPE is
+      // what refuses it. Its mode is 0600 so the refusal can only be the type, and the entry survives as a FIFO.
+      ["nonregular", (s) => [`mkfifo ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`], /is not a regular file/, (s) => {
+        expect(lstatSync(entryPath(s)).isFIFO()).toBe(true);
+        expect(mode(s)).toBe(0o600);
+        expect(lstatSync(entryPath(s)).nlink).toBe(1);
+      }],
+      // A WRONG-OWNER entry with the VALIDATED bytes and exact mode 0600: only the descriptor's owner check can refuse it,
+      // and the preload changes the REPORTED metadata without privileges and without touching the file.
+      ["owner", (s) => [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`], /is not owned by the launching user/, (s) => {
+        regular(s, 0o600);
+        expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+      }],
+      ["nlink", (s) => [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`, `ln ${shq(entryPath(s))} ${shq(join(s.home, "second-link"))}`], /2 links/, (s) => {
+        regular(s, 0o600, 2);
+        expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+      }],
+    ];
+    for (const [label, plant, cause, shape] of rows) {
+      const s = store();
+      planted(s);
+      // The wrong-owner case needs a preload that changes only the DESCRIPTOR's reported metadata: no privilege, no file
+      // mutation. It is applied to the real programs, and the row still asserts the on-disk shape is untouched.
+      const owner = label === "owner" ? ownerHook(s) : undefined;
+      const wrapper = seamRuntime(s, { plant: plant(s), ...(owner ? { hook: owner } : {}) });
+      const env = owner ? { ...wrapper.env, Q178_ENTRY: entryPath(s) } : {};
+      const r = seam(s, `a5c-${label}`, publish(s, "v2r_commit_preflight", wrapper.runtime), { env });
+      expect(`${label}:${field(r.out, "RC")}:${cause.test(field(r.out, "ERROR"))}`).toBe(`${label}:1:true`);
+      expect(`${label}:${/publication state unknown/.test(field(r.out, "ERROR"))}`).toBe(`${label}:false`); // (c), never (d)
+      expect(`${label}:${listing(s.commit).length}`).toBe(`${label}:0`);
+      shape(s); // the retained type, exact mode and bytes/target for THIS case
+    }
+  });
+
+  test("A5d (RED, method: named mutation — the recovery directory gate removed, and an indeterminate open misclassified as absence): result (d) publication state unknown, with NO claim and NO filesystem change", () => {
+    // TWO cases, BOTH result (d), and in EACH the bytes are unchanged: (1) the ENTRY cannot be read (mode 000, so the
+    // checked open fails for a reason that is neither absence nor a checked property); (2) the DIRECTORY check itself fails,
+    // which is (d) because nothing about the entry can be decided from a broken directory.
+    const cases: Array<[string, (s: Store) => string[], RegExp, (s: Store, before: { ino: number; size: number }) => void]> = [
+      // (1) THE ENTRY cannot be opened (mode 000): the checked open fails for a reason that is neither ENOENT nor a checked
+      //     property. The test cannot read a 000 file either, so the BYTES are proven unchanged by the identity (inode) and
+      //     the SIZE recorded INSIDE the seam, and the content is read after the test restores its own read permission.
+      ["entry", (s) => [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 000 ${shq(entryPath(s))}`, `stat -c '%i %s' ${shq(entryPath(s))} > ${shq(join(s.home, "before.txt"))}`], /publication state unknown/, (s, before) => {
+        expect(lstatSync(entryPath(s)).ino).toBe(before.ino);
+        expect(lstatSync(entryPath(s)).size).toBe(before.size);
+        expect(lstatSync(entryPath(s)).mode & 0o777).toBe(0);
+        chmodSync(entryPath(s), 0o600); // the TEST's own read permission, restored only to compare the bytes
+        expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+      }],
+      // (2) THE DIRECTORY check itself fails: nothing about the entry can be decided from a broken directory, so this is (d).
+      //     A5d asserts the DIRECTORY-specific diagnostic here, not only the generic unknown-state text.
+      ["directory", (s) => [`printf '%s' ${shq(bytesFor(s))} > ${shq(entryPath(s))}`, `chmod 600 ${shq(entryPath(s))}`, `stat -c '%i %s' ${shq(entryPath(s))} > ${shq(join(s.home, "before.txt"))}`, `chmod 755 ${shq(s.ready)}`], /the reviewer readiness directory cannot be verified/, (s, before) => {
+        expect(statSync(s.ready).mode & 0o777).toBe(0o755);
+        expect(lstatSync(entryPath(s)).ino).toBe(before.ino);
+        expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+      }],
+    ];
+    for (const [label, plant, diagnostic, unchanged] of cases) {
+      const s = store();
+      planted(s);
+      const r = seam(s, `a5d-${label}`, publish(s, "v2r_commit_preflight", seamRuntime(s, { plant: plant(s) }).runtime));
+      // The identity recorded INSIDE the seam, before the refused publication attempt.
+      const [ino, size] = readFileSync(join(s.home, "before.txt"), "utf8").trim().split(" ").map(Number);
+      const before = { ino: ino!, size: size! };
+      expect(`${label}:${field(r.out, "RC")}:${/publication state unknown/.test(field(r.out, "ERROR"))}`).toBe(`${label}:1:true`);
+      expect(`${label}:${diagnostic.test(field(r.out, "ERROR"))}`).toBe(`${label}:true`); // the case's OWN diagnostic
+      expect(`${label}:${/was not published/.test(field(r.out, "ERROR"))}`).toBe(`${label}:false`); // the rename is NEVER denied on unknown state
+      expect(`${label}:${field(r.out, "SHA")}`).toBe(`${label}:`);
+      expect(`${label}:${listing(s.ready).length}`).toBe(`${label}:1`); // the slot is untouched
+      expect(`${label}:${listing(s.commit).length}`).toBe(`${label}:1`); // and so is OUR temp: no filesystem change at all
+      // The retained temp is still EXACTLY the bytes PREPARE wrote, in BOTH cases.
+      expect(`${label}:${readFileSync(join(s.commit, listing(s.commit)[0]!), "utf8")}`).toBe(`${label}:${bytesFor(s)}`);
+      unchanged(s, before); // the entry's bytes are unchanged in BOTH cases
+    }
+  });
+
+  test("A6 (RED, method: original callback — the base permits a stale ready.json and refuses later at the rename): the occupied slot refuses with its OWN diagnostic", () => {
+    const s = store();
+    planted(s);
+    writeFileSync(entryPath(s), bytesFor(s)); // already holding the PREPARE bytes
+    chmodSync(entryPath(s), 0o600);
+    const r = seam(s, "a6", publish(s));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/the reviewer readiness slot is not empty before the publication commit \(refused, never replaced\): ready\.json/);
+    expect(field(r.out, "PREPARE")).toBe(""); // PREPARE never ran: no marker line...
+    expect(listing(s.commit)).toEqual([]); // ...and no temp
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s)); // unchanged, never reported as published
+    expect(field(r.out, "SHA")).toBe("");
+  });
+
+  test("A7 (RED, method: named mutation — the legacy deleting callback replaces the read-only preflight): the read-only preflight preserves it", () => {
+    // B6: the fixture is a REALISTIC current-generation binding — its filename carries the START generation and its BODY
+    // binds that same generation — so the row would fail if the preflight treated the current generation's own binding as
+    // foreign, and an entry for ANOTHER generation would not pass as this one.
+    const binding = (s: Store) => join(s.warmup, `${START}.binding.json`);
+    // The shipped v1 binding body for THIS generation, rendered exactly as the launcher's own producer does, so the fixture
+    // binds the same generation its filename names.
+    const bindingBody = (s: Store) => JSON.stringify({ manifestSha256: s.digest, schemaVersion: 1, sessionID: "session-1", startID: START });
+    // CONTROL (passes on the base): the DELETING preflight sweeps the driver's own current-generation binding.
+    const swept = store();
+    planted(swept);
+    writeFileSync(binding(swept), bindingBody(swept));
+    chmodSync(binding(swept), 0o600);
+    const c = seam(swept, "a7-swept", publish(swept, "clear_launcher_residue"));
+    expect(field(c.out, "RC")).toBe("0");
+    expect(existsSync(binding(swept))).toBe(false); // the deleting preflight is the defect this row measures
+    // PRODUCTION: the read-only preflight keeps it, and the publication still succeeds.
+    const kept = store();
+    planted(kept);
+    writeFileSync(binding(kept), bindingBody(kept));
+    chmodSync(binding(kept), 0o600);
+    const r = seam(kept, "a7-kept", publish(kept));
+    expect(field(r.out, "RC")).toBe("0");
+    expect(listing(kept.ready)).toEqual(["ready.json"]);
+    expect(readFileSync(binding(kept), "utf8")).toBe(bindingBody(kept)); // survives publication, by name AND by body
+    expect(JSON.parse(readFileSync(binding(kept), "utf8")).startID).toBe(START); // and it is THIS generation that survives
+    // A FOREIGN entry still refuses with the ORIGINAL sentence and is never deleted.
+    const foreign = store();
+    planted(foreign);
+    const plantedForeign = join(foreign.warmup, "not-a-binding");
+    writeFileSync(plantedForeign, "keep me\n");
+    chmodSync(plantedForeign, 0o600);
+    const f = seam(foreign, "a7-foreign", publish(foreign));
+    expect(field(f.out, "RC")).toBe("1");
+    expect(field(f.out, "ERROR")).toContain("the reviewer warm-up binding directory holds a foreign entry (refused, never deleted): not-a-binding");
+    expect(readFileSync(plantedForeign, "utf8")).toBe("keep me\n");
+    expect(listing(foreign.ready)).toEqual([]); // nothing was published
+  });
+
+  test("CARRY A8: the TRUSTED path never closes, unlocks or reopens the lock; the confined child's own close is expected", () => {
+    // CARRY: true on `3dfcb78b` too (the r2-6 wiring already had it), re-derived here because 3a's boundary is exactly where a
+    // second publisher could have taken, dropped or re-opened the descriptor.
+    expect(text.match(/exec \{V2R_LOCK_FD\}>>/g) ?? []).toHaveLength(1); // ONE open, under open_reviewer_operation_lock
+    expect(text).not.toMatch(/flock\s+(-u|--unlock)/); // no unlock anywhere
+    expect(text).not.toMatch(/lock_fd\}<&-|V2R_LOCK_FD\}\s*<\&-/); // the trusted descriptor is never closed
+    // The ONLY close is the confined server's own copy on its way into nono: it must never inherit the lock. That close is
+    // EXPECTED (the no-close rule is the trusted PARENT's only).
+    const closes = text.split("\n").filter((line) => line.includes("{V2R_LOCK_FD}>&-"));
+    expect(closes.length).toBeGreaterThan(0);
+    for (const line of closes) expect(line).toContain("serve --hostname");
+    // The publisher's ownership probe uses its OWN descriptor and closes only that one.
+    expect(text).toContain("exec {probe_fd}<&-");
+  });
+
+  test("CARRY A9: the operation lock is HELD at PREPARE's temp fsync, and free once the run returns", () => {
+    const s = store();
+    planted(s);
+    const wrapper = seamRuntime(s, { hook: lockProbeHook(s) });
+    const r = seam(s, "a9", publish(s, "v2r_commit_preflight", wrapper.runtime), { env: wrapper.env });
+    expect(field(r.out, "RC")).toBe("0");
+    // The bounded `flock -n <path> <command>` probe MUST FAIL with status 1 inside that window: the publisher provably
+    // holds the lock while PREPARE runs. A spawn error (recorded as `spawn-error`) or any other status fails the row.
+    expect(readFileSync(join(s.home, "probe.txt"), "utf8")).toBe("1\n");
+    // Control: after release the SAME probe form succeeds with status 0, so the inside-window result is contention and not
+    // a broken invocation.
+    expect(run(["flock", "-n", s.lock, "true"]).code).toBe(0);
+  });
+
+  test("A10 (RED, method: named mutation — a deadline veto added after the real COMMIT child returns): deadline expiry after admission does not change the result, and the lock is HELD at that seam", () => {
+    // B4: admission gets a 15 s budget, far more than PREPARE's tens of milliseconds, and the commit seam then holds for 16 s,
+    // so the deadline provably EXPIRES while the commit child is held. `V2R_COMMIT_AT` is set FIRST and the epoch upper bound
+    // is sampled AFTER it, so the bound is at or after the real deadline: SECONDS has whole-second resolution, so the real
+    // deadline is at or before now + 15, and `date +%s` floors, so one more second keeps the bound on the safe side. The
+    // epoch recorded in the seam AFTER the delay and BEFORE the real COMMIT child must reach that bound; the verdict comes
+    // after that timestamp, so the deadline passed before the verdict. The publication still stands: 3a has no deadline
+    // check after admission.
+    const s = store();
+    planted(s);
+    const deadlineFile = join(s.home, "deadline.txt");
+    const r = seam(s, "a10", [
+      "V2R_COMMIT_AT=$((SECONDS + 15))",
+      `printf '%s\\n' "$(( $(date +%s) + 16 ))" > ${shq(deadlineFile)}`,
+      ...publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue: seamPrologue(s, 16) }).runtime),
+    ], { timeout: 60 });
+    expect(field(r.out, "RC")).toBe("0");
+    expect(field(r.out, "PREPARE")).toBe(sha256(bytesFor(s))); // admitted first: the seam exists only after PREPARE
+    expect(field(r.out, "SHA")).toBe(sha256(bytesFor(s)));
+    // The deadline had PASSED before the verdict became available, and the verdict was STILL a publication.
+    const deadline = Number(readFileSync(deadlineFile, "utf8").trim());
+    expect(Number(readFileSync(join(s.home, "seam-at.txt"), "utf8").trim())).toBeGreaterThanOrEqual(deadline);
+    // Contention is asserted AT THE SEAM and BEFORE the rename, with the slot still empty.
+    expect(readFileSync(join(s.home, "seam.txt"), "utf8")).toBe("1:EMPTY\n");
+    expect(listing(s.ready)).toEqual(["ready.json"]);
+  }, 90000);
+
+  test("A10b (RED, method: named mutation — a TERM trap must not veto after admission): a TERM after admission fires the trap, and the published result is unchanged", () => {
+    // B4: the trap is installed in the SOURCED test shell and the seam sends TERM to THAT shell after admission, so this is
+    // the deferred-trap window the design claims and not a signal to a child. The trap must RUN, and the publication must
+    // then stand with the exact bytes and digest. The clock is generous (60 s) so the admission cannot expire first.
+    const s = store();
+    planted(s);
+    const marker = join(s.home, "trap.txt");
+    const prologue = [`kill -TERM "$V2R_TEST_PID"`, ...seamPrologue(s, 1)];
+    const r = seam(s, "a10b", [
+      "export V2R_TEST_PID=$$",
+      `trap 'printf "trap\\n" > ${shq(marker)}; V2R_WARMUP_INTERRUPTED=1' TERM`,
+      "V2R_COMMIT_AT=$((SECONDS + 60))",
+      ...publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime),
+    ]);
+    expect(field(r.out, "RC")).toBe("0"); // admitted before the signal: only the verdict decides
+    expect(readFileSync(marker, "utf8")).toBe("trap\n"); // the TRAP RAN, so the signal was delivered to this shell
+    expect(field(r.out, "SHA")).toBe(sha256(bytesFor(s))); // the exact published digest
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s)); // and the exact published bytes
+    expect(sha256(readFileSync(entryPath(s), "utf8"))).toBe(sha256(bytesFor(s)));
+    expect(readFileSync(join(s.home, "seam.txt"), "utf8")).toBe("1:EMPTY\n"); // lock HELD and slot EMPTY before the rename
+  });
+
+  test("control A11: every sourced seam run is BOUNDED by its own limit (a hang is cut, never waited out)", () => {
+    const s = store();
+    expect(run(["timeout", "1", "bash", "-c", `source ${shq(LAUNCHER)}; sleep 5`], { env: { HOME: s.home } }).code).toBe(124);
+    expect(run(["timeout", "120", "bash", "-c", `source ${shq(LAUNCHER)}; exit 0`], { env: { HOME: s.home } }).code).toBe(0);
+  });
+
+  test("F1 (RED: REFUSE after the rename): a post-rename error sends NO REFUSE, so recovery finds result (a)", () => {
+    // The hook makes the COMMIT program's own stdout write throw AFTER the rename and BEFORE the COMMIT line. On the base the
+    // outer catch then sent REFUSE, which stopped recovery and denied a publication that had already happened.
+    const s = store();
+    planted(s);
+    const hook = join(s.home, "postrename.mjs");
+    writeFileSync(hook, ['import { createRequire } from "node:module"; const fs = createRequire(import.meta.url)("node:fs"); let fired = false;',
+      'const write = process.stdout.write.bind(process.stdout);',
+      'process.stdout.write = (chunk, ...rest) => { if (!fired && String(chunk).startsWith("Q178-READINESS-COMMIT ")) { fired = true; throw new Error("fault after the rename"); } return write(chunk, ...rest); };'].join("\n"));
+    const r = seam(s, "f1", publish(s, "v2r_commit_preflight", seamRuntime(s, { hook, verify: [`exec ${shq(RUNTIME)} "$@"`] }).runtime));
+    expect(field(r.out, "RC")).toBe("0"); // the publication STANDS: no REFUSE denied it
+    expect(field(r.out, "ERROR")).toBe("");
+    expect(field(r.out, "SHA")).toBe(sha256(bytesFor(s))); // recovery result (a), by the exact digest
+    expect(field(r.out, "DURABILITY")).toMatch(/durability is not confirmed/);
+    expect(readFileSync(entryPath(s), "utf8")).toBe(bytesFor(s));
+  });
+
+  test("F3 (RED: bare exit code): code 3 and code 4 WITHOUT their verdict line are result (d), no filesystem change", () => {
+    // A runtime may return 3 or 4 for its OWN failure, so the code alone must never decide; the VERIFY seam prints NO line.
+    for (const code of [3, 4]) {
+      const s = store();
+      planted(s);
+      const r = seam(s, `f3-${code}`, publish(s, "v2r_commit_preflight", seamRuntime(s, { silent: true, verify: [`exit ${code}`] }).runtime));
+      expect(`${code}:${field(r.out, "RC")}:${/publication state unknown/.test(field(r.out, "ERROR"))}`).toBe(`${code}:1:true`);
+      expect(`${code}:${/confirmed absent|not a valid publication/.test(field(r.out, "ERROR"))}`).toBe(`${code}:false`);
+      expect(`${code}:${listing(s.ready).length}:${listing(s.commit).length}:${listing(s.staging).length}`).toBe(`${code}:0:1:1`);
+    }
+  });
+
+  test("F4 (RED: a malformed verdict decides): two COMMIT lines, a wrong digest and COMMIT+REFUSE are NOT a verdict", () => {
+    // Each plant writes a syntactically valid line set the base ACCEPTED as a publication, but none renamed anything, so each
+    // must fall through to recovery and be reported as the confirmed absence it really is.
+    const good = sha256(bytesFor(store())); // one digest for every row: the bytes are identical across fixtures
+    const rows: Array<[string, string[]]> = [
+      ["two-commit", [`printf 'Q178-READINESS-COMMIT %s\\nQ178-READINESS-COMMIT %s\\n' ${good} ${good}`]],
+      ["wrong-digest", [`printf 'Q178-READINESS-COMMIT %s\\n' ${"c".repeat(64)}`]],
+      ["commit-and-refuse", [`printf 'Q178-READINESS-COMMIT %s\\nQ178-READINESS-REFUSE not really\\n' ${good}`]],
+    ];
+    for (const [label, plant] of rows) {
+      const s = store();
+      planted(s);
+      const r = seam(s, `f4-${label}`, publish(s, "v2r_commit_preflight", seamRuntime(s, { plant }).runtime));
+      expect(`${label}:${field(r.out, "RC")}:${field(r.out, "SHA")}`).toBe(`${label}:1:`); // never published, no digest leak
+      expect(`${label}:${/produced no verdict/.test(field(r.out, "ERROR"))}:${listing(s.ready).length}`).toBe(`${label}:true:0`);
+    }
+  });
+
+  test("B1 (RED, method: named mutation — the readiness directory re-check bypassed): a readiness directory changed after PREPARE refuses at COMMIT", () => {
+    // The seam changes the readiness directory's MODE after PREPARE returned and before the commit child runs, so the only
+    // thing that can refuse is COMMIT's own re-check of the directory it is about to rename into. A preflight re-run cannot
+    // cover this: the preflight already ran, and its callback deletes residue.
+    const s = store();
+    planted(s);
+    const prologue = [`chmod 755 ${shq(s.ready)}`];
+    const r = seam(s, "b1", publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toContain(`the readiness commit refused: the reviewer readiness directory is not exactly mode 0700 at the readiness commit (found 0755): ${s.ready}`);
+    expect(field(r.out, "SHA")).toBe("");
+    expect(listing(s.ready)).toEqual([]); // no ready.json: nothing was renamed into the changed directory
+    expect(statSync(s.ready).mode & 0o777).toBe(0o755); // the row's own stimulus is what it says it is
+  });
+
+  test("B1c (RED, method: named mutation — the mode rule for the commit directory bypassed in BOTH checkCommitDir calls, the stat result and the device check kept): the commit directory is re-checked too, with its own sentence", () => {
+    // The same seam against the OTHER directory the rename crosses, so neither side can be missing while this row passes.
+    const s = store();
+    planted(s);
+    const prologue = [`chmod 750 ${shq(s.commit)}`];
+    const r = seam(s, "b1c", publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toContain(`the readiness commit refused: the reviewer readiness commit directory is not exactly mode 0700 at the readiness commit (found 0750): ${s.commit}`);
+    expect(listing(s.ready)).toEqual([]);
+    expect(existsSync(entryPath(s))).toBe(false);
+  });
+
+  test("B1d (RED, two launcher mutations, each run separately: (i) only the FIRST checkCommitDir call before readTemp removed; (ii) the cleanup helper replaced by an unchecked removal): the commit directory swapped for a symlink to a decoy keeps both files", () => {
+    // S1 phase seam: after PREPARE the prepared temp is put ASIDE in a third location, and the commit directory is REPLACED by a
+    // symlink to another directory holding a DIFFERENT regular file (mode 0600, other bytes) under the SAME basename. The COMMIT
+    // program must refuse by the NAMED symlink sentence before it reads anything: with (i) the read follows the symlink, reaches
+    // the decoy, and the digest refusal replaces the named one. The cleanup must NOT unlink: with (ii) it removes the decoy.
+    const s = store();
+    planted(s);
+    const other = join(s.home, "other-commit");
+    const aside = join(s.home, "aside");
+    const decoy = "decoy bytes, not the prepared record";
+    const prologue = [
+      `mkdir -p ${shq(other)} ${shq(aside)} && chmod 700 ${shq(other)} ${shq(aside)}`,
+      `t=$(basename ${shq(s.commit)}/.ready.json.tmp.*)`,
+      `printf '%s' "$t" > ${shq(join(s.home, "tname.txt"))}`,
+      `mv ${shq(s.commit)}/"$t" ${shq(aside)}/"$t"`,
+      `printf '%s' ${shq(decoy)} > ${shq(other)}/"$t" && chmod 600 ${shq(other)}/"$t"`,
+      `rmdir ${shq(s.commit)}`,
+      `ln -s ${shq(other)} ${shq(s.commit)}`,
+    ];
+    const r = seam(s, "b1d", publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime));
+    expect(field(r.out, "RC")).toBe("1");
+    // The NAMED refusal, and the explicit report that the cleanup did not run.
+    expect(field(r.out, "ERROR")).toContain(`the readiness commit refused: the reviewer readiness commit directory is a symlink at the readiness commit (refused, never followed): ${s.commit}`);
+    expect(field(r.out, "ERROR")).toContain("the readiness commit temp cleanup did not run");
+    expect(field(r.out, "SHA")).toBe("");
+    expect(listing(s.ready)).toEqual([]); // the slot stayed EMPTY
+    expect(lstatSync(s.commit).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(s.commit)).toBe(other); // the row's own stimulus is what it says it is
+    // The decoy and the set-aside prepared temp BOTH remain, each with its OWN bytes.
+    const name = readFileSync(join(s.home, "tname.txt"), "utf8");
+    expect(name.startsWith(".ready.json.tmp.")).toBe(true);
+    expect(readdirSync(other)).toEqual([name]);
+    expect(readFileSync(join(other, name), "utf8")).toBe(decoy);
+    expect(readdirSync(aside)).toEqual([name]);
+    expect(readFileSync(join(aside, name), "utf8")).toBe(bytesFor(s));
+  });
+
+  test("D1 (RED, method: named mutation — the warning is assigned PUBLICLY and eagerly when its line is parsed): the durability warning is held for the COMMIT verdict", () => {
+    // A REFUSE and a DURABILITY line in ONE verdict set is not a publication: with the eager public assignment, the warning from the commit
+    // child would be reported by a run whose result is a refusal, claiming durability for a record that was never committed.
+    const s = store();
+    planted(s);
+    const plant = [`printf 'Q178-READINESS-REFUSE not really\\nQ178-READINESS-DURABILITY a stray fault\\n'`];
+    const r = seam(s, "d1", publish(s, "v2r_commit_preflight", seamRuntime(s, { plant }).runtime));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toContain("the readiness commit refused: not really");
+    expect(field(r.out, "DURABILITY")).toBe(""); // the held warning is NOT released: nothing was committed
+    expect(field(r.out, "SHA")).toBe("");
+    // Control: the same warning on a PUBLISHING run IS released, so the row measures the hold and not a dropped warning.
+    const ok = store();
+    planted(ok);
+    const good = sha256(bytesFor(ok));
+    const publishing = [`printf 'Q178-READINESS-COMMIT %s\\nQ178-READINESS-DURABILITY the readiness directory could not be fsynced\\n' ${good}`, `printf '%s' ${shq(bytesFor(ok))} > ${shq(entryPath(ok))}`, `chmod 600 ${shq(entryPath(ok))}`];
+    const c = seam(ok, "d1-control", publish(ok, "v2r_commit_preflight", seamRuntime(ok, { plant: publishing }).runtime));
+    expect(field(c.out, "RC")).toBe("0");
+    expect(field(c.out, "DURABILITY")).toBe("the readiness directory could not be fsynced");
+    // D1 non-blocking: a STRAY durability warning with NO valid verdict at all. Recovery (b) confirms absence, so nothing was
+    // published: the (b) diagnostic stands, the publication digest is EMPTY and the warning is NEVER released.
+    const stray = store();
+    planted(stray);
+    const s2 = seam(stray, "d1-stray", publish(stray, "v2r_commit_preflight", seamRuntime(stray, { plant: [`printf 'Q178-READINESS-DURABILITY a stray fault\\n'`] }).runtime));
+    expect(field(s2.out, "RC")).toBe("1");
+    expect(field(s2.out, "ERROR")).toContain("produced no verdict and the slot is confirmed absent");
+    expect(field(s2.out, "SHA")).toBe("");
+    expect(field(s2.out, "DURABILITY")).toBe("");
+    expect(listing(stray.ready)).toEqual([]);
+  });
+
+  test("F5a (RED, method: named mutation — the COMMIT temp-mode check bypassed): a 0644 temp at the COMMIT seam refuses by mode and leaves the slot empty", () => {
+    // BEHAVIOUR, not a source pin: at the COMMIT seam the temp is chmodded to 0644 with its bytes UNCHANGED, so the ONLY
+    // difference from a publishing run is the mode. COMMIT must refuse on the descriptor mode check and never rename.
+    const s = store();
+    planted(s);
+    const prologue = [`chmod 644 ${shq(s.commit)}/.ready.json.tmp.*`];
+    const r = seam(s, "f5a", publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toMatch(/^the readiness commit refused: the readiness commit temp is not exactly mode 0600 \(found 0644\), refused before any read: /);
+    expect(field(r.out, "SHA")).toBe(""); // never reported as published
+    expect(listing(s.ready)).toEqual([]); // the slot is EMPTY: nothing was renamed
+    expect(listing(s.commit)).toEqual([]); // the refused temp is OUR temp: the publisher removes it
+  });
+
+  test("F5b (RED, two separate named mutations: the default cap in COMMIT; the default cap in VERIFY): a non-default cap refuses by CAP at COMMIT and at recovery, never as a digest mismatch", () => {
+    // BEHAVIOUR: the cap is the ARGUMENT at BOTH readers. In EACH case the NON-DEFAULT cap is checked BEFORE the digest
+    // comparison, so the size refusal is what names the cap; a bytes comparison would have produced the OTHER sentence.
+    // (1) COMMIT: PREPARE runs at a cap that exactly fits the record AND the anchor it re-hashes, so PREPARE succeeds; at the
+    //     COMMIT seam the temp is grown PAST that cap, so ONLY the commit child's own cap-bounded read can refuse it. The
+    //     size check runs BEFORE the digest comparison, so the refusal must name the cap and not the bytes.
+    const s = store();
+    planted(s);
+    const cap = Math.max(s.anchorLen, bytesFor(s).length);
+    const prologue = [`truncate -s ${cap + 64} ${shq(s.commit)}/.ready.json.tmp.*`];
+    const r = seam(s, "f5b-commit", publish(s, "v2r_commit_preflight", seamRuntime(s, { prologue }).runtime, String(cap)));
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "ERROR")).toContain(`the readiness commit temp exceeds the record cap of ${cap} bytes`);
+    expect(field(r.out, "ERROR")).not.toMatch(/no longer carries the validated bytes/); // the cap, never a digest mismatch
+    expect(listing(s.ready)).toEqual([]);
+    // (2) RECOVERY: the commit child produces no verdict and the entry is planted PAST the same cap, so the VERIFY program is
+    //     the only reader left and it must use the SAME cap argument. The size check precedes the digest comparison, so the
+    //     diagnostic names the cap even though the bytes also differ.
+    const rec = store();
+    planted(rec);
+    const recCap = Math.max(rec.anchorLen, bytesFor(rec).length);
+    const oversized = `${bytesFor(rec)}${" ".repeat(recCap + 64 - bytesFor(rec).length)}`;
+    const runtime = seamRuntime(rec, { silent: true, plant: [`printf '%s' ${shq(oversized)} > ${shq(entryPath(rec))}`, `chmod 600 ${shq(entryPath(rec))}`] }).runtime;
+    const rr = seam(rec, "f5b-recovery", publish(rec, "v2r_commit_preflight", runtime, String(recCap)));
+    expect(field(rr.out, "RC")).toBe("1");
+    expect(field(rr.out, "ERROR")).toContain(`the readiness entry exceeds the record cap of ${recCap} bytes`);
+    expect(field(rr.out, "ERROR")).not.toMatch(/does not carry the validated bytes/);
   });
 });

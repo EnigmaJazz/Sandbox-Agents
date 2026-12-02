@@ -684,9 +684,12 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
   return 0
 }
 
-# ── S2A-4b-2b-2: the ONE readiness commit (validated bytes only, never a second source) ───────────────────────────────
-# The filesystem half is ONE child of the pinned JSON runtime (same runtime that produces the manifest digest), because an
-# exclusive 0600 no-follow create, two fsyncs and a rename are not expressible in bash. Order:
+# ── S2A-4b-2b-3a: prepare / admission / commit (validated bytes only, never a second source) ──────────────────────────
+# The filesystem half is two children of the pinned JSON runtime (same runtime that produces the manifest digest), because
+# an exclusive 0600 no-follow create, two fsyncs and a rename are not expressible in bash. PREPARE does 1-4 below and
+# returns; the irreversible ADMISSION decision is ONE bash compound command; COMMIT does 5. Control returns to bash
+# between them on purpose: a trap deferred while a foreground helper ran is delivered BEFORE the admission decision.
+# Order:
 #   1. ONE bounded read: O_NOFOLLOW and a REGULAR-FILE fstat BEFORE any read (a FIFO/socket/device is refused rather than
 #      blocked on), cap enforced while reading.
 #   2. STRICT validation. JSON.parse keeps the LAST duplicate key, unescapes keys silently and accepts a valid prefix, so
@@ -701,8 +704,8 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
 #      EMPTY immediately before the rename. link+unlink adds a second name and failure point; renameat2(RENAME_NOREPLACE)
 #      is unreachable (measured, S2A-4b-2b-1). `ln -T` above is precedent only for own-failure reporting, not this step.
 # Every input is a parameter, and the layout gates/residue sweep are REUSED through the caller's preflight, never
-# duplicated. UNREACHABLE from the serve path here: nothing can publish in this slice.
-Q178_READINESS_COMMIT='const fs = require("node:fs");
+# duplicated. UNWIRED in 3a: nothing in this slice publishes from the serve path.
+Q178_READINESS_PREPARE='const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const [stagingPath, anchorPath, expectedManifest, expectedStart, commitDir, tempPath, capRaw, readinessDir] = process.argv.slice(-8);
@@ -932,38 +935,268 @@ function main() {
   try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   // `fail` EXITS, so it is only usable BEFORE the rename; a durability fault after the rename must be RETURNED, or the
   // failure would be reported as a refusal of a commit that already happened.
-  const syncDirBefore = (dir, why) => {
+  const syncDir = (dir, why) => {
     let handle;
     try { handle = fs.openSync(dir, flags.O_RDONLY | flags.O_DIRECTORY); } catch { fail(why); }
     try { fs.fsyncSync(handle); } catch { fail(why); } finally { fs.closeSync(handle); }
   };
-  const syncDirAfter = (dir) => {
-    try {
-      const handle = fs.openSync(dir, flags.O_RDONLY | flags.O_DIRECTORY);
-      try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); }
-    } catch (error) { return String((error && error.message) || error); }
-    return null;
-  };
-  syncDirBefore(commitDir, "the readiness commit directory could not be fsynced before the rename");  // 5: CHECKED EMPTY SLOT, then ONE plain rename under the caller operation lock (see the argument above the constant).
+  syncDir(commitDir, "the readiness commit directory could not be fsynced before the rename");
+  // PREPARE stops HERE: the validated bytes are durable under a private name and the slot has NOT been touched. The ONE verdict
+  // line carries the digest COMMIT must confirm, so the decision and the bytes it publishes are the same bytes.
+  process.stdout.write("Q178-READINESS-PREPARE " + crypto.createHash("sha256").update(bytes).digest("hex") + "\n");
+}
+try { main(); } catch (error) { fail("the readiness prepare could not complete: " + String((error && error.message) || error)); }
+'
+# COMMIT is the SHORT child: it re-reads the temp PREPARE made, confirms it is STILL the validated bytes, and makes the ONE
+# plain rename. It emits exactly one well-formed verdict of TWO types: REFUSE for every refusal BEFORE the rename, and
+# COMMIT after it. A durability fault AFTER the rename stays a separate warning: the record is already visible then, so
+# reporting it as a refusal would deny a publication that happened. REFUSE STOPS RECOVERY, so `renamed` records the instant
+# `renameSync` returns and suppresses every later REFUSE: an error after that point leaves NO REFUSE verdict, so Bash either uses the COMMIT line or starts recovery.
+Q178_READINESS_COMMIT='const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const [tempPath, readinessDir, expectedSha, capRaw] = process.argv.slice(-4);
+const CAP = Number(capRaw);
+let renamed = false;
+const fail = (why) => {
+  // AFTER THE RENAME the record is already visible, so REFUSE is a LIE and it stops recovery from finding the publication.
+  if (renamed) { process.stderr.write("Q178-READINESS-ERROR " + why + "\n"); process.exit(1); }
+  process.stderr.write("Q178-READINESS-REFUSE " + why + "\n"); process.exit(1);
+};
+if (!/^[a-f0-9]{64}$/.test(expectedSha)) fail("the readiness commit expected digest is not a 64-hex SHA-256");
+if (!Number.isSafeInteger(CAP) || CAP <= 0) fail("the readiness commit byte cap is not a positive number of bytes");
+if (![tempPath, readinessDir].every((value) => path.isAbsolute(value))) fail("the readiness commit paths must be absolute");
+// B1: the two directories the rename crosses are re-checked in the COMMIT program. The preflight that ran in Bash is NOT
+// re-invoked (its callback DELETES residue), and a directory that changed between PREPARE and COMMIT is exactly the window
+// this closes. Each rule is the shipped one, and each failure is its own sentence: a real directory, no symlink component
+// (the resolved path equals the given path), owned by the user, exactly 0700, both directly under the SAME parent, and on
+// the SAME device (the rename must not cross a mount). The commit directory is checked BEFORE the temp is opened, and both
+// are checked again immediately before the slot check and the rename.
+const commitDir = path.dirname(tempPath);
+function checkCommitDir(dir, label) {
+  let stat;
+  try { stat = fs.lstatSync(dir); }
+  catch (error) { fail("the " + label + " cannot be inspected at the readiness commit: " + dir + " (" + String(error && error.code) + ")"); }
+  if (stat.isSymbolicLink()) fail("the " + label + " is a symlink at the readiness commit (refused, never followed): " + dir);
+  if (!stat.isDirectory()) fail("the " + label + " is not a real directory at the readiness commit: " + dir);
+  let resolved;
+  try { resolved = fs.realpathSync(dir); }
+  catch (error) { fail("the " + label + " cannot be resolved at the readiness commit: " + dir + " (" + String(error && error.code) + ")"); }
+  if (resolved !== dir) fail("the " + label + " is reached through a symlinked component at the readiness commit: " + dir);
+  if (stat.uid !== process.getuid()) fail("the " + label + " is not owned by the launching user at the readiness commit: " + dir);
+  const mode = stat.mode & 0o7777;
+  if (mode !== 0o700) fail("the " + label + " is not exactly mode 0700 at the readiness commit (found 0" + mode.toString(8) + "): " + dir);
+  return stat;
+}
+// The temp is RE-READ, never trusted: a temp that moved, shrank or was replaced since PREPARE is a REFUSAL, so the bytes that
+// appear under the final name are always the bytes whose digest was already reported. Same descriptor-first order as PREPARE:
+// type, owner, exact mode and link count are checked before the first byte, and the read is bounded by the SAME cap argument.
+function readTemp(file) {
+  const flags = fs.constants;
+  let fd;
+  try { fd = fs.openSync(file, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK); }
+  catch (error) {
+    if (error && error.code === "ENOENT") fail("the readiness commit temp is missing: " + file);
+    if (error && error.code === "ELOOP") fail("the readiness commit temp is a symlink (refused, never followed): " + file);
+    fail("the readiness commit temp could not be opened: " + file);
+  }
+  const stat = fs.fstatSync(fd);
+  const mode = stat.mode & 0o7777;
+  if (!stat.isFile()) { fs.closeSync(fd); fail("the readiness commit temp is not a regular file (refused before any read): " + file); }
+  if (stat.uid !== process.getuid()) { fs.closeSync(fd); fail("the readiness commit temp is not owned by the launching user (refused before any read): " + file); }
+  if (mode !== 0o600) { fs.closeSync(fd); fail("the readiness commit temp is not exactly mode 0600 (found 0" + mode.toString(8) + "), refused before any read: " + file); }
+  if (stat.nlink !== 1) { fs.closeSync(fd); fail("the readiness commit temp carries " + stat.nlink + " links (refused, expected exactly 1): " + file); }
+  if (stat.size > CAP) { fs.closeSync(fd); fail("the readiness commit temp exceeds the record cap of " + CAP + " bytes: " + file); }
+  const buffer = Buffer.alloc(stat.size + 1);
+  let total = 0;
+  for (;;) { const got = fs.readSync(fd, buffer, total, stat.size + 1 - total, total); if (got === 0) break; total += got; }
+  fs.closeSync(fd);
+  if (total > CAP) fail("the readiness commit temp exceeds the record cap of " + CAP + " bytes: " + file);
+  return buffer.subarray(0, total);
+}
+function main() {
+  // B1: the COMMIT DIRECTORY is checked BEFORE the temp is opened. O_NOFOLLOW guards only the FINAL component, so a
+  // directory swapped for a symlink after PREPARE would otherwise make the temp read follow it.
+  checkCommitDir(commitDir, "reviewer readiness commit directory");
+  const bytes = readTemp(tempPath);
+  if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedSha) fail("the readiness commit temp no longer carries the validated bytes: " + tempPath);
+  // B1: BOTH directories are re-checked AGAIN here, immediately before the empty-slot check and the rename. The Bash
+  // preflight is never re-invoked, because its callback DELETES residue.
+  const commitStat = checkCommitDir(commitDir, "reviewer readiness commit directory");
+  const readinessStat = checkCommitDir(readinessDir, "reviewer readiness directory");
+  if (path.dirname(commitDir) !== path.dirname(readinessDir)) fail("the reviewer readiness commit and readiness directories are not under the same parent at the readiness commit: " + commitDir + " and " + readinessDir);
+  if (commitStat.dev !== readinessStat.dev) fail("the reviewer readiness commit and readiness directories are on different devices at the readiness commit: " + commitDir + " and " + readinessDir);
+  // COMMIT keeps its OWN final empty-slot check: the caller holds the one operation lock and this launcher is the only
+  // writer of the slot, but the check is repeated here so the rename is never a replacement.
   const present = fs.readdirSync(readinessDir);
   if (present.length !== 0) fail("the reviewer readiness slot is not empty (refused, never replaced): " + present[0]);
   fs.renameSync(tempPath, path.join(readinessDir, "ready.json"));
-  // ONCE THE RENAME SUCCEEDS THE RECORD IS PUBLISHED: a later directory-fsync failure is a DURABILITY warning about an
-  // already-visible record, never a refusal that pretends nothing was published.
-  let durabilityWarning = syncDirAfter(readinessDir);
-  const verdict = "Q178-READINESS-COMMIT " + crypto.createHash("sha256").update(bytes).digest("hex");
-  process.stdout.write(verdict + "\n");
+  renamed = true; // from HERE ON no REFUSE may be emitted (see the comment above the program)
+  let durabilityWarning = null;
+  try { const handle = fs.openSync(readinessDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); } }
+  catch (error) { durabilityWarning = String((error && error.message) || error); }
+  // ONCE THE RENAME SUCCEEDS THE RECORD IS PUBLISHED: a later fsync fault is the separate DURABILITY warning, never a refusal.
+  process.stdout.write("Q178-READINESS-COMMIT " + expectedSha + "\n");
   if (durabilityWarning !== null) process.stdout.write("Q178-READINESS-DURABILITY " + durabilityWarning + "\n");
 }
 try { main(); } catch (error) { fail("the readiness commit could not complete: " + String((error && error.message) || error)); }
 '
+# VERIFY is the RECOVERY read: it decides what the slot holds when the commit child produced no verdict. Its FOUR exit codes
+# ARE the four recovery results: 0 = published and verified, 3 = confirmed absent (ENOENT from the checked open), 4 = a
+# KNOWN-INVALID entry (a symlink, a wrong owner, a wrong mode, an extra link, or other bytes), 5 = the state is UNKNOWN (a
+# directory, descriptor or read fault). It never unlinks anything: recovery never removes the final entry.
+Q178_READINESS_VERIFY='const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const [entryPath, expectedSha, capRaw] = process.argv.slice(-3);
+const CAP = Number(capRaw);
+const unknown = (why) => { process.stdout.write("Q178-READINESS-UNKNOWN " + why + "\n"); process.exit(5); };
+const invalid = (why) => { process.stdout.write("Q178-READINESS-INVALID " + why + "\n"); process.exit(4); };
+if (!/^[a-f0-9]{64}$/.test(expectedSha) || !Number.isSafeInteger(CAP) || CAP <= 0 || !path.isAbsolute(entryPath)) unknown("the readiness recovery inputs are not the verified commit inputs");
+const flags = fs.constants;
+let fd;
+try { fd = fs.openSync(entryPath, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK); }
+catch (error) {
+  // ABSENCE is EXACTLY ENOENT from this checked open. ELOOP is a SYMLINK: a known-invalid entry, never absence.
+  if (error && error.code === "ENOENT") { process.stdout.write("Q178-READINESS-ABSENT\n"); process.exit(3); }
+  if (error && error.code === "ELOOP") invalid("the readiness entry is a symlink (refused, never followed)");
+  unknown("the readiness entry could not be opened: " + String(error && error.code));
+}
+// The descriptor checks run BEFORE the first byte: an entry that is not a regular, owner-owned, 0600, single-link file is a
+// KNOWN-INVALID entry EVEN WHEN ITS BYTES ARE EQUAL, so nothing can be published by a shape that is not the record.
+let stat;
+try { stat = fs.fstatSync(fd); } catch (error) { fs.closeSync(fd); unknown("the readiness entry descriptor could not be inspected: " + String(error && error.code)); }
+const mode = stat.mode & 0o7777;
+if (!stat.isFile()) { fs.closeSync(fd); invalid("the readiness entry is not a regular file"); }
+if (stat.uid !== process.getuid()) { fs.closeSync(fd); invalid("the readiness entry is not owned by the launching user"); }
+if (mode !== 0o600) { fs.closeSync(fd); invalid("the readiness entry is not exactly mode 0600 (found 0" + mode.toString(8) + ")"); }
+if (stat.nlink !== 1) { fs.closeSync(fd); invalid("the readiness entry carries " + stat.nlink + " links (expected exactly 1)"); }
+const buffer = Buffer.alloc(CAP + 1);
+let total = 0;
+try { for (;;) { const got = fs.readSync(fd, buffer, total, CAP + 1 - total, total); if (got === 0) break; total += got; } }
+catch (error) { fs.closeSync(fd); unknown("the readiness entry could not be read: " + String(error && error.code)); }
+fs.closeSync(fd);
+if (total > CAP) invalid("the readiness entry exceeds the record cap of " + CAP + " bytes");
+const digest = crypto.createHash("sha256").update(buffer.subarray(0, total)).digest("hex");
+if (digest !== expectedSha) invalid("the readiness entry does not carry the validated bytes");
+process.stdout.write("Q178-READINESS-VERIFIED " + digest + "\n");
+'
+v2r_readiness_admit() { # the STICKY VETO and the COMMIT DEADLINE, read together, as ONE compound command
+  # Bash runs no trap inside a single compound command, so THIS command is the irreversible admission decision: everything
+  # before it is preparation and nothing after it may refuse for a signal, a deadline or a cleanup failure. `V2R_COMMIT_AT`
+  # unset or 0 is "no deadline" and an absent flag is "not interrupted", so a caller that sets neither (every 2b-2 row)
+  # admits exactly as before. A malformed deadline never admits.
+  local at="${V2R_COMMIT_AT:-0}"
+  [[ "${V2R_WARMUP_INTERRUPTED:-0}" == 0 && ( -z "$at" || "$at" == 0 || ( "$at" =~ ^[0-9]+$ && SECONDS -lt "$at" ) ) ]]
+}
+v2r_commit_preflight() { # READ-ONLY: the shipped gates plus a slot that must be EMPTY; unlinks nothing, ever
+  # A SUBSHELL, so a refusal becomes a STATUS instead of an exit that would leave the sandboxed child unreaped (the preflight
+  # runs under the held lock while the server is a live child). NOTHING here deletes: the driver has already written THIS
+  # generation's binding into control/warmup/, and it must survive publication; a SIGKILL-stranded temp is the residue the NEXT
+  # launch's checked sweep owns. `inspect_readiness_slot` alone ACCUMULATES a stale ready.json, so the empty slot is asserted
+  # separately. The refusal carries its OWN named diagnostic, which THIS function puts into V2R_COMMIT_ERROR: the publisher calls
+  # `"$preflight"` directly, so a refusal here must never `refuse` (that would exit the launcher).
+  local out="" rc=0
+  out="$({
+    # `set -e` does NOT apply inside this capture, so each guard helper's status is checked EXPLICITLY: a helper that
+    # returns non-zero without calling `refuse` would otherwise be silently ignored and the preflight would report clean.
+    check_readiness_slot || exit $?
+    inspect_readiness_slot || exit $?
+    inspect_launcher_residue || exit $?
+    local entry
+    shopt -s nullglob dotglob
+    for entry in "$V2R_READINESS_DIR"/*; do
+      shopt -u nullglob dotglob
+      refuse 8 "the reviewer readiness slot is not empty before the publication commit (refused, never replaced): ${entry##*/}"
+    done
+    shopt -u nullglob dotglob
+    return 0
+  } 2>&1)" || rc=$?
+  if (( rc != 0 )); then
+    # `refuse` writes `refusing: <sentence>` on STDERR, so the capture is made with 2>&1 and the prefix is stripped here.
+    V2R_COMMIT_ERROR="${out%%$'\n'*}"
+    V2R_COMMIT_ERROR="${V2R_COMMIT_ERROR#refusing: }"
+    [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the reviewer readiness slot is not empty before the publication commit (refused, never replaced)"
+    return 1
+  fi
+  return 0
+}
+# S1: EVERY unlink of OUR prepared temp goes through this ONE helper, and the unlink is attempted only after the path is
+# proven to still name that temp inside its APPROVED directory. O_NOFOLLOW in the commit child guards only the FINAL
+# component, so a commit directory replaced by a symlink after PREPARE would otherwise make `rm` delete a file elsewhere.
+# A failed verification KEEPS the entry — an unlink that cannot be justified is not run — and says so in V2R_COMMIT_TEMP_CLEANUP.
+v2r_remove_commit_temp() { # temp approvedDir -> 0 removed | 1 kept, reason in V2R_COMMIT_TEMP_CLEANUP
+  local temp="${1:-}" approved="${2:-}" dir resolved=""
+  V2R_COMMIT_TEMP_CLEANUP=""
+  [[ -n "$temp" && -n "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the temp or its approved directory is unknown)"; return 1; }
+  dir="$(dirname -- "$temp")"
+  [[ "$dir" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the temp is not in its approved directory): $temp"; return 1; }
+  [[ -d "$approved" && ! -L "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (its approved directory is not a real directory): $temp"; return 1; }
+  resolved="$(realpath -m -- "$approved" 2>/dev/null)" || resolved=""
+  [[ -n "$resolved" && "$resolved" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (its approved directory resolves elsewhere): $temp"; return 1; }
+  # Nothing to do when PREPARE never left a temp, but only AFTER the directory above proved it is the approved one.
+  [[ -e "$temp" || -L "$temp" ]] || return 0
+  [[ -f "$temp" && ! -L "$temp" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the path no longer names a regular prepared temp): $temp"; return 1; }
+  rm -f -- "$temp" || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp could not be removed: $temp"; return 1; }
+  return 0
+}
+# Recovery runs ONLY when there is no well-formed verdict of EITHER type, under the SAME held lock, and has exactly four
+# results. It never retries and never removes the final entry. An equal digest is NOT enough to call a publication (SEC1): the
+# DIRECTORY must pass the shipped readiness-directory rules first, and the entry must pass type, owner, exact mode and link count
+# on the OPENED DESCRIPTOR before its bytes are read. The exit CODE alone never decides either: a runtime can return 3 or 4 for
+# its OWN failure, so each result requires the code AND its exact line, and every other combination is result (d).
+v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCommitDir -> 0 published | 1 refused (V2R_COMMIT_ERROR)
+  local runtime="${1:-}" temp="${2:-}" readiness_dir="${3:-}" expected="${4:-}" cap="${5:-}" approved_dir="${6:-}"
+  local out="" rc=0 line="" why=""
+  V2R_COMMIT_TEMP_CLEANUP=""
+  if [[ -z "$runtime" || -z "$temp" || -z "$readiness_dir" || -z "$expected" || -z "$cap" ]]; then
+    V2R_COMMIT_ERROR="the readiness recovery inputs are incomplete; publication state unknown"
+    return 1
+  fi
+  # (a/b/d): the DIRECTORY is checked first, in a subshell so a refusal is a status and never an exit. A directory fault is
+  # NOT absence: it is result (d), because nothing about the slot's entry can be decided from a broken directory.
+  if ! ( check_readiness_dir "$readiness_dir" ) >/dev/null 2>&1; then
+    V2R_COMMIT_ERROR="the readiness commit produced no verdict and the reviewer readiness directory cannot be verified; publication state unknown"
+    return 1
+  fi
+  out="$("$runtime" -e "$Q178_READINESS_VERIFY" "$readiness_dir/ready.json" "$expected" "$cap" 2>&1)" || rc=$?
+  line="${out%%$'\n'*}"
+  # (a) PUBLISHED needs the VERIFIED line AND a digest EQUAL to the PREPARE digest; a durability warning is emitted because
+  # the commit's own verdict never arrived, so its fsync was never observed.
+  if (( rc == 0 )) && [[ "$line" =~ ^Q178-READINESS-VERIFIED\ ([0-9a-f]{64})$ && "${BASH_REMATCH[1]}" == "$expected" ]]; then
+    V2R_COMMIT_SHA256="$expected"
+    V2R_COMMIT_DURABILITY_WARNING="the record was published by a commit whose verdict did not arrive: its durability is not confirmed"
+    return 0
+  fi
+  # (b) CONFIRMED ABSENT: the code AND the ABSENT line. Only ENOENT from the checked open yields that pair.
+  if (( rc == 3 )) && [[ "$line" == "Q178-READINESS-ABSENT" ]]; then
+    V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot is confirmed absent, so nothing was published"
+    if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    return 1
+  fi
+  # (c) REFUSED ENTRY: the code AND an INVALID line naming the failed check (a symlink, a wrong owner/mode, an extra link),
+  # or other bytes.
+  if (( rc == 4 )) && [[ "$line" == Q178-READINESS-INVALID\ * ]]; then
+    why="${line#Q178-READINESS-INVALID }"
+    V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot holds an entry that is not a valid publication: ${why:-an unnamed fault}"
+    if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    return 1
+  fi
+  # (d) UNKNOWN: every other combination — a bare 3 or 4 with no verdict line, an indeterminate open/descriptor/read error,
+  # or a VERIFIED line whose digest disagrees. NEVER claim the rename did not happen, and make NO filesystem change at all:
+  # with the state unknown, OUR temp is also left for the next launch's CHECKED sweep.
+  why="${line#Q178-READINESS-UNKNOWN }"
+  V2R_COMMIT_ERROR="the readiness commit produced no verdict; publication state unknown (${why:-the slot could not be read})"
+  return 1
+}
 v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir commitDir anchor manifestSha256 startID tempPrefix maxBytes lockFd lockPath
   local runtime="${1:-}" preflight="${2:-}" readiness_dir="${3:-}" staging_dir="${4:-}" commit_dir="${5:-}"
   local anchor="${6:-}" manifest="${7:-}" start_id="${8:-}" prefix="${9:-}" cap="${10:-}" lock_fd="${11:-}"
-  local lock_path="${12:-${V2R_APPLY_LOCK:-}}" staging temp verdict line fd_target probe_rc=0 matched=0 cleanup_failed=0
-  local probe_fd
+  local lock_path="${12:-${V2R_APPLY_LOCK:-}}" staging temp verdict line fd_target probe_rc=0 commit_lines=0 refuse_lines=0
+  local probe_fd prepared="" refused="" commit_sha="" pending_durability=""
   V2R_COMMIT_ERROR=""
   V2R_COMMIT_SHA256=""
+  V2R_COMMIT_PREPARE_SHA256=""
   V2R_COMMIT_DURABILITY_WARNING=""
   [[ -n "$runtime" ]] || { V2R_COMMIT_ERROR="the readiness commit needs the pinned JSON runtime"; return 1; }
   # The generation names a PATH COMPONENT here, so its shape is checked before it can name a file; so is every other
@@ -1009,39 +1242,76 @@ v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir com
     V2R_COMMIT_ERROR="the readiness commit requires a HELD reviewer operation lock, but descriptor $lock_fd is not the holder (probe exit $probe_rc)"
     return 1
   fi
-  # The caller's preflight: the installer layout/owner/device gates and the launcher-residue sweep, REUSED through the
-  # existing `clear_launcher_residue` -> `inspect_launcher_residue` -> `check_readiness_slot` chain, never duplicated.
+  # The caller's preflight, called DIRECTLY exactly as on `3dfcb78b`. A preflight that refuses EXITS the shell with its own
+  # status (that is what Y6 measures), so `v2r_commit_preflight` must not `refuse`: it captures its own subshell output, puts
+  # the first line without `refusing: ` into V2R_COMMIT_ERROR and returns 1, keeping the launcher alive so the child is reaped.
   if ! "$preflight"; then
-    V2R_COMMIT_ERROR="the readiness commit preflight refused (the slot, its layout or the launcher residue is not clean)"
+    [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the readiness commit preflight refused (the slot, its layout or the launcher residue is not clean)"
     return 1
   fi
   staging="$staging_dir/$start_id.json"
   temp="$commit_dir/$prefix$start_id.$$"
-  verdict="$("$runtime" -e "$Q178_READINESS_COMMIT" "$staging" "$anchor" "$manifest" "$start_id" "$commit_dir" "$temp" "$cap" "$readiness_dir" 2>&1)" || {
-    # The child refused. Its sentence is the reason; the temp is OURS and goes, and ITS failure is reported on its own.
-    V2R_COMMIT_ERROR="${verdict%%$'\\n'*}"
+  # 1. PREPARE: ONE bounded read, strict validation, the exact-set/exact-equality contract against the re-hashed anchor, and
+  #    the validated bytes durable in a private temp. It NEVER touches readiness/, so no slot entry exists here.
+  prepared="$("$runtime" -e "$Q178_READINESS_PREPARE" "$staging" "$anchor" "$manifest" "$start_id" "$commit_dir" "$temp" "$cap" "$readiness_dir" 2>&1)" || {
+    V2R_COMMIT_ERROR="${prepared%%$'\n'*}"
     V2R_COMMIT_ERROR="${V2R_COMMIT_ERROR#refusing: }"
-    [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the readiness commit child failed without a reason"
-    if ! rm -f -- "$temp"; then cleanup_failed=1; fi
-    if (( cleanup_failed )); then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and the readiness commit temp could not be removed: $temp"; fi
+    [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the readiness prepare child failed without a reason"
+    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   }
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^Q178-READINESS-COMMIT\ ([0-9a-f]{64})$ ]]; then
-      V2R_COMMIT_SHA256="${BASH_REMATCH[1]}"
-      matched=$((matched + 1))
-    elif [[ "$line" =~ ^Q178-READINESS-DURABILITY\ (.+)$ ]]; then
-      # The record IS published; this line is the DISTINCT durability warning, never a refusal.
-      V2R_COMMIT_DURABILITY_WARNING="${BASH_REMATCH[1]}"
+  [[ "$prepared" =~ ^Q178-READINESS-PREPARE\ ([0-9a-f]{64})$ ]] || {
+    V2R_COMMIT_ERROR="the readiness prepare produced no verdict"
+    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    return 1
+  }
+  V2R_COMMIT_PREPARE_SHA256="${BASH_REMATCH[1]}"
+  # 2. ADMISSION: the ONE irreversible compound command. NOTHING before it is a decision and NOTHING after it may refuse for
+  #    a signal, a deadline or a cleanup failure. A refusal HERE removes OUR temp and leaves the staged record for the
+  #    failure terminal (the staged record is consumed there, once).
+  if ! v2r_readiness_admit; then
+    if [[ "${V2R_WARMUP_INTERRUPTED:-0}" != 0 ]]; then
+      V2R_COMMIT_ERROR="the reviewer warm-up was interrupted, so the publication phase never opened"
+    else
+      V2R_COMMIT_ERROR="the publication deadline passed before admission, so the publication phase never opened"
     fi
-  done <<<"$verdict"
-  # Exactly ONE well-formed verdict line, or the commit is not reported as made (and our temp never survives a refusal).
-  if (( matched != 1 )); then
-    V2R_COMMIT_ERROR="the readiness commit produced no verdict"
-    rm -f -- "$temp" || V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and the readiness commit temp could not be removed: $temp"
+    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   fi
-  return 0
+  # 3. COMMIT: the short child. After admission ONLY the verdict decides, and a verdict is EXACTLY ONE line of one type: a COMMIT
+  #    line whose digest equals the PREPARE digest (and no REFUSE), or one REFUSE and no COMMIT. Anything else — two COMMIT
+  #    lines, a COMMIT with the wrong digest, COMMIT plus REFUSE — is NO verdict and starts recovery.
+  verdict="$("$runtime" -e "$Q178_READINESS_COMMIT" "$temp" "$readiness_dir" "$V2R_COMMIT_PREPARE_SHA256" "$cap" 2>&1)" || true
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^Q178-READINESS-COMMIT\ ([0-9a-f]{64})$ ]]; then
+      commit_sha="${BASH_REMATCH[1]}"
+      commit_lines=$((commit_lines + 1))
+    elif [[ "$line" =~ ^Q178-READINESS-REFUSE\ (.+)$ ]]; then
+      refused="${BASH_REMATCH[1]}"
+      refuse_lines=$((refuse_lines + 1))
+    elif [[ "$line" =~ ^Q178-READINESS-DURABILITY\ (.+)$ ]]; then
+      # The record IS published; this line is the DISTINCT durability warning, never a refusal. It is HELD in a LOCAL until
+      # Bash accepts the COMMIT verdict: a later REFUSE, a malformed verdict set or a recovery result (b)/(c)/(d) means the
+      # COMMIT line was not the outcome, and publishing a warning from a run that did not publish would mislead.
+      pending_durability="${BASH_REMATCH[1]}"
+    fi
+  done <<<"$verdict"
+  if (( commit_lines == 1 && refuse_lines == 0 )) && [[ "$commit_sha" == "$V2R_COMMIT_PREPARE_SHA256" ]]; then
+    V2R_COMMIT_SHA256="$commit_sha"
+    # ACCEPTED here, so the held warning is released now and only now.
+    V2R_COMMIT_DURABILITY_WARNING="$pending_durability"
+    return 0
+  fi
+  if (( refuse_lines == 1 && commit_lines == 0 )); then
+    # A well-formed REFUSE: a refusal BEFORE the rename, so recovery does NOT start and the entry is never touched.
+    V2R_COMMIT_ERROR="the readiness commit refused: $refused"
+    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    return 1
+  fi
+  # 4. NO valid verdict: the slot is READ under the same held lock and one of the four recovery results decides. The digest
+  #    variable is cleared FIRST, so nothing from a malformed verdict can leak out as a reported publication.
+  V2R_COMMIT_SHA256=""
+  v2r_readiness_recover "$runtime" "$temp" "$readiness_dir" "$V2R_COMMIT_PREPARE_SHA256" "$cap" "$commit_dir"
 }
 
 # Sourcing yields the library and nothing else; the prelude below runs only when this file is EXECUTED.
@@ -1929,7 +2199,9 @@ check_readiness_dir() {
   [[ -d "$dir" && ! -L "$dir" ]] || refuse 3 "a reviewer readiness path is not a real directory: $dir"
   [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || refuse 3 "a reviewer readiness directory is not owned by you: $dir"
   [[ "$(stat -c '%a' "$dir")" == "700" ]] || refuse 3 "a reviewer readiness directory must be exactly mode 0700: $dir"
-  parent="$(realpath -m -- "$dir/..")"
+  # An unresolvable parent is its OWN refusal rather than an empty string that a later comparison silently mis-reads.
+  parent="$(realpath -m -- "$dir/.." 2>/dev/null)" || refuse 3 "the parent of a reviewer readiness directory cannot be resolved: $dir"
+  [[ -n "$parent" ]] || refuse 3 "the parent of a reviewer readiness directory cannot be resolved: $dir"
   [[ "$parent" == "$ROOT_CANON" ]] || refuse 3 "a reviewer readiness directory is not directly under the reviewer root: $dir"
 }
 # Fix r1-B3: a device number is only evidence when stat SUCCEEDED and printed digits; two failed stats must not compare
@@ -2209,11 +2481,18 @@ v2r_wait_for_listen() { # host port deadlineAt -> 0 once a TCP connection is acc
 # CHILD. Bash returns from `wait` AT ONCE when a trapped signal arrives, so an interrupted wait is NOT child completion;
 # the loop keeps holding the lock until the child is actually reaped. TERM/INT are forwarded as TERM (an
 # ignored-at-entry INT cannot be re-enabled for the exec'd child).
+# S2A-4b-2b-3a: TWO STICKY flags, declared ONCE and NEVER cleared (unlike V2R_SIGNALLED, which `reap_server` resets on
+# every loop). V2R_WARMUP_INTERRUPTED is the ADMISSION VETO only — set when the TERM/INT trap runs — and V2R_STOP_FORWARDED
+# is the EXIT STATUS only: set only when the `kill` to the child SUCCEEDS. 3b consumes both.
+V2R_WARMUP_INTERRUPTED=0
+V2R_STOP_FORWARDED=0
 V2R_SIGNALLED=0
 forward_signal() { # signal sent to the child
   V2R_SIGNALLED=1
+  V2R_WARMUP_INTERRUPTED=1
   [[ -n "${V2R_CHILD_PID:-}" ]] || return 0
-  kill -s "$1" "$V2R_CHILD_PID" 2>/dev/null || true
+  # V2R_STOP_FORWARDED is set ONLY when the kill SUCCEEDS: a failed delivery must not be read as an orderly stop.
+  if kill -s "$1" "$V2R_CHILD_PID" 2>/dev/null; then V2R_STOP_FORWARDED=1; fi
 }
 V2R_CHILD_PID=""
 V2R_SERVER_STATUS=""
