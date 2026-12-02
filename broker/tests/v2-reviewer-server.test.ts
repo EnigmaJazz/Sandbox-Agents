@@ -298,7 +298,8 @@ function persisted(over: Record<string, unknown> = {}) {
     // S0c C-c: the STORED session model is null for a create with no model. It must never be an input.
     model: null,
     location: { directory: REVIEW_LOCATION },
-    parentID: null,
+    // S0e-w: the recorded plugin session carries NO `parentID` KEY at all (`f-hook-bound.json`: `parent.present:false`),
+    // so the measured shape is key ABSENCE — never `parentID: null`. A row that wants a parent passes one explicitly.
     metadata: {
       expectedSha256: sha256(USER_TEXT),
       relayOwner: "q178-reviewer-relay/v1",
@@ -7533,7 +7534,15 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
   let fixtureSequence = 0;
 
   /** One complete reviewer root: plugins, config, control manifest, launcher binding and the two readiness directories. */
-  function warmupRoot(name: string, over: { config?: string; manifest?: (m: Record<string, any>) => Record<string, any> } = {}) {
+  function warmupRoot(
+    name: string,
+    over: {
+      config?: string;
+      manifest?: (m: Record<string, any>) => Record<string, any>;
+      /** Source substitutions for the two plugin files: the named-mutation seam the G rows need. */
+      sources?: { entry?: (text: string) => string; leaf?: (text: string) => string };
+    } = {},
+  ) {
     fixtureSequence += 1;
     const home = join(scratch, `w-${name}-${fixtureSequence}`);
     const root = join(home, "reviewer");
@@ -7550,7 +7559,14 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
     chmodSync(home, 0o700);
     chmodSync(root, 0o700);
     for (const [from, to] of [[ENTRY, join(armDir, "reviewer-server-isolation.ts")], [LEAF, join(armDir, "lib/reviewer-isolation-policy.ts")]]) {
-      writeFileSync(to, readFileSync(from, "utf8"));
+      // The named-mutation seam: a fixture may rewrite the shipped source it binds, so the manifest digests below are
+      // computed over the MUTATED bytes and arming still succeeds. No mutation, no difference.
+      const mutate = from === ENTRY ? over.sources?.entry : over.sources?.leaf;
+      const original = readFileSync(from, "utf8");
+      const text = mutate ? mutate(original) : original;
+      // A mutation that changed nothing would silently weaken its row, so each one must really rewrite the source.
+      if (mutate) expect(text).not.toBe(original);
+      writeFileSync(to, text);
       chmodSync(to, 0o644);
     }
     const configText = over.config ?? reviewerConfig();
@@ -7612,10 +7628,17 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
   });
 
   /**
-   * The persisted warm-up session: the configured agent, no parent and NO relay metadata. The stop branch reads the
-   * LOCATION from the live context (`ctx.location.directory`), per the plan, so the persisted record does not carry one.
+   * The persisted warm-up session: the configured agent, NO `parentID` key and the recorded one-element deny list, and NO
+   * relay metadata (S0e-w: the measured session carries no parent key at all — `parentID: null` is not the recorded shape
+   * — and its `permissions` is exactly `[{action:"*",resource:"*",effect:"deny"}]`). The stop branch reads the LOCATION
+   * from the live context (`ctx.location.directory`), per the plan, so the persisted record does not carry one.
    */
-  const warmupRecord = (over: Record<string, unknown> = {}) => ({ id: WARMUP_SESSION, agent: "asi-review-risk", parentID: null, ...over });
+  const warmupRecord = (over: Record<string, unknown> = {}) => ({
+    id: WARMUP_SESSION,
+    agent: "asi-review-risk",
+    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    ...over,
+  });
 
   const stagedOf = (f: Fixture) => (existsSync(f.stagingDir) ? readdirSync(f.stagingDir) : []);
 
@@ -7928,7 +7951,9 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
       const hook = async () => {};
       const ctx = {
         location: { directory: process.env.OPENCODE_V2_REVIEWER_LOCATION },
-        session: { get: async () => ({ id: "ses_warmup-1", agent: "asi-review-risk", parentID: null }), hook },
+        // S0e-w: the harness stub carries the recorded facts too - an OMITTED parentID key and the recorded deny list. It
+        // reaches the FIFO refusal before either gate, but its shape must never contradict the measured session.
+        session: { get: async () => ({ id: "ses_warmup-1", agent: "asi-review-risk", permissions: [{ action: "*", resource: "*", effect: "deny" }] }), hook },
         tool: { hook },
       };
       try {
@@ -8413,6 +8438,117 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
       // Matched control with the untouched projection on the same fixture shape: arms.
       expect((await arm(warmupRoot("w7b-control"))).failure).toBeNull();
     }
+  });
+
+  // ── G1-G7 (S2A-4c-1): the parent and policy guards ──────────────────────────────────────────────────────────────────
+  // Every row's RED method is named: a BASE PREFIX (the shipped `b34e62f5` behaviour its assertion contradicts), a NAMED
+  // ONE-FACTOR MUTATION of the shipped source, or CARRY (the base already behaves this way). Each row also asserts the
+  // evidence of its own phase, so a refusal for another reason cannot pass it.
+
+  /** The measured persisted session object: NO `parentID` key and the recorded one-element deny list (S0e-w). */
+  const measuredRecord = () => ({
+    id: WARMUP_SESSION,
+    agent: "asi-review-risk",
+    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+  });
+
+  /**
+   * G4's mutation: `mutatedCandidate` is the candidate with ONLY `isExactDenyOnlyPolicy` bypassed and its parent gate
+   * kept, isolating the policy check. The one-time base evidence is in odd/tasks/q178-option3/s2a4c-1-g4-base-evidence.md.
+   */
+  const policyGate = /\n *if \(!isExactDenyOnlyPolicy\(record\.permissions\)\) throw refuse\("the warm-up session does not carry the recorded deny-only policy"\);\n/;
+  const mutatedCandidate = { entry: (text: string) => text.replace(policyGate, "\n") };
+
+  test("G1 (RED, method: base prefix — the base's `record.parentID !== null` sees `undefined`): the measured no-parent-KEY session stages ONE record and stops", async () => {
+    const f = warmupRoot("g1");
+    const armed = await arm(f);
+    expect(armed.failure).toBeNull();
+    expect(armed.hooks).toEqual(["session:context", "tool:execute.before"]); // the arm fixture really armed
+    expect(Object.hasOwn(measuredRecord(), "parentID")).toBe(false); // positive control: the measured shape has no KEY
+    expect(Object.hasOwn(warmupRecord(), "parentID")).toBe(false);
+    expect(stagedOf(f)).toEqual([]);
+    const message = await runCallback(armed.callback, markerEvent());
+    // On the base this is "reviewer isolation refused: the warm-up session must not have a parent": `undefined !== null`.
+    expect(message).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(f)).toEqual([`${START}.json`]); // one staged record
+    expect(readdirSync(f.readinessDir)).toEqual([]); // and still nothing published
+  });
+
+  test("G2 (RED, method: base prefix — the base ACCEPTS `null`): a PRESENT parentID of `null` refuses by name and stages nothing", async () => {
+    const f = warmupRoot("g2");
+    const withNullParent = { ...measuredRecord(), parentID: null };
+    expect(Object.hasOwn(withNullParent, "parentID")).toBe(true); // positive control: the KEY is present, only its value is null
+    const armed = await arm(f, { session: () => withNullParent });
+    expect(armed.failure).toBeNull();
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation refused: the warm-up session must not have a parent");
+    expect(stagedOf(f)).toEqual([]);
+    // Control: the SAME fixture with the key REMOVED stages, so key presence is the only difference.
+    const control = warmupRoot("g2-control");
+    expect(await runCallback((await arm(control)).callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("G3 (CARRY — the base already refuses a real parent): a real parent id refuses with the existing sentence and stages nothing", async () => {
+    const f = warmupRoot("g3");
+    const armed = await arm(f, { session: () => ({ ...measuredRecord(), parentID: "ses_parent1" }) });
+    expect(armed.failure).toBeNull();
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation refused: the warm-up session must not have a parent");
+    expect(stagedOf(f)).toEqual([]);
+  });
+
+  test("G4 (RED, method: the named candidate mutation — ONLY `isExactDenyOnlyPolicy` bypassed; base evidence recorded once in s2a4c-1-g4-base-evidence.md): every non-deny-only policy refuses by name and stages nothing", async () => {
+    const absent = { id: WARMUP_SESSION, agent: "asi-review-risk" };
+    expect(Object.hasOwn(absent, "permissions")).toBe(false); // positive control: the key really is absent
+    const rows: Array<[string, Record<string, unknown>]> = [
+      ["an ABSENT permissions key", absent],
+      ["effect allow", { ...measuredRecord(), permissions: [{ action: "*", resource: "*", effect: "allow" }] }],
+      ["a SECOND rule", { ...measuredRecord(), permissions: [{ action: "*", resource: "*", effect: "deny" }, { action: "read", resource: "*", effect: "allow" }] }],
+      ["a wrong ACTION", { ...measuredRecord(), permissions: [{ action: "read", resource: "*", effect: "deny" }] }],
+      ["a wrong RESOURCE", { ...measuredRecord(), permissions: [{ action: "*", resource: "src/**", effect: "deny" }] }],
+      ["an EXTRA rule key", { ...measuredRecord(), permissions: [{ action: "*", resource: "*", effect: "deny", reason: "extra" }] }],
+    ];
+    const policyRefusal = "reviewer isolation refused: the warm-up session does not carry the recorded deny-only policy";
+    const stop = "reviewer isolation stopped: launcher warm-up";
+    for (const [label, session] of rows) {
+      // CANDIDATE: the named policy check is what refuses, and nothing is staged.
+      const f = warmupRoot("g4");
+      const armed = await arm(f, { session: () => session });
+      expect(`${label}:${await runCallback(armed.callback, markerEvent())}`).toBe(`${label}:${policyRefusal}`);
+      expect(`${label}:${stagedOf(f).join(",")}`).toBe(`${label}:`);
+      // MUTATED CANDIDATE (ONLY `isExactDenyOnlyPolicy` bypassed): the SAME session STAGES, so that check is the reason.
+      const candidateMutant = warmupRoot("g4-mut-candidate", { sources: mutatedCandidate });
+      const candidateArmed = await arm(candidateMutant, { session: () => session });
+      expect(`${label}:${candidateArmed.failure}`).toBe(`${label}:null`);
+      expect(`${label}:${await runCallback(candidateArmed.callback, markerEvent())}`).toBe(`${label}:${stop}`);
+      expect(`${label}:${stagedOf(candidateMutant).join(",")}`).toBe(`${label}:${START}.json`);
+    }
+    // G1 CONTROL: the measured policy on the same shape stages, so the refusals above are about the policy alone.
+    const control = warmupRoot("g4-control");
+    expect(await runCallback((await arm(control)).callback, markerEvent())).toBe(stop);
+    expect(stagedOf(control)).toEqual([`${START}.json`]);
+  });
+
+  test("G5 (RED, method: base prefix — `persisted.parentID !== null` sees `undefined`): the shared ordinary guard ACCEPTS the measured no-parent-KEY record", async () => {
+    const leaf = await loadLeaf();
+    expect(Object.hasOwn(persisted(), "parentID")).toBe(false); // positive control: the ordinary fixture has no KEY
+    const accepted = await guardFor(leaf).context(contextEvent());
+    expect(accepted.system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]); // the event is accepted, not refused
+  });
+
+  test("G6 (RED, method: base prefix — the base accepts `null`): the shared ordinary guard REFUSES a present parentID of `null`", async () => {
+    const leaf = await loadLeaf();
+    await expect(guardFor(leaf, { session: persisted({ parentID: null }) }).context(contextEvent())).rejects.toThrow(
+      /the reviewer session must not have a parent/,
+    );
+    // Control: G5's measured shape on the same guard is accepted, so key presence is the only difference.
+    expect((await guardFor(leaf).context(contextEvent())).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
+  });
+
+  test("G7 (CARRY — the base already refuses a real parent): the shared ordinary guard refuses a real parent id", async () => {
+    const leaf = await loadLeaf();
+    await expect(guardFor(leaf, { session: persisted({ parentID: "ses_parent1" }) }).context(contextEvent())).rejects.toThrow(
+      /the reviewer session must not have a parent/,
+    );
   });
 });
 

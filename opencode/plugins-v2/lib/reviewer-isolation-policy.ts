@@ -186,6 +186,8 @@ export interface PersistedReviewerSession {
   location?: { directory?: unknown } | unknown;
   parentID?: unknown;
   metadata?: unknown;
+  /** S0e-w: the recorded one-element deny list; the warm-up branch requires exactly it. */
+  permissions?: unknown;
 }
 
 export interface SystemEntry {
@@ -447,6 +449,30 @@ function soleUserText(messages: unknown): string | null {
 }
 
 /**
+ * S0e-w: the recorded NO-PARENT state is KEY ABSENCE on both surfaces (the HTTP `data` object and the persisted plugin
+ * session). The recorded plugin session has no parent key at all (`f-hook-bound.json`: `parent.present:false`, `getKeys`
+ * without `parentID`), so the old `parentID !== null` test saw `undefined` and refused the real no-parent session — that
+ * was the B4 defect in the guard. A PRESENT key refuses even when it carries `null`, because only absence is recorded.
+ */
+export function hasAbsentParent(record: unknown): boolean {
+  return isRecord(record) && !Object.hasOwn(record, "parentID");
+}
+
+/**
+ * S0e-w: the persisted warm-up policy is EXACTLY the recorded one-element deny list — one rule, exactly the keys
+ * `{action,resource,effect}`, exactly the values `*`,`*`,`deny`. An absent value, `effect:"allow"`, a second rule, an
+ * extra key or a wrong action/resource is not the measured policy and refuses.
+ */
+export function isExactDenyOnlyPolicy(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length !== 1) return false;
+  const rule = value[0];
+  if (!isRecord(rule)) return false;
+  const keys = Object.keys(rule).sort();
+  if (keys.length !== 3 || keys[0] !== "action" || keys[1] !== "effect" || keys[2] !== "resource") return false;
+  return rule.action === "*" && rule.resource === "*" && rule.effect === "deny";
+}
+
+/**
  * Builds one guard instance for a loaded reviewer plugin. Arming is decided once, at construction, from the launcher's
  * constructed environment and the directory V2 loaded the plugin from; an unarmed guard refuses every context.
  */
@@ -546,10 +572,10 @@ export function createIsolationGuard(options: IsolationGuardOptions = {}): Isola
       if (typeof persisted.agent !== "string") throw refuse("the persisted session records no agent");
       if (persisted.agent !== event.agent) throw refuse("the persisted agent differs from the event agent");
 
-      // Fixed location and no parent.
+      // Fixed location and no parent (S0e-w: no-parent is KEY ABSENCE, never `null`).
       const locationValue = isRecord(persisted.location) ? persisted.location.directory : undefined;
       if (locationValue !== fixedLocation) throw refuse("the persisted location is not the fixed reviewer location");
-      if (persisted.parentID !== null) throw refuse("the reviewer session must not have a parent");
+      if (!hasAbsentParent(persisted)) throw refuse("the reviewer session must not have a parent");
 
       // The exact four metadata keys, then the frozen single input.
       const metadata = bindingMetadata(persisted.metadata);

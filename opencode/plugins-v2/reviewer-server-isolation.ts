@@ -29,7 +29,8 @@
  *
  * The stop branch is the ONLY code path that can stage. It requires the fixed location, the exact configured warm-up agent
  * identity (never the binding of whichever agent the event names), the persisted agent, the launcher-bound session and
- * generation, a null parent, no relay metadata and the exact one-part marker payload. It writes ONE complete record into
+ * generation, an ABSENT parent key plus the recorded one-element deny-only policy (S0e-w: absence, never `null`), no relay
+ * metadata and the exact one-part marker payload. It writes ONE complete record into
  * readiness-staging/<startID>.json, latches the one stop and throws `reviewer isolation stopped: launcher warm-up`. It
  * NEVER writes readiness/ or readiness-commit/ and never publishes: the launcher is the sole committer (S2A-4b-2).
  *
@@ -50,7 +51,7 @@
  */
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import {
-  buildReadinessRecord, createIsolationGuard, loadReviewerConfig, matchesWarmupIdentity, measuredReadinessBody,
+  buildReadinessRecord, createIsolationGuard, hasAbsentParent, isExactDenyOnlyPolicy, loadReviewerConfig, matchesWarmupIdentity, measuredReadinessBody,
   parseWarmupBindingRecord, REVIEWER_ENV_CONFIG, REVIEWER_ENV_MANIFEST_SHA256, REVIEWER_ENV_START_ID, REVIEWER_ENV_VERSION,
   REVIEWER_ENV_ROOT, REVIEWER_ENV_LOCATION, REVIEWER_REQUIRED_AGENTS, sha256Hex, TOOL_REFUSAL, WARMUP_AGENT, WARMUP_MARKER,
 } from "./lib/reviewer-isolation-policy.ts";
@@ -445,7 +446,10 @@ export default {
       const expectation = { agent: WARMUP_AGENT, binding: (state.body.agents as Record<string, unknown>)[WARMUP_AGENT] };
       if (!matchesWarmupIdentity(event, expectation)) throw refuse("the warm-up event is not the configured warm-up agent identity");
       if (record.agent !== WARMUP_AGENT) throw refuse("the persisted warm-up agent differs from the configured agent");
-      if (record.parentID !== null) throw refuse("the warm-up session must not have a parent");
+      // S0e-w: the recorded session has NO parent KEY (not `null`), so absence is the only accepted no-parent state.
+      if (!hasAbsentParent(record)) throw refuse("the warm-up session must not have a parent");
+      // S0e-w: the recorded session carries EXACTLY the one-element deny-all policy; any other shape refuses here.
+      if (!isExactDenyOnlyPolicy(record.permissions)) throw refuse("the warm-up session does not carry the recorded deny-only policy");
       if (record.metadata !== undefined && record.metadata !== null) throw refuse("the warm-up session must not carry relay metadata");
 
       // 4. The launcher-written generation binding, read from the REVALIDATED control/warmup/ directory: bounded,
