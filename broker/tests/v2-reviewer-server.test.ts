@@ -50,6 +50,10 @@ mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
 gate = sys.argv[3] if len(sys.argv) > 3 else ""
 SESSION = "ses_warmup-1"
 STOP = "reviewer isolation stopped: launcher warm-up"
+MARKER = "q178-reviewer-warm-up/v1"
+# S0e-w c-prompt.json: the measured ADMISSION. It proves the prompt was accepted, never that the reviewer stopped.
+ADMISSION = ('{"data":{"id":"msg_warmup-1","sessionID":"' + SESSION + '","type":"user",'
+             '"payload":{"text":"' + MARKER + '"}},"delivery":"steer"}').encode()
 # S2A-4c-2a: the measured PRE-PROMPT bind body (S0e-w b-get-bound-omit-permissions.json): exactly ten keys, NO parentID
 # key at all, and permissions equal to the one-element deny list the create sends. The identity fields are INJECTED from
 # the fixture (the double must echo what the launcher really sent, or the bind would be testing itself).
@@ -103,6 +107,13 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         status, payload, extra = 404, b'{"message":"no session"}', 0
+        if self.command == "POST" and length <= 0:
+            # B1: a POST without a Content-Length carries no create object or marker; refuse instead of selecting a
+            # successful response by method/path/authentication alone.
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         prompt = "/api/session/" + SESSION + "/prompt"
         if self.command == "GET" and self.path == session and mode == "hold-bind":
             # S2A-4c-2a: the BIND response is HELD at a bounded gate until the test releases it. The test therefore
@@ -117,6 +128,9 @@ class H(BaseHTTPRequestHandler):
                 released.write("|".join([self.command, self.path, scheme, verdict, "RELEASED"]) + "\\n")
             status, payload = 200, BIND
         elif self.command == "GET" and self.path == "/api/info":
+            if mode == "late-info":
+                import time as _time
+                _time.sleep(2)  # the 200 arrives AFTER the shortened warm-up deadline
             status, payload = 200, b'{"version":"2.3.2"}'
         elif self.command == "POST" and self.path == "/api/session":
             # S0e-w: the recorded create carries the ID at data.id and NOWHERE else.
@@ -129,8 +143,24 @@ class H(BaseHTTPRequestHandler):
             else:
                 status, payload = 200, BIND
         elif self.command == "POST" and self.path == prompt:
-            if mode == "queued":
-                status, payload = 200, b'{"id":"msg_1"}'
+            # S2A-4c-2b: the old 500 stop reply is GONE (it would refuse the measured 200). prompt/ok serve the
+            # recorded admission; each admission-* mode changes exactly one field or the status so D8 can name it.
+            if mode in ("prompt", "ok", "hold-bind"):
+                # hold-bind holds the BIND gate for the lock/signal rows; once released it must still serve the measured
+                # admission. The old 500 stop reply here is what cut those rows short before the 2b seam.
+                status, payload = 200, ADMISSION
+            elif mode == "admission-session":
+                status, payload = 200, ADMISSION.replace(b'"sessionID":"ses_warmup-1"', b'"sessionID":"ses_other"')
+            elif mode == "admission-text":
+                status, payload = 200, ADMISSION.replace(b'"text":"q178-reviewer-warm-up/v1"', b'"text":"other marker"')
+            elif mode == "admission-type":
+                status, payload = 200, ADMISSION.replace(b'"type":"user"', b'"type":"assistant"')
+            elif mode == "admission-id":
+                status, payload = 200, ADMISSION.replace(b'"id":"msg_warmup-1"', b'"id":"bad id"')
+            elif mode == "admission-status":
+                status, payload = 500, b'{"message":"UnknownError"}'
+            elif mode == "queued":
+                status, payload = 200, ADMISSION
             elif mode == "generic":
                 status, payload = 500, b'{"message":"UnknownError"}'
             else:
@@ -214,13 +244,13 @@ function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> }
 }
 
 /**
- * S2A-4c-2a: the seam sentence of the unit in progress. The slice is five units and each intermediate seam has its OWN
+ * S2A-4c-2b: the seam sentence of the unit in progress. The slice is five units and each intermediate seam has its OWN
  * exact sentence, because a logged request plus exit 8 cannot tell stop acceptance from a readback refusal. This ONE
  * constant is what the shared oracles follow, so every caller keeps its own assertions and changes only through it:
- * the 2a sentence here, the 2b sentence in 4c-2b, the 3a sentence in 4c-3a, and — restored in 4c-3b — the publication
- * refusal `no S2a readiness record is published`.
+ * the 2b sentence here, the 3a sentence in 4c-3a, and — restored in 4c-3b — the publication refusal
+ * `no S2a readiness record is published`.
  */
-const WARMUP_SEAM = "the warm-up prompt is not wired in this unit: no stop proof exists";
+const WARMUP_SEAM = "the warm-up stop proof and cleanup are not wired in this unit: an admission is not stop evidence";
 
 /**
  * 3b seam-aware: a serve-path SUCCESS control ends in the ONE current-unit seam refusal. Asserting the code alone cannot
@@ -1218,7 +1248,7 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused";
+  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
 } = {}): Fixture {
@@ -4486,7 +4516,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       'ppid=$(sed -n \'s/^PPid:[[:space:]]*//p\' "/proc/$$/status")',
       `for fd in /proc/$ppid/fd/*; do readlink "$fd" 2>/dev/null; done > "${parentFds}"`,
       `: > "${ready}"`,
-      // The double answers the driver's requests in the BACKGROUND and then HOLDS the prompt at a bounded gate, so this
+      // The double answers the driver's requests in the BACKGROUND and then HOLDS the bind at a bounded gate, so this
       // shell keeps the serving role and the test can observe the live generation before releasing anything.
       `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
       `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
@@ -4509,7 +4539,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
-      // B3-O / 3c: sync at the HELD prompt — the gate is still closed, so the generation is provably serving with the lock
+      // B3-O / 3c: sync at the HELD bind — the gate is still closed, so the generation is provably serving with the lock
       // held. The earlier draft synced on the prompt log line while the double answered immediately.
       const deadline = Date.now() + 15000;
       while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
@@ -4669,7 +4699,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     const received = join(home, "nono-signal.received");
     const ownExit = join(home, "nono-own-exit");
     const gate = join(home, "nono-gate");
-    // 3c: the prompt response is HELD at a bounded gate, so the test signals while the launcher is provably INSIDE the
+    // 3c: the BIND response is HELD at a bounded gate, so the test signals while the launcher is provably INSIDE the
     // driver. The fake serves in the BACKGROUND and owns the trap, so the signal it records and the exit path it takes
     // are its own evidence, not the launcher's status.
     const stub = writeServeStub(home);
@@ -4699,11 +4729,14 @@ describe("O. S2a-1 fix round 2 controls", () => {
       let deadline = Date.now() + 15000;
       while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
       expect(existsSync(ready)).toBe(true);
-      // The double has ENTERED the prompt and is holding it: the driver is inside its run with the server live.
+      // The double has ENTERED the bind and is holding it: the driver is inside its run with the server live.
       while (!existsSync(`${gate}.entered`) && Date.now() < deadline) await Bun.sleep(20);
       expect(existsSync(`${gate}.entered`)).toBe(true);
       expect(readFileSync(stub.log, "utf8")).not.toContain("RELEASED"); // the gate is still closed
       child.kill("SIGTERM");
+      // bash defers the trap while the driver blocks in its FOREGROUND transport; release the held bind so the driver
+      // returns and the signal can reach the fake. The pre-release checks above proved the live serving window.
+      writeFileSync(gate, "release\n");
       deadline = Date.now() + 10000;
       while (!existsSync(ownExit) && Date.now() < deadline) await Bun.sleep(20);
       expect(readFileSync(received, "utf8").trim()).toBe("TERM");
@@ -4759,7 +4792,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
         `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
         `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
         "exec 9>&-",
-        // 3c: the prompt response is HELD at a bounded gate, so the test signals while the launcher is provably inside the
+        // 3c: the BIND response is HELD at a bounded gate, so the test signals while the launcher is provably inside the
         // driver. ONE trap per signal, each recording arrival AND the chosen exit
         // status; the completed record is written atomically so the two lines cannot be sampled apart.
         `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
@@ -4787,7 +4820,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
         // The fake's real fd directory carries no lock descriptor.
         expect(readFileSync(fds, "utf8")).not.toContain(lockOf(home));
         const fakePid = readFileSync(pidFile, "utf8").trim();
-        // 3c: the driver entered its prompt and the gate is still CLOSED. What is provable BEFORE release: the gate is
+        // 3c: the driver entered its bind and the gate is still CLOSED. What is provable BEFORE release: the gate is
         // closed, the fake is alive, and the operation lock is still held (a nested installer refuses). The forwarded
         // signal itself cannot ARRIVE before release — measured: bash defers a trap while a foreign foreground child runs
         // (the driver's transport), so `forward_signal` executes only after the driver returns. Post-release arrival plus
@@ -8631,8 +8664,10 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   const EXPECTED_AUTH = basicAuthorization(PASSWORD);
   const FUNCTIONS = [
     "v2r_json_literal", "v2r_warmup_model_json", "v2r_warmup_create_json", "v2r_warmup_binding_json",
-    "v2r_publish_warmup_binding", "v2r_warmup_phase", "v2r_warmup_http", "v2r_json_string_equals",
+    "v2r_publish_warmup_binding", "v2r_warmup_phase", "v2r_warmup_deadline", "v2r_warmup_deadline_check",
+    "v2r_warmup_http", "v2r_warmup_http_reason", "v2r_warmup_http_failure", "v2r_json_string_equals",
     "v2r_warmup_session_id", "v2r_warmup_bind_reason", "v2r_validate_warmup_bind",
+    "v2r_warmup_admission_reason", "v2r_validate_warmup_admission",
     "v2r_handoff_reason", "v2r_read_handoff", "v2r_warmup_driver",
     "v2r_warmup_version_assignment", "v2r_publish_readiness_record",
   ];
@@ -8720,11 +8755,12 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
       'printf "RC=%s\\n" "$rc"',
       'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
       'printf "SESSION=%s\\n" "$V2R_WARMUP_SESSION"',
+      'printf "MARKER_ID=%s\\n" "$V2R_WARMUP_MARKER_ID"',
     ].join("\n");
     const result = shell(root, name, body);
     const field = (key: string) => result.out.split("\n").find((entry) => entry.startsWith(`${key}=`))?.slice(key.length + 1) ?? "";
     const requests = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((entry) => entry.length > 0).map((entry) => entry.split("|")) : [];
-    return { result, rc: field("RC"), error: field("ERROR"), session: field("SESSION"), requests };
+    return { result, rc: field("RC"), error: field("ERROR"), session: field("SESSION"), markerId: field("MARKER_ID"), requests };
   }
 
   const count = (requests: string[][], method: string, path: string) => requests.filter(([m, p]) => m === method && p === path).length;
@@ -8747,11 +8783,17 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
     return JSON.stringify({ data });
   };
 
-  /** The 4c-2a wire prefix in REQUEST ORDER: info, the create answering at `data.id`, then the pre-prompt bind. */
-  const wirePrefix = (root: Root, createBody = `{"data":{"id":"${SESSION}"}}`, bind = bindBody(root)): Array<[string, string, string]> => [
+  /** The 4c-2b wire prefix in REQUEST ORDER: info, the create at `data.id`, the pre-prompt bind, then ONE admission. */
+  const admission = (over: Record<string, unknown> = {}) => {
+    const data: Record<string, unknown> = { id: "msg_warmup-1", sessionID: SESSION, type: "user", payload: { text: MARKER } };
+    Object.assign(data, over);
+    return JSON.stringify({ data, delivery: "steer" });
+  };
+  const wirePrefix = (root: Root, createBody = `{"data":{"id":"${SESSION}"}}`, bind = bindBody(root), prompt = admission()): Array<[string, string, string]> => [
     ["GET /api/info", "200", `{"version":"${VERSION}"}`],
     ["POST /api/session", "200", createBody],
     [`GET /api/session/${SESSION}`, "200", bind],
+    [`POST /api/session/${SESSION}/prompt`, "200", prompt],
   ];
 
   /**
@@ -8765,7 +8807,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
    * published after the prompt) cannot pass.
    */
   const LOOPBACK_DOUBLE = `
-import json, os, sys, base64
+import json, os, sys, base64, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 plan_path, log_path = sys.argv[1], sys.argv[2]
@@ -8811,7 +8853,15 @@ class Handler(BaseHTTPRequestHandler):
         if chosen is not None and chosen.get("checkBinding"):
             binding = "PRESENT" if os.path.isfile(binding_path) else "ABSENT"
         with open(log_path, "a", encoding="utf-8") as log:
-            log.write("|".join([method, self.path, scheme, verdict, binding, str(len(body))]) + "\\n")
+            # B1: the body itself is the seventh column, so a live positive control can require the ACTUAL create object
+            # and prompt marker rather than only a method/path/authentication sequence.
+            log.write("|".join([method, self.path, scheme, verdict, binding, str(len(body)), body.decode("utf-8", "replace")]) + "\\n")
+        if method == "POST" and length <= 0:
+            # A POST without a Content-Length is not a request the measured wire contract can satisfy.
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if verdict != "MATCH":
             # The response is DECIDED by the Authorization actually received: a missing, wrong, Bearer or unknown-scheme
             # credential gets 401 whatever the plan says, so a scripted 200 can never be observed on an unauthenticated
@@ -8831,11 +8881,36 @@ class Handler(BaseHTTPRequestHandler):
         # B3: this route declares MORE than is written and then closes, so the client receives a syntactically complete
         # body that is shorter than its own Content-Length — an interrupted message, not a different answer.
         declared = len(payload) + (chosen.get("short", 0) if chosen is not None else 0)
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(declared))
-        self.end_headers()
-        self.wfile.write(payload)
+        if chosen is not None and chosen.get("dribbleHeaders"):
+            # Plan:315: dribble the HEADERS too, so the client's header read is an active stream across the deadline.
+            self.wfile.write(("HTTP/1.0 " + str(status) + " OK\\r\\nContent-Type: application/json\\r\\n").encode())
+            self.wfile.flush()
+            time.sleep(chosen["dribbleHeaders"] / 2)
+            self.wfile.write(("Content-Length: " + str(declared) + "\\r\\n\\r\\n").encode())
+            self.wfile.flush()
+        else:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(declared))
+            self.end_headers()
+        # S2A-4c-2b deadline rows: delay leaves the socket idle after the headers; dribble keeps it ACTIVE by writing
+        # half a well-formed body, pausing past the deadline, then writing the rest. Neither is an ordinary timeout.
+        if chosen is not None and chosen.get("delay"):
+            time.sleep(chosen["delay"])
+        if chosen is not None and chosen.get("dribble"):
+            # An ACTIVE stream past the whole budget: small chunks with gaps SHORTER than the remaining timeout,
+            # for at least the dribble budget in seconds. The helper must interrupt a read; a completed body cannot prove it.
+            until = time.monotonic() + chosen["dribble"]
+            try:
+                while time.monotonic() < until:
+                    self.wfile.write(payload[:256])
+                    self.wfile.flush()
+                    time.sleep(0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                if chosen.get("dribbleMark"):
+                    open(chosen["dribbleMark"], "w").close()
+        else:
+            self.wfile.write(payload)
 
     def do_GET(self):
         self._serve("GET")
@@ -8849,7 +8924,7 @@ open(plan["readyPath"], "w", encoding="utf-8").close()
 server.serve_forever()
 `;
 
-  interface DoubleRoute { method: string; path: string; status: number; body: string; bodyB64?: string; expected?: string; once?: boolean; checkBinding?: boolean; short?: number }
+  interface DoubleRoute { method: string; path: string; status: number; body: string; bodyB64?: string; expected?: string; once?: boolean; checkBinding?: boolean; short?: number; delay?: number; dribble?: number; dribbleHeaders?: number; dribbleMark?: string }
 
   /** Waits for a child to EXIT (bounded), so its listener port is released before any later bind. A kill that is never
    * reaped would leave 4198 held and make the NEXT double's bind fail for the wrong reason. The wait is a real
@@ -8867,12 +8942,12 @@ server.serve_forever()
    * tears the child down AND waits for it to exit. Fails the test if the double cannot bind 127.0.0.1:4198 rather than
    * silently weakening the pinned origin.
    */
-  function withLoopback(root: Root, name: string, routes: DoubleRoute[], body: string) {
-    return withLoopbackForcedExpectation(root, name, Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64"), routes, body);
+  function withLoopback(root: Root, name: string, routes: DoubleRoute[], body: string, waitFor = "") {
+    return withLoopbackForcedExpectation(root, name, Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64"), routes, body, waitFor);
   }
 
   /** The same double with an EXPLICIT expected Basic value, so a wrong-credential control can be run against it. */
-  async function withLoopbackForcedExpectation(root: Root, name: string, expected: string, routes: DoubleRoute[], body: string) {
+  async function withLoopbackForcedExpectation(root: Root, name: string, expected: string, routes: DoubleRoute[], body: string, waitFor = "") {
     const script = join(root.home, `${name}-double.py`);
     const plan = join(root.home, `${name}-plan.json`);
     const ready = join(root.home, `${name}-ready`);
@@ -8896,7 +8971,13 @@ server.serve_forever()
       throw new Error("the loopback double could not bind 127.0.0.1:4198; the pinned origin is not weakened");
     }
     try {
-      return shell(root, name, body);
+      const result = shell(root, name, body);
+      if (waitFor) {
+        const until = Date.now() + 5000;
+        while (!existsSync(waitFor) && Date.now() < until) await Bun.sleep(20);
+        expect(existsSync(waitFor)).toBe(true); // the double OBSERVED the peer close before teardown
+      }
+      return result;
     } finally {
       child.kill();
       // The child must be GONE before this helper returns: the next double binds the same literal port.
@@ -9161,35 +9242,50 @@ server.serve_forever()
   test("B3: the transport refuses an over-cap, undecodable, NUL-bearing or non-JSON body before the shell sees it", async () => {
     const root = libraryRoot("b3-body");
     const probe = [
-      `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" <<<"${PASSWORD}"; CALLRC=$?`,
-      `printf "CALLRC=%s CODE=[%s] STATUS=[%s] BODY_LEN=%s\\n" "$CALLRC" "\${V2R_HTTP_REFUSAL}" "\${V2R_HTTP_STATUS}" "\${#V2R_HTTP_BODY}"`,
+      `ABS="$(v2r_warmup_deadline "${PYTHON}" 30)"`,
+      `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" "$ABS" "info" <<<"${PASSWORD}"; CALLRC=$?`,
+      `printf "CALLRC=%s CODE=[%s] STATUS=[%s] BYTES=[%s] BODY_LEN=%s DIAG=[%s]\\n" "$CALLRC" "\${V2R_HTTP_REFUSAL}" "\${V2R_HTTP_STATUS}" "\${V2R_HTTP_BYTES}" "\${#V2R_HTTP_BODY}" "\${V2R_WARMUP_DIAG:-}"`,
     ].join("\n");
     // One route per run: each body must be refused on its own, and the listener is torn down between runs.
     const rows: Array<[string, DoubleRoute, string]> = [
-      ["over the cap", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64") }, "CALLRC=5 CODE=[5] STATUS=[] BODY_LEN=0"],
-      ["undecodable UTF-8", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from([0x7b, 0x80, 0x7d]).toString("base64") }, "CALLRC=6 CODE=[6] STATUS=[] BODY_LEN=0"],
-      ["a raw NUL", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from('{"a":"\u0000"}').toString("base64") }, "CALLRC=7 CODE=[7] STATUS=[] BODY_LEN=0"],
-      ["a non-JSON body", { method: "GET", path: "/api/info", status: 200, body: "not json at all" }, "CALLRC=8 CODE=[8] STATUS=[] BODY_LEN=0"],
+      ["over the cap", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64") }, "CALLRC=5 CODE=[5] STATUS=[] BYTES=[] BODY_LEN=0"],
+      ["undecodable UTF-8", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from([0x7b, 0x80, 0x7d]).toString("base64") }, "CALLRC=6 CODE=[6] STATUS=[] BYTES=[] BODY_LEN=0"],
+      ["a raw NUL", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from('{"a":"\u0000"}').toString("base64") }, "CALLRC=7 CODE=[7] STATUS=[] BYTES=[] BODY_LEN=0"],
+      ["a non-JSON body", { method: "GET", path: "/api/info", status: 200, body: "not json at all" }, "CALLRC=8 CODE=[8] STATUS=[] BYTES=[] BODY_LEN=0"],
       // B3: the body PARSES as a complete JSON document, but the response declared more bytes than it delivered and then
       // closed. Rounding that up to "a body" would accept an interrupted message as a valid answer.
-      ["an incomplete declared body", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BODY_LEN=0"],
-      // The HTTPError branch feeds the SAME framing check: an incomplete non-2xx body is refused, not read as a status.
-      ["an incomplete non-2xx body", { method: "GET", path: "/api/info", status: 404, body: '{"name":"NotFound"}', short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BODY_LEN=0"],
-      // Precedence: the SAME response is ALSO over the cap, and over-cap wins. An under-delivery must never be re-labelled
-      // as incomplete when the bytes that did arrive already exceed the bound.
-      ["over the cap and short", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64"), short: 4096 }, "CALLRC=5 CODE=[5] STATUS=[] BODY_LEN=0"],
-      // Positive control: the SAME route and the SAME client accept a complete document, so the refusals above are
-      // about the body and nothing else.
-      ["a complete document", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` }, `CALLRC=0 CODE=[] STATUS=[200] BODY_LEN=${`{"version":"${VERSION}"}`.length}`],
+      ["an incomplete declared body", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BYTES=[] BODY_LEN=0"],
+      // The non-2xx branch feeds the SAME framing check: an incomplete error body is refused, not read as a status.
+      ["an incomplete non-2xx body", { method: "GET", path: "/api/info", status: 404, body: '{"name":"NotFound"}', short: 4096 }, "CALLRC=9 CODE=[9] STATUS=[] BYTES=[] BODY_LEN=0"],
+      // Precedence: the SAME response is ALSO over the cap, and over-cap wins.
+      ["over the cap and short", { method: "GET", path: "/api/info", status: 200, body: "", bodyB64: Buffer.from(`{"pad":"${"a".repeat(70000)}"}`).toString("base64"), short: 4096 }, "CALLRC=5 CODE=[5] STATUS=[] BYTES=[] BODY_LEN=0"],
+      // Positive control: the SAME route and the SAME client accept a complete document and report its RECEIVED byte count.
+      ["a complete document", { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` }, `CALLRC=0 CODE=[] STATUS=[200] BYTES=[${`{"version":"${VERSION}"}`.length}] BODY_LEN=${`{"version":"${VERSION}"}`.length}`],
     ];
     for (const [label, route, expected] of rows) {
       const caseRoot = libraryRoot(`b3-body-${label.replace(/\W+/g, "-")}`);
       const text = await withLoopback(caseRoot, "b3body", [route], probe);
       const lines = text.out.split("\n").filter((entry) => entry.length > 0);
-      expect(`${label}:${lines.join(" ")}`).toBe(`${label}:${expected}`);
-      // The refusal never lands in a variable the shell would parse: the status is empty and the body is empty.
-      expect(`${label}:${text.err}`).toBe(`${label}:`);
+      expect(`${label}:${lines.join(" ")}`).toBe(`${label}:${expected} DIAG=[Q178-HTTP-PRE info Q178-HTTP-POST info ]`);
+      // The refusal never lands in a variable the shell would parse: the status and byte line are empty. Both diagnostics
+      // are observable, so a deadline or body refusal cannot be mistaken for a request that never crossed the boundary.
+      expect(`${label}:${text.out.includes("Q178-HTTP-PRE info") && text.out.includes("Q178-HTTP-POST info")}`).toBe(`${label}:true`);
+      expect(text.out.indexOf("Q178-HTTP-PRE info")).toBeLessThan(text.out.indexOf("Q178-HTTP-POST info"));
     }
+  });
+
+  test("B3: the D6 framing-shape refusal keeps code 12 and its sentence through the helper", async () => {
+    const root = libraryRoot("b3-code12");
+    const probe = [
+      `ABS="$(v2r_warmup_deadline ${JSON.stringify(PYTHON)} 30)"`,
+      `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "DELETE" "/api/session/test" "" "${USERNAME}" "$ABS" "cleanup" <<<"${PASSWORD}"; RC=$?`,
+      'printf "RC=%s CODE=[%s] SENTENCE=[%s]\\n" "$RC" "$V2R_HTTP_REFUSAL" "$(v2r_warmup_http_reason "$V2R_HTTP_REFUSAL")"',
+    ].join("\n");
+    const text = await withLoopback(root, "b3code12", [
+      { method: "DELETE", path: "/api/session/test", status: 200, body: "x" },
+    ], probe);
+    expect(probeLine(text.out)).toContain("CODE=[12]");
+    expect(probeLine(text.out)).toContain("zero body bytes and no positive Content-Length");
   });
 
   /**
@@ -9386,6 +9482,7 @@ server.serve_forever()
       "GET /api/info",
       "POST /api/session",
       `GET /api/session/${SESSION}`,
+      `POST /api/session/${SESSION}/prompt`,
     ]);
     expectDriverSeam(r);
     // The ID really came from `data.id`: it is what the bind path names.
@@ -9453,13 +9550,13 @@ server.serve_forever()
       "/api/info:ABSENT",
       "/api/session:ABSENT",
       `/api/session/${SESSION}:ABSENT`,
+      `/api/session/${SESSION}/prompt:PRESENT`,
     ]);
     // The publish happens AFTER the bind: by the time the run refuses at the seam the binding is PRESENT.
     expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
-    // This unit sends NO prompt, so "PRESENT at the seam" is observed as the seam itself: the refusal names it and the
-    // wire stops at the bind.
+    // The binding is PRESENT by the time the admitted prompt is served, and the refusal names the 2b seam after it.
     expectDriverSeam(r);
-    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
   });
 
   test("D4 (RED, method: base prefix — the base never issues the GET, so the sentence cannot appear): the bind refuses a PRESENT `parentID` (null and a real id), logs ONE bind GET and publishes nothing", () => {
@@ -9531,21 +9628,22 @@ server.serve_forever()
     }
   });
 
-  test("D9a (RED, method: base prefix — the base never refuses at a seam, it proceeds to the prompt): the 2a seam stops after the bind with its exact sentence, publishes nothing and reaps the child", () => {
+  test("D9a (RED, method: base prefix — the base never refuses at a seam, it proceeds to DELETE): the 2b seam stops after ONE admitted prompt with its exact sentence, publishes nothing and reaps the child", () => {
     const root = libraryRoot("d9a");
     const r = scripted(root, "d9a", answers(...wirePrefix(root)));
     // The EXACT sentence, through the driver's own error slot.
     expect(r.error).toBe(WARMUP_SEAM);
     expect(r.rc).not.toBe("0");
-    // The sequence ENDS at the bind: no prompt, no readback, no DELETE, no absence read. (The bind and the absence read
-    // share `GET /api/session/{id}`, so the COUNT is what proves only one such GET happened.)
+    // The sequence ENDS at the ONE admitted prompt: no readback, no DELETE, no absence read. (The bind and the later
+    // absence read share `GET /api/session/{id}`, so the COUNT proves only one such GET happened.)
     expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
       `GET /api/session/${SESSION}`,
+      `POST /api/session/${SESSION}/prompt`,
     ]);
     expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
-    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
     expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
     // The binding IS PRESENT (it was published after a successful bind), and no readiness record was written: the
     // readiness slot is not even created by this harness, so the proof is that no `ready.json` exists under the root.
@@ -9711,18 +9809,20 @@ server.serve_forever()
     expect(readdirSync(root.warmupDir)).toEqual([]);
   });
 
-  test("W7c: a deadline that expires after its prerequisite phase names that phase and sends nothing more", () => {
+  test("W7c: a monotonic deadline already expired at entry refuses before the first request and sends nothing", () => {
     const root = libraryRoot("w7c");
-    const responses = [
-      '    case "$method $path" in',
-      `      "GET /api/info") V2R_HTTP_STATUS="200"; V2R_HTTP_BODY=${shq(`{"version":"${VERSION}"}`)}; SECONDS=$((SECONDS+31)); return 0 ;;`,
-      "    esac",
-    ].join("\n");
-    const r = scripted(root, "w7c", responses);
-    expect(r.rc).not.toBe("0");
-    expect(r.error).toBe("the reviewer warm-up deadline expired before the create phase");
-    expect(r.requests).toHaveLength(1); // the info probe was the ONLY request
-    expect(count(r.requests, "GET", "/api/info")).toBe(1);
+    // B2: the SECONDS gate is gone; only the one absolute monotonic instant may name the phase. Override its producer
+    // with an already-expired instant, so the driver's entry check must refuse before any transport call is made.
+    const r = shell(root, "w7c", [
+      'v2r_warmup_deadline() { printf "1"; }',
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n"));
+    expect(r.out).toContain("RC=1");
+    expect(r.out).toContain("ERROR=the reviewer warm-up deadline expired before the info request was sent");
+    // No transport double was wired at all: a request would have failed with a different sentence, never this one.
+    expect(existsSync(join(root.home, "w7c.log"))).toBe(false);
   });
 
   /**
@@ -9825,6 +9925,7 @@ server.serve_forever()
       { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
       // The bind route carries the binding-presence oracle: the publish must NOT have happened yet.
       { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root), checkBinding: true },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: `{"data":{"id":"msg_warmup-1","sessionID":"${SESSION}","type":"user","payload":{"text":"${MARKER}"}},"delivery":"steer"}` },
     ], body);
     const wire = wireOf(root, "b1");
     // The THREE-request sequence really RAN: asserting only the wire rows cannot catch a driver that finished every
@@ -9834,11 +9935,17 @@ server.serve_forever()
       "GET /api/info",
       "POST /api/session",
       `GET /api/session/${SESSION}`,
+      `POST /api/session/${SESSION}/prompt`,
     ]);
     // EVERY request is authenticated with Basic and with the expected value: the independent derivation agrees.
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH"]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH"]);
     expect(EXPECTED_AUTH.startsWith("Basic ")).toBe(true);
+    // B1: the two POSTs carried their ACTUAL JSON bodies, framed by Content-Length — not merely the right endpoints.
+    const bodies = wire.map((row) => row[6] ?? "");
+    expect(bodies[1]).toContain('"permissions":[{"action":"*","effect":"deny","resource":"*"}]');
+    expect(bodies[1]).not.toContain("parentID");
+    expect(bodies[3]).toBe(`{"text":"${MARKER}"}`);
     // The binding did NOT exist when the bind was served (D3), and it DOES exist once the run reaches the seam.
     expect(wire[2]![4]).toBe("ABSENT");
     expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
@@ -9848,7 +9955,7 @@ server.serve_forever()
     writeFileSync(join(presentRoot.warmupDir, `${START}.binding.json`), "{}\n");
     await withLoopback(presentRoot, "b1c", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, checkBinding: true },
-    ], [`v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" <<<"${PASSWORD}"`, 'printf "PROBE=%s\\n" "$V2R_HTTP_STATUS"'].join("\n"));
+    ], [`ABS="$(v2r_warmup_deadline "${PYTHON}" 30)"`, `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" "$ABS" "info" <<<"${PASSWORD}"`, 'printf "PROBE=%s\\n" "$V2R_HTTP_STATUS"'].join("\n"));
     const control = wireOf(presentRoot, "b1c");
     expect(control).toHaveLength(1);
     expect(control[0]![4]).toBe("PRESENT"); // the oracle really distinguishes absent from present
@@ -10013,7 +10120,7 @@ server.serve_forever()
     expect(serve).toContain("S0e-b (OWNER evidence, NOT claimed here)");
   });
 
-  test("S2A-4c-2a: the serve path drives info -> create -> bind, publishes the binding, and refuses at the 2a seam", () => {
+  test("S2A-4c-2b: the serve path drives info -> create -> bind -> prompt and refuses at the 2b seam", () => {
     const f = fixture("serve-ok");
     const r = launch(f);
     expect(r.code).toBe(8);
@@ -10026,11 +10133,14 @@ server.serve_forever()
       "GET /api/info",
       "POST /api/session",
       "GET /api/session/ses_warmup-1",
+      "POST /api/session/ses_warmup-1/prompt",
     ]);
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH"]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH"]);
     // D3 at the serve level: the publish happens AFTER the bind answered, so the bind row reports ABSENT.
     expect(wire[2]![4]).toBe("ABSENT");
+    // The 2b seam is BEFORE any DELETE and before any absence read: no later request of either kind is observable.
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
     // Nothing was published and no staged record was written or touched by this slice.
     expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
     expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
@@ -10418,17 +10528,65 @@ server.serve_forever()
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
       { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
       { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(controlRoot) },
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: `{"data":{"id":"msg_warmup-1","sessionID":"${SESSION}","type":"user","payload":{"text":"${MARKER}"}},"delivery":"steer"}` },
     ], controlBody);
     // The complete create is ACCEPTED, the bind GET follows, and the run reaches this unit's seam.
     expect(control.out).toContain(`ERROR=${WARMUP_SEAM}`);
     expect(wireOf(controlRoot, "carryc").map(([method, path]) => `${method} ${path}`)).toContain(`GET /api/session/${SESSION}`);
   });
 
+  test("CARRY: a prompt-stage incomplete reply is refused and a complete admission reaches the 2b seam", async () => {
+    // B3: the prompt stage gets its OWN framing pair; the create-stage pair above stays. The incomplete reply parses as
+    // admission JSON but declares more bytes than it delivers, so the transport must stop the run at the prompt.
+    const root = libraryRoot("carry-prompt");
+    const driverBody = (r: Root) => [
+      `${driverCall(r)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const admissionBody = `{"data":{"id":"msg_warmup-1","sessionID":"${SESSION}","type":"user","payload":{"text":"${MARKER}"}},"delivery":"steer"}`;
+    const prefix = (r: Root): DoubleRoute[] => [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(r) },
+    ];
+    const short = await withLoopback(root, "carryprompt", [
+      ...prefix(root),
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: admissionBody, short: 4096 },
+    ], driverBody(root));
+    expect(short.out).toContain("RC=1");
+    expect(short.out).toContain("ERROR=the warm-up session prompt transport failed");
+    const wire = wireOf(root, "carryprompt").map(([method, path]) => `${method} ${path}`);
+    expect(wire).toEqual(["GET /api/info", "POST /api/session", `GET /api/session/${SESSION}`, `POST /api/session/${SESSION}/prompt`]);
+    expect(wire.filter((row) => row.startsWith("DELETE"))).toHaveLength(0);
+    // The binding was published before the prompt, so its presence proves the prompt stage really was reached.
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+    // Positive control: the SAME double with a complete admission reaches the seam.
+    const control = libraryRoot("carry-prompt-control");
+    const complete = await withLoopback(control, "carrypromptc", [
+      ...prefix(control),
+      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: admissionBody },
+    ], driverBody(control));
+    expect(complete.out).toContain(`ERROR=${WARMUP_SEAM}`);
+    expect(wireOf(control, "carrypromptc")).toHaveLength(4);
+  });
+
   test("pins the transport, the library boundary and the unwired version producer", () => {
     const source = readFileSync(LAUNCHER, "utf8");
-    // No ambient proxy, no redirect following, the credential on stdin only, argv vector only.
-    expect(source).toContain("ProxyHandler({})");
-    expect(source).toContain("HTTPRedirectHandler");
+    // S2A-4c-2b: stdlib http.client replaces urllib. With no proxy opener and no redirect handler to disable, an ambient
+    // proxy and a redirect are IMPOSSIBLE, not merely switched off. The absolute deadline and its interrupt are pinned.
+    expect(source).toContain("import http.client");
+    expect(source).not.toContain("urllib");
+    expect(source).not.toContain("ProxyHandler");
+    expect(source).not.toContain("HTTPRedirectHandler");
+    expect(source).toContain("signal.setitimer(signal.ITIMER_REAL, remaining)");
+    expect(source).toContain("conn.connect()");
+    // R2-B1 order: headers are prepared before the mark, and the first socket write follows the mark.
+    expect(source.indexOf("dispatched[0] = True")).toBeGreaterThan(source.indexOf('conn.putheader("Content-Length"'));
+    expect(source.indexOf("dispatched[0] = True")).toBeLessThan(source.indexOf("conn.endheaders(payload_body"));
+    expect(source).toContain("DEADLINE_DURING, DEADLINE_BEFORE, DELETE_FRAMING = 10, 11, 12");
+    expect(source).toContain('str(len(payload))'); // the received-byte line, charged before conversion
+    expect(source).toContain("Q178_WARMUP_CLOCK");
     expect(source).toContain("sys.stdin.buffer.read(");
     expect(source).toContain('ORIGIN = "http://127.0.0.1:4198"');
     expect(source).toContain('-I -S -B -c "$Q178_WARMUP_HTTP_CLIENT"');
@@ -10441,11 +10599,15 @@ server.serve_forever()
     expect(handoff.length).toBeGreaterThan(0);
     expect(handoff).not.toContain("BASH_REMATCH");
     expect(handoff).not.toMatch(/=~/);
-    // S2A-4c-2a (r5): the pin follows the block this unit SHIPS. The old stop-status constant and the blanket
-    // "the driver never contains `data.`" scan are gone, because the create ID is legitimately read from `data.id` and
-    // the stop constant belongs to 4c-2b. What is pinned instead are the exact paths THIS unit reads and the fact that
-    // the driver reaches them only through those variables (never a literal path or a guessed fallback).
+    // S2A-4c-2b (r5): the pin follows the block this unit SHIPS. The old 500 stop constant is REMOVED (it would refuse
+    // the measured admission); the blanket "the driver never contains `data.`" scan stays, because all admission paths
+    // live in the wire block and the pinned program, never as literals in the driver.
     const wire = source.slice(source.indexOf("PINNED V2 2.3.2 WIRE SHAPE"), source.indexOf("v2r_json_literal()"));
+    expect(wire).not.toContain('V2R_WIRE_STOP_STATUS="500"');
+    expect(wire).toContain('V2R_WIRE_ADMISSION_STATUS="200"');
+    expect(wire).toContain('V2R_WIRE_ADMISSION_ID_PATH="data.id"');
+    expect(wire).toContain('V2R_WIRE_ADMISSION_SESSION_PATH="data.sessionID"');
+    expect(wire).toContain('V2R_WIRE_ADMISSION_TEXT_PATH="data.payload.text"');
     expect(wire).toContain('V2R_WIRE_CREATE_STATUS="200"');
     expect(wire).toContain('V2R_WIRE_CREATE_ID_PATH="data.id"');
     expect(wire).toContain('V2R_WIRE_BIND_STATUS="200"');
@@ -10500,6 +10662,375 @@ server.serve_forever()
     const serveEnv = source.slice(source.indexOf("-- env -i"), source.indexOf('<<<"$POOL_KEY_VALUE"'));
     expect(serveEnv.length).toBeGreaterThan(0);
     expect(serveEnv).toContain('OPENCODE_V2_REVIEWER_VERSION="$BIN_VERSION"');
+  });
+
+  // ── S2A-4c-2b: admission, the 2b seam, and the absolute-deadline boundary ─────────────────────────────────────────
+  /** One helper call against the real loopback double, reporting code, exact sentence, byte line and status. */
+  const deadlineProbe = (deadline: string, mutation = "", errfile = "") => [
+    mutation,
+    `v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" ${deadline} "info" <<<"${PASSWORD}"${errfile ? ` 2>${shq(errfile)}` : ""}; RC=$?`,
+    'printf "RC=%s CODE=[%s] ERR=[%s] BYTES=[%s] STATUS=[%s] DIAG=[%s]\\n" "$RC" "$V2R_HTTP_REFUSAL" "$V2R_HTTP_ERROR" "$V2R_HTTP_BYTES" "$V2R_HTTP_STATUS" "${V2R_WARMUP_DIAG:-}"',
+    ...(errfile ? ['printf \'%s\' "${V2R_WARMUP_DIAG:-}" > ' + shq(errfile)] : []),
+  ].join("\n");
+  const probeLine = (text: string) => /RC=([^\n]*)/.exec(text)?.[1] ?? "";
+  const PRE = "the reviewer warm-up deadline expired before the info request was sent";
+  const POST = "the reviewer warm-up deadline expired during the info request; it may have reached the server and taken effect";
+  /** The shipped absolute instant, with a short budget so an inserted sleep crosses it. */
+  const shortDeadline = `"$(v2r_warmup_deadline ${JSON.stringify(PYTHON)} 1)"`;
+
+  test("D7: the measured admission is accepted, its id captured, and the 2b seam follows ONE prompt", () => {
+    const root = libraryRoot("d7");
+    const r = scripted(root, "d7", answers(...wirePrefix(root)));
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
+    expect(r.markerId).toBe("msg_warmup-1");
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("D8: every admission field and the status refuse by name, once, with no DELETE", () => {
+    const admissionData = (JSON.parse(admission()) as { data: Record<string, unknown> }).data;
+    const withField = (over: Record<string, unknown>) => JSON.stringify({ data: { ...admissionData, ...over } });
+    const noId = JSON.stringify({ data: { sessionID: SESSION, type: "user", payload: { text: MARKER } } });
+    const cases: Array<[string, string, string, RegExp]> = [
+      ["wrong sessionID", "200", withField({ sessionID: "ses_other" }), /different session ID/],
+      ["wrong marker text", "200", withField({ payload: { text: "other marker" } }), /exact marker/],
+      ["type not user", "200", withField({ type: "assistant" }), /type is not "user"/],
+      ["missing data.id", "200", noId, /no usable message id/],
+      ["non-200 status", "500", admission(), /status 500/],
+    ];
+    for (const [label, status, payload, cause] of cases) {
+      const root = libraryRoot(`d8-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "d8", answers(
+        ...wirePrefix(root).slice(0, 3),
+        [`POST /api/session/${SESSION}/prompt`, status, payload],
+      ));
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("N3: a 65,536-byte admission is accepted; the here-string terminator is not charged to the cap", () => {
+    const root = libraryRoot("n3-cap");
+    const base = { data: { id: "msg_1", sessionID: SESSION, type: "user", payload: { text: MARKER }, pad: "" } };
+    const json = JSON.stringify({ data: { ...base.data, pad: "x".repeat(65536 - JSON.stringify(base).length) } });
+    expect(json.length).toBe(65536);
+    const r = shell(root, "n3cap", [
+      `JSON=${shq(json)}`,
+      `captured=""`,
+      `if v2r_validate_warmup_admission "${PYTHON}" "$JSON" "${SESSION}" "${MARKER}" captured; then printf "OK %s\\n" "$captured"; else printf "REFUSE %s\\n" "$V2R_ADMISSION_ERROR"; fi`,
+    ].join("\n"));
+    expect(r.out).toBe(`OK msg_1\n`);
+  });
+
+  test("D9b: the 2b seam emits its exact sentence BEFORE any DELETE, with no absence read and the child reaped", () => {
+    const f = fixture("serve-2b-seam", { serveStubMode: "prompt" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain(WARMUP_SEAM);
+    const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
+    expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info", "POST /api/session", "GET /api/session/ses_warmup-1", "POST /api/session/ses_warmup-1/prompt",
+    ]);
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
+    expect(wire.filter(([method, path]) => method === "GET" && path === "/api/session/ses_warmup-1")).toHaveLength(1);
+    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+    const pid = readFileSync(join(f.home, "serve-stub.log.pid"), "utf8").trim();
+    expect(pid).toMatch(/^[0-9]+$/);
+    expect(existsSync(`/proc/${pid}`)).toBe(false);
+  });
+
+  test("T1d: a helper that starts AFTER the absolute instant is refused pre-send with ZERO wire requests", async () => {
+    const root = libraryRoot("t1d");
+    const started = Date.now();
+    const text = await withLoopback(root, "t1d", [], deadlineProbe("1"));
+    const elapsed = Date.now() - started;
+    expect(probeLine(text.out)).toContain("CODE=[11]");
+    expect(probeLine(text.out)).toContain(PRE);
+    expect(probeLine(text.out)).toContain("BYTES=[] STATUS=[]");
+    expect(wireOf(root, "t1d")).toHaveLength(0);
+    expect(elapsed).toBeLessThan(4000);
+  });
+
+  test("T3: expiry after connect is pre-send, with code 11 and no request after connect", async () => {
+    const root = libraryRoot("t3");
+    // Force the clock backwards AFTER a successful connect: a pre-write clock check classifies this as code 11.
+    // This row does not claim to pin the POST-connect check specifically; the final pre-write check can also catch it.
+    const mutation = 'MUT="${Q178_WARMUP_HTTP_CLIENT/sock = conn.sock/sock = conn.sock; deadline = time.monotonic() - 0.01}"; Q178_WARMUP_HTTP_CLIENT="$MUT"';
+    const errfile = join(root.home, "t3.err");
+    const text = await withLoopback(root, "t3", [], deadlineProbe(shortDeadline, mutation, errfile));
+    expect(probeLine(text.out)).toContain("CODE=[11]");
+    expect(probeLine(text.out)).toContain(PRE);
+    expect(wireOf(root, "t3")).toHaveLength(0);
+    expect(readFileSync(errfile, "utf8")).toBe("Q178-HTTP-PRE info\n");
+  });
+
+  test("T1g: an alarm AT the dispatch mark is post-send; before the mark it is pre-send", async () => {
+    const root = libraryRoot("t1g");
+    const errfile = join(root.home, "t1g.err");
+    // One-factor mutation: raise SIGALRM at the mark, with no wire byte written and no confirmed byte count.
+    const mutation = 'MUT="${Q178_WARMUP_HTTP_CLIENT/0\\] = True/0] = True; os.kill(os.getpid(), signal.SIGALRM)}"; Q178_WARMUP_HTTP_CLIENT="$MUT"';
+    const text = await withLoopback(root, "t1g", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+    ], deadlineProbe(shortDeadline, mutation, errfile));
+    expect(probeLine(text.out)).toContain("CODE=[10]");
+    expect(probeLine(text.out)).toContain(POST);
+    expect(probeLine(text.out)).not.toContain(PRE);
+    expect(probeLine(text.out)).toContain("BYTES=[]");
+    expect(wireOf(root, "t1g")).toHaveLength(0);
+    expect(readFileSync(errfile, "utf8")).toBe("Q178-HTTP-PRE info\nQ178-HTTP-POST info\n");
+    // Negative control: the SAME kill immediately BEFORE the mark must classify pre-send.
+    const before = libraryRoot("t1g-before");
+    const neg = 'MUT="${Q178_WARMUP_HTTP_CLIENT/0\\] = True/0] = (os.kill(os.getpid(), signal.SIGALRM) or True)}"; Q178_WARMUP_HTTP_CLIENT="$MUT"';
+    const negText = await withLoopback(before, "t1gb", [], deadlineProbe(shortDeadline, neg));
+    expect(probeLine(negText.out)).toContain("CODE=[11]");
+    expect(probeLine(negText.out)).toContain(PRE);
+    expect(probeLine(negText.out)).toContain("BYTES=[]");
+    expect(wireOf(before, "t1gb")).toHaveLength(0);
+  });
+
+  test("T1a: the timer interrupts an active body read that would last 8 s past a 1 s budget", async () => {
+    const root = libraryRoot("t1a");
+    const mark = join(root.home, "t1a-client-closed");
+    const started = Date.now();
+    const text = await withLoopback(root, "t1a", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}","pad":"${"b".repeat(9000)}"}`, dribble: 8, dribbleHeaders: 0.8, dribbleMark: mark },
+    ], deadlineProbe(shortDeadline), mark);
+    const elapsed = Date.now() - started;
+    expect(probeLine(text.out)).toContain("CODE=[10]");
+    expect(probeLine(text.out)).toContain(POST);
+    expect(elapsed).toBeLessThan(2500);
+    expect(existsSync(mark)).toBe(true); // written ONLY in the double's peer-close handler
+    // The stream stayed on the wire across the expiry; the LAST request is still the original GET, with no retry.
+    const wire = wireOf(root, "t1a");
+    expect(wire).toHaveLength(1);
+    expect(wire[wire.length - 1]!.slice(0, 2)).toEqual(["GET", "/api/info"]);
+  });
+
+  test("T1b: an idle socket at expiry after the write is refused post-send within a bounded wall time", async () => {
+    const root = libraryRoot("t1b");
+    const errfile = join(root.home, "t1b.err");
+    const started = Date.now();
+    const text = await withLoopback(root, "t1b", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, delay: 1.5 },
+    ], deadlineProbe(shortDeadline, "", errfile));
+    const elapsed = Date.now() - started;
+    expect(probeLine(text.out)).toContain("CODE=[10]");
+    expect(probeLine(text.out)).toContain(POST);
+    expect(elapsed).toBeLessThan(6000);
+    expect(readFileSync(errfile, "utf8")).toBe("Q178-HTTP-PRE info\nQ178-HTTP-POST info\n");
+  });
+
+  test("T1c: a well-formed reply arriving after expiry makes the DRIVER refuse, with no later request and no ready.json", async () => {
+    const root = libraryRoot("t1c");
+    const body = [
+      `v2r_warmup_deadline() { printf "%s" "$("${PYTHON}" -I -S -B -c "$Q178_WARMUP_CLOCK" deadline 1)"; }`,
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const text = await withLoopback(root, "t1c", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, delay: 1.5 },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root) },
+    ], body);
+    expect(text.out).toContain("RC=1");
+    expect(text.out).toContain(`ERROR=${POST}`);
+    expect(text.out).not.toContain(WARMUP_SEAM);
+    // The driver STOPS at the refused info reply: no create, bind, prompt or DELETE, and no binding or ready record.
+    expect(wireOf(root, "t1c").map(([method, path]) => `${method} ${path}`)).toEqual(["GET /api/info"]);
+    expect(readdirSync(root.warmupDir)).toEqual([]);
+    expect(existsSync(join(root.home, "ready.json"))).toBe(false);
+  });
+
+  test("T1c-serve: a late reply through the REAL serve path refuses with no configured readiness record", () => {
+    // The helper-only T1c cannot prove the launcher published nothing. This row drives the real serve path with a
+    // one-factor shorter budget (1 s) and a double that answers /api/info after 2 s, then checks the CONFIGURED slot.
+    const source = readFileSync(LAUNCHER, "utf8");
+    const mutated = source.replace('"$V2R_WARMUP_DEADLINE_SECONDS"', '"1"');
+    expect(mutated).not.toBe(source); // positive control: the one-factor mutation applied
+    const copy = repoCopyWith("t1c-serve", mutated, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+    const bound = createHash("sha256").update(mutated).digest("hex");
+    const f = fixture("serve-t1c-late", {
+      serveStubMode: "late-info",
+      manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; },
+    });
+    const r = launch(f, {}, [], copy);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the reviewer warm-up deadline expired during the info request");
+    const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n");
+    expect(wire.map((row) => row.split("|").slice(0, 2).join(" "))).toEqual(["GET /api/info"]);
+    // The configured slot is <reviewer-root>/readiness/ready.json, not <home>/ready.json.
+    expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(false);
+    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+  });
+
+  test("W7c: the between-phase check refuses create after a valid info reply, with no following request", () => {
+    const root = libraryRoot("w7c-between");
+    const log = join(root.home, "w7c-between.log");
+    const marker = join(root.home, "w7c-validated");
+    const r = shell(root, "w7c-between", [
+      `LOG=${shq(log)}`, ': > "$LOG"',
+      "v2r_warmup_http() {",
+      '  printf "%s|%s\\n" "$3" "$4" >> "$LOG"',
+      `  if [[ "$3 $4" == "GET /api/info" ]]; then V2R_HTTP_STATUS="200"; V2R_HTTP_BODY=${shq(`{"version":"${VERSION}"}`)}; return 0; fi`,
+      '  V2R_HTTP_STATUS="500"; V2R_HTTP_BODY="{}"; return 0',
+      "}",
+      // The wrapper fires ONLY after the shipped version check succeeds: info is validated under a 30 s budget,
+      // then the shared absolute instant is moved into the past before the create pre-send check.
+      "v2r_json_string_equals() {",
+      `  "$1" -I -S -B -c "$Q178_WARMUP_JSON_FIELD" "$3" "$4" <<<"$2" || return $?`,
+      `  : > ${shq(marker)}`,
+      "  deadline_abs=1.0",
+      "  return 0",
+      "}",
+      `v2r_warmup_deadline_check "${PYTHON}" 1.0 info 0; printf "CHECK=%s ERR=%s\\n" "$?" "$V2R_WARMUP_ERROR"`,
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n"));
+    expect(r.out).toContain("CHECK=1 ERR=the reviewer warm-up deadline expired before the info request was sent");
+    expect(existsSync(marker)).toBe(true); // the real info validation succeeded before the clock was moved
+    expect(r.out).toContain("RC=1");
+    expect(r.out).toContain("ERROR=the reviewer warm-up deadline expired before the create request was sent");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["GET|/api/info"]);
+  });
+
+  test("R4-B1: cleanup precedes any diagnostic write under stderr backpressure", async () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const mutated = source.replace('"$V2R_WARMUP_DEADLINE_SECONDS"', '"1"');
+    expect(mutated).not.toBe(source);
+    const copy = repoCopyWith("r4b1", mutated, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+    const bound = createHash("sha256").update(mutated).digest("hex");
+    const f = fixture("serve-r4b1", {
+      serveStubMode: "late-info",
+      manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; },
+    });
+    const fifo = join(f.home, "diag.fifo");
+    const drained = join(f.home, "diag.out");
+    run(["mkfifo", fifo]);
+    const wrapper = join(f.home, "launch.sh");
+    writeFileSync(wrapper, `exec 2>${shq(fifo)}\nexec bash ${shq(copy)}\n`);
+    const pidFile = join(f.home, "serve-stub.log.pid");
+    const lock = join(f.home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
+    const deadline = Date.now() + 12000;
+    let holder: ReturnType<typeof Bun.spawn> | null = null;
+    let filler: ReturnType<typeof Bun.spawn> | null = null;
+    let child: ReturnType<typeof Bun.spawn> | null = null;
+    let drainer: ReturnType<typeof Bun.spawn> | null = null;
+    try {
+      holder = Bun.spawn(["bash", "-c", `exec 3<${shq(fifo)}; sleep 60`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      filler = Bun.spawn(["bash", "-c", `head -c 131072 /dev/zero > ${shq(fifo)}`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      await Bun.sleep(300);
+      child = Bun.spawn(["bash", wrapper], {
+        cwd: f.cwd,
+        env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile },
+        stdin: "ignore", stdout: "pipe", stderr: "ignore",
+      });
+      while (!existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(20);
+      while (existsSync(pidFile) && existsSync(`/proc/${readFileSync(pidFile, "utf8").trim()}`) && Date.now() < deadline) await Bun.sleep(50);
+      expect(existsSync(pidFile)).toBe(true); // the served child really started before any diagnostic write
+      expect(existsSync(`/proc/${readFileSync(pidFile, "utf8").trim()}`)).toBe(false); // child reaped while undrained
+      expect(existsSync(drained)).toBe(false); // the pipe is STILL undrained
+      // The decisive check: the operation lock is re-acquirable BEFORE any drain can unblock a write. The child PID
+      // can vanish just before the launcher closes its descriptor, so poll to a fixed bound while stderr stays undrained;
+      // the base launcher holds the lock across the blocked write and never reaches 0 inside this bound.
+      const lockDeadline = Date.now() + 5000;
+      let preDrain = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lock]);
+      while (preDrain.code !== 0 && Date.now() < lockDeadline) {
+        await Bun.sleep(50);
+        preDrain = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lock]);
+      }
+      expect(existsSync(drained)).toBe(false); // still undrained when the lock was acquired
+      expect(preDrain.code).toBe(0);
+      drainer = Bun.spawn(["bash", "-c", `cat ${shq(fifo)} > ${shq(drained)}`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      const launcherDone = await Promise.race([child.exited.then(() => true), Bun.sleep(12000).then(() => false)]);
+      expect(launcherDone).toBe(true);
+      expect(child.exitCode).toBe(8);
+      holder.kill(); filler.kill(); // the other writers and readers go, so the drainer sees end of file
+      const drainDone = await Promise.race([drainer.exited.then(() => true), Bun.sleep(12000).then(() => false)]);
+      expect(drainDone).toBe(true); // the drain finished: the file below is complete, not a partial read
+      const text = readFileSync(drained, "utf8").replace(/\0/g, "");
+      expect(text).toContain(`Q178-HTTP-PRE info\nQ178-HTTP-POST info\nrefusing: the reviewer warm-up failed: ${POST}\n`);
+      expect(text.indexOf("Q178-HTTP-PRE info")).toBeLessThan(text.indexOf("Q178-HTTP-POST info"));
+    } finally {
+      // Kill and await every process this row started, including the separately spawned stub, so a failed assertion
+      // leaves nothing that holds port 4198 or the FIFO.
+      for (const p of [child, drainer, holder, filler]) if (p && p.exitCode === null && p.signalCode === null) p.kill("SIGKILL");
+      await Promise.all([child, drainer, holder, filler].map((p) => (p ? p.exited : Promise.resolve(0))));
+      // The stub is not our child, so it is matched by its own per-row script path (unique to this fixture home), never
+      // by a saved PID number that the OS may have reused. Then wait, bounded, until no such process remains.
+      // Match is EXACT on argv (no regex): a process whose own argument list carries this script path as an argument.
+      const stubScript = join(f.home, "serve-stub.py");
+      const stubPids = () => readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d)).filter((d) => {
+        try { return readFileSync(`/proc/${d}/cmdline`, "utf8").split("\0").slice(0, 3).includes(stubScript); } catch { return false; }
+      });
+      for (const pid of stubPids()) { try { process.kill(Number(pid), "SIGKILL"); } catch {} }
+      const stubDeadline = Date.now() + 5000;
+      while (stubPids().length > 0 && Date.now() < stubDeadline) await Bun.sleep(50);
+      expect(stubPids()).toEqual([]); // no stub left to hold port 4198
+    }
+  }, 40000);
+
+  test("R2-B1: the helper never touches fd 2", async () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const client = source.slice(source.indexOf("Q178_WARMUP_HTTP_CLIENT='"), source.indexOf("\nv2r_warmup_http()"));
+    expect(client).not.toContain("set_blocking");
+    expect(client).not.toContain("os.write(2");
+    expect(client).not.toContain("sys.stderr");
+    const arm = client.indexOf("signal.setitimer(signal.ITIMER_REAL, remaining)");
+    const disarm = client.indexOf("signal.setitimer(signal.ITIMER_REAL, 0)", arm);
+    expect(client.slice(arm, disarm)).not.toContain("except BaseException");
+    const root = libraryRoot("r2b1-no-fd2");
+    const marker = join(root.home, "r2b1-watchdog");
+    const body = [
+      // fd 2 is a full, undrained pipe. The RAW helper must finish from its own timer alone.
+      "exec 2> >(sleep 12 >/dev/null)",
+      '( head -c 131072 /dev/zero >&2 ) & FILLER=$!',
+      "sleep 0.3",
+      `( sleep 5; printf 'WATCHDOG\\n' >> ${shq(marker)}; kill -9 $$ ) & WATCH=$!`,
+      "START=$SECONDS",
+      `"${PYTHON}" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" "$("${PYTHON}" -I -S -B -c "$Q178_WARMUP_CLOCK" deadline 1)" "info" <<<"${PASSWORD}"; RC=$?`,
+      "FINISH=$SECONDS",
+      'printf "RC=%s ELAPSED=%s\\n" "$RC" "$((FINISH-START))"',
+      "kill $FILLER $WATCH 2>/dev/null || true",
+    ].join("\n");
+    const text = await withLoopback(root, "r2b1", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, delay: 1.5 },
+    ], body);
+    const observed = /RC=([^\n]*)/.exec(text.out)?.[1] ?? "";
+    expect(observed).toMatch(/^10 ELAPSED=[0-3]$/);
+    expect(existsSync(marker)).toBe(false);
+    expect(text.out).toContain(POST); // the helper's ONE sentence, never a diagnostic line
+  });
+
+  test("T1e: a 200 under the deadline is accepted and both diagnostics are observable", async () => {
+    const root = libraryRoot("t1e");
+    const text = await withLoopback(root, "t1e", [
+      { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
+    ], deadlineProbe(`"$(v2r_warmup_deadline ${JSON.stringify(PYTHON)} 30)"`));
+    expect(probeLine(text.out)).toContain(`STATUS=[200]`);
+    expect(probeLine(text.out)).toContain(`BYTES=[${`{"version":"${VERSION}"}`.length}]`);
+    expect(probeLine(text.out)).toContain("CODE=[]");
+    expect(text.out).toContain("Q178-HTTP-PRE info");
+    expect(text.out).toContain("Q178-HTTP-POST info");
+  });
+
+  test("T1f: a non-200 under the deadline keeps its ORDINARY sentence, not a deadline sentence", async () => {
+    const root = libraryRoot("t1f");
+    const body = [
+      `${driverCall(root)}; rc=$?`,
+      'printf "RC=%s\\n" "$rc"',
+      'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
+    ].join("\n");
+    const text = await withLoopback(root, "t1f", [
+      { method: "GET", path: "/api/info", status: 401, body: '{"message":"unauthorized"}' },
+    ], body);
+    expect(text.out).toContain("RC=1");
+    expect(text.out).toContain("ERROR=the authenticated /api/info probe did not answer 200");
+    expect(text.out).not.toContain("deadline expired");
   });
 });
 
@@ -11372,17 +11903,22 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     expect(listing(foreign.ready)).toEqual([]); // nothing was published
   });
 
-  test("CARRY A8: the TRUSTED path never closes, unlocks or reopens the lock; the confined child's own close is expected", () => {
+  test("CARRY A8: the TRUSTED path closes its lock only in the terminal after reap; the confined child's own close is expected", () => {
     // CARRY: true on `3dfcb78b` too (the r2-6 wiring already had it), re-derived here because 3a's boundary is exactly where a
     // second publisher could have taken, dropped or re-opened the descriptor.
     expect(text.match(/exec \{V2R_LOCK_FD\}>>/g) ?? []).toHaveLength(1); // ONE open, under open_reviewer_operation_lock
     expect(text).not.toMatch(/flock\s+(-u|--unlock)/); // no unlock anywhere
     expect(text).not.toMatch(/lock_fd\}<&-|V2R_LOCK_FD\}\s*<\&-/); // the trusted descriptor is never closed
-    // The ONLY close is the confined server's own copy on its way into nono: it must never inherit the lock. That close is
-    // EXPECTED (the no-close rule is the trusted PARENT's only).
+    // Exactly TWO closes: the confined server's own copy on its way into nono, and the trusted terminal's descriptor
+    // after reap and BEFORE the buffered diagnostic write. No other path closes or unlocks the lock.
     const closes = text.split("\n").filter((line) => line.includes("{V2R_LOCK_FD}>&-"));
-    expect(closes.length).toBeGreaterThan(0);
-    for (const line of closes) expect(line).toContain("serve --hostname");
+    expect(closes).toHaveLength(2);
+    expect(closes.some((line) => line.includes("serve --hostname"))).toBe(true);
+    const from = text.indexOf("v2r_finish_warmup()");
+    const finish = text.slice(from, text.indexOf('if [[ -z "$V2R_HANDOFF_READ_FD"', from));
+    expect(finish).toContain("exec {V2R_LOCK_FD}>&-");
+    expect(finish.indexOf("stop_server")).toBeLessThan(finish.indexOf("exec {V2R_LOCK_FD}>&-"));
+    expect(finish.indexOf("exec {V2R_LOCK_FD}>&-")).toBeLessThan(finish.indexOf("V2R_WARMUP_DIAG"));
     // The publisher's ownership probe uses its OWN descriptor and closes only that one.
     expect(text).toContain("exec {probe_fd}<&-");
   });

@@ -92,6 +92,35 @@
       "ADAPTATION: the launcher test double echoes the identity the launcher sent (configured model, test location, `proj_warmup`, zero timestamps, empty `tokens`) instead of the recorded probe values; the ten-key set, the absent `parentID` and the one-element deny list are the recorded shape."
     ]
   },
+  "prompt": {
+    "evidence": "S0e-w c-prompt.json",
+    "measured": true,
+    "request": {
+      "method": "POST",
+      "path": "/api/session/{id}/prompt",
+      "body": { "text": "q178-reviewer-warm-up/v1" },
+      "note": "EXACTLY one prompt, one text field. The marker is the configured literal; an admission never permits a second prompt."
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "data": {
+          "id": "msg_2377c4ead0010IA6hlkYe8vdGV",
+          "sessionID": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "time": { "created": 1796227223493 },
+          "type": "user",
+          "payload": { "text": "q178-reviewer-warm-up/v1" },
+          "delivery": "steer"
+        }
+      },
+      "requiredFields": ["data.id", "data.sessionID", "data.type", "data.payload.text"],
+      "typeValue": "user",
+      "note": "This is an ADMISSION only: it proves the prompt was accepted, NOT that the reviewer stopped. It is never stop evidence, never a publication trigger and never a reason to skip the readback. The old launcher's 500 stop check is removed because it would refuse this measured 200."
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher test double uses a reduced session id (`ses_warmup-1`) and a reduced message id (`msg_warmup-1`) while keeping the recorded field set and status."
+    ]
+  },
   "variantOverlays": {
     "note": "NEITHER section below is a measured warm-up response. They are recorded CONFIGURATION and synthetic POLICY respectively, kept in their own labelled sections so no consumer can mistake an overlay for probe evidence.",
     "configuredHigh": {

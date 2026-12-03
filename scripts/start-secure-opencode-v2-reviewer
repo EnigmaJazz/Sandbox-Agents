@@ -72,13 +72,21 @@ V2R_WIRE_BIND_KEYS="agent cost id location model permissions projectID time titl
 V2R_WIRE_BIND_PERMISSION_ACTION="*"
 V2R_WIRE_BIND_PERMISSION_RESOURCE="*"
 V2R_WIRE_BIND_PERMISSION_EFFECT="deny"
-# Prompt, readback, DELETE and absence shapes belong to 4c-2b, 4c-3a and 4c-3b. They are recorded here unchanged so the
-# later units move the driver onto them and touch no other block.
-V2R_WIRE_STOP_STATUS="500"
-V2R_WIRE_STOP_PATH="message"
+# S0e-w `c-prompt.json`: the measured prompt ADMISSION, not stop evidence. Status is EXACTLY 200 and all four fields are
+# required inside `data`: the message id, the bound session id, type `user` and the marker text byte-for-byte. The old
+# 500 stop check is REMOVED here: it would refuse the measured 200. Readback, DELETE and absence shapes belong to 4c-3a
+# and 4c-3b; they are recorded here unchanged so the later units touch no other block.
+V2R_WIRE_ADMISSION_STATUS="200"
+V2R_WIRE_ADMISSION_ID_PATH="data.id"
+V2R_WIRE_ADMISSION_SESSION_PATH="data.sessionID"
+V2R_WIRE_ADMISSION_TYPE_PATH="data.type"
+V2R_WIRE_ADMISSION_TEXT_PATH="data.payload.text"
+V2R_WIRE_ADMISSION_TYPE="user"
 V2R_WIRE_ABSENT_STATUS="404"
 V2R_WIRE_ABSENT_PATH="message"
 V2R_WIRE_ABSENT_TEXT="no session"
+# Buffered phase diagnostics: filled by v2r_warmup_http and emitted ONLY by the terminal, after stop/reap.
+V2R_WARMUP_DIAG=""
 
 # A JSON string literal for one already-validated value. Anything outside printable ASCII except the quote and backslash
 # is refused rather than escaped: these values are fixed paths, IDs and titles, so an escape would hide a defect.
@@ -176,134 +184,323 @@ v2r_warmup_phase() { # name deadlineAt -> 0 while the deadline holds, 1 (with V2
   fi
   return 0
 }
+# S2A-4c-2b: ONE absolute instant, produced by the SAME pinned interpreter before the first request. `deadline` returns
+# time.monotonic() + budget; `check` compares the shared clock with that instant and reports 11 before dispatch / 10
+# after it. CLOCK_MONOTONIC is system-wide on Linux, so the driver's instant and every helper process's reading are in one
+# domain. An instant that cannot be produced or parsed refuses BEFORE any request — never a stale per-stage duration.
+Q178_WARMUP_CLOCK='
+import sys
+import time
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "deadline":
+    try:
+        budget = float(sys.argv[2])
+    except BaseException:
+        sys.exit(2)
+    if not budget > 0:
+        sys.exit(2)
+    sys.stdout.write(repr(time.monotonic() + budget))
+    sys.exit(0)
+if mode == "check":
+    try:
+        deadline = float(sys.argv[2])
+    except BaseException:
+        sys.exit(2)
+    if time.monotonic() >= deadline:
+        sys.stdout.write("11" if len(sys.argv) < 4 or sys.argv[3] != "1" else "10")
+        sys.exit(1)
+    sys.stdout.write("0")
+    sys.exit(0)
+sys.exit(2)
+'
+v2r_warmup_deadline() { # python budget -> prints the ONE absolute monotonic instant, or fails
+  local python="${1:-}" budget="${2:-}" raw=""
+  [[ -n "$budget" && "$budget" != *[!0-9]* ]] || return 1
+  (( budget > 0 )) || return 1
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_CLOCK" deadline "$budget")" || return 1
+  [[ -n "$raw" && "$raw" != *[!0-9.]* && "$raw" == *.* ]] || return 1
+  printf '%s' "$raw"
+}
+v2r_warmup_deadline_check() { # python deadlineAbs phase dispatched -> 0 while the clock holds, 1 with the exact sentence
+  local python="${1:-}" deadline="${2:-}" phase="${3:-}" dispatched="${4:-0}" raw=""
+  [[ -n "$python" && -n "$deadline" ]] || return 1
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_CLOCK" check "$deadline" "$dispatched")" || {
+    case "$raw" in
+      10) V2R_WARMUP_ERROR="the reviewer warm-up deadline expired during the $phase request; it may have reached the server and taken effect"; return 1 ;;
+      11) V2R_WARMUP_ERROR="the reviewer warm-up deadline expired before the $phase request was sent"; return 1 ;;
+      *) return 1 ;;
+    esac
+  }
+  [[ "$raw" == "0" ]]
+}
 
 # The pinned interpreter is passed in; `-I -S -B` isolates it, an argv vector carries the request, and the credential
 # arrives on stdin. One fixed client, so this function is the single point returning status + body. Authorization is
 # HTTP **Basic** with the reviewer username and that generation's bootstrapped password — never Bearer, never a query
 # string, never a second header.
+# S2A-4c-2b: the transport is built on stdlib `http.client`, NOT the legacy URL library. There is no proxy opener and no redirect
+# handler to disable: an ambient proxy or a redirect is IMPOSSIBLE, not merely switched off. One ABSOLUTE deadline in the
+# shared monotonic domain is passed in by the driver; the helper measures the remaining time itself at entry, before the
+# write and before every read, and arms setitimer over connect, write, headers and body. The dispatch boundary is the
+# START of the first write: connect -> clock check -> mark -> write. Code 11 is only before the mark; code 10 is after it
+# even with no confirmed byte count. Both are caught BEFORE the generic handler and never relabelled as a transport fault.
 Q178_WARMUP_HTTP_CLIENT='
+import json
+import signal
 import sys
 ORIGIN = "http://127.0.0.1:4198"
 MAX_BODY = 65536
 USER_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+# Body refusals 5-9 are UNCHANGED. 11 is before the dispatch mark, 10 after it, 12 the D6 framing-shape refusal.
+OVERSIZE, ENCODING, NUL, SHAPE, INCOMPLETE = 5, 6, 7, 8, 9
+DEADLINE_DURING, DEADLINE_BEFORE, DELETE_FRAMING = 10, 11, 12
+TRANSPORT_BEFORE, TRANSPORT_AFTER = 4, 13
+PRE_SENT = "the reviewer warm-up deadline expired before the {phase} request was sent"
+POST_SENT = "the reviewer warm-up deadline expired during the {phase} request; it may have reached the server and taken effect"
+
+class Deadline(BaseException):
+    def __init__(self, dispatched, phase):
+        # The real phase and dispatch state travel with EVERY deadline path, including an alarm raised outside the
+        # inner handlers: main() must never invent a phase or guess code 10 for a request that was never written.
+        self.dispatched = dispatched
+        self.phase = phase
+
+def framing(payload, headers):
+    # B3: an early close with an outstanding Content-Length yields a SHORT body without raising, so a syntactically
+    # complete JSON document is NOT proof the HTTP message completed. Compare what ARRIVED with what was DECLARED.
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is None:
+        return True
+    try:
+        length = int(declared.strip())
+    except BaseException:
+        return False
+    if length < 0:
+        return False
+    return len(payload) >= length
+
+def validate(payload, method):
+    if len(payload) > MAX_BODY:
+        return OVERSIZE
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return ENCODING
+    if "\x00" in text:
+        return NUL
+    if not text:
+        return "" if method == "DELETE" else SHAPE
+    try:
+        json.loads(text)
+    except BaseException:
+        return SHAPE
+    return text
+
+def emit_deadline(code, phase):
+    # Disarm FIRST and ignore SIGALRM: the timer is one-shot and must not fire again inside this write.
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    sentence = PRE_SENT if code == DEADLINE_BEFORE else POST_SENT
+    sys.stdout.write(str(code) + "\n" + sentence.format(phase=phase) + "\n")
+    return code
+
 def _main():
     import base64
+    import http.client
     import json
-    import urllib.error
-    import urllib.request
-    # NOTHING crosses into the shell until the body is the COMPLETE document: one byte past the cap is read and refused,
-    # the decode is FATAL (never "replace"), a raw NUL is refused instead of being silently dropped by command
-    # substitution, and a non-empty body must parse as JSON. The return is the text on success and a DISTINCT code per
-    # refusal, so the shell reports a transport failure instead of handing a truncated or lossy body to a parser.
-    OVERSIZE, ENCODING, NUL, SHAPE = 5, 6, 7, 8
-    INCOMPLETE = 9
-    def framing(payload, headers):
-        # B3: an early close with an outstanding Content-Length yields a SHORT body without raising, so a syntactically
-        # complete JSON document is NOT proof that the HTTP message completed — an interrupted stop or absence reply
-        # could satisfy the exact status/message checks. Compare what ARRIVED with what was DECLARED. A missing
-        # declaration has nothing to compare (a close-delimited or chunked body is not "short"); a malformed or negative
-        # one is refused rather than read as permission to accept.
-        declared = headers.get("Content-Length") if headers is not None else None
-        if declared is None:
-            return True
-        try:
-            length = int(declared.strip())
-        except BaseException:
-            return False
-        if length < 0:
-            return False
-        return len(payload) >= length
-    def validate(payload):
-        if len(payload) > MAX_BODY:
-            return OVERSIZE
-        try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError:
-            return ENCODING
-        if "\x00" in text:
-            return NUL
-        if not text:
-            # An empty body belongs to the DELETE 204 alone: every other caller parses a document. "" is an ACCEPTED
-            # body (distinct from the integer refusal codes), and the caller still emits the status line.
-            return "" if method == "DELETE" else SHAPE
-        try:
-            json.loads(text)
-        except BaseException:
-            return SHAPE
-        return text
+    import os
+    import signal
+    import socket
+    import time
     raw = sys.stdin.buffer.read(4097)
     if raw.endswith(b"\n"):
         raw = raw[:-1]
     if len(raw) < 16 or len(raw) > 4096 or any(byte <= 32 or byte >= 127 for byte in raw):
         return 3
     password = raw.decode("ascii")
-    args = sys.argv[1:6]
-    if len(args) != 5:
+    args = sys.argv[1:8]
+    if len(args) != 7:
         return 3
-    origin, method, path, body, username = args
+    origin, method, path, body, username, deadline_raw, phase = args
     if origin != ORIGIN or not path.startswith("/api/") or method not in ("GET", "POST", "DELETE"):
         return 3
-    # The username is a fixed configured literal with no separator in it, so the Basic value is unambiguous.
+    # The request body is framed from its ENCODED length before the first write. Without a Content-Length a recipient
+    # reads these POSTs as bodyless, so the create object and the marker never reach the server.
+    payload_body = b"" if body == "" else body.encode("utf-8")
     if not username or len(username) > 64 or not all(char in USER_ALLOWED for char in username):
         return 3
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, request, fp, code, msg, headers, newurl):
-            return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(origin + path, method=method, data=None if body == "" else body.encode("utf-8"))
-    request.add_header("Authorization", "Basic " + base64.b64encode((username + ":" + password).encode("ascii")).decode("ascii"))
-    if body != "":
-        request.add_header("Content-Type", "application/json")
     try:
-        response = opener.open(request, timeout=5)
-        status = response.status
-        headers = response.headers
-        payload = response.read(MAX_BODY + 1)
-    except urllib.error.HTTPError as error:
-        status = error.code
-        headers = error.headers
-        payload = error.read(MAX_BODY + 1)
-    # Precedence is fixed on BOTH branches: cap FIRST (an over-cap body is never re-labelled incomplete), then framing,
-    # then decode/NUL/JSON — all before any status or body check.
+        deadline = float(deadline_raw)
+    except BaseException:
+        return 3
+    if not deadline > 0:
+        return 3
+    # Arm the interrupt from the ONE absolute instant; the helper never writes to stderr, so nothing can consume it.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return emit_deadline(DEADLINE_BEFORE, phase)
+    dispatched = [False]
+    def alarm(signum, frame):
+        raise Deadline(dispatched[0], phase)
+    signal.signal(signal.SIGALRM, alarm)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    conn = http.client.HTTPConnection("127.0.0.1", 4198, timeout=remaining)
+    sock = None
+    def rearm():
+        # An expired instant is a refusal, never a clamped tiny timeout that would let a read start after the deadline.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Deadline(dispatched[0], phase)
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                # A completed close-delimited body closes the socket; that is not a transport fault.
+                pass
+    try:
+        try:
+            conn.connect()
+            # Keep the socket object: http.client clears conn.sock when a close-delimited response completes.
+            sock = conn.sock
+        except Deadline as error:
+            return emit_deadline(DEADLINE_BEFORE, error.phase)
+        # No request byte exists yet: a post-connect expiry is still pre-send.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return emit_deadline(DEADLINE_BEFORE, phase)
+        # Prepare the request line and headers BEFORE the final clock check and the dispatch mark: putrequest and
+        # putheader only fill the client buffer, so no wire byte exists yet.
+        conn.putrequest(method, path)
+        conn.putheader("Authorization", "Basic " + base64.b64encode((username + ":" + password).encode("ascii")).decode("ascii"))
+        if body != "":
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(payload_body)))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return emit_deadline(DEADLINE_BEFORE, phase)
+        dispatched[0] = True
+        try:
+            # The mark is the LAST statement before the first socket write; the body is framed into that write.
+            conn.endheaders(payload_body or None)
+            rearm()
+            response = conn.getresponse()
+            status = response.status
+            headers = response.msg
+            payload = bytearray()
+            while len(payload) <= MAX_BODY:
+                rearm()
+                chunk = response.read(min(4096, MAX_BODY + 1 - len(payload)))
+                if not chunk:
+                    break
+                payload += chunk
+            payload = bytes(payload)
+        except Deadline as error:
+            return emit_deadline(DEADLINE_DURING, error.phase)
+    except (socket.timeout, OSError, http.client.HTTPException):
+        # An I/O timeout AT the expiry is a deadline, classified by the same dispatch state; an ordinary failure is
+        # code 4 before the mark and code 13 after it. No client-level catch swallows Deadline here.
+        if time.monotonic() >= deadline:
+            return emit_deadline(DEADLINE_DURING if dispatched[0] else DEADLINE_BEFORE, phase)
+        return TRANSPORT_AFTER if dispatched[0] else TRANSPORT_BEFORE
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        try:
+            conn.close()
+        except OSError:
+            pass
+    # Precedence: cap FIRST, then framing, then decode/NUL/JSON, all before any status check.
     if len(payload) > MAX_BODY:
         return OVERSIZE
     if not framing(payload, headers):
         return INCOMPLETE
-    text = validate(payload)
+    if method == "DELETE":
+        declared = headers.get("Content-Length") if headers is not None else None
+        positive = False
+        if declared is not None:
+            try:
+                positive = int(declared.strip()) > 0
+            except BaseException:
+                positive = False
+        if status != 204 or len(payload) > 0 or positive:
+            return DELETE_FRAMING
+    text = validate(payload, method)
     if isinstance(text, int):
         return text
-    sys.stdout.write(str(status) + "\n" + text)
+    # The bytes actually RECEIVED (after framing, before decode) are their own line; the driver charges them later.
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    sys.stdout.write(str(status) + "\n" + str(len(payload)) + "\n" + text)
     return 0
+
 def main():
     try:
         return _main()
+    except Deadline as error:
+        # Deadline inherits BaseException, so no broad handler inside the timed region can swallow it. The sentence is
+        # written exactly once, here or in emit_deadline from an inner handler, with the timer already disarmed.
+        return emit_deadline(DEADLINE_DURING if error.dispatched else DEADLINE_BEFORE, error.phase)
     except BaseException:
         return 4
+
 sys.exit(main())
 '
-v2r_warmup_http() { # python origin method path body username (credential on stdin) -> V2R_HTTP_STATUS, V2R_HTTP_BODY
-  local python="${1:-}" origin="${2:-}" method="${3:-}" path="${4:-}" body="${5:-}" username="${6:-}" raw rc=0
+v2r_warmup_http() { # python origin method path body username deadlineAbs phase (credential on stdin) -> status/bytes/body
+  local python="${1:-}" origin="${2:-}" method="${3:-}" path="${4:-}" body="${5:-}" username="${6:-}" deadline="${7:-}" phase="${8:-}" raw rc=0
   V2R_HTTP_STATUS=""
+  V2R_HTTP_BYTES=""
   V2R_HTTP_BODY=""
   V2R_HTTP_REFUSAL=""
-  [[ -n "$username" ]] || return 1
-  # A body the client refused (over the cap, incomplete framing, undecodable, NUL-bearing or not a complete document)
-  # never becomes text here: the interpreter's DISTINCT code is kept in V2R_HTTP_REFUSAL and this returns failure, so the
-  # caller reports a transport failure instead of parsing a truncated or lossy body.
-  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "$origin" "$method" "$path" "$body" "$username")" || rc=$?
+  V2R_HTTP_ERROR=""
+  [[ -n "$username" && -n "$deadline" && -n "$phase" ]] || return 1
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "$origin" "$method" "$path" "$body" "$username" "$deadline" "$phase")" || rc=$?
+  # Phase diagnostics are BUFFERED, never written here: an undrained stderr pipe must not hold this call before the
+  # driver's clock check or the failure terminal. The terminal emits V2R_WARMUP_DIAG after stop/reap and lock release.
+  case "$rc" in
+    3|'') : ;;
+    11|4) V2R_WARMUP_DIAG+="Q178-HTTP-PRE $phase"$'\n' ;;
+    0|5|6|7|8|9|10|12|13)
+      V2R_WARMUP_DIAG+="Q178-HTTP-PRE $phase"$'\n'"Q178-HTTP-POST $phase"$'\n' ;;
+  esac
   if (( rc != 0 )); then
     V2R_HTTP_REFUSAL="$rc"
-    # The client's DISTINCT code is the function's own return too, so a caller that inspects the status sees which refusal
-    # happened (5 over-cap, 6 undecodable, 7 raw NUL, 8 not a complete document, 9 an incomplete declared body) rather
-    # than a single opaque failure.
+    # Codes 10 and 11 carry their OWN exact sentence on the second stdout line; no caller may relabel them.
+    if (( rc == 10 || rc == 11 )); then
+      V2R_HTTP_ERROR="${raw#*$'\n'}"
+    fi
     return "$rc"
   fi
   V2R_HTTP_STATUS="${raw%%$'\n'*}"
+  raw="${raw#*$'\n'}"
+  V2R_HTTP_BYTES="${raw%%$'\n'*}"
   if [[ "$raw" == *$'\n'* ]]; then
     V2R_HTTP_BODY="${raw#*$'\n'}"
   fi
-  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" != *[!0-9]* ]] || { V2R_HTTP_STATUS=""; V2R_HTTP_BODY=""; return 1; }
+  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" != *[!0-9]* ]] || { V2R_HTTP_STATUS=""; V2R_HTTP_BYTES=""; V2R_HTTP_BODY=""; return 1; }
+  [[ "$V2R_HTTP_BYTES" != *[!0-9]* ]] || { V2R_HTTP_STATUS=""; V2R_HTTP_BYTES=""; V2R_HTTP_BODY=""; return 1; }
   return 0
+}
+# The refusal sentences are preserved through every exit: body codes keep their distinct number, and code 12 (the D6
+# framing-shape refusal) has its mapping here so 4c-3b can use it end to end without changing this helper.
+v2r_warmup_http_reason() { # code -> prints the refusal message for that code
+  case "${1:-}" in
+    12) printf '%s' "the warm-up cleanup response is not the recorded 204 with zero body bytes and no positive Content-Length" ;;
+    *) printf '%s' "the warm-up HTTP transport refused the response (code ${1:-unknown})" ;;
+  esac
+}
+# ONE failure terminal for every transport call: a deadline code keeps its exact sentence, everything else keeps the
+# caller's ordinary transport sentence. No deadline is ever re-labelled as an ordinary failure here.
+v2r_warmup_http_failure() { # ordinarySentence
+  if [[ "${V2R_HTTP_REFUSAL:-}" == 10 || "${V2R_HTTP_REFUSAL:-}" == 11 || "${V2R_HTTP_REFUSAL:-}" == 12 ]]; then
+    if [[ -n "$V2R_HTTP_ERROR" ]]; then
+      V2R_WARMUP_ERROR="$V2R_HTTP_ERROR"
+    else
+      V2R_WARMUP_ERROR="$(v2r_warmup_http_reason "$V2R_HTTP_REFUSAL")"
+    fi
+  else
+    V2R_WARMUP_ERROR="${1:-the warm-up HTTP transport failed}"
+  fi
+  return 1
 }
 
 # ONE dotted-path field of a bounded JSON body, compared INSIDE the pinned interpreter. The field must exist, must be a
@@ -530,6 +727,96 @@ v2r_validate_warmup_bind() { # python json sessionID location title agent modelJ
   return 0
 }
 
+# S2A-4c-2b (plan D3, S0e-w `c-prompt.json`): the ONE prompt ADMISSION. Status must be 200 and the body must carry all
+# four recorded fields inside `data`: the message id, the bound session, type `user` and the marker text byte-for-byte.
+# The comparison is done INSIDE the pinned interpreter so no shell substitution can normalize a trailing byte away. An
+# admission is NOT stop evidence: it only prints the captured message id; the driver still refuses at its own seam.
+Q178_WARMUP_JSON_ADMISSION='
+import sys
+ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+def emit(token):
+    sys.stdout.write(token + "\n")
+    return 0 if token == "OK" else 1
+def _main():
+    import json
+    args = sys.argv[1:8]
+    if len(args) != 7:
+        return emit("ERR arguments")
+    id_path, session_path, type_path, text_path, want_session, want_type, want_text = args
+    raw = sys.stdin.buffer.read(65537)
+    # The shell passes the body on a here-string, whose synthetic terminator is NOT part of the admission. Drop exactly
+    # one trailing newline before applying the 64 KiB cap, so a 65,536-byte body is not refused for the here-string byte.
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if len(raw) > 65536:
+        return emit("ERR arguments")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return emit("ERR arguments")
+    data = document.get("data") if isinstance(document, dict) else None
+    if not isinstance(data, dict):
+        return emit("ERR data")
+    def field(path):
+        value = data
+        for key in path.split(".")[1:]:
+            if not isinstance(value, dict) or key not in value:
+                return None
+            value = value[key]
+        return value
+    message_id = field(id_path)
+    if not isinstance(message_id, str) or not 1 <= len(message_id) <= 64 or any(char not in ID_ALLOWED for char in message_id):
+        return emit("ERR id")
+    if field(session_path) != want_session:
+        return emit("ERR session")
+    if field(type_path) != want_type:
+        return emit("ERR type")
+    if field(text_path) != want_text:
+        return emit("ERR text")
+    sys.stdout.write(message_id)
+    return 0
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return emit("ERR arguments")
+sys.exit(main())
+'
+v2r_warmup_admission_reason() { # token -> prints the exact refusal sentence for that field
+  case "${1:-}" in
+    data) printf '%s' "the warm-up prompt admission does not carry the recorded data object" ;;
+    id) printf '%s' "the warm-up prompt admission has no usable message id" ;;
+    session) printf '%s' "the warm-up prompt admission reports a different session ID" ;;
+    type) printf '%s' "the warm-up prompt admission type is not \"user\"" ;;
+    text) printf '%s' "the warm-up prompt admission does not carry the exact marker" ;;
+    *) printf '%s' "the warm-up prompt admission is not the recorded shape" ;;
+  esac
+}
+v2r_validate_warmup_admission() { # python json session marker markerIdRef -> 0/1, id via nameref, reason in V2R_ADMISSION_ERROR
+  local python="${1:-}" json="${2:-}" session="${3:-}" marker="${4:-}" raw="" token=""
+  local -n out_marker="${5:-_v2r_none}"
+  # A command substitution would run this function in a subshell and lose the reason: the id is returned by nameref and
+  # the failure reason stays a caller-visible global, exactly as the handoff reader does it.
+  out_marker=""
+  V2R_ADMISSION_ERROR=""
+  [[ -n "$python" && -n "$json" && -n "$session" && -n "$marker" && ${#json} -le 65536 ]] || {
+    V2R_ADMISSION_ERROR="$(v2r_warmup_admission_reason "")"; return 1;
+  }
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_JSON_ADMISSION" "$V2R_WIRE_ADMISSION_ID_PATH" \
+    "$V2R_WIRE_ADMISSION_SESSION_PATH" "$V2R_WIRE_ADMISSION_TYPE_PATH" "$V2R_WIRE_ADMISSION_TEXT_PATH" \
+    "$session" "$V2R_WIRE_ADMISSION_TYPE" "$marker" <<<"$json")" || {
+    token="${raw%%$'\n'*}"
+    V2R_ADMISSION_ERROR="$(v2r_warmup_admission_reason "${token#ERR }")"
+    return 1
+  }
+  [[ "$raw" != "ERR "* ]] || { V2R_ADMISSION_ERROR="$(v2r_warmup_admission_reason "")"; return 1; }
+  [[ "$raw" != *$'\n'* && ${#raw} -ge 1 && ${#raw} -le 64 ]] || {
+    V2R_ADMISSION_ERROR="$(v2r_warmup_admission_reason id)"; return 1;
+  }
+  out_marker="$raw"
+  return 0
+}
+
 # The handoff: ONE framed line and its terminator, read from the caller's descriptor under ONE ABSOLUTE deadline that
 # covers the frame AND the EOF check. The read is done by the SAME pinned interpreter the transport uses (`-I -S -B`), for
 # one reason that cannot be worked around in bash: `read -n1`/`-N1` SILENTLY DROPS a NUL byte and reports a newline as an
@@ -736,26 +1023,29 @@ v2r_warmup_version_assignment() { # measuredVersion expectedVersion
 }
 
 # ── The driver: exactly ONE warm-up attempt, no retry of an ambiguous create or prompt ─────────────────────────────────
-# Order IN THIS UNIT (plan D9, 4c-2a): authenticated /api/info (pinned version) -> ONE create -> `data.id` -> ONE
-# persisted bind `GET /api/session/{id}` -> binding publish -> the named 2a seam refusal. The credential is a local: it is
-# never exported, never an argv element and dies with this function. Authorization is HTTP Basic with the configured
-# reviewer username and this generation's password (spec r8 :160).
+# Order IN THIS UNIT (plan D9, 4c-2b): authenticated /api/info (pinned version) -> ONE create -> `data.id` -> ONE
+# persisted bind `GET /api/session/{id}` -> binding publish -> ONE admitted prompt -> the named 2b seam refusal. The
+# credential is a local: it is never exported, never an argv element and dies with this function. Authorization is HTTP
+# Basic with the configured reviewer username and this generation's password (spec r8 :160).
 #
-# The prompt, the readback, the DELETE and the absence read are NOT sent in this unit: no stop proof exists yet, so the
-# driver refuses at the seam instead of touching the wire again. Those phases are added by 4c-2b, 4c-3a and 4c-3b against
-# the shapes recorded in the wire block above.
+# The readback, the DELETE and the absence read are NOT sent in this unit: an admission is not stop evidence, so the
+# driver refuses at the seam BEFORE any DELETE and never touches those endpoints. Those phases are added by 4c-3a and
+# 4c-3b against the shapes recorded in the wire block above. The old 500 stop check is gone: the measured prompt reply
+# is 200 and would have been refused by it.
 #
-# Terminal evidence (plan r5 :120) is accepted ONLY as the pinned stop status carrying the pinned message path whose
-# parsed JSON string is byte-equal to the refusal, and absence is accepted only as the pinned not-found status carrying
-# the pinned message. There is no guessed fallback path, no plain-text body, no "any non-2xx" and no "any 404".
-V2R_WARMUP_SEAM_REFUSAL="the warm-up prompt is not wired in this unit: no stop proof exists"
+# One ABSOLUTE deadline is produced by the pinned interpreter before the first request and handed to every transport
+# call; the driver re-checks the same clock after every call as a second net, and no success or later request can follow
+# a refusal. No guessed fallback path, no plain-text body, no "any non-2xx" and no "any 404".
+V2R_WARMUP_SEAM_REFUSAL="the warm-up stop proof and cleanup are not wired in this unit: an admission is not stop evidence"
 v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDir deadlineSeconds location startID password manifestSha256 version username
   local python="${1:-}" origin="${2:-}" agent="${3:-}" model="${4:-}" title="${5:-}" marker="${6:-}" stop="${7:-}"
   local warmup_dir="${8:-}" budget="${9:-0}" location="${10:-}" start_id="${11:-}"
   local password="${12:-}" manifest="${13:-}" version="${14:-}" username="${15:-}"
-  local at session create_body
+  local at session create_body prompt_body deadline_abs marker_id
   V2R_WARMUP_ERROR=""
   V2R_WARMUP_SESSION=""
+  V2R_WARMUP_MARKER_ID=""
+  V2R_WARMUP_DIAG=""
   # B7: NO `=~` below. A regexp match stores the whole match in the shell-global BASH_REMATCH, so matching the
   # credential published it to every later variable scan; LENGTH plus a NEGATED GLOB is the same shape and captures
   # nothing. A caller-leftover match is cleared first, so no refusal here can return one.
@@ -767,28 +1057,32 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
   [[ ${#password} -eq 64 && "$password" != *[!0-9a-f]* ]] || { V2R_WARMUP_ERROR="the warm-up password is not a 64-hex credential"; return 1; }
   [[ -n "$warmup_dir" && -n "$location" && -n "$username" ]] || { V2R_WARMUP_ERROR="the warm-up inputs are incomplete"; return 1; }
   [[ -n "$marker" && "$marker" != *[!a-z0-9./-]* ]] || { V2R_WARMUP_ERROR="the warm-up marker is not the pinned literal"; return 1; }
-  at=$(( SECONDS + budget ))
-
-  v2r_warmup_phase "info" "$at" || return 1
-  v2r_warmup_http "$python" "$origin" "GET" "/api/info" "" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the authenticated /api/info probe failed"
+  # ONE absolute instant on the shared monotonic clock, produced BEFORE any request. Never a remaining duration and
+  # never a per-stage reset: process startup and scheduling are inside the budget. A failure here stops before the wire.
+  deadline_abs="$(v2r_warmup_deadline "$python" "$budget")" || {
+    V2R_WARMUP_ERROR="the reviewer warm-up deadline could not be produced before any request"
     return 1
   }
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "info" 0 || return 1
+  v2r_warmup_http "$python" "$origin" "GET" "/api/info" "" "$username" "$deadline_abs" "info" <<<"$password" || {
+    v2r_warmup_http_failure "the authenticated /api/info probe failed"; return 1;
+  }
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "info" 1 || return 1
   [[ "$V2R_HTTP_STATUS" == "200" ]] || { V2R_WARMUP_ERROR="the authenticated /api/info probe did not answer 200"; return 1; }
   v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_INFO_VERSION_PATH" "$version" || {
     V2R_WARMUP_ERROR="the authenticated server does not report the pinned version"
     return 1
   }
 
-  v2r_warmup_phase "create" "$at" || return 1
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "create" 0 || return 1
   create_body="$(v2r_warmup_create_json "$location" "$title" "$agent" "$model")" || {
     V2R_WARMUP_ERROR="the warm-up create body is not the closed pinned shape"
     return 1
   }
-  v2r_warmup_http "$python" "$origin" "POST" "/api/session" "$create_body" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the warm-up session create failed (an ambiguous create is never retried)"
-    return 1
+  v2r_warmup_http "$python" "$origin" "POST" "/api/session" "$create_body" "$username" "$deadline_abs" "create" <<<"$password" || {
+    v2r_warmup_http_failure "the warm-up session create failed (an ambiguous create is never retried)"; return 1;
   }
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "create" 1 || return 1
   # EXACTLY the pinned create status: a different 2xx is a different answer, and an ambiguous create is never retried.
   [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_CREATE_STATUS" ]] || {
     V2R_WARMUP_ERROR="the warm-up session create was not acknowledged (ambiguous create is not retried)"
@@ -801,11 +1095,11 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
 
   # The persisted BIND, before the binding publish and before any prompt. ONE read, never retried: a wrong status, an
   # unreadable body or any shape refusal ends the run with no binding published and no further request.
-  v2r_warmup_phase "bind" "$at" || return 1
-  v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the warm-up session bind transport failed"
-    return 1
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "bind" 0 || return 1
+  v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" "$deadline_abs" "bind" <<<"$password" || {
+    v2r_warmup_http_failure "the warm-up session bind transport failed"; return 1;
   }
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "bind" 1 || return 1
   [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_BIND_STATUS" ]] || {
     V2R_WARMUP_ERROR="the warm-up session bind did not answer $V2R_WIRE_BIND_STATUS"
     return 1
@@ -823,9 +1117,32 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
     return 1
   }
 
-  # The 2a seam. Everything this unit can prove has now been proven and the binding is visible to the plugin; the stop
-  # proof does not exist yet, so the run refuses HERE through the ordinary failure terminal -- no prompt, no readback, no
-  # DELETE, no absence read. 4c-2b continues from this point.
+  # ONE prompt, never repeated. The body is exactly {"text":"<marker>"}; an admission is NOT stop evidence, so after it
+  # the run refuses at its own seam BEFORE any DELETE, absence read or readiness write. Status is EXACTLY 200: the old
+  # 500 stop check is removed because it would refuse the measured reply.
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "prompt" 0 || return 1
+  prompt_body="$(v2r_json_literal "$marker")" || {
+    V2R_WARMUP_ERROR="the warm-up prompt body is not the pinned literal"
+    return 1
+  }
+  prompt_body="{\"text\":$prompt_body}"
+  v2r_warmup_http "$python" "$origin" "POST" "/api/session/$session/prompt" "$prompt_body" "$username" "$deadline_abs" "prompt" <<<"$password" || {
+    v2r_warmup_http_failure "the warm-up session prompt transport failed"; return 1;
+  }
+  v2r_warmup_deadline_check "$python" "$deadline_abs" "prompt" 1 || return 1
+  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_ADMISSION_STATUS" ]] || {
+    V2R_WARMUP_ERROR="the warm-up prompt was not admitted (status $V2R_HTTP_STATUS)"
+    return 1
+  }
+  v2r_validate_warmup_admission "$python" "$V2R_HTTP_BODY" "$session" "$marker" marker_id || {
+    V2R_WARMUP_ERROR="$V2R_ADMISSION_ERROR"
+    return 1
+  }
+  V2R_WARMUP_MARKER_ID="$marker_id"
+
+  # The 2b seam. The admission is captured but it is not stop evidence and this unit wires no cleanup, so the run
+  # refuses HERE through the ordinary failure terminal -- no DELETE, no absence read, no ready.json. The refusal is a
+  # FAILURE, not success: no later request and no publication can follow it. 4c-3a continues from this point.
   V2R_WARMUP_ERROR="$V2R_WARMUP_SEAM_REFUSAL"
   return 1
 }
@@ -2714,7 +3031,16 @@ v2r_finish_warmup() { # reason -> discards the credential, stops/reaps under the
   trap - TERM INT
   # 3. The confined bootstrap's own refusal status is authoritative over any warm-up diagnostic.
   if [[ "${V2R_SERVER_STATUS:-}" == "6" ]]; then exit 6; fi
-  # 4. Refuse with the path-specific reason. Exit 8 is the unchanged publication/admission refusal.
+  # 4. Release the LAUNCHER'S OWN lock descriptor now, after reap and before any diagnostic write: a full stderr pipe
+  #    must not leave another operation blocked on the lock. (The child's copy was closed at spawn.)
+  if [[ -n "${V2R_LOCK_FD:-}" ]]; then
+    exec {V2R_LOCK_FD}>&-
+    V2R_LOCK_FD=""
+  fi
+  # 5. Buffered diagnostics are emitted HERE: the credential is gone, the child is reaped and the lock is free, so a
+  #    backpressured stderr pipe cannot hold up cleanup. PRE then POST, then the refusal line.
+  if [[ -n "${V2R_WARMUP_DIAG:-}" ]]; then printf '%s' "$V2R_WARMUP_DIAG" >&2; fi
+  # 6. Refuse with the path-specific reason. Exit 8 is the unchanged publication/admission refusal.
   refuse 8 "$reason"
 }
 
@@ -2743,6 +3069,8 @@ if ! v2r_wait_for_listen "$V2R_HOSTNAME" "$V2R_PORT" "$((SECONDS + V2R_WARMUP_LI
   # The credential was accepted but never used on the wire: it is no longer needed from here on.
   v2r_finish_warmup "the reviewer warm-up failed: $V2R_WARMUP_ERROR"
 fi
+# S2A-4c-2b: the deadline argument below is the BUDGET, not a remaining duration. The driver asks this SAME pinned
+# interpreter for time.monotonic() + budget ONCE before its first request and passes that absolute instant to every call.
 if ! v2r_warmup_driver "$V2R_BOOTSTRAP_PYTHON_REAL" "$V2R_WARMUP_ORIGIN" "$V2R_WARMUP_AGENT" \
     "$(v2r_warmup_model_json "$V2R_WARMUP_PROVIDER_ID" "$V2R_WARMUP_MODEL_ID" "$V2R_WARMUP_VARIANT")" \
     "$V2R_WARMUP_TITLE" "$V2R_WARMUP_MARKER" "$V2R_WARMUP_STOP" "$V2R_WARMUP_DIR" "$V2R_WARMUP_DEADLINE_SECONDS" \
