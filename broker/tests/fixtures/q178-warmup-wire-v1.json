@@ -147,6 +147,64 @@
       "message": "Session not found: ses_00000000000000000000000000"
     }
   },
+  "message": {
+    "evidence": "S0e-w2 q178-s0e-w2-probe/results-20261202T171459Z (w21-summary.json and the recorded bodies). Every value in `measured` below is RECORDED, not inferred.",
+    "measured": true,
+    "request": {
+      "method": "GET",
+      "path": "/api/session/{id}/message",
+      "query": "?limit=3",
+      "cursorSent": false,
+      "policy": true,
+      "measured": false,
+      "kind": "policy-overlay",
+      "note": "POLICY, not a recorded request: PLAN r5 chooses ?limit=3 because the default page is capped at 50 of 60 and `limit` is exact for small values. Cursor keys `previous`/`next` are recorded; the recorded body carries a cursor, which the driver deliberately never reads."
+    },
+    "paging": { "defaultPage": 50, "total": 60, "limitExact": { "1": 1, "2": 2, "100": 60 }, "cursorKeys": ["previous", "next"], "pendingShapes": [[], ["user"], ["idle", "user"]] },
+    "pendingEmpty": {
+      "bytes": 50,
+      "body": { "data": [], "cursor": { "previous": null, "next": null } }
+    },
+    "pendingUser": {
+      "bytes": 367,
+      "body": {
+        "data": [{ "id": "msg_237c0a63e001mNW6R2rlp23SOz", "time": { "created": 1796231702081 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }],
+        "cursor": { "previous": "eyJpZCI6Im1zZ18yMzdjMGE2M2UwMDFtTlc2UjJybHAyM1NPeiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0", "next": "eyJpZCI6Im1zZ18yMzdjMGE2M2UwMDFtTlc2UjJybHAyM1NPeiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ" }
+      }
+    },
+    "terminal": {
+      "bytes": 557,
+      "note": "Newest idle record FIRST, then the prompt's user record. The second recorded page correlates the user id with the admission id below.",
+      "body": {
+        "data": [
+          { "id": "msg_237c0a5e000120at481X1nQRsE", "time": { "created": 1796231701984 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } },
+          { "id": "msg_237c0a5d7001y9wAVlKvj0qQCD", "time": { "created": 1796231701978 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }
+        ],
+        "cursor": { "previous": "eyJpZCI6Im1zZ18yMzdjMGE1ZTAwMDEyMGF0NDgxWDFuUVJzRSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0", "next": "eyJpZCI6Im1zZ18yMzdjMGE1ZDcwMDF5OXdBVmxLdmowcVFDRCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ" }
+      },
+      "correlatedExample": {
+        "data": [
+          { "id": "msg_237c0aa2f001VjdMDZp3tILUAy", "time": { "created": 1796231703087 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } },
+          { "id": "msg_237c0a63e001mNW6R2rlp23SOz", "time": { "created": 1796231702081 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }
+        ]
+      }
+    },
+    "admission": {
+      "evidence": "S0e-w2 w22-delay1s-prompt.json (the earlier c-prompt.json reference was incorrect)",
+      "capture": "w22-delay1s-prompt.json",
+      "body": { "id": "msg_237c0a63e001mNW6R2rlp23SOz", "sessionID": "ses_dc83f59c5ffe1RyZptI6ZH9dx0", "time": { "created": 1796231702078 }, "type": "user", "payload": { "text": "q178-reviewer-warm-up/v1" }, "delivery": "steer" }
+    },
+    "refusalRecord": {
+      "evidence": "Owner decision B1 (S0e-w terminal record)",
+      "note": "The recorded terminal idle record IS the stop/refusal record: outcome failed, error.type unknown, message the warm-up stop literal. A wrong field is a NAMED DRIVER refusal (one readback, no DELETE), never a new invented wire error body.",
+      "body": { "id": "msg_237c0a5e000120at481X1nQRsE", "time": { "created": 1796231701984 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } }
+    },
+    "adaptations": [
+      "ADAPTATION: the test double uses `ses_warmup-1` and `msg_warmup-1`, so the terminal user record's id is the harness's prompt-admission id and the idle id is `msg_warmup-2`; the recorded field sets, order and values are preserved.",
+      "ADAPTATION: the test double uses a null cursor object; the recorded cursor tokens are opaque to the driver, which never reads them, so any recorded cursor shape is accepted.",
+      "ADAPTATION: wrong-factor rows change exactly one recorded field (outcome, error.type, error.message, user text or user id) and assert a named driver refusal; no new wire error body is invented."
+    ]
+  },
   "negativeBaseBody": {
     "evidence": "S0e-w b-create-v4-launcher-exact.json, b-get-v4-launcher-exact.json",
     "measured": true,

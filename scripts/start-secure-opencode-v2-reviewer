@@ -85,6 +85,18 @@ V2R_WIRE_ADMISSION_TYPE="user"
 V2R_WIRE_ABSENT_STATUS="404"
 V2R_WIRE_ABSENT_PATH="message"
 V2R_WIRE_ABSENT_TEXT="no session"
+# S0e-w2 `GET /api/session/{id}/message`: one page of `?limit=3`, NO cursor, status EXACTLY 200, and an object with a
+# `data` ARRAY checked BEFORE any record classification. The default page is 50 of 60, so limit must be sent. A terminal
+# stop is exactly TWO records, newest (idle) first; one matching user record or an empty page is pending. Cursor keys are
+# never read. 20 attempts, a 1 s wait after a pending answer only, a 262144-byte aggregate on RECEIVED bytes charged
+# before conversion, and the ONE absolute deadline for every call are policy, not latency thresholds.
+V2R_WIRE_MESSAGE_STATUS="200"
+V2R_WIRE_MESSAGE_PATH="/message"
+V2R_WIRE_MESSAGE_QUERY="?limit=3"
+V2R_WIRE_MESSAGE_TERMINAL_RECORDS="2"
+V2R_WIRE_MESSAGE_ATTEMPTS="20"
+V2R_WIRE_MESSAGE_WAIT_SECONDS="1"
+V2R_WIRE_MESSAGE_AGGREGATE_BYTES="262144"
 # Buffered phase diagnostics: filled by v2r_warmup_http and emitted ONLY by the terminal, after stop/reap.
 V2R_WARMUP_DIAG=""
 
@@ -201,6 +213,26 @@ if mode == "deadline":
         sys.exit(2)
     sys.stdout.write(repr(time.monotonic() + budget))
     sys.exit(0)
+if mode == "wait":
+    # A pending answer is followed by ONE bounded wait, capped by the SAME absolute instant. A remaining budget that has
+    # already expired is code 11 (no wait); one that expires DURING the wait is code 12 (the phase sentence names it).
+    try:
+        deadline = float(sys.argv[2])
+        limit = float(sys.argv[3])
+    except BaseException:
+        sys.exit(2)
+    if not limit > 0:
+        sys.exit(2)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.stdout.write("11")
+        sys.exit(1)
+    time.sleep(min(limit, remaining))
+    if time.monotonic() >= deadline:
+        sys.stdout.write("12")
+        sys.exit(1)
+    sys.stdout.write("0")
+    sys.exit(0)
 if mode == "check":
     try:
         deadline = float(sys.argv[2])
@@ -252,9 +284,11 @@ ORIGIN = "http://127.0.0.1:4198"
 MAX_BODY = 65536
 USER_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
 # Body refusals 5-9 are UNCHANGED. 11 is before the dispatch mark, 10 after it, 12 the D6 framing-shape refusal.
+# 14 is the readback AGGREGATE refusal: charged on bytes RECEIVED after framing but BEFORE decode/NUL/JSON parsing, so
+# an over-budget body is never converted. It is an optional 8th argv (the remaining allowance), never a new header.
 OVERSIZE, ENCODING, NUL, SHAPE, INCOMPLETE = 5, 6, 7, 8, 9
 DEADLINE_DURING, DEADLINE_BEFORE, DELETE_FRAMING = 10, 11, 12
-TRANSPORT_BEFORE, TRANSPORT_AFTER = 4, 13
+TRANSPORT_BEFORE, TRANSPORT_AFTER, AGGREGATE = 4, 13, 14
 PRE_SENT = "the reviewer warm-up deadline expired before the {phase} request was sent"
 POST_SENT = "the reviewer warm-up deadline expired during the {phase} request; it may have reached the server and taken effect"
 
@@ -318,10 +352,21 @@ def _main():
     if len(raw) < 16 or len(raw) > 4096 or any(byte <= 32 or byte >= 127 for byte in raw):
         return 3
     password = raw.decode("ascii")
-    args = sys.argv[1:8]
-    if len(args) != 7:
+    args = sys.argv[1:9]
+    if len(args) not in (7, 8):
         return 3
-    origin, method, path, body, username, deadline_raw, phase = args
+    origin, method, path, body, username, deadline_raw, phase = args[:7]
+    # The optional eighth argument is the REMAINING aggregate allowance for this readback series. No argument (or an
+    # empty one) leaves every other caller unchanged; a supplied allowance is validated before any request is sent.
+    allowance_raw = args[7] if len(args) == 8 else ""
+    allowance = None
+    if allowance_raw != "":
+        try:
+            allowance = int(allowance_raw)
+        except BaseException:
+            return 3
+        if allowance < 0:
+            return 3
     if origin != ORIGIN or not path.startswith("/api/") or method not in ("GET", "POST", "DELETE"):
         return 3
     # The request body is framed from its ENCODED length before the first write. Without a Content-Length a recipient
@@ -414,6 +459,10 @@ def _main():
         return OVERSIZE
     if not framing(payload, headers):
         return INCOMPLETE
+    # R1-1: charge the remaining readback allowance HERE, on the bytes that actually arrived, BEFORE decode/NUL/JSON.
+    # A body that would exceed it is refused as code 14 and is never converted or parsed by this helper.
+    if allowance is not None and len(payload) > allowance:
+        return AGGREGATE
     if method == "DELETE":
         declared = headers.get("Content-Length") if headers is not None else None
         positive = False
@@ -445,21 +494,21 @@ def main():
 
 sys.exit(main())
 '
-v2r_warmup_http() { # python origin method path body username deadlineAbs phase (credential on stdin) -> status/bytes/body
-  local python="${1:-}" origin="${2:-}" method="${3:-}" path="${4:-}" body="${5:-}" username="${6:-}" deadline="${7:-}" phase="${8:-}" raw rc=0
+v2r_warmup_http() { # python origin method path body username deadlineAbs phase [remainingAllowance] -> status/bytes/body
+  local python="${1:-}" origin="${2:-}" method="${3:-}" path="${4:-}" body="${5:-}" username="${6:-}" deadline="${7:-}" phase="${8:-}" allowance="${9:-}" raw rc=0
   V2R_HTTP_STATUS=""
   V2R_HTTP_BYTES=""
   V2R_HTTP_BODY=""
   V2R_HTTP_REFUSAL=""
   V2R_HTTP_ERROR=""
   [[ -n "$username" && -n "$deadline" && -n "$phase" ]] || return 1
-  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "$origin" "$method" "$path" "$body" "$username" "$deadline" "$phase")" || rc=$?
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_HTTP_CLIENT" "$origin" "$method" "$path" "$body" "$username" "$deadline" "$phase" "$allowance")" || rc=$?
   # Phase diagnostics are BUFFERED, never written here: an undrained stderr pipe must not hold this call before the
   # driver's clock check or the failure terminal. The terminal emits V2R_WARMUP_DIAG after stop/reap and lock release.
   case "$rc" in
     3|'') : ;;
     11|4) V2R_WARMUP_DIAG+="Q178-HTTP-PRE $phase"$'\n' ;;
-    0|5|6|7|8|9|10|12|13)
+    0|5|6|7|8|9|10|12|13|14)
       V2R_WARMUP_DIAG+="Q178-HTTP-PRE $phase"$'\n'"Q178-HTTP-POST $phase"$'\n' ;;
   esac
   if (( rc != 0 )); then
@@ -485,13 +534,14 @@ v2r_warmup_http() { # python origin method path body username deadlineAbs phase 
 v2r_warmup_http_reason() { # code -> prints the refusal message for that code
   case "${1:-}" in
     12) printf '%s' "the warm-up cleanup response is not the recorded 204 with zero body bytes and no positive Content-Length" ;;
+    14) printf '%s' "the warm-up message readbacks exceeded the 262144-byte aggregate received-byte cap" ;;
     *) printf '%s' "the warm-up HTTP transport refused the response (code ${1:-unknown})" ;;
   esac
 }
 # ONE failure terminal for every transport call: a deadline code keeps its exact sentence, everything else keeps the
 # caller's ordinary transport sentence. No deadline is ever re-labelled as an ordinary failure here.
 v2r_warmup_http_failure() { # ordinarySentence
-  if [[ "${V2R_HTTP_REFUSAL:-}" == 10 || "${V2R_HTTP_REFUSAL:-}" == 11 || "${V2R_HTTP_REFUSAL:-}" == 12 ]]; then
+  if [[ "${V2R_HTTP_REFUSAL:-}" == 10 || "${V2R_HTTP_REFUSAL:-}" == 11 || "${V2R_HTTP_REFUSAL:-}" == 12 || "${V2R_HTTP_REFUSAL:-}" == 14 ]]; then
     if [[ -n "$V2R_HTTP_ERROR" ]]; then
       V2R_WARMUP_ERROR="$V2R_HTTP_ERROR"
     else
@@ -1032,11 +1082,151 @@ v2r_warmup_version_assignment() { # measuredVersion expectedVersion
 # driver refuses at the seam BEFORE any DELETE and never touches those endpoints. Those phases are added by 4c-3a and
 # 4c-3b against the shapes recorded in the wire block above. The old 500 stop check is gone: the measured prompt reply
 # is 200 and would have been refused by it.
+# S0e-w2 readback classification. The envelope (an OBJECT with a `data` ARRAY) is checked BEFORE any record is read, and
+# the status is checked by the driver before this program runs. Only the 0/1/2-record shapes below are accepted: a terminal
+# stop is the newest idle record followed by the prompt's own user record, byte-exact in every recorded field; a pending
+# page is empty or carries only that one matching user record. `cursor` is deliberately NEVER read. Nothing is printed
+# except ONE token, so no body content can reach a log, and every factor has its own refusal token.
+Q178_WARMUP_JSON_READBACK='
+import json
+import sys
+ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+def emit(token):
+    sys.stdout.write(token + "\n")
+    return 0 if token.startswith("OK") else 1
+
+def shape(value, keys):
+    return isinstance(value, dict) and sorted(value.keys()) == sorted(keys)
+
+def check_time(value):
+    return isinstance(value, dict) and sorted(value.keys()) == ["created"] and isinstance(value.get("created"), int) and not isinstance(value.get("created"), bool)
+
+def check_idle(record, stop):
+    if not shape(record, ["error", "id", "outcome", "time", "type"]):
+        return "idle-fields"
+    if not check_time(record.get("time")):
+        return "idle-time"
+    if not isinstance(record.get("id"), str) or not 1 <= len(record["id"]) <= 64 or any(char not in ID_ALLOWED for char in record["id"]):
+        return "idle-id"
+    if record.get("outcome") != "failed":
+        return "idle-outcome"
+    error = record.get("error")
+    if not shape(error, ["message", "type"]):
+        return "idle-error"
+    if error.get("type") != "unknown":
+        return "idle-error-type"
+    if not isinstance(error.get("message"), str) or error["message"] != stop:
+        return "idle-error-message"
+    return ""
+
+def check_user(record, marker, marker_id):
+    if not shape(record, ["id", "text", "time", "type"]):
+        return "user-fields"
+    if not check_time(record.get("time")):
+        return "user-time"
+    # D3 admission rules, not a message-id prefix: a valid admitted ID of ANY characters in the approved set is
+    # accepted here. An unapproved character is its own refusal; a well-formed but nonmatching ID is a different one.
+    message_id = record.get("id")
+    if not isinstance(message_id, str) or not 1 <= len(message_id) <= 64 or any(char not in ID_ALLOWED for char in message_id):
+        return "user-foreign-id"
+    if message_id != marker_id:
+        return "user-id"
+    if not isinstance(record.get("text"), str) or record["text"] != marker:
+        return "user-text"
+    return ""
+
+def _main():
+    args = sys.argv[1:5]
+    if len(args) != 4:
+        return emit("ERR arguments")
+    stop, marker, marker_id, user_type = args
+    raw = sys.stdin.buffer.read(65537)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if len(raw) > 65536:
+        return emit("ERR arguments")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return emit("ERR arguments")
+    if not isinstance(document, dict) or not isinstance(document.get("data"), list):
+        return emit("ERR envelope")
+    records = document["data"]
+    count = len(records)
+    if count == 0:
+        return emit("OK pending")
+    if count > 2:
+        return emit("ERR count")
+    if not all(isinstance(record, dict) for record in records):
+        return emit("ERR record")
+    if count == 1:
+        record = records[0]
+        if record.get("type") == user_type:
+            factor = check_user(record, marker, marker_id)
+            return emit("ERR " + factor) if factor else emit("OK pending")
+        if record.get("type") == "idle":
+            return emit("ERR idle-only")
+        return emit("ERR type")
+    newest, oldest = records
+    if newest.get("type") != "idle" or oldest.get("type") != user_type:
+        return emit("ERR order")
+    factor = check_idle(newest, stop)
+    if factor:
+        return emit("ERR " + factor)
+    factor = check_user(oldest, marker, marker_id)
+    if factor:
+        return emit("ERR " + factor)
+    return emit("OK terminal")
+
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return emit("ERR arguments")
+
+sys.exit(main())
+'
+v2r_warmup_readback_reason() { # token -> prints the exact named refusal sentence for that one factor
+  case "${1:-}" in
+    envelope) printf '%s' "the warm-up message readback is not an object with a data array" ;;
+    count) printf '%s' "the warm-up message readback does not carry exactly the terminal record count" ;;
+    order) printf '%s' "the warm-up message readback records are not newest idle followed by the prompt's user record" ;;
+    record) printf '%s' "the warm-up message readback carries a record that is not an object" ;;
+    type) printf '%s' "the warm-up message readback record type is not the recorded idle or user type" ;;
+    idle-only) printf '%s' "the warm-up message readback carries an idle record without its prompt user record" ;;
+    idle-fields) printf '%s' "the warm-up terminal record does not carry the recorded idle fields" ;;
+    idle-time) printf '%s' "the warm-up terminal record does not carry the recorded time object" ;;
+    idle-id) printf '%s' "the warm-up terminal record does not carry a usable message id" ;;
+    idle-outcome) printf '%s' 'the warm-up terminal record outcome is not "failed"' ;;
+    idle-error) printf '%s' "the warm-up terminal record does not carry the recorded error object" ;;
+    idle-error-type) printf '%s' 'the warm-up terminal record error type is not "unknown"' ;;
+    idle-error-message) printf '%s' "the warm-up terminal record error message is not the warm-up stop literal" ;;
+    user-fields) printf '%s' "the warm-up user record does not carry the recorded user fields" ;;
+    user-time) printf '%s' "the warm-up user record does not carry the recorded time object" ;;
+    user-foreign-id) printf '%s' "the warm-up user record id is not a recorded message id shape" ;;
+    user-id) printf '%s' "the warm-up user record id is not the prompt admission message id" ;;
+    user-text) printf '%s' "the warm-up user record does not carry the exact marker" ;;
+    *) printf '%s' "the warm-up message readback is not the recorded shape" ;;
+  esac
+}
+v2r_warmup_wait() { # python deadlineAbs seconds -> 0 after ONE bounded wait, 1 with V2R_WARMUP_ERROR on expiry
+  local python="${1:-}" deadline="${2:-}" seconds="${3:-1}" raw=""
+  [[ -n "$python" && -n "$deadline" && "$seconds" != *[!0-9]* ]] || return 1
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_CLOCK" wait "$deadline" "$seconds")" || {
+    case "$raw" in
+      12) V2R_WARMUP_ERROR="the reviewer warm-up deadline expired during the readback wait; no further readback was issued"; return 1 ;;
+      11) V2R_WARMUP_ERROR="the reviewer warm-up deadline expired before the readback wait"; return 1 ;;
+      *) return 1 ;;
+    esac
+  }
+  [[ "$raw" == "0" ]]
+}
 #
 # One ABSOLUTE deadline is produced by the pinned interpreter before the first request and handed to every transport
 # call; the driver re-checks the same clock after every call as a second net, and no success or later request can follow
 # a refusal. No guessed fallback path, no plain-text body, no "any non-2xx" and no "any 404".
-V2R_WARMUP_SEAM_REFUSAL="the warm-up stop proof and cleanup are not wired in this unit: an admission is not stop evidence"
+V2R_WARMUP_SEAM_REFUSAL="the warm-up cleanup is not wired in this unit: the stop is proven and no DELETE is issued"
 v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDir deadlineSeconds location startID password manifestSha256 version username
   local python="${1:-}" origin="${2:-}" agent="${3:-}" model="${4:-}" title="${5:-}" marker="${6:-}" stop="${7:-}"
   local warmup_dir="${8:-}" budget="${9:-0}" location="${10:-}" start_id="${11:-}"
@@ -1140,10 +1330,64 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
   }
   V2R_WARMUP_MARKER_ID="$marker_id"
 
-  # The 2b seam. The admission is captured but it is not stop evidence and this unit wires no cleanup, so the run
-  # refuses HERE through the ordinary failure terminal -- no DELETE, no absence read, no ready.json. The refusal is a
-  # FAILURE, not success: no later request and no publication can follow it. 4c-3a continues from this point.
-  V2R_WARMUP_ERROR="$V2R_WARMUP_SEAM_REFUSAL"
+  # The 3a readback. The admission is NOT stop evidence: only a terminal page proves the reviewer stopped. Every page is
+  # the SAME helper against the SAME absolute instant, at `?limit=3` with NO cursor. A refusal is final: exactly one
+  # readback per refusal, no retry, no second prompt, no DELETE. Aggregate bytes are charged on what was RECEIVED BEFORE
+  # the body is converted or parsed; status and the data-array envelope are checked BEFORE any record classification.
+  local attempt=1 readbacks=0 remaining_bytes="$V2R_WIRE_MESSAGE_AGGREGATE_BYTES" token=""
+  while (( attempt <= V2R_WIRE_MESSAGE_ATTEMPTS )); do
+    v2r_warmup_deadline_check "$python" "$deadline_abs" "readback" 0 || return 1
+    # The remaining allowance is handed to the SAME helper, which charges it after framing and BEFORE decoding.
+    v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session$V2R_WIRE_MESSAGE_PATH$V2R_WIRE_MESSAGE_QUERY" "" \
+      "$username" "$deadline_abs" "readback" "$remaining_bytes" <<<"$password" || {
+      v2r_warmup_http_failure "the warm-up message readback transport failed"; return 1;
+    }
+    v2r_warmup_deadline_check "$python" "$deadline_abs" "readback" 1 || return 1
+    readbacks=$((readbacks + 1))
+    [[ "$V2R_HTTP_BYTES" != *[!0-9]* ]] || {
+      V2R_WARMUP_ERROR="the warm-up message readback carries no usable received byte count"
+      return 1
+    }
+    # The helper has already refused any response larger than this allowance before converting it, so the remaining
+    # bytes are safe to subtract here; the aggregate refusal keeps its one named sentence in the helper's reason map.
+    remaining_bytes=$((remaining_bytes - V2R_HTTP_BYTES))
+    [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_MESSAGE_STATUS" ]] || {
+      V2R_WARMUP_ERROR="the warm-up message readback did not answer $V2R_WIRE_MESSAGE_STATUS"
+      return 1
+    }
+    # The classifier writes ONE token and exits nonzero for every refusal; capture the token FIRST, never overwrite it
+    # with a generic argument token just because the exit status was nonzero.
+    local token_raw=""
+    token_raw="$("$python" -I -S -B -c "$Q178_WARMUP_JSON_READBACK" "$stop" "$marker" "$marker_id" \
+      "user" <<<"$V2R_HTTP_BODY")" || :
+    token="${token_raw%%$'\n'*}"
+    [[ -n "$token" ]] || token="ERR arguments"
+    case "$token" in
+      "OK terminal")
+        # The stop is proven. The 3a seam follows IMMEDIATELY: no DELETE, no absence read, no publication, and no
+        # further readback of any kind. The refusal is a FAILURE; 4c-3b wires the cleanup and the publication.
+        V2R_WARMUP_ERROR="$V2R_WARMUP_SEAM_REFUSAL"
+        return 1
+        ;;
+      "OK pending")
+        if (( readbacks >= V2R_WIRE_MESSAGE_ATTEMPTS )); then
+          V2R_WARMUP_ERROR="the warm-up message readback did not reach a terminal record within 20 attempts"
+          return 1
+        fi
+        v2r_warmup_wait "$python" "$deadline_abs" "$V2R_WIRE_MESSAGE_WAIT_SECONDS" || return 1
+        ;;
+      ERR*)
+        V2R_WARMUP_ERROR="$(v2r_warmup_readback_reason "${token#ERR }")"
+        return 1
+        ;;
+      *)
+        V2R_WARMUP_ERROR="$(v2r_warmup_readback_reason "")"
+        return 1
+        ;;
+    esac
+    attempt=$((attempt + 1))
+  done
+  V2R_WARMUP_ERROR="$(v2r_warmup_readback_reason "")"
   return 1
 }
 

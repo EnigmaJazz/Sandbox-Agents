@@ -62,6 +62,20 @@ BIND = ('{"data":{"agent":"' + STUB_AGENT + '","cost":0,"id":"' + SESSION + '",'
         '"model":' + STUB_MODEL_JSON + ','
         '"permissions":[{"action":"*","effect":"deny","resource":"*"}],"projectID":"proj_warmup",'
         '"time":{"created":0,"updated":0},"title":"' + STUB_TITLE + '","tokens":{}}}').encode()
+# S0e-w2 readback. The RECORDED ids, timestamps and cursor tokens are in the fixture's measured section; the double uses
+# its OWN reduced ids (the user id follows the admission id) and null cursors, listed there as ADAPTATION. The cursor
+# never read by the driver, so a null cursor is the accepted control and a bad cursor can never decide a verdict.
+MESSAGE = "/api/session/" + SESSION + "/message?limit=3"
+IDLE = ('{"id":"msg_warmup-2","time":{"created":1796231703087},"type":"idle","outcome":"failed",'
+        '"error":{"type":"unknown","message":"' + STOP + '"}}')
+USER = ('{"id":"msg_warmup-1","time":{"created":1796231702081},"text":"' + MARKER + '","type":"user"}')
+CURSOR = ',"cursor":{"previous":null,"next":null}'
+message_calls = [0]
+def terminal_page(idle, user):
+    return ('{"data":[' + idle + ',' + user + ']' + CURSOR + '}').encode()
+TERMINAL = terminal_page(IDLE, USER)
+PENDING_EMPTY = ('{"data":[]' + CURSOR + '}').encode()
+PENDING_USER = ('{"data":[' + USER + ']' + CURSOR + '}').encode()
 # B2: the server records the NAMES (never the values) of the environment it was handed, so the harness can prove a
 # credential slot is absent without ever printing it.
 with open(log_path + ".env", "w", encoding="utf-8") as envlog:
@@ -145,9 +159,9 @@ class H(BaseHTTPRequestHandler):
         elif self.command == "POST" and self.path == prompt:
             # S2A-4c-2b: the old 500 stop reply is GONE (it would refuse the measured 200). prompt/ok serve the
             # recorded admission; each admission-* mode changes exactly one field or the status so D8 can name it.
-            if mode in ("prompt", "ok", "hold-bind"):
+            if mode in ("prompt", "ok", "hold-bind") or mode.startswith("message-") or mode.startswith("pending-"):
                 # hold-bind holds the BIND gate for the lock/signal rows; once released it must still serve the measured
-                # admission. The old 500 stop reply here is what cut those rows short before the 2b seam.
+                # admission. Every 3a readback mode still needs this ONE admission before it reaches /message.
                 status, payload = 200, ADMISSION
             elif mode == "admission-session":
                 status, payload = 200, ADMISSION.replace(b'"sessionID":"ses_warmup-1"', b'"sessionID":"ses_other"')
@@ -167,6 +181,54 @@ class H(BaseHTTPRequestHandler):
                 status, payload = 500, ('{"message":"' + STOP + '"}').encode()
                 if mode == "short":
                     extra = 4096
+        elif self.command == "GET" and self.path == MESSAGE:
+            # S2A-4c-3a: the authenticated readback page. In request order the test can prove how many readbacks ran,
+            # and every response below still carries a valid Basic verdict (the credential is never the discriminator).
+            call = message_calls[0]
+            message_calls[0] += 1
+            status, payload = 200, TERMINAL
+            if mode == "pending-empty" or (mode == "pending-then-terminal" and call == 0):
+                payload = PENDING_EMPTY
+            elif mode == "pending-user" or (mode == "pending-user-then-terminal" and call == 0):
+                payload = PENDING_USER
+            elif mode == "pending-bound":
+                payload = PENDING_EMPTY
+            elif mode == "message-3":
+                payload = ('{"data":[' + USER + ',' + USER + ',' + IDLE + ']' + CURSOR + '}').encode()
+            elif mode == "message-idle-only":
+                payload = ('{"data":[' + IDLE + ']' + CURSOR + '}').encode()
+            elif mode == "message-idle-outcome":
+                payload = terminal_page(IDLE.replace('"outcome":"failed"', '"outcome":"succeeded"'), USER)
+            elif mode == "message-idle-error-type":
+                payload = terminal_page(IDLE.replace('"type":"unknown"', '"type":"other"'), USER)
+            elif mode == "message-idle-error-message":
+                payload = terminal_page(IDLE.replace('"' + STOP + '"', '"' + STOP + 'x"'), USER)
+            elif mode == "message-user-text":
+                payload = terminal_page(IDLE, USER.replace('"text":"' + MARKER + '"', '"text":"other marker"'))
+            elif mode == "message-user-id":
+                payload = terminal_page(IDLE, USER.replace('"id":"msg_warmup-1"', '"id":"msg_warmup-2"'))
+            elif mode == "message-user-foreign-id":
+                payload = terminal_page(IDLE, USER.replace('"id":"msg_warmup-1"', '"id":"foreign id"'))
+            elif mode == "message-non200-pending":
+                status, payload = 500, PENDING_EMPTY
+            elif mode == "message-non200-terminal":
+                status, payload = 500, TERMINAL
+            elif mode == "message-missing-data":
+                payload = ('{"cursor":{"previous":null,"next":null}}').encode()
+            elif mode == "message-data-not-array":
+                payload = ('{"data":{},"cursor":{"previous":null,"next":null}}').encode()
+            elif mode == "message-overflow":
+                # Individually valid pages (under the 64 KiB cap) whose RECEIVED bytes exceed the aggregate cap.
+                payload = ('{"data":[],"pad":"' + "x" * 60000 + '"}').encode()
+            elif mode == "message-overflow-invalid":
+                # The fifth page is invalid UTF-8 as well as over-budget: only a charge BEFORE decode can name the cap.
+                payload = ('{"data":[],"pad":"' + "x" * 60000 + '"}').encode() if call < 4 else b"\\xff" * 60000
+            elif mode == "message-short":
+                extra = 4096
+            elif mode == "message-pending-slow":
+                import time as _t
+                _t.sleep(2.2)
+                payload = PENDING_EMPTY
         elif self.command == "DELETE" and self.path == session:
             status, payload = 204, b""
         self.send_response(status)
@@ -250,7 +312,7 @@ function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> }
  * the 2b sentence here, the 3a sentence in 4c-3a, and — restored in 4c-3b — the publication refusal
  * `no S2a readiness record is published`.
  */
-const WARMUP_SEAM = "the warm-up stop proof and cleanup are not wired in this unit: an admission is not stop evidence";
+const WARMUP_SEAM = "the warm-up cleanup is not wired in this unit: the stop is proven and no DELETE is issued";
 
 /**
  * 3b seam-aware: a serve-path SUCCESS control ends in the ONE current-unit seam refusal. Asserting the code alone cannot
@@ -1248,7 +1310,7 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info";
+  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
 } = {}): Fixture {
@@ -8783,17 +8845,31 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
     return JSON.stringify({ data });
   };
 
-  /** The 4c-2b wire prefix in REQUEST ORDER: info, the create at `data.id`, the pre-prompt bind, then ONE admission. */
+  /** The 4c-2b wire prefix in REQUEST ORDER: info, create, bind, ONE admission, then the terminal readback page. */
   const admission = (over: Record<string, unknown> = {}) => {
     const data: Record<string, unknown> = { id: "msg_warmup-1", sessionID: SESSION, type: "user", payload: { text: MARKER } };
     Object.assign(data, over);
     return JSON.stringify({ data, delivery: "steer" });
   };
-  const wirePrefix = (root: Root, createBody = `{"data":{"id":"${SESSION}"}}`, bind = bindBody(root), prompt = admission()): Array<[string, string, string]> => [
+  /** S0e-w2 recorded records, with the harness's reduced ids/timestamps (ADAPTATION listed in the fixture). */
+  const idleRecord = (over: Record<string, unknown> = {}) => ({
+    id: "msg_warmup-2", time: { created: 1796231703087 }, type: "idle", outcome: "failed",
+    error: { type: "unknown", message: STOP }, ...over,
+  });
+  const userRecord = (over: Record<string, unknown> = {}) => ({
+    id: "msg_warmup-1", time: { created: 1796231702081 }, text: MARKER, type: "user", ...over,
+  });
+  const messagePage = (records: unknown[], cursor: unknown = { previous: null, next: null }) => JSON.stringify({ data: records, cursor });
+  const terminalBody = (idle: unknown = idleRecord(), user: unknown = userRecord()) => messagePage([idle, user]);
+  const pendingEmptyBody = () => messagePage([]);
+  const pendingUserBody = (user: unknown = userRecord()) => messagePage([user]);
+  const MESSAGE_PATH = `/api/session/${SESSION}/message?limit=3`;
+  const wirePrefix = (root: Root, createBody = `{"data":{"id":"${SESSION}"}}`, bind = bindBody(root), prompt = admission(), message = terminalBody()): Array<[string, string, string]> => [
     ["GET /api/info", "200", `{"version":"${VERSION}"}`],
     ["POST /api/session", "200", createBody],
     [`GET /api/session/${SESSION}`, "200", bind],
     [`POST /api/session/${SESSION}/prompt`, "200", prompt],
+    [`GET ${MESSAGE_PATH}`, "200", message],
   ];
 
   /**
@@ -9477,12 +9553,13 @@ server.serve_forever()
   test("D1 (RED, method: base prefix — the base reads a top-level `id`, so `{\"data\":{\"id\":...}}` is \"no usable session ID\"): create positive at `data.id`, the bind GET follows, and the request carries no `parentID` key", () => {
     const root = libraryRoot("d1");
     const r = scripted(root, "d1", answers(...wirePrefix(root)));
-    // The sequence ENDS after the bind: this unit sends no prompt, no readback, no DELETE and no absence read.
+    // The sequence ENDS at the terminal readback: this unit sends no DELETE and no absence read.
     expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
       `GET /api/session/${SESSION}`,
       `POST /api/session/${SESSION}/prompt`,
+      `GET ${MESSAGE_PATH}`,
     ]);
     expectDriverSeam(r);
     // The ID really came from `data.id`: it is what the bind path names.
@@ -9551,6 +9628,7 @@ server.serve_forever()
       "/api/session:ABSENT",
       `/api/session/${SESSION}:ABSENT`,
       `/api/session/${SESSION}/prompt:PRESENT`,
+      `${MESSAGE_PATH}:PRESENT`,
     ]);
     // The publish happens AFTER the bind: by the time the run refuses at the seam the binding is PRESENT.
     expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
@@ -9634,13 +9712,14 @@ server.serve_forever()
     // The EXACT sentence, through the driver's own error slot.
     expect(r.error).toBe(WARMUP_SEAM);
     expect(r.rc).not.toBe("0");
-    // The sequence ENDS at the ONE admitted prompt: no readback, no DELETE, no absence read. (The bind and the later
-    // absence read share `GET /api/session/{id}`, so the COUNT proves only one such GET happened.)
+    // The sequence ENDS at the ONE terminal readback: no further readback, no DELETE, no absence read. (The bind and
+    // the later absence read share `GET /api/session/{id}`, so the COUNT proves only one such GET happened.)
     expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
       `GET /api/session/${SESSION}`,
       `POST /api/session/${SESSION}/prompt`,
+      `GET ${MESSAGE_PATH}`,
     ]);
     expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
     expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
@@ -9926,9 +10005,10 @@ server.serve_forever()
       // The bind route carries the binding-presence oracle: the publish must NOT have happened yet.
       { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root), checkBinding: true },
       { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: `{"data":{"id":"msg_warmup-1","sessionID":"${SESSION}","type":"user","payload":{"text":"${MARKER}"}},"delivery":"steer"}` },
+      { method: "GET", path: MESSAGE_PATH, status: 200, body: terminalBody() },
     ], body);
     const wire = wireOf(root, "b1");
-    // The THREE-request sequence really RAN: asserting only the wire rows cannot catch a driver that finished every
+    // The full sequence really RAN: asserting only the wire rows cannot catch a driver that finished every
     // request and then failed. This unit ends at the seam, so the shell result is the exact seam refusal.
     expectDriverSeam({ rc: /^RC=(.*)$/m.exec(result.out)?.[1] ?? "", error: /^ERROR=(.*)$/m.exec(result.out)?.[1] ?? "" });
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
@@ -9936,10 +10016,11 @@ server.serve_forever()
       "POST /api/session",
       `GET /api/session/${SESSION}`,
       `POST /api/session/${SESSION}/prompt`,
+      `GET ${MESSAGE_PATH}`,
     ]);
     // EVERY request is authenticated with Basic and with the expected value: the independent derivation agrees.
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH"]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
     expect(EXPECTED_AUTH.startsWith("Basic ")).toBe(true);
     // B1: the two POSTs carried their ACTUAL JSON bodies, framed by Content-Length — not merely the right endpoints.
     const bodies = wire.map((row) => row[6] ?? "");
@@ -10134,9 +10215,10 @@ server.serve_forever()
       "POST /api/session",
       "GET /api/session/ses_warmup-1",
       "POST /api/session/ses_warmup-1/prompt",
+      "GET /api/session/ses_warmup-1/message?limit=3",
     ]);
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH"]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
     // D3 at the serve level: the publish happens AFTER the bind answered, so the bind row reports ABSENT.
     expect(wire[2]![4]).toBe("ABSENT");
     // The 2b seam is BEFORE any DELETE and before any absence read: no later request of either kind is observable.
@@ -10529,6 +10611,7 @@ server.serve_forever()
       { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
       { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(controlRoot) },
       { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: `{"data":{"id":"msg_warmup-1","sessionID":"${SESSION}","type":"user","payload":{"text":"${MARKER}"}},"delivery":"steer"}` },
+      { method: "GET", path: MESSAGE_PATH, status: 200, body: terminalBody() },
     ], controlBody);
     // The complete create is ACCEPTED, the bind GET follows, and the run reaches this unit's seam.
     expect(control.out).toContain(`ERROR=${WARMUP_SEAM}`);
@@ -10566,9 +10649,10 @@ server.serve_forever()
     const complete = await withLoopback(control, "carrypromptc", [
       ...prefix(control),
       { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 200, body: admissionBody },
+      { method: "GET", path: MESSAGE_PATH, status: 200, body: terminalBody() },
     ], driverBody(control));
     expect(complete.out).toContain(`ERROR=${WARMUP_SEAM}`);
-    expect(wireOf(control, "carrypromptc")).toHaveLength(4);
+    expect(wireOf(control, "carrypromptc")).toHaveLength(5);
   });
 
   test("pins the transport, the library boundary and the unwired version producer", () => {
@@ -10732,6 +10816,7 @@ server.serve_forever()
     const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info", "POST /api/session", "GET /api/session/ses_warmup-1", "POST /api/session/ses_warmup-1/prompt",
+      "GET /api/session/ses_warmup-1/message?limit=3",
     ]);
     expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
     expect(wire.filter(([method, path]) => method === "GET" && path === "/api/session/ses_warmup-1")).toHaveLength(1);
@@ -11031,6 +11116,235 @@ server.serve_forever()
     expect(text.out).toContain("RC=1");
     expect(text.out).toContain("ERROR=the authenticated /api/info probe did not answer 200");
     expect(text.out).not.toContain("deadline expired");
+  });
+  // ── S2A-4c-3a: readback acceptance, pending, the wait, the bytes and the message stub ───────────────────────────────
+  /** The prefix ends at the admission; every page row after it is `?limit=3` with NO cursor. */
+  const rb = (root: Root, name: string, pages: Array<[string, string]>) =>
+    scripted(root, name, answers(...wirePrefix(root).slice(0, 4),
+      ...pages.map(([status, body]): [string, string, string] => [`GET ${MESSAGE_PATH}`, status, body])));
+  const readbacksOf = (requests: string[][]) => requests.filter(([method, path]) => method === "GET" && path === MESSAGE_PATH);
+  const promptsOf = (requests: string[][]) => count(requests, "POST", `/api/session/${SESSION}/prompt`);
+  const wireOfStub = (f: ReturnType<typeof fixture>) =>
+    readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").filter((line) => line.length > 0).map((line) => line.split("|"));
+
+  test("S2A-4c-3a/S1: a terminal page at ?limit=3 is accepted with exact newest-first fields and the 3a seam", () => {
+    const root = libraryRoot("3a-s1");
+    const r = rb(root, "3a-s1", [["200", terminalBody()]]);
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe(WARMUP_SEAM); // the ONE per-unit sentence, not another exit-8 path
+    expect(readbacksOf(r.requests)).toHaveLength(1); // no readback after the seam
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(r.markerId).toBe("msg_warmup-1");
+    expect(r.session).toBe(SESSION);
+    const page = JSON.parse(terminalBody());
+    expect(page.data.map((record: any) => record.type)).toEqual(["idle", "user"]); // newest first
+    expect(page.data[0].error.message).toBe(STOP);
+    expect(page.data[1].id).toBe(r.markerId); // correlation with the prompt admission
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/S2: a reversed two-record array is refused by name, once, with no DELETE", () => {
+    const root = libraryRoot("3a-s2");
+    const r = rb(root, "3a-s2", [["200", terminalBody(userRecord(), idleRecord())]]);
+    expect(r.error).toMatch(/not newest idle followed by the prompt's user record/);
+    expect(readbacksOf(r.requests)).toHaveLength(1);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/S3: three records and a one-record idle list each refuse by their own name", () => {
+    const cases: Array<[string, string, RegExp]> = [
+      ["three-records", messagePage([idleRecord(), userRecord(), userRecord()]), /exactly the terminal record count/],
+      ["idle-only", messagePage([idleRecord()]), /idle record without its prompt user record/],
+    ];
+    for (const [label, body, cause] of cases) {
+      const root = libraryRoot(`3a-s3-${label}`);
+      const r = rb(root, `3a-s3-${label}`, [["200", body]]);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${readbacksOf(r.requests).length}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("S2A-4c-3a/S4: each wrong idle field names its own refusal, once, with no DELETE", () => {
+    const cases: Array<[string, unknown, RegExp]> = [
+      ["outcome", idleRecord({ outcome: "succeeded" }), /outcome is not "failed"/],
+      ["error-type", idleRecord({ error: { type: "other", message: STOP } }), /error type is not "unknown"/],
+      ["one-byte", idleRecord({ error: { type: "unknown", message: STOP + "x" } }), /error message is not the warm-up stop literal/],
+      ["trailing-newline", idleRecord({ error: { type: "unknown", message: STOP + "\n" } }), /error message is not the warm-up stop literal/],
+      ["leading-space", idleRecord({ error: { type: "unknown", message: " " + STOP } }), /error message is not the warm-up stop literal/],
+    ];
+    for (const [label, idle, cause] of cases) {
+      const root = libraryRoot(`3a-s4-${label}`);
+      const r = rb(root, `3a-s4-${label}`, [["200", terminalBody(idle)]]);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${readbacksOf(r.requests).length}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("S2A-4c-3a/S5: wrong user text, a non-admission id and a foreign id each name their factor", () => {
+    const cases: Array<[string, unknown, RegExp]> = [
+      ["text", userRecord({ text: "other marker" }), /user record does not carry the exact marker/],
+      ["id", userRecord({ id: "msg_warmup-2" }), /id is not the prompt admission message id/],
+      ["foreign", userRecord({ id: "foreign id" }), /id is not a recorded message id shape/],
+    ];
+    for (const [label, user, cause] of cases) {
+      const root = libraryRoot(`3a-s5-${label}`);
+      const r = rb(root, `3a-s5-${label}`, [["200", terminalBody(idleRecord(), user)]]);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${readbacksOf(r.requests).length}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("S2A-4c-3a/S6: pending [] then terminal takes exactly two readbacks and ONE prompt", () => {
+    const root = libraryRoot("3a-s6");
+    const r = rb(root, "3a-s6", [["200", pendingEmptyBody()], ["200", terminalBody()]]);
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(readbacksOf(r.requests)).toHaveLength(2);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/S7: pending [user] then terminal takes two or more readbacks and ONE prompt", () => {
+    const root = libraryRoot("3a-s7");
+    const r = rb(root, "3a-s7", [["200", pendingUserBody()], ["200", pendingUserBody()], ["200", terminalBody()]]);
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(readbacksOf(r.requests).length).toBeGreaterThanOrEqual(2);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/S8: pending to the bound issues exactly 20 readbacks, ONE prompt, and the exhaustion sentence", () => {
+    const root = libraryRoot("3a-s8");
+    const r = rb(root, "3a-s8", Array.from({ length: 20 }, () => ["200", pendingEmptyBody()] as [string, string]));
+    expect(r.error).toMatch(/did not reach a terminal record within 20 attempts/);
+    expect(readbacksOf(r.requests)).toHaveLength(20);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  }, 40000);
+
+  test("S2A-4c-3a/S9: a short body at /message is one framing refusal, no retry and no DELETE", () => {
+    const f = fixture("serve-3a-short", { serveStubMode: "message-short" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the warm-up message readback transport failed");
+    const wire = wireOfStub(f);
+    expect(wire.filter(([method, path]) => method === "GET" && path!.startsWith("/api/session/ses_warmup-1/message"))).toHaveLength(1);
+    expect(wire.filter(([method, path]) => method === "POST" && path!.endsWith("/prompt"))).toHaveLength(1);
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
+    expect(wire.every(([, , scheme, verdict]) => scheme === "Basic" && verdict === "MATCH")).toBe(true);
+  });
+
+  test("S2A-4c-3a/T2: a pending wait crossing the absolute instant names the wait phase and issues no further readback", () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const mutated = source.replace('"$V2R_WARMUP_DEADLINE_SECONDS"', '"3"');
+    expect(mutated).not.toBe(source); // positive control: the one-factor budget mutation applied
+    const copy = repoCopyWith("3a-t2", mutated, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
+    const bound = createHash("sha256").update(mutated).digest("hex");
+    const f = fixture("serve-3a-wait", { serveStubMode: "message-pending-slow", manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; } });
+    const r = launch(f, {}, [], copy);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the reviewer warm-up deadline expired during the readback wait");
+    expect(r.err).not.toContain(WARMUP_SEAM);
+    const wire = wireOfStub(f);
+    expect(wire.filter(([method, path]) => method === "GET" && path!.startsWith("/api/session/ses_warmup-1/message"))).toHaveLength(1);
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
+  }, 30000);
+
+  test("S2A-4c-3a/S14a-b: a non-200 with a valid body refuses immediately, once, with no DELETE", () => {
+    for (const mode of ["message-non200-pending", "message-non200-terminal"] as const) {
+      const f = fixture(`serve-3a-${mode}`, { serveStubMode: mode });
+      const r = launch(f);
+      expect(`${mode}:${r.code}`).toBe(`${mode}:8`);
+      expect(`${mode}:${/did not answer 200/.test(r.err)}`).toBe(`${mode}:true`);
+      const wire = wireOfStub(f);
+      expect(`${mode}:${wire.filter(([method, path]) => method === "GET" && path!.startsWith("/api/session/ses_warmup-1/message")).length}`).toBe(`${mode}:1`);
+      expect(`${mode}:${wire.filter(([method]) => method === "DELETE").length}`).toBe(`${mode}:0`);
+    }
+  });
+
+  test("S2A-4c-3a/S14c-d: a 200 without an array data envelope refuses by name, once", () => {
+    const cases: Array<[string, string, RegExp]> = [
+      ["missing", messagePage([]).replace('"data":[]', '"cursor":{"previous":null,"next":null}'), /not an object with a data array/],
+      ["not-array", messagePage({}), /not an object with a data array/],
+    ];
+    for (const [label, body, cause] of cases) {
+      const root = libraryRoot(`3a-s14-${label}`);
+      const r = rb(root, `3a-s14-${label}`, [["200", body]]);
+      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      expect(`${label}:${readbacksOf(r.requests).length}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+    }
+  });
+
+  test("S2A-4c-3a/S14e: the status check is a plain 200 equality, never a 401 special case", () => {
+    const source = readFileSync(LAUNCHER, "utf8");
+    const loop = source.slice(source.indexOf("The 3a readback"), source.indexOf("attempt=$((attempt + 1))"));
+    expect(loop.length).toBeGreaterThan(0); // positive control: the readback block was located
+    expect(loop).toContain('"$V2R_HTTP_STATUS" == "$V2R_WIRE_MESSAGE_STATUS"');
+    expect(loop).not.toContain("401");
+    // Control: the refusal is exercised with a NON-401 non-2xx (S14a/b), so nothing can pass by isolating 401.
+    expect(loop).toContain("did not answer");
+  });
+
+  test("S2A-4c-3a/S14f: a correct two-record page with a null cursor is accepted", () => {
+    const root = libraryRoot("3a-s14f");
+    const r = rb(root, "3a-s14f", [["200", messagePage([idleRecord(), userRecord()], null)]]);
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(readbacksOf(r.requests)).toHaveLength(1);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/S12: the aggregate cap is charged on received bytes by the REAL transport", () => {
+    const f = fixture("serve-3a-s12-real", { serveStubMode: "message-overflow" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the warm-up message readbacks exceeded the 262144-byte aggregate received-byte cap");
+    const wire = wireOfStub(f);
+    expect(wire.filter(([method, path]) => method === "GET" && path!.startsWith("/api/session/ses_warmup-1/message"))).toHaveLength(5);
+    expect(wire.filter(([method, path]) => method === "POST" && path!.endsWith("/prompt"))).toHaveLength(1);
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
+  }, 20000);
+
+  test("S2A-4c-3a/S12-order: the over-budget body is refused BEFORE it is decoded or parsed", () => {
+    // The fifth page would fail UTF-8 decoding (code 6) if the helper converted first. The named AGGREGATE refusal
+    // through this REAL transport is the only way to pass, so this row proves the charge precedes conversion.
+    const f = fixture("serve-3a-s12-order", { serveStubMode: "message-overflow-invalid" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("the warm-up message readbacks exceeded the 262144-byte aggregate received-byte cap");
+    expect(r.err).not.toContain("the warm-up HTTP transport refused the response (code 6)");
+    const wire = wireOfStub(f);
+    expect(wire.filter(([method, path]) => method === "GET" && path!.startsWith("/api/session/ses_warmup-1/message"))).toHaveLength(5);
+    expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(0);
+  }, 20000);
+
+  test("S2A-4c-3a/R1-2: a valid admitted id without msg_ is accepted on pending and terminal pages", () => {
+    const root = libraryRoot("3a-r1-2");
+    const id = "warmup-1"; // D3 shape: 1-64 chars from the approved set; deliberately no msg_ prefix
+    const r = scripted(root, "3a-r1-2", answers(
+      ...wirePrefix(root).slice(0, 3),
+      [`POST /api/session/${SESSION}/prompt`, "200", admission({ id })],
+      [`GET ${MESSAGE_PATH}`, "200", pendingUserBody(userRecord({ id }))],
+      [`GET ${MESSAGE_PATH}`, "200", terminalBody(idleRecord(), userRecord({ id }))],
+    ));
+    expect(r.markerId).toBe(id);
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(readbacksOf(r.requests)).toHaveLength(2);
+    expect(promptsOf(r.requests)).toBe(1);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+  });
+
+  test("S2A-4c-3a/R1-3: the fixture marks ?limit=3 as policy and cites the w22 capture", () => {
+    const doc = JSON.parse(readFileSync(join(ROOT, "broker/tests/fixtures/q178-warmup-wire-v1.json"), "utf8"));
+    expect(doc.message.request.policy).toBe(true);
+    expect(doc.message.admission.capture).toBe("w22-delay1s-prompt.json");
+    // Recorded values are untouched: the two-record terminal page and the 50-byte empty page stay as captured.
+    expect(doc.message.terminal.body.data).toHaveLength(2);
+    expect(doc.message.pendingEmpty.bytes).toBe(50);
   });
 });
 
