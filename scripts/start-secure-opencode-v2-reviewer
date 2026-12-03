@@ -53,13 +53,27 @@
 # caller drops, and the transport receives it on stdin (a here-string is an in-process redirection).
 
 # ── PINNED V2 2.3.2 WIRE SHAPE (the ONLY block that names a status code or a JSON path) ──────────────────────────────
-# The driver accepts exactly these and nothing else: no non-2xx catch-all, no `data.` fallback, no plain-text body, and no
-# second observation route. Each field is compared as a PARSED JSON string by exact byte equality in the pinned
+# The driver accepts exactly these and nothing else: no non-2xx catch-all, no guessed fallback path, no plain-text body,
+# and no second observation route. Each field is compared as a PARSED JSON string by exact byte equality in the pinned
 # interpreter, never as shell-substituted text (command substitution would strip a trailing newline and make a different
-# message compare equal). The single point of correction is the owner activation probe S0e-a: when the owner measures the
-# pinned runtime's real shape, THIS block changes and nothing else does.
+# message compare equal). The single point of correction is the owner activation probe S0e-w / S0e-w2: when the owner
+# measures a different shape, THIS block changes and nothing else does.
 V2R_WIRE_INFO_VERSION_PATH="version"
-V2R_WIRE_CREATE_ID_PATH="id"
+# S0e-w `b-create-bound-omit-permissions.json`: status 200, and the ID sits at `data.id` and NOWHERE else. There is no
+# top-level `id` fallback, so an answer without that one path is an ambiguous create, never a retry signal.
+V2R_WIRE_CREATE_STATUS="200"
+V2R_WIRE_CREATE_ID_PATH="data.id"
+# S0e-w `b-get-bound-omit-permissions.json`, the PRE-PROMPT `GET /api/session/{id}`: status 200, a `data` object with
+# exactly these TEN keys, NO `parentID` key at all, and `permissions` equal to the one-element deny list the create sent.
+# The recorded post-prompt GET adds `outcome` and `time.busy/idle`, so any other key set is an unmeasured shape and
+# refuses instead of being guessed at.
+V2R_WIRE_BIND_STATUS="200"
+V2R_WIRE_BIND_KEYS="agent cost id location model permissions projectID time title tokens"
+V2R_WIRE_BIND_PERMISSION_ACTION="*"
+V2R_WIRE_BIND_PERMISSION_RESOURCE="*"
+V2R_WIRE_BIND_PERMISSION_EFFECT="deny"
+# Prompt, readback, DELETE and absence shapes belong to 4c-2b, 4c-3a and 4c-3b. They are recorded here unchanged so the
+# later units move the driver onto them and touch no other block.
 V2R_WIRE_STOP_STATUS="500"
 V2R_WIRE_STOP_PATH="message"
 V2R_WIRE_ABSENT_STATUS="404"
@@ -91,9 +105,9 @@ v2r_warmup_model_json() { # providerID modelID variant -> prints the "model" obj
 }
 
 # The pinned create body: the fixed non-user title, the exact warm-up agent, the explicit model and the deny-only session
-# permission (the same wildcard pattern-map form the measured reviewer config uses). `parentID` is sent EXPLICITLY as
-# `null` (plan :98–102): the guard refuses any persisted parent, so the create states the contract on the wire instead of
-# relying on an unproven server-side default for an omitted key.
+# permission. `parentID` is OMITTED ENTIRELY (plan D2, S0e-w): the recorded create sends no such key — never `null`, never
+# as `parentID` alongside a separate `permission` map — and the persisted session that comes back has no parent key at
+# all, which is exactly what the bind below requires.
 v2r_warmup_create_json() { # location title agent modelJson -> prints the create body
   local location title agent model
   location="$(v2r_json_literal "${1:-}")" || return 1
@@ -101,8 +115,9 @@ v2r_warmup_create_json() { # location title agent modelJson -> prints the create
   agent="$(v2r_json_literal "${3:-}")" || return 1
   model="${4:-}"
   [[ "$model" == \{*\} ]] || return 1
-  printf '{"agent":%s,"location":{"directory":%s},"model":%s,"parentID":null,"permission":{"*":"deny"},"title":%s}' \
-    "$agent" "$location" "$model" "$title"
+  printf '{"agent":%s,"location":{"directory":%s},"model":%s,"permissions":[{"action":"%s","effect":"%s","resource":"%s"}],"title":%s}' \
+    "$agent" "$location" "$model" \
+    "$V2R_WIRE_BIND_PERMISSION_ACTION" "$V2R_WIRE_BIND_PERMISSION_EFFECT" "$V2R_WIRE_BIND_PERMISSION_RESOURCE" "$title"
 }
 
 # The launcher-written generation binding the plugin authenticates the warm-up session against (plan C4, closed key set).
@@ -335,8 +350,8 @@ v2r_json_string_equals() { # python json dottedPath expected -> 0 only on an exa
 }
 
 # The server-allocated session ID from the PINNED create path, printed on stdout only after its shape is validated. There
-# is deliberately no alternate path and no `data.` fallback: the pinned create answer has exactly one place the ID can be,
-# and an answer without it is an ambiguous create (never a retry signal).
+# is deliberately no alternate path and no second place to look: the pinned create answer has exactly one place the ID can
+# be (`data.id`, S0e-w), and an answer without it is an ambiguous create (never a retry signal).
 Q178_WARMUP_JSON_ID='
 import sys
 ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
@@ -371,6 +386,148 @@ v2r_warmup_session_id() { # python json -> prints the validated session ID from 
   local python="${1:-}" json="${2:-}"
   [[ -n "$json" && ${#json} -le 65536 ]] || return 1
   "$python" -I -S -B -c "$Q178_WARMUP_JSON_ID" "$V2R_WIRE_CREATE_ID_PATH" <<<"$json"
+}
+
+# The persisted BIND (plan D2, S0e-w `b-get-bound-omit-permissions.json`): the pre-prompt `GET /api/session/{id}` is
+# accepted ONLY as `data` carrying exactly the recorded ten keys, with every identity field exact, `parentID` ABSENT as a
+# KEY (a present key refuses even when null), and `permissions` exactly the recorded one-element deny list. It never
+# prints the body and never accepts a second place to look: the tool reports ONE token, and the driver turns that token
+# into its own named refusal, so no shape can pass by being merely absent from a check.
+Q178_WARMUP_JSON_BIND='
+import sys
+
+# The recorded one-element deny list, exactly as the create sent it (S0e-w). Compared by KEY, never by position.
+PERMISSION_KEYS = ("action", "effect", "resource")
+ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+def emit(token):
+    sys.stdout.write(token + "\n")
+    return 0 if token == "OK" else 1
+
+def _main():
+    import json
+    args = sys.argv[1:8]
+    if len(args) != 7:
+        return emit("ERR arguments")
+    keys, want_id, want_location, want_title, want_agent, want_model_json, permission = args
+    expected = [name for name in keys.split(" ") if name]
+    if len(expected) != 10 or len(set(expected)) != 10:
+        return emit("ERR arguments")
+    parts = permission.split("|")
+    if len(parts) != 3:
+        return emit("ERR arguments")
+    try:
+        # The model the create SENT, as its own JSON document: the bind must agree with it key for key, so a variant the
+        # binding does not declare can never be adopted from the server and vice versa.
+        want_model = json.loads(want_model_json)
+    except BaseException:
+        return emit("ERR arguments")
+    if not isinstance(want_model, dict):
+        return emit("ERR arguments")
+    raw = sys.stdin.buffer.read(65537)
+    if len(raw) > 65536:
+        return emit("ERR arguments")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return emit("ERR arguments")
+    if not isinstance(document, dict) or not isinstance(document.get("data"), dict):
+        return emit("ERR keys")
+    data = document["data"]
+    # Key ABSENCE is checked FIRST, before the key set: a `parentID` present as `null` is still a parent key on the wire,
+    # and it must be named as the parent defect rather than folded into the generic key-set refusal.
+    if "parentID" in data:
+        return emit("ERR parent")
+    # EXACT key set: a missing key, an extra key and a reordered set are the same refusal, because the recorded pre-prompt
+    # form is ONE shape and the post-prompt form (which adds `outcome` and `time.busy/idle`) is a different one.
+    if sorted(data.keys()) != sorted(expected):
+        return emit("ERR keys")
+    # The recorded session id is the SAME id the create returned, in the create s id shape.
+    if not isinstance(data.get("id"), str) or data["id"] != want_id:
+        return emit("ERR id")
+    if not 1 <= len(want_id) <= 64 or any(char not in ID_ALLOWED for char in want_id):
+        return emit("ERR id")
+    location = data.get("location")
+    if not isinstance(location, dict) or location.get("directory") != want_location:
+        return emit("ERR location")
+    if data.get("title") != want_title:
+        return emit("ERR title")
+    if data.get("agent") != want_agent:
+        return emit("ERR agent")
+    model = data.get("model")
+    if not isinstance(model, dict) or sorted(model.keys()) != sorted(want_model.keys()):
+        return emit("ERR model")
+    if model.get("providerID") != want_model.get("providerID"):
+        return emit("ERR model-provider")
+    if model.get("id") != want_model.get("id"):
+        return emit("ERR model-id")
+    # The variant FOLLOWS THE CONFIGURED BINDING: present and equal when the binding declares one, and ABSENT (no key at
+    # all) when it does not. Neither branch adopts a server default or a measured constant of its own.
+    if "variant" in want_model:
+        if model.get("variant") != want_model["variant"]:
+            return emit("ERR model-variant")
+    elif "variant" in model:
+        return emit("ERR model-variant")
+    permissions = data.get("permissions")
+    if not isinstance(permissions, list) or len(permissions) != 1 or not isinstance(permissions[0], dict):
+        return emit("ERR permissions")
+    rule = permissions[0]
+    if sorted(rule.keys()) != sorted(PERMISSION_KEYS):
+        return emit("ERR permissions")
+    if [rule["action"], rule["effect"], rule["resource"]] != parts:
+        return emit("ERR permissions")
+    return emit("OK")
+
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return emit("ERR arguments")
+sys.exit(main())
+'
+# The refusal sentences for those tokens. A token with no sentence is reported as the generic malformed bind, so an unknown
+# answer can never be read as agreement.
+v2r_warmup_bind_reason() { # token -> prints the refusal message for that token
+  case "${1:-}" in
+    keys) printf '%s' "the warm-up session bind does not carry the exact recorded pre-prompt key set" ;;
+    parent) printf '%s' "the warm-up session bind carries a parentID key; the measured session has none" ;;
+    id) printf '%s' "the warm-up session bind reports a different session ID" ;;
+    location) printf '%s' "the warm-up session bind reports a different location directory" ;;
+    title) printf '%s' "the warm-up session bind does not carry the warm-up title" ;;
+    agent) printf '%s' "the warm-up session bind reports a different agent" ;;
+    model) printf '%s' "the warm-up session bind does not carry the recorded model" ;;
+    model-provider) printf '%s' "the warm-up session bind reports a different model provider" ;;
+    model-id) printf '%s' "the warm-up session bind reports a different model id" ;;
+    model-variant) printf '%s' "the warm-up session bind does not carry the configured model variant" ;;
+    permissions) printf '%s' "the warm-up session bind does not carry the recorded deny-only permission list" ;;
+    *) printf '%s' "the warm-up session bind is not the recorded shape" ;;
+  esac
+}
+# ONE authenticated bind read, validated by the pinned program. Nothing is printed by the program except its token, and the
+# body never reaches a log. Any refusal is final: the binding is NOT published and the run never prompts.
+v2r_validate_warmup_bind() { # python json sessionID location title agent modelJson -> 0/1, reason in V2R_BIND_ERROR
+  local python="${1:-}" json="${2:-}" session="${3:-}" location="${4:-}" title="${5:-}" agent="${6:-}" model="${7:-}"
+  local permission raw token="" arguments_ok=1
+  V2R_BIND_ERROR=""
+  [[ -n "$python" ]] || { V2R_BIND_ERROR="the warm-up session bind needs the pinned interpreter"; return 1; }
+  [[ -n "$json" && ${#json} -le 65536 ]] || { V2R_BIND_ERROR="the warm-up session bind carries no readable body"; return 1; }
+  # The permission triple is assembled HERE from the pinned block, so the program never parses a shell-controlled list.
+  permission="$V2R_WIRE_BIND_PERMISSION_ACTION|$V2R_WIRE_BIND_PERMISSION_EFFECT|$V2R_WIRE_BIND_PERMISSION_RESOURCE"
+  for value in "$session" "$location" "$title" "$agent"; do
+    [[ -n "$value" ]] || arguments_ok=0
+  done
+  [[ "$model" == \{*\} ]] || arguments_ok=0
+  (( arguments_ok )) || { V2R_BIND_ERROR="the warm-up session bind arguments are incomplete"; return 1; }
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_JSON_BIND" "$V2R_WIRE_BIND_KEYS" "$session" "$location" "$title" \
+    "$agent" "$model" "$permission" <<<"$json")" || {
+    # The interpreter exits non-zero for every refusal, and its ONE token is the reason. An empty or unreadable answer is
+    # the generic refusal rather than an accepted bind.
+    token="${raw%%$'\n'*}"
+    V2R_BIND_ERROR="$(v2r_warmup_bind_reason "${token#ERR }")"
+    return 1
+  }
+  [[ "$raw" == "OK" ]] || { V2R_BIND_ERROR="$(v2r_warmup_bind_reason "")"; return 1; }
+  return 0
 }
 
 # The handoff: ONE framed line and its terminator, read from the caller's descriptor under ONE ABSOLUTE deadline that
@@ -578,15 +735,20 @@ v2r_warmup_version_assignment() { # measuredVersion expectedVersion
   printf 'OPENCODE_V2_REVIEWER_VERSION=%s' "$measured"
 }
 
-# ── The driver: exactly ONE warm-up attempt, no retry of an ambiguous create or prompt, no second prompt ───────────────
-# Order: authenticated /api/info (pinned version) -> ONE create -> binding published BEFORE the prompt -> ONE prompt ->
-# the exact terminal stop -> DELETE -> a positive authenticated absence readback. The credential is a local: it is never
-# exported, never an argv element and dies with this function. Authorization is HTTP Basic with the configured reviewer
-# username and this generation's password (spec r8 :160).
+# ── The driver: exactly ONE warm-up attempt, no retry of an ambiguous create or prompt ─────────────────────────────────
+# Order IN THIS UNIT (plan D9, 4c-2a): authenticated /api/info (pinned version) -> ONE create -> `data.id` -> ONE
+# persisted bind `GET /api/session/{id}` -> binding publish -> the named 2a seam refusal. The credential is a local: it is
+# never exported, never an argv element and dies with this function. Authorization is HTTP Basic with the configured
+# reviewer username and this generation's password (spec r8 :160).
+#
+# The prompt, the readback, the DELETE and the absence read are NOT sent in this unit: no stop proof exists yet, so the
+# driver refuses at the seam instead of touching the wire again. Those phases are added by 4c-2b, 4c-3a and 4c-3b against
+# the shapes recorded in the wire block above.
 #
 # Terminal evidence (plan r5 :120) is accepted ONLY as the pinned stop status carrying the pinned message path whose
 # parsed JSON string is byte-equal to the refusal, and absence is accepted only as the pinned not-found status carrying
-# the pinned message. There is no `data.` fallback, no plain-text body, no "any non-2xx" and no "any 404".
+# the pinned message. There is no guessed fallback path, no plain-text body, no "any non-2xx" and no "any 404".
+V2R_WARMUP_SEAM_REFUSAL="the warm-up prompt is not wired in this unit: no stop proof exists"
 v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDir deadlineSeconds location startID password manifestSha256 version username
   local python="${1:-}" origin="${2:-}" agent="${3:-}" model="${4:-}" title="${5:-}" marker="${6:-}" stop="${7:-}"
   local warmup_dir="${8:-}" budget="${9:-0}" location="${10:-}" start_id="${11:-}"
@@ -627,61 +789,45 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
     V2R_WARMUP_ERROR="the warm-up session create failed (an ambiguous create is never retried)"
     return 1
   }
-  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]] || { V2R_WARMUP_ERROR="the warm-up session create was not acknowledged (ambiguous create is not retried)"; return 1; }
+  # EXACTLY the pinned create status: a different 2xx is a different answer, and an ambiguous create is never retried.
+  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_CREATE_STATUS" ]] || {
+    V2R_WARMUP_ERROR="the warm-up session create was not acknowledged (ambiguous create is not retried)"
+    return 1
+  }
   session="$(v2r_warmup_session_id "$python" "$V2R_HTTP_BODY")" || {
     V2R_WARMUP_ERROR="the warm-up session create returned no usable session ID"
+    return 1
+  }
+
+  # The persisted BIND, before the binding publish and before any prompt. ONE read, never retried: a wrong status, an
+  # unreadable body or any shape refusal ends the run with no binding published and no further request.
+  v2r_warmup_phase "bind" "$at" || return 1
+  v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" <<<"$password" || {
+    V2R_WARMUP_ERROR="the warm-up session bind transport failed"
+    return 1
+  }
+  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_BIND_STATUS" ]] || {
+    V2R_WARMUP_ERROR="the warm-up session bind did not answer $V2R_WIRE_BIND_STATUS"
+    return 1
+  }
+  v2r_validate_warmup_bind "$python" "$V2R_HTTP_BODY" "$session" "$location" "$title" "$agent" "$model" || {
+    V2R_WARMUP_ERROR="$V2R_BIND_ERROR"
     return 1
   }
   V2R_WARMUP_SESSION="$session"
 
   v2r_publish_warmup_binding "$warmup_dir" "$start_id" "$manifest" "$session" || {
-    # A publish OR cleanup failure at this point means the plugin has no usable binding, so the run must not continue to
-    # the prompt: there is nothing to warm up against, and a prompt without a binding could never produce a record.
+    # A publish OR cleanup failure at this point means the plugin has no usable binding, so the run must not continue:
+    # there is nothing to warm up against, and a prompt without a binding could never produce a record.
     V2R_WARMUP_ERROR="$V2R_BINDING_ERROR"
     return 1
   }
 
-  v2r_warmup_phase "prompt" "$at" || return 1
-  v2r_warmup_http "$python" "$origin" "POST" "/api/session/$session/prompt" "{\"text\":\"$marker\"}" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the warm-up prompt transport failed"
-    return 1
-  }
-  # A 2xx is a QUEUED prompt and queued is not proof, and any other status that is not the pinned stop status is a
-  # different failure. Only the pinned status carrying the pinned message counts as the terminal stop.
-  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_STOP_STATUS" ]] || {
-    if [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]]; then
-      V2R_WARMUP_ERROR="the warm-up prompt was answered 2xx (queued, not stopped); a queued reply is not the terminal stop"
-    else
-      V2R_WARMUP_ERROR="the warm-up prompt did not return the pinned terminal stop status"
-    fi
-    return 1
-  }
-  v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_STOP_PATH" "$stop" || {
-    V2R_WARMUP_ERROR="the warm-up prompt did not return the exact terminal stop message"
-    return 1
-  }
-
-  v2r_warmup_phase "delete" "$at" || return 1
-  v2r_warmup_http "$python" "$origin" "DELETE" "/api/session/$session" "" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the warm-up session delete transport failed"
-    return 1
-  }
-  [[ ${#V2R_HTTP_STATUS} -eq 3 && "$V2R_HTTP_STATUS" == 2[0-9][0-9] ]] || { V2R_WARMUP_ERROR="the warm-up session delete failed after a proven stop"; return 1; }
-
-  v2r_warmup_phase "absence" "$at" || return 1
-  v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" <<<"$password" || {
-    V2R_WARMUP_ERROR="the warm-up session absence readback failed"
-    return 1
-  }
-  # Absence is the PINNED authenticated not-found shape on this bound session, never "any 404" (an unauthenticated or
-  # mismatched 404 is not proof) and never an unreadable body. A 401 here names an auth failure: it is never absence proof.
-  [[ "$V2R_HTTP_STATUS" != "401" ]] || { V2R_WARMUP_ERROR="the warm-up session absence readback was not authenticated"; return 1; }
-  [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_ABSENT_STATUS" ]] || { V2R_WARMUP_ERROR="the warm-up session is still present after the delete"; return 1; }
-  v2r_json_string_equals "$python" "$V2R_HTTP_BODY" "$V2R_WIRE_ABSENT_PATH" "$V2R_WIRE_ABSENT_TEXT" || {
-    V2R_WARMUP_ERROR="the warm-up session absence readback is not the pinned not-found response"
-    return 1
-  }
-  return 0
+  # The 2a seam. Everything this unit can prove has now been proven and the binding is visible to the plugin; the stop
+  # proof does not exist yet, so the run refuses HERE through the ordinary failure terminal -- no prompt, no readback, no
+  # DELETE, no absence read. 4c-2b continues from this point.
+  V2R_WARMUP_ERROR="$V2R_WARMUP_SEAM_REFUSAL"
+  return 1
 }
 
 # ── S2A-4b-2b-3a: prepare / admission / commit (validated bytes only, never a second source) ──────────────────────────

@@ -50,6 +50,14 @@ mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
 gate = sys.argv[3] if len(sys.argv) > 3 else ""
 SESSION = "ses_warmup-1"
 STOP = "reviewer isolation stopped: launcher warm-up"
+# S2A-4c-2a: the measured PRE-PROMPT bind body (S0e-w b-get-bound-omit-permissions.json): exactly ten keys, NO parentID
+# key at all, and permissions equal to the one-element deny list the create sends. The identity fields are INJECTED from
+# the fixture (the double must echo what the launcher really sent, or the bind would be testing itself).
+BIND = ('{"data":{"agent":"' + STUB_AGENT + '","cost":0,"id":"' + SESSION + '",'
+        '"location":{"directory":"' + STUB_LOCATION + '"},'
+        '"model":' + STUB_MODEL_JSON + ','
+        '"permissions":[{"action":"*","effect":"deny","resource":"*"}],"projectID":"proj_warmup",'
+        '"time":{"created":0,"updated":0},"title":"' + STUB_TITLE + '","tokens":{}}}').encode()
 # B2: the server records the NAMES (never the values) of the environment it was handed, so the harness can prove a
 # credential slot is absent without ever printing it.
 with open(log_path + ".env", "w", encoding="utf-8") as envlog:
@@ -77,8 +85,10 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         scheme, verdict = self._verdict()
         binding = "-"
-        if self.command == "POST" and self.path == "/api/session/" + SESSION + "/prompt":
-            # Binding presence is part of the oracle: a driver that published nothing cannot pass.
+        session = "/api/session/" + SESSION
+        # S2A-4c-2a: the BIND is the phase this unit reaches, so the binding-presence oracle records it there: a driver
+        # that published nothing before the bind, or published before the bind answered, cannot pass the row.
+        if self.command == "GET" and self.path == session:
             binding = "PRESENT" if os.path.isfile(binding_path) else "ABSENT"
         with open(log_path, "a", encoding="utf-8") as log:
             log.write("|".join([self.command, self.path, scheme, verdict, binding]) + "\\n")
@@ -94,13 +104,10 @@ class H(BaseHTTPRequestHandler):
             return
         status, payload, extra = 404, b'{"message":"no session"}', 0
         prompt = "/api/session/" + SESSION + "/prompt"
-        session = "/api/session/" + SESSION
-        if self.command == "POST" and self.path == prompt and mode == "hold":
-            # 3c: the prompt response is HELD at a bounded gate until the test releases it. The test therefore observes
-            # the run while the driver is still inside the warm-up driver call - the only window where the launcher is
-            # provably serving and holding the lock. In 2a-2 these rows do NOT distinguish a forwarded signal from the
-            # ordinary shutdown TERM (both reach the same child after the driver returns); the trap-origin oracle is
-            # carried to 2b, where a signal must veto publication. Bounded, so a hung test cannot wait forever.
+        if self.command == "GET" and self.path == session and mode == "hold-bind":
+            # S2A-4c-2a: the BIND response is HELD at a bounded gate until the test releases it. The test therefore
+            # observes the run while the driver is still inside the warm-up driver call - the only window where the
+            # launcher is provably serving and holding the lock. Bounded, so a hung test cannot wait forever.
             open(gate + ".entered", "w", encoding="utf-8").close()
             import time as _time
             _deadline = _time.monotonic() + 30
@@ -108,11 +115,19 @@ class H(BaseHTTPRequestHandler):
                 _time.sleep(0.02)
             with open(log_path, "a", encoding="utf-8") as released:
                 released.write("|".join([self.command, self.path, scheme, verdict, "RELEASED"]) + "\\n")
-            status, payload = 200, b'{"id":"msg_1"}'
+            status, payload = 200, BIND
         elif self.command == "GET" and self.path == "/api/info":
             status, payload = 200, b'{"version":"2.3.2"}'
         elif self.command == "POST" and self.path == "/api/session":
-            status, payload = 200, ('{"id":"' + SESSION + '"}').encode()
+            # S0e-w: the recorded create carries the ID at data.id and NOWHERE else.
+            status, payload = 200, ('{"data":{"id":"' + SESSION + '"}}').encode()
+        elif self.command == "GET" and self.path == session:
+            if mode == "bind-refused":
+                # A bind that does not carry the recorded pre-prompt shape: one key short. The driver must refuse by
+                # name, publish nothing and never prompt.
+                status, payload = 200, BIND.replace(b'"projectID":"proj_warmup",', b"")
+            else:
+                status, payload = 200, BIND
         elif self.command == "POST" and self.path == prompt:
             if mode == "queued":
                 status, payload = 200, b'{"id":"msg_1"}'
@@ -140,7 +155,7 @@ with open(log_path + ".pid", "w", encoding="utf-8") as pidfile:
 open(HTTPServer_READY, "w", encoding="utf-8").close()
 _server.serve_forever()
 `;
-function writeServeStub(home: string, options: { expectFixedCredential?: boolean; wrongCredential?: boolean } = {}): { script: string; log: string } {
+function writeServeStub(home: string, options: { expectFixedCredential?: boolean; wrongCredential?: boolean; bindModel?: string } = {}): { script: string; log: string } {
   const script = join(home, "serve-stub.py");
   const log = join(home, "serve-stub.log");
   // B4: `expected` is the fixed synthetic Basic value the FIXED stub route matches exactly. For the real-bootstrap route
@@ -152,7 +167,21 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
     : Buffer.from(`opencode:${STUB_PASSWORD}`).toString("base64");
   const expected = options.expectFixedCredential === false ? "" : expectedValue;
   const binding = join(home, ".local/share/opencode-v2-reviewer/control/warmup", `${STUB_START}.binding.json`);
-  writeFileSync(script, `expected = ${JSON.stringify(expected)}\nbinding_path = ${JSON.stringify(binding)}\n${SERVE_STUB}`);
+  // S2A-4c-2a: the bind double ECHOES the identity the launcher really sends, so the live rows prove the launcher's own
+  // exact-value checks rather than the double's constants. The model line is the CONFIGURED binding (the `"high"`
+  // overlay); the recorded `"medium"` value lives in the fixture document, never in this double.
+  const model = options.bindModel ?? `{"id":"gpt-5.6-sol","providerID":"openai","variant":"high"}`;
+  const location = join(home, ".local/share/opencode-v2-reviewer/location");
+  const constants = [
+    `STUB_AGENT = "asi-review-risk"`,
+    `STUB_LOCATION = ${JSON.stringify(location)}`,
+    `STUB_TITLE = "q178-reviewer-warm-up"`,
+    `STUB_MODEL_JSON = ${JSON.stringify(model)}`,
+    `STUB_MODEL_ID = ${JSON.stringify((JSON.parse(model) as { id: string }).id)}`,
+    `STUB_PROVIDER = ${JSON.stringify((JSON.parse(model) as { providerID: string }).providerID)}`,
+    `STUB_VARIANT = ${JSON.stringify((JSON.parse(model) as { variant?: string }).variant ?? "")}`,
+  ].join("\n");
+  writeFileSync(script, `expected = ${JSON.stringify(expected)}\nbinding_path = ${JSON.stringify(binding)}\n${constants}\n${SERVE_STUB}`);
   chmodSync(script, 0o600);
   writeFileSync(log, "");
   chmodSync(log, 0o600);
@@ -185,15 +214,35 @@ function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> }
 }
 
 /**
- * 3b: a serve-path SUCCESS control ends in the ONE publication refusal. Asserting the code alone cannot tell that
- * contract apart from any other exit-8 path (a warm-up failure, a pipe diagnostic, a dispatch refusal), so every such
- * control asserts the EXACT sentence as well. The result object is returned unchanged, so each row keeps its own
- * argv/log/state assertions.
+ * S2A-4c-2a: the seam sentence of the unit in progress. The slice is five units and each intermediate seam has its OWN
+ * exact sentence, because a logged request plus exit 8 cannot tell stop acceptance from a readback refusal. This ONE
+ * constant is what the shared oracles follow, so every caller keeps its own assertions and changes only through it:
+ * the 2a sentence here, the 2b sentence in 4c-2b, the 3a sentence in 4c-3a, and — restored in 4c-3b — the publication
+ * refusal `no S2a readiness record is published`.
+ */
+const WARMUP_SEAM = "the warm-up prompt is not wired in this unit: no stop proof exists";
+
+/**
+ * 3b seam-aware: a serve-path SUCCESS control ends in the ONE current-unit seam refusal. Asserting the code alone cannot
+ * tell that contract apart from any other exit-8 path (a warm-up failure, a pipe diagnostic, a dispatch refusal), so
+ * every such control asserts the EXACT sentence as well. The result object is returned unchanged, so each row keeps its
+ * own argv/log/state assertions.
  */
 function expectPublished<T extends { code: number; err: string }>(result: T): T {
   expect(result.code).toBe(8);
-  expect(result.err).toContain("no S2a readiness record is published");
+  expect(result.err).toContain(WARMUP_SEAM);
   return result;
+}
+
+/**
+ * S2A-4c-2a: the sourced-DRIVER path asserts the same way, and stays a SEPARATE oracle from the serve path: the serve
+ * rows observe exit 8 through the launcher's own terminal, while a driver-level row observes the driver's refusal token
+ * (the harness prints `ERROR=`), where `RC=0` is impossible before 4c-3b. 4c-3b restores `RC=0` plus the full sequence
+ * for these rows and the publication refusal for the serve rows.
+ */
+function expectDriverSeam(result: { rc: string; error: string }): void {
+  expect(result.rc).not.toBe("0");
+  expect(result.error).toBe(WARMUP_SEAM);
 }
 
 /**
@@ -1169,7 +1218,7 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "queued" | "generic" | "short" | "no-handoff" | "hold";
+  serveStubMode?: "ok" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
 } = {}): Fixture {
@@ -1505,11 +1554,11 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(r.err).toMatch(/127\.0\.0\.1/);
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the default loopback hostname starts.
-    // S2A-4b-2a-2 (moved 0 -> 8): the serve path now drives the warm-up and this slice adds NO commit path, so a verified
-    // warm-up still refuses publication with the unchanged exit-8 sentence. B3: assert the EXACT reason, not the code.
+    // S2A-4c-2a (moved to the 2a seam): the serve path drives info -> create -> bind and then refuses at its unit seam;
+    // the exact sentence is asserted, not merely the code.
     const started = launch(fixture("hostname-ok"));
     expect(started.code).toBe(8);
-    expect(started.err).toContain("no S2a readiness record is published");
+    expect(started.err).toContain(WARMUP_SEAM);
   });
 
   test("structural config refusals: no agent map, a missing identity, a non-string variant, a foreign plugin", () => {
@@ -1531,17 +1580,16 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
 
   test("accepts a projection with an empty plugins array: local discovery needs no registration string", () => {
     const f = fixture("no-registration", { configBody: reviewerConfig({ plugins: [] }) });
-    // S2A-4b-2a-2 (moved 0 -> 8): serve drives the warm-up; this slice adds no commit path, so publication still refuses.
-    // B3: the EXACT refusal reason is asserted too, so a bare driver failure cannot pass as the publication refusal.
+    // S2A-4c-2a: serve drives info -> create -> bind; the run then refuses at this unit's seam. The EXACT sentence is
+    // asserted, so a bare driver failure cannot pass as the seam refusal.
     const published = launch(f);
     expect(published.code).toBe(8);
-    expect(published.err).toContain("no S2a readiness record is published");
+    expect(published.err).toContain(WARMUP_SEAM);
     expect(existsSync(f.log)).toBe(true);
     // An ABSENT plugins key is equally fine: discovery scans the directory either way.
-    // S2A-4b-2a-2 (moved 0 -> 8): same reason as the row above.
     const absentKey = launch(fixture("no-plugins-key", { configBody: reviewerConfig() }));
     expect(absentKey.code).toBe(8);
-    expect(absentKey.err).toContain("no S2a readiness record is published");
+    expect(absentKey.err).toContain(WARMUP_SEAM);
   });
 
   test("refuses an unset or unknown {env:NAME} referenced ANYWHERE in the projected config (exhaustive scan)", () => {
@@ -1667,9 +1715,9 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(f.log)).toBe(false);
     // Identical artifacts, identical environment, only the flag differs.
     const r = launch(f);
-    // S2A-4b-2a-2 (moved 0 -> 8): the same fixture starts and warms up; the exit-8 refusal is now the PUBLICATION stop.
+    // S2A-4c-2a: the same fixture starts and drives info -> create -> bind, then refuses at this unit's seam.
     expect(r.code).toBe(8);
-    expect(r.err).toContain("no S2a readiness record is published");
+    expect(r.err).toContain(WARMUP_SEAM);
     expect(existsSync(f.log)).toBe(true);
     expect(readFileSync(f.log, "utf8").split("ARGS: ")[1]).toContain("serve --hostname 127.0.0.1 --port 4198");
   });
@@ -1693,9 +1741,10 @@ describe("F. reviewer launcher positive control", () => {
   test("starts exactly once with the reviewer profile, port and isolated roots", () => {
     const f = fixture("ok");
     const r = launch(f);
-    // S2A-4b-2a-2 (moved 0 -> 8): the single spawn still happens and the warm-up runs; publication refuses (no commit path).
+    // S2A-4c-2a: the single spawn still happens and the driver runs info -> create -> bind, then refuses at this unit's
+    // seam because no stop proof exists yet.
     expect(r.code).toBe(8);
-    expect(r.err).toContain("no S2a readiness record is published");
+    expect(r.err).toContain(WARMUP_SEAM);
     const text = readFileSync(f.log, "utf8");
     const argLines = text.split("\n").filter((line) => line.startsWith("ARGS: "));
     expect(argLines).toHaveLength(1); // exactly one spawn
@@ -1894,11 +1943,10 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
       expect(existsSync(f.log)).toBe(false);
     }
     // Positive control: the owner-only modes (0600 files) start.
-    // S2A-4b-2a-2 (moved 0 -> 8): accepted modes still reach the warm-up; publication refuses in this slice.
-    // B3: the exact refusal reason, so an accepted tree is distinguished from a warm-up failure.
+    // S2A-4c-2a: accepted modes still reach info -> create -> bind and refuse at this unit's seam.
     const accepted = launch(fixture("v07-mode-ok", { moduleMode: 0o600, configMode: 0o600 }));
     expect(accepted.code).toBe(8);
-    expect(accepted.err).toContain("no S2a readiness record is published");
+    expect(accepted.err).toContain(WARMUP_SEAM);
   });
 
   test("V07: the launcher and BOTH sourced confs are validated BEFORE the first source", () => {
@@ -2006,11 +2054,10 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(r.err).toMatch(/unexpected entry/);
     expect(existsSync(evil)).toBe(true); // refused, never deleted
     // Positive control: the clean tree starts.
-    // S2A-4b-2a-2 (moved 0 -> 8): the clean tree starts and warms up; publication refuses in this slice.
-    // B3: assert the exact reason, so a clean tree is not confused with a refused one.
+    // S2A-4c-2a: the clean tree starts and drives info -> create -> bind; the refusal is this unit's seam sentence.
     const cleanNewline = launch(fixture("newline-module-ok"));
     expect(cleanNewline.code).toBe(8);
-    expect(cleanNewline.err).toContain("no S2a readiness record is published");
+    expect(cleanNewline.err).toContain(WARMUP_SEAM);
   });
 
   test("C2-1: a valid plugins:[] projection with ONE extra on-disk module as the only change is REFUSED, never deleted", () => {
@@ -3010,11 +3057,11 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(row[5]).toBe(sha256(readFileSync(backup, "utf8")));
     expect(statSync(join(f.root, "backups")).mode & 0o077).toBe(0); // owner-private store
     // A clean launch after the install proves the store is outside discovery.
-    // S2A-4b-2a-2 (moved 0 -> 8): the store is still outside discovery (the launch spawns); publication refuses.
-    // B3: the exact reason, so "spawned but refused publication" is distinguishable from any other exit 8.
+    // S2A-4c-2a: the store is still outside discovery (the launch spawns and reaches the bind); the refusal is this
+    // unit's seam sentence, so "spawned but refused" is distinguishable from any other exit 8.
     const cleanLaunch = launch(f);
     expect(cleanLaunch.code).toBe(8);
-    expect(cleanLaunch.err).toContain("no S2a readiness record is published");
+    expect(cleanLaunch.err).toContain(WARMUP_SEAM);
     // Rollback restores the recorded backup (the owner edit) and not a guessed one.
     expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(f.home) }).code).toBe(0);
     expect(readFileSync(isolation, "utf8")).toBe("// owner edit\n");
@@ -3273,9 +3320,10 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
   test("positive control: the exact pinned inputs are measured and admitted to serve", () => {
     const f = fixture("s2a-ok");
     const r = launch(f);
-    // S2A-4b-2a-2 (moved 0 -> 8): the exact pinned inputs are still measured and admitted to serve; publication refuses.
+    // S2A-4c-2a: the exact pinned inputs are still measured and admitted to serve; the run then reaches the bind and
+    // refuses at this unit's seam.
     expect(r.code).toBe(8);
-    expect(r.err).toContain("no S2a readiness record is published");
+    expect(r.err).toContain(WARMUP_SEAM);
     expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
     // The manifest v1 is byte-identical in both copies and carries NO self-digest.
     expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
@@ -3313,11 +3361,11 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the same prompt-bearing config with a CORRECT binding starts, and the manifest binds the bytes.
     const ok = fixture("s2a-prompt-ok", { configObject: { agent: agentsWithPrompts(), plugins: [] } });
-    // S2A-4b-2a-2 (moved 0 -> 8): the correct binding is still accepted and serves; publication refuses in this slice.
-    // B3: the EXACT refusal reason, not merely the code — every serve-path success ends in this one sentence.
+    // S2A-4c-2a: the correct binding is still accepted and serves; the run reaches the bind and refuses at this unit's
+    // seam, with the EXACT sentence, not merely the code.
     const published = launch(ok);
     expect(published.code).toBe(8);
-    expect(published.err).toContain("no S2a readiness record is published");
+    expect(published.err).toContain(WARMUP_SEAM);
     expect(published.err).toMatch(/^refusing: /m);
     expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"].promptSha256).toBe(sha256(raw["asi-review-risk"].prompt));
   });
@@ -3551,11 +3599,10 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     expect(realpathSync(alias)).toBe(real);
     const r = launch(f);
-    // S2A-4b-2a-2 (moved 0 -> 8): the resolved executable is still what serves; publication refuses in this slice.
-    // B3: the EXACT refusal reason proves the run reached publication rather than failing earlier, while the argv
-    // assertions below keep the resolved-binary-served proof intact.
+    // S2A-4c-2a: the resolved executable is still what serves; the run reaches the bind and refuses at this unit's seam,
+    // with the EXACT sentence, while the argv assertions below keep the resolved-binary-served proof intact.
     expect(r.code).toBe(8);
-    expect(r.err).toContain("no S2a readiness record is published");
+    expect(r.err).toContain(WARMUP_SEAM);
     const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     // The handoff is the resolved file, and the alias is nowhere in the spawned argv.
     expect(args).toContain(`${real} serve --hostname 127.0.0.1 --port 4198`);
@@ -3864,12 +3911,13 @@ describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)",
     expect(bound.path).toBe(real);
     expect(bound.sha256).toBe(sha256File(real));
     // The REAL launcher then measures and serves that same resolved file.
-    // 3a: the alias row asserts the PUBLICATION refusal (the run reaches serve and refuses there), while the resolved
-    // executable proof stays: the installer checks above are untouched, and the spawn argv names the resolved file.
+    // S2A-4c-2a: the alias row asserts THIS UNIT's seam refusal (the run reaches serve, creates, binds and refuses
+    // there), while the resolved executable proof stays: the installer checks above are untouched, and the spawn argv
+    // names the resolved file.
     const f = fixture("n-alias-launch", { aliasedBinary: true });
     const served = launch(f);
     expect(served.code).toBe(8);
-    expect(served.err).toContain("no S2a readiness record is published");
+    expect(served.err).toContain(WARMUP_SEAM);
     const spawnArgs = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     expect(spawnArgs).toContain(`${realpathSync(join(f.home, "real-bin/opencode2-real"))} serve --hostname 127.0.0.1 --port 4198`);
     expect(spawnArgs).not.toContain("/node_modules/.bin/opencode2");
@@ -4443,7 +4491,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
       `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
       "exec 9>&-",
-      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
       "stubpid=$!",
       "trap 'kill -9 $stubpid 2>/dev/null' TERM INT",
       "i=0",
@@ -4513,6 +4561,11 @@ describe("O. S2a-1 fix round 2 controls", () => {
       expect(run(["bash", ROLLBACK, "--mode", "reviewer"], { env: env(home) }).code).toBe(0);
     } finally {
       writeFileSync(gate, "release\n");
+      // B1: opening the gate lets the double answer the bind; the LAUNCHER then reaches the 2a seam and stops and reaps the
+      // fake nono itself. The wait for that exit is bounded; the fake's release below is only bounded cleanup, so the fake
+      // never ends the double ahead of the launcher.
+      const stoppedBy = Date.now() + 5000;
+      while (child && child.exitCode === null && Date.now() < stoppedBy) await Bun.sleep(20);
       writeFileSync(release, "release\n");
       if (child) {
         const deadline = Date.now() + 5000;
@@ -4522,15 +4575,17 @@ describe("O. S2a-1 fix round 2 controls", () => {
       }
     }
     // The child exited with its own status and released the lock; the SAME lock is re-acquirable.
-    // This row proves the LOCK's lifetime, not a verified warm-up: the held prompt answers a queued 200 and the fake kills
-    // the double at release, so the warm-up is interrupted and REFUSED (exit 8), never published.
+    // S2A-4c-2a: this row proves the LOCK's lifetime, not a verified warm-up. The gate answers the held bind, so the
+    // run completes the BIND and is REFUSED (exit 8) at this unit's seam, where the launcher stops and reaps the fake — which is now the only terminal
+    // this unit has. The exact sentence is asserted, so the row cannot pass on a different exit-8 path; it is also the proof
+    // that the bind COMPLETED (a bind transport failure carries a different sentence).
     expect(child!.exitCode).toBe(8);
     const lifetimeErr = await new Response(child!.stderr as ReadableStream).text();
     expect(lifetimeErr).not.toContain("no S2a readiness record is published");
-    expect(lifetimeErr).toMatch(/queued, not stopped|prompt transport failed/);
+    expect(lifetimeErr).toContain(WARMUP_SEAM);
     const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
     expect(reacquire.code).toBe(0);
-  });
+  }, 30000); // B1: the row runs several installer processes; the default 5 s is within load noise of its normal runtime
 
   test("RED r3-7: a failed journal stat REFUSES and restores both copies (never a zero-length fallback)", () => {
     const { home } = installHome("journal-stat");
@@ -4625,7 +4680,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
       `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
       "exec 9>&-",
-      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
       "stubpid=$!",
       `trap 'printf "TERM\\n" >> "${received}"; printf "trap-127\\n" > "${ownExit}"; kill -9 "$stubpid" 2>/dev/null; exit 127' TERM`,
       "i=0",
@@ -4707,7 +4762,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
         // 3c: the prompt response is HELD at a bounded gate, so the test signals while the launcher is provably inside the
         // driver. ONE trap per signal, each recording arrival AND the chosen exit
         // status; the completed record is written atomically so the two lines cannot be sampled apart.
-        `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold "${gate}" &`,
+        `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
         "stubpid=$!",
         `trap 'printf "TERM\\n" >> "${received}"; printf "trap-%s\\n" ${childStatus} > "${ownExit}.tmp" && mv "${ownExit}.tmp" "${ownExit}"' TERM`,
         `trap 'printf "INT\\n" >> "${received}"; printf "trap-%s\\n" ${childStatus} > "${ownExit}.tmp" && mv "${ownExit}.tmp" "${ownExit}"' INT`,
@@ -8577,7 +8632,8 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   const FUNCTIONS = [
     "v2r_json_literal", "v2r_warmup_model_json", "v2r_warmup_create_json", "v2r_warmup_binding_json",
     "v2r_publish_warmup_binding", "v2r_warmup_phase", "v2r_warmup_http", "v2r_json_string_equals",
-    "v2r_warmup_session_id", "v2r_handoff_reason", "v2r_read_handoff", "v2r_warmup_driver",
+    "v2r_warmup_session_id", "v2r_warmup_bind_reason", "v2r_validate_warmup_bind",
+    "v2r_handoff_reason", "v2r_read_handoff", "v2r_warmup_driver",
     "v2r_warmup_version_assignment", "v2r_publish_readiness_record",
   ];
   const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
@@ -8621,25 +8677,42 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
     `"${USERNAME}"`,
   ].join(" ");
 
-  /** `case` rows for the scripted transport double: "[METHOD PATH]", status and body, assigned to the SAME globals the
-   * shipped function fills — so the double runs in the driver's own shell (a `SECONDS` step in a row is observable). */
+  /**
+   * `case` rows for the scripted transport double, selected BY REQUEST PHASE (ordinal), assigned to the SAME globals the
+   * shipped function fills — so the double runs in the driver's own shell (a `SECONDS` step in a row is observable).
+   *
+   * S2A-4c-2a: the bind and the later absence read are the SAME `GET /api/session/{id}`, so a key-only `case` cannot tell
+   * them apart and would silently answer one with the other's body. Selection is therefore by request ORDINAL, and a
+   * request whose method/path does not match the row it lands on REFUSES the transport: a sequence that drifts fails
+   * loudly instead of passing on a mis-attributed answer. A request past the last listed row is a transport failure, which
+   * is exactly what an unexpected extra request must look like.
+   */
   const answers = (...rows: Array<[string, string, string]>) =>
-    ['    case "$method $path" in', ...rows.map(([key, status, payload]) => `      ${JSON.stringify(key)}) V2R_HTTP_STATUS="${status}"; V2R_HTTP_BODY=${shq(payload)}; return 0 ;;`), "    esac"].join("\n");
+    [
+      "    PHASE=$((PHASE + 1))",
+      '    case "$PHASE" in',
+      ...rows.map(([key, status, payload], index) =>
+        `      ${index + 1}) [[ "$method $path" == ${shq(key)} ]] || return 1; V2R_HTTP_STATUS="${status}"; V2R_HTTP_BODY=${shq(payload)}; return 0 ;;`),
+      "    esac",
+    ].join("\n");
 
   /**
    * Runs the driver against a scripted double of the ONE transport function. Every request the driver makes is logged
-   * as `METHOD|PATH|BODY|USERNAME`, so a zero/one-prompt assertion observes the wire sequence itself, not an internal
-   * counter.
+   * as `METHOD|PATH|BODY|USERNAME|BINDING`, so a zero/one-prompt assertion observes the wire sequence itself, not an
+   * internal counter — and the BINDING column records, PER REQUEST, whether the launcher had published the binding yet
+   * (plan D3: ABSENT at the bind GET, PRESENT at the seam).
    */
   function scripted(root: Root, name: string, responses: string) {
     const log = join(root.home, `${name}.log`);
+    const bindingPath = join(root.warmupDir, `${START}.binding.json`);
     const body = [
-      `LOG=${shq(log)}`, ': > "$LOG"',
+      `LOG=${shq(log)}`, `BINDING=${shq(bindingPath)}`, ': > "$LOG"', "PHASE=0",
       "v2r_warmup_http() {",
-      '  local method="$3" path="$4" body="$5" user="$6"',
+      '  local method="$3" path="$4" body="$5" user="$6" state="ABSENT"',
       '  V2R_HTTP_STATUS=""',
       '  V2R_HTTP_BODY=""',
-      '  printf "%s|%s|%s|%s\\n" "$method" "$path" "$body" "$user" >>"$LOG"',
+      '  [[ -f "$BINDING" ]] && state="PRESENT"',
+      '  printf "%s|%s|%s|%s|%s\\n" "$method" "$path" "$body" "$user" "$state" >>"$LOG"',
       responses,
       "  return 1",
       "}",
@@ -8655,6 +8728,31 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   }
 
   const count = (requests: string[][], method: string, path: string) => requests.filter(([m, p]) => m === method && p === path).length;
+
+  /** The recorded PRE-PROMPT bind body this fixture's own identities produce (S0e-w: ten keys, NO `parentID` key). */
+  const bindBody = (root: Root, model = `{"id":"gpt-5.6-sol","providerID":"openai","variant":"high"}`, mutate?: (data: Record<string, unknown>) => void) => {
+    const data: Record<string, unknown> = {
+      agent: "asi-review-risk",
+      cost: 0,
+      id: SESSION,
+      location: { directory: root.location },
+      model: JSON.parse(model),
+      permissions: [{ action: "*", effect: "deny", resource: "*" }],
+      projectID: "proj_warmup",
+      time: { created: 0, updated: 0 },
+      title: "q178-reviewer-warm-up",
+      tokens: {},
+    };
+    if (mutate) mutate(data);
+    return JSON.stringify({ data });
+  };
+
+  /** The 4c-2a wire prefix in REQUEST ORDER: info, the create answering at `data.id`, then the pre-prompt bind. */
+  const wirePrefix = (root: Root, createBody = `{"data":{"id":"${SESSION}"}}`, bind = bindBody(root)): Array<[string, string, string]> => [
+    ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+    ["POST /api/session", "200", createBody],
+    [`GET /api/session/${SESSION}`, "200", bind],
+  ];
 
   /**
    * A REAL loopback HTTP double: a Python `http.server` child bound to 127.0.0.1:4198, scripted per request, that records
@@ -8685,21 +8783,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         auth = self.headers.get("Authorization") or ""
-        route_expected = None
-        for route in routes:
-            if route["method"] == method and route["path"] == self.path and route.get("expected"):
-                route_expected = route["expected"]
-                break
-        wanted = expected_b64 if route_expected is None else route_expected
-        if auth.startswith("Basic "):
-            scheme, verdict = "Basic", ("MATCH" if auth[len("Basic "):] == wanted else "MISMATCH")
-        elif auth.startswith("Bearer "):
-            scheme, verdict = "Bearer", "WRONG-SCHEME"
-        elif auth == "":
-            scheme, verdict = "none", "ABSENT"
-        else:
-            scheme, verdict = auth.split(" ", 1)[0], "UNKNOWN-SCHEME"
-        binding = "-"
+        # S2A-4c-2a: ROUTE SELECTION COMES FIRST, then that route's credential. The bind and the later absence read are the
+        # same "GET /api/session/<id>"; choosing the route by "first entry that declares expected" let an absence-only
+        # credential mismatch reject an earlier bind on the same path. The selected route is the first unconsumed one that
+        # matches method and path (in PLAN ORDER, which is request order), and only ITS expected value decides the credential.
         chosen = None
         for route in routes:
             if route["method"] != method or route["path"] != self.path:
@@ -8710,6 +8797,17 @@ class Handler(BaseHTTPRequestHandler):
             if route.get("once"):
                 route["_used"] = True
             break
+        route_expected = None if chosen is None else chosen.get("expected")
+        wanted = expected_b64 if route_expected is None else route_expected
+        if auth.startswith("Basic "):
+            scheme, verdict = "Basic", ("MATCH" if auth[len("Basic "):] == wanted else "MISMATCH")
+        elif auth.startswith("Bearer "):
+            scheme, verdict = "Bearer", "WRONG-SCHEME"
+        elif auth == "":
+            scheme, verdict = "none", "ABSENT"
+        else:
+            scheme, verdict = auth.split(" ", 1)[0], "UNKNOWN-SCHEME"
+        binding = "-"
         if chosen is not None and chosen.get("checkBinding"):
             binding = "PRESENT" if os.path.isfile(binding_path) else "ABSENT"
         with open(log_path, "a", encoding="utf-8") as log:
@@ -9095,14 +9193,17 @@ server.serve_forever()
   });
 
   /**
-   * B3: the double DECIDES its response from the Authorization it actually received, so an unauthenticated readback can
-   * never be observed as the scripted absence answer. Two shapes are exercised: the shipped driver presenting a credential
-   * the listener does not accept (401 at readback), and a request carrying NO Authorization header at all (401, recorded
-   * as ABSENT). Neither may be read as absence proof.
+   * B3: the double DECIDES its response from the Authorization it actually received, so an unauthenticated read can never
+   * be observed as the scripted answer. Two shapes are exercised: the shipped driver presenting a credential the listener
+   * does not accept, and a request carrying NO Authorization header at all (401, recorded as ABSENT). Neither may be read
+   * as agreement.
+   *
+   * S2A-4c-2a: the reachable authenticated READ in this unit is the persisted BIND, so that is the route these controls
+   * point at; the absence-readback form of the same oracle returns with the DELETE in 4c-3b. Both controls are kept.
    */
-  test("B3: an absent or invalid credential at the absence readback is never accepted as absence", async () => {
-    // Shape 1: invalid credential on the readback route. Every other route accepts the driver's real Basic value.
-    const root = libraryRoot("b3-readback-invalid");
+  test("B3: an absent or invalid credential at the bind read is never accepted as a bind", async () => {
+    // Shape 1: invalid credential on the BIND route. Every other route accepts the driver's real Basic value.
+    const root = libraryRoot("b3-bind-invalid");
     const body = [
       `${driverCall(root)}; rc=$?`,
       'printf "RC=%s\\n" "$rc"',
@@ -9111,24 +9212,24 @@ server.serve_forever()
     const wrong = Buffer.from("opencode:not-the-password").toString("base64");
     const invalid = await withLoopback(root, "b3ri", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
-      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
-      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}` },
-      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
-      // The readback route accepts a DIFFERENT Basic value, so the driver's own credential is a MISMATCH here.
-      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}', expected: wrong },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
+      // The bind route accepts a DIFFERENT Basic value, so the driver's own credential is a MISMATCH here.
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root), expected: wrong },
     ], body);
     expect(invalid.out).toContain("RC=1");
-    expect(invalid.out).toContain("ERROR=the warm-up session absence readback was not authenticated");
+    expect(invalid.out).toContain("ERROR=the warm-up session bind did not answer 200");
+    // No binding was published: an unauthenticated bind can never produce one.
+    expect(readdirSync(root.warmupDir)).toEqual([]);
     const wire = wireOf(root, "b3ri");
-    const readback = wire.filter(([method, path]) => `${method} ${path}` === `GET /api/session/${SESSION}`);
-    expect(readback).toHaveLength(1);
-    // The listener really answered 401 because the VALUE did not match: the scripted 404 never reached the client.
-    expect(readback[0]![2]).toBe("Basic");
-    expect(readback[0]![3]).toBe("MISMATCH");
+    const bind = wire.filter(([method, path]) => `${method} ${path}` === `GET /api/session/${SESSION}`);
+    expect(bind).toHaveLength(1);
+    // The listener really answered 401 because the VALUE did not match: the scripted 200 never reached the client.
+    expect(bind[0]![2]).toBe("Basic");
+    expect(bind[0]![3]).toBe("MISMATCH");
 
     // Shape 2: NO Authorization header at all. A raw request to the same route is answered 401 by the listener itself,
-    // which records the scheme as `none`: a scripted 404 is unreachable without a credential.
-    const rawRoot = libraryRoot("b3-readback-absent");
+    // which records the scheme as `none`: a scripted 200 is unreachable without a credential.
+    const rawRoot = libraryRoot("b3-bind-absent");
     const script = join(rawRoot.home, "no-auth.py");
     writeFileSync(script, [
       "import sys, urllib.request",
@@ -9140,7 +9241,7 @@ server.serve_forever()
       "    print(getattr(error, 'code', 'ERR'))",
     ].join("\n"));
     const raw = await withLoopback(rawRoot, "b3ra", [
-      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(rawRoot) },
     ], `"${PYTHON}" -I -S -B ${shq(script)} "${ORIGIN}" "/api/session/${SESSION}"`);
     expect(raw.out.trim()).toBe("401");
     const rawWire = wireOf(rawRoot, "b3ra");
@@ -9270,65 +9371,216 @@ server.serve_forever()
     expect(control.out).toContain("LEAKS=[HOLDER]");
   });
 
-  test("positive control: info, ONE create, the binding, ONE prompt, the exact stop, delete and positive absence", () => {
-    const root = libraryRoot("positive");
-    const r = scripted(root, "positive", answers(
-      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-      [`DELETE /api/session/${SESSION}`, "204", ""],
-      [`GET /api/session/${SESSION}`, "404", '{"message":"no session"}'],
-    ));
-    expect(r.result.err).toBe("");
-    expect(r.rc).toBe("0");
-    expect(r.error).toBe("");
-    expect(r.session).toBe(SESSION);
+  // ── D1-D6, D9a (S2A-4c-2a): the create, the persisted bind, and the 2a seam ─────────────────────────────────────────
+  // Every row's RED method is named: a BASE PREFIX (the shipped `b34e62f5` behaviour its assertion contradicts) or CARRY.
+  // The base for RED is `99f23b33`'s own parent, `b34e62f5`; `99f23b33` (4c-1) changed only the plugin guards, so every
+  // wire row below is RED on both. Each row also asserts the evidence that its target PHASE ran (a logged request, the
+  // request key set, a binding state, or the exact refusal sentence naming that check), so a refusal for a different
+  // reason cannot pass it.
+
+  test("D1 (RED, method: base prefix — the base reads a top-level `id`, so `{\"data\":{\"id\":...}}` is \"no usable session ID\"): create positive at `data.id`, the bind GET follows, and the request carries no `parentID` key", () => {
+    const root = libraryRoot("d1");
+    const r = scripted(root, "d1", answers(...wirePrefix(root)));
+    // The sequence ENDS after the bind: this unit sends no prompt, no readback, no DELETE and no absence read.
     expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
-      `POST /api/session/${SESSION}/prompt`,
-      `DELETE /api/session/${SESSION}`,
       `GET /api/session/${SESSION}`,
     ]);
-    // Every driver request names the configured reviewer username: the transport cannot build Basic without it.
-    expect(r.requests.map(([, , , user]) => user)).toEqual([USERNAME, USERNAME, USERNAME, USERNAME, USERNAME]);
-    // The create is the pinned warm-up session: non-user title, exact agent, explicit model, EXPLICIT null parent.
+    expectDriverSeam(r);
+    // The ID really came from `data.id`: it is what the bind path names.
+    expect(r.session).toBe(SESSION);
+    // EXACT request key set, asserted on the PARSED body rather than a substring, with `parentID` checked as KEY ABSENCE.
     const create = JSON.parse(r.requests[1]![2]!) as Record<string, unknown>;
-    expect(create).toEqual({
-      agent: "asi-review-risk",
-      location: { directory: root.location },
-      model: { id: "gpt-5.6-sol", providerID: "openai", variant: "high" },
-      parentID: null,
-      permission: { "*": "deny" },
-      title: "q178-reviewer-warm-up",
-    });
-    // Explicit presence, not a null that happens to be read as absent: the key is ON the wire.
-    expect(Object.hasOwn(create, "parentID")).toBe(true);
-    expect(r.requests[1]![2]).toContain('"parentID":null');
-    // The sole prompt text part is the marker, byte-equal and nothing else.
-    expect(JSON.parse(r.requests[2]![2]!)).toEqual({ text: MARKER });
-    // The binding was published BEFORE the prompt, whole, with the closed key set and no temp left behind.
+    expect(Object.keys(create).sort()).toEqual(["agent", "location", "model", "permissions", "title"]);
+    expect(Object.hasOwn(create, "parentID")).toBe(false);
+    expect(Object.hasOwn(create, "permission")).toBe(false);
+    // D3's first half: the binding is ABSENT at the bind GET, so the publish happens after the bind answered.
+    expect(r.requests[2]![4]).toBe("ABSENT");
+    // The binding then exists, whole, with the closed key set and no temp left behind.
     expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
     expect(JSON.parse(readFileSync(join(root.warmupDir, `${START}.binding.json`), "utf8"))).toEqual({
       schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: SESSION,
     });
   });
 
+  test("D1b (RED, method: base prefix — the base sends no `permissions` list at all, so `create.permissions` is undefined): the create carries the recorded one-element deny list with exactly its three keys", () => {
+    // The positive half of the create body, isolated from the wire rows so a wrong permission list fails HERE by name.
+    // OBSERVED on `99f23b33` and `b34e62f5`: `expect(Array.isArray(permissions)).toBe(true)` receives `false`, because the
+    // base create body sends the pattern-map `permission:{"*":"deny"}` instead. That is why this row is RED and not a
+    // control: it asserts candidate behaviour the base lacks.
+    const root = libraryRoot("d1-permissions");
+    const r = scripted(root, "d1-permissions", answers(...wirePrefix(root)));
+    const create = JSON.parse(r.requests[1]![2]!) as Record<string, unknown>;
+    const permissions = create.permissions;
+    expect(Array.isArray(permissions)).toBe(true);
+    expect(permissions).toHaveLength(1);
+    expect(Object.keys((permissions as Array<Record<string, unknown>>)[0]!).sort()).toEqual(["action", "effect", "resource"]);
+    expect(permissions).toEqual([{ action: "*", effect: "deny", resource: "*" }]);
+    // The model carries the CONFIGURED variant and the exact provider/id pair.
+    expect(create.model).toEqual({ id: "gpt-5.6-sol", providerID: "openai", variant: "high" });
+    expect(create.agent).toBe("asi-review-risk");
+    expect(create.title).toBe("q178-reviewer-warm-up");
+    expect(create.location).toEqual({ directory: root.location });
+  });
+
+  test("D2 (RED, method: base prefix — the base ACCEPTS a top-level `id`): a 200 create with a top-level `id` and no `data` is refused, with ZERO bind GETs and no binding", () => {
+    const root = libraryRoot("d2");
+    const r = scripted(root, "d2", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
+    ));
+    expect(r.rc).not.toBe("0");
+    expect(r.error).toBe("the warm-up session create returned no usable session ID");
+    // NO bind GET: the create refused before the bind, so the sequence stops at the create.
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(0);
+    expect(r.requests).toHaveLength(2);
+    // Nothing was published.
+    expect(readdirSync(root.warmupDir)).toEqual([]);
+    // Control: the SAME fixture with `data.id` binds — so `data.id` alone is the difference.
+    const control = libraryRoot("d2-control");
+    const bound = scripted(control, "d2-control", answers(...wirePrefix(control)));
+    expectDriverSeam(bound);
+    expect(readdirSync(control.warmupDir)).toEqual([`${START}.binding.json`]);
+  });
+
+  test("D3 (RED, method: base prefix — the base issues NO bind GET, so \"absent at bind\" cannot be observed): ABSENT at the bind GET, PRESENT at the seam", () => {
+    const root = libraryRoot("d3");
+    const r = scripted(root, "d3", answers(...wirePrefix(root)));
+    // The double records the binding state PER REQUEST from the filesystem at the moment it answers.
+    const states = r.requests.map(([, path, , , state]) => `${path}:${state}`);
+    expect(states).toEqual([
+      "/api/info:ABSENT",
+      "/api/session:ABSENT",
+      `/api/session/${SESSION}:ABSENT`,
+    ]);
+    // The publish happens AFTER the bind: by the time the run refuses at the seam the binding is PRESENT.
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+    // This unit sends NO prompt, so "PRESENT at the seam" is observed as the seam itself: the refusal names it and the
+    // wire stops at the bind.
+    expectDriverSeam(r);
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+  });
+
+  test("D4 (RED, method: base prefix — the base never issues the GET, so the sentence cannot appear): the bind refuses a PRESENT `parentID` (null and a real id), logs ONE bind GET and publishes nothing", () => {
+    const rows: Array<[string, unknown]> = [
+      ["null", null],
+      ["a real id", "ses_parent1"],
+    ];
+    for (const [label, parent] of rows) {
+      const root = libraryRoot(`d4-${label.replace(/\W+/g, "-")}`);
+      const bind = bindBody(root, undefined, (data) => { data.parentID = parent; });
+      // The body REALLY carries the key, so a check on the key differs from a check on the value.
+      expect(`${label}:${Object.hasOwn(JSON.parse(bind).data, "parentID")}`).toBe(`${label}:true`);
+      const r = scripted(root, "d4", answers(...wirePrefix(root, `{"data":{"id":"${SESSION}"}}`, bind)));
+      expect(`${label}:${r.error}`).toBe(`${label}:the warm-up session bind carries a parentID key; the measured session has none`);
+      // The bind GET was attempted EXACTLY once (no retry), and nothing was published.
+      expect(`${label}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${label}:1`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
+      // D1 is the control: the same fixture with the key ABSENT binds, so key presence is the only difference.
+    }
+    const control = libraryRoot("d4-control");
+    expectDriverSeam(scripted(control, "d4-control", answers(...wirePrefix(control))));
+    expect(readdirSync(control.warmupDir)).toEqual([`${START}.binding.json`]);
+  });
+
+  test("D5 (RED, method: base prefix — the base never issues the GET): the bind refuses a non-recorded `permissions` value, one named refusal each, and D1 binds", () => {
+    const rows: Array<[string, (data: Record<string, unknown>) => void, string]> = [
+      // An ABSENT key is a KEY-SET failure (the exact ten-key rule), not a policy failure: the two are named apart so a
+      // missing key never masquerades as a bad policy value.
+      ["ABSENT (the current launcher body)", (data) => { delete data.permissions; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
+      ["a missing rule key", (data) => { data.permissions = [{ action: "*", effect: "deny" }]; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+      ["a SECOND rule", (data) => { data.permissions = [{ action: "*", effect: "deny", resource: "*" }, { action: "read", effect: "allow", resource: "*" }]; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+      ["effect allow", (data) => { data.permissions = [{ action: "*", effect: "allow", resource: "*" }]; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+      ["a wrong action", (data) => { data.permissions = [{ action: "read", effect: "deny", resource: "*" }]; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+      ["a wrong resource", (data) => { data.permissions = [{ action: "*", effect: "deny", resource: "src/**" }]; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+      ["not a list", (data) => { data.permissions = "*:deny"; }, "the warm-up session bind does not carry the recorded deny-only permission list"],
+    ];
+    for (const [label, mutate, cause] of rows) {
+      const root = libraryRoot(`d5-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "d5", answers(...wirePrefix(root, `{"data":{"id":"${SESSION}"}}`, bindBody(root, undefined, mutate))));
+      expect(`${label}:${r.error}`).toBe(`${label}:${cause}`);
+      // Each row proves the bind GET RAN, so the refusal is about the policy and not an earlier phase.
+      expect(`${label}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${label}:1`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
+    }
+  });
+
+  test("D6 (RED, method: base prefix — the base never issues the GET): the bind refuses every identity drift by its OWN name", () => {
+    const rows: Array<[string, (data: Record<string, unknown>, root: Root) => void, string]> = [
+      ["a different id", (data) => { data.id = "ses_other1"; }, "the warm-up session bind reports a different session ID"],
+      ["a different location", (data) => { data.location = { directory: "/home/owner/somewhere-else" }; }, "the warm-up session bind reports a different location directory"],
+      ["a different title", (data) => { data.title = "a-user-conversation"; }, "the warm-up session bind does not carry the warm-up title"],
+      ["a different agent", (data) => { data.agent = "asi-review-plan"; }, "the warm-up session bind reports a different agent"],
+      ["a different provider", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "anthropic", variant: "high" }; }, "the warm-up session bind reports a different model provider"],
+      ["a different model id", (data) => { data.model = { id: "gpt-5.5", providerID: "openai", variant: "high" }; }, "the warm-up session bind reports a different model id"],
+      ["a different variant", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "openai", variant: "low" }; }, "the warm-up session bind does not carry the configured model variant"],
+      ["an ABSENT variant (the recorded POST-prompt form drops it)", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "openai" }; }, "the warm-up session bind does not carry the recorded model"],
+      ["a missing top-level key", (data) => { delete data.projectID; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
+      ["an extra top-level key", (data) => { data.outcome = "failed"; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
+      ["a location that is not an object", (data) => { data.location = "/home/owner/direct"; }, "the warm-up session bind reports a different location directory"],
+      ["no `data` at all", () => { /* replaced below */ }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
+    ];
+    for (const [label, mutate, cause] of rows) {
+      const root = libraryRoot(`d6-${label.replace(/\W+/g, "-")}`);
+      const body = label === "no `data` at all" ? JSON.stringify({ session: {} }) : bindBody(root, undefined, (data) => mutate(data, root));
+      const r = scripted(root, "d6", answers(...wirePrefix(root, `{"data":{"id":"${SESSION}"}}`, body)));
+      expect(`${label}:${r.error}`).toBe(`${label}:${cause}`);
+      expect(`${label}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${label}:1`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
+    }
+  });
+
+  test("D9a (RED, method: base prefix — the base never refuses at a seam, it proceeds to the prompt): the 2a seam stops after the bind with its exact sentence, publishes nothing and reaps the child", () => {
+    const root = libraryRoot("d9a");
+    const r = scripted(root, "d9a", answers(...wirePrefix(root)));
+    // The EXACT sentence, through the driver's own error slot.
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(r.rc).not.toBe("0");
+    // The sequence ENDS at the bind: no prompt, no readback, no DELETE, no absence read. (The bind and the absence read
+    // share `GET /api/session/{id}`, so the COUNT is what proves only one such GET happened.)
+    expect(r.requests.map(([method, path]) => `${method} ${path}`)).toEqual([
+      "GET /api/info",
+      "POST /api/session",
+      `GET /api/session/${SESSION}`,
+    ]);
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+    // The binding IS PRESENT (it was published after a successful bind), and no readiness record was written: the
+    // readiness slot is not even created by this harness, so the proof is that no `ready.json` exists under the root.
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+    expect(walk(root.root).filter((path) => path.endsWith("ready.json"))).toEqual([]);
+  });
+
+  test("D9a-control (candidate-only control — NOT RED on base, because the base never reaches the seam): the seam is the ONLY reason the run stops — the same prefix with an accepted bind reaches it", () => {
+    // A candidate-only control: it repeats the accepted prefix under a different fixture root, so the row cannot pass by
+    // reusing the first fixture's published state, and it names the seam. It is NOT a RED sibling and does not pass on the
+    // base: OBSERVED on `99f23b33` and `b34e62f5`, the base never reaches the seam and fails here on the same create
+    // refusal as D9a. It is a control on the candidate only.
+    const control = libraryRoot("d9a-control");
+    const r = scripted(control, "d9a-control", answers(...wirePrefix(control)));
+    expect(r.error).toBe(WARMUP_SEAM);
+    expect(readdirSync(control.warmupDir)).toEqual([`${START}.binding.json`]);
+    expect(walk(control.root).filter((path) => path.endsWith("ready.json"))).toEqual([]);
+  });
+
+
   test("B5: an occupied binding name refuses without a prompt, whether it is a file or a directory", () => {
+    // S2A-4c-2a (r5 N1): every shape carries a VALID create + bind prefix, so the row actually reaches the binding check
+    // instead of stopping at the earlier phase. The previous fixture stopped at the prompt, which this unit cannot reach.
     for (const shape of ["file", "dir", "symlink"] as const) {
       const root = libraryRoot(`b5-${shape}`);
       const final = join(root.warmupDir, `${START}.binding.json`);
       if (shape === "file") writeFileSync(final, "occupied\n");
       else if (shape === "dir") mkdirSync(final, { recursive: true, mode: 0o700 });
       else writeFileSync(join(root.home, "elsewhere"), "target\n"), symlinkSync(join(root.home, "elsewhere"), final);
-      const r = scripted(root, `b5-${shape}`, answers(
-        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-        [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-      ));
+      const r = scripted(root, `b5-${shape}`, answers(...wirePrefix(root)));
       expect(`${shape}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${shape}:refused`);
       expect(`${shape}:${/could not be published without replacement/.test(r.error)}`).toBe(`${shape}:true`);
-      // ZERO prompts: the run never reaches the prompt without a binding.
+      // The prefix really RAN: the bind GET is logged, so the refusal is the publish and not an earlier phase.
+      expect(`${shape}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${shape}:1`);
+      // ZERO prompts: a run without a binding never reaches one.
       expect(`${shape}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${shape}:0`);
       // The occupied entry is untouched and no temp was left behind.
       expect(`${shape}:${readdirSync(root.warmupDir).sort().join(",")}`).toBe(`${shape}:${`${START}.binding.json`}`);
@@ -9341,16 +9593,10 @@ server.serve_forever()
 
   test("B5: a temp cleanup failure is reported with its OWN message, and the driver never continues to the prompt", () => {
     const root = libraryRoot("b5-cleanup");
-    // The positive control first: this fixture publishes normally and runs to completion, so the shared warm-up dir is
-    // writable and the helper really does succeed on the ordinary path.
-    const r = scripted(root, "b5-cleanup", answers(
-      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-      [`DELETE /api/session/${SESSION}`, "204", ""],
-      [`GET /api/session/${SESSION}`, "404", '{"message":"no session"}'],
-    ));
-    expect(r.rc).toBe("0");
+    // The positive control first: this fixture publishes normally and reaches this unit's seam, so the shared warm-up dir
+    // is writable and the helper really does succeed on the ordinary path.
+    const r = scripted(root, "b5-cleanup", answers(...wirePrefix(root)));
+    expectDriverSeam(r);
     expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
 
     // Now the cleanup-failure path: the publish fails (the final name is occupied) AND `rm` fails (a stub on PATH), so the
@@ -9380,16 +9626,14 @@ server.serve_forever()
     // The occupied record is untouched and the temp really survived (which is why the message reports it).
     expect(readFileSync(join(blocked.warmupDir, `${START}.binding.json`), "utf8")).toBe("pre\n");
     expect(readdirSync(blocked.warmupDir).some((entry) => entry.startsWith(`.${START}.binding.tmp.`))).toBe(true);
-    // And the DRIVER, given the same occupied binding, sends no prompt: a cleanup failure after publish stops the run.
+    // And the DRIVER, given the same occupied binding, never reaches a prompt: a cleanup failure after publish stops the
+    // run. The create+bind prefix is valid so the row really reaches the binding check.
     const driverRoot = libraryRoot("b5-cleanup-driver");
     writeFileSync(join(driverRoot.warmupDir, `${START}.binding.json`), "pre\n");
-    const driverRun = scripted(driverRoot, "b5-cleanup-driver", answers(
-      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-    ));
+    const driverRun = scripted(driverRoot, "b5-cleanup-driver", answers(...wirePrefix(driverRoot)));
     expect(driverRun.rc).not.toBe("0");
     expect(driverRun.error).toMatch(/could not be published without replacement/);
+    expect(count(driverRun.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
     expect(count(driverRun.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
   });
 
@@ -9419,30 +9663,38 @@ server.serve_forever()
     expect(readdirSync(root.warmupDir).some((entry) => entry.startsWith(`.${START}.binding.tmp.`))).toBe(true);
   });
 
-  test("W7a: a post-submit failure never retries the prompt and never claims a stop", () => {
-    const cases: Array<[string, string, RegExp]> = [
-      ["a lost reply", answers(
+  /**
+   * S2A-4c-2a: the POST-SUBMIT no-retry contract, retargeted at the phase this unit can reach (the persisted BIND). The
+   * prompt-stage form of this matrix returns with the admission in 4c-2b; nothing is weakened here — a refused bind must
+   * still send exactly ONE bind request, never retry, and never reach a cleanup.
+   */
+  test("B7a: a refused bind never retries the bind, never publishes a binding and never reaches a cleanup", () => {
+    const cases: Array<[string, (root: Root) => string, RegExp]> = [
+      ["a lost reply", (root) => answers(
         ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      ), /the warm-up prompt transport failed/],
-      ["a generic error", answers(
+        ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+      ), /the warm-up session bind transport failed/],
+      ["a non-pinned status", (root) => answers(
         ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-        [`POST /api/session/${SESSION}/prompt`, "500", '{"message":"UnknownError"}'],
-      ), /did not return the exact terminal stop message/],
-      ["a queued reply", answers(
+        ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+        [`GET /api/session/${SESSION}`, "500", '{"message":"UnknownError"}'],
+      ), /the warm-up session bind did not answer 200/],
+      ["a non-recorded shape", (root) => answers(
         ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-        [`POST /api/session/${SESSION}/prompt`, "200", '{"id":"msg_1"}'],
-      ), /queued, not stopped/],
+        ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+        [`GET /api/session/${SESSION}`, "200", bindBody(root, undefined, (data) => { data.outcome = "failed"; })],
+      ), /the warm-up session bind does not carry the exact recorded pre-prompt key set/],
     ];
     for (const [label, responses, cause] of cases) {
-      const root = libraryRoot(`w7a-${label.replace(/\W+/g, "-")}`);
-      const r = scripted(root, "w7a", responses);
+      const root = libraryRoot(`b7a-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "b7a", responses(root));
       expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
       expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
-      expect(`${label}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${label}:1`);
+      // EXACTLY one bind read: a refusal is never a retry signal.
+      expect(`${label}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${label}:1`);
+      // And no cleanup, no absence read and no published binding after a refused bind.
       expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
     }
   });
 
@@ -9474,68 +9726,94 @@ server.serve_forever()
   });
 
   /**
-   * B3: the terminal evidence matrix. Only the pinned status carrying the pinned parsed message is a stop. A different
-   * message, a trailing-newline difference (which shell command substitution would have erased), a generic 5xx and a
-   * non-pinned not-found all refuse — and a refusal after the prompt never sends a second prompt.
+   * B3: the BIND evidence matrix — this unit's one authenticated read. Only the pinned status carrying the recorded shape
+   * is a bind: a different status, an unparseable body, a missing `data`, a `data` that is not an object and a nested
+   * `data.message` (the old shape, never a fallback) all refuse by their OWN name, and a refused bind never publishes.
+   *
+   * The terminal-stop matrix this row used to carry returns with the admission in 4c-2b; every one of its factors is
+   * reachable there and none is dropped from the slice.
    */
-  test("B3: terminal evidence is the pinned status + byte-equal message, and nothing else", () => {
+  test("B3: bind evidence is the pinned status + the recorded pre-prompt shape, and nothing else", () => {
     const cases: Array<[string, string, string, RegExp]> = [
-      ["a different message", "500", '{"message":"reviewer isolation stopped: something else"}', /did not return the exact terminal stop message/],
-      ["a trailing newline", "500", `{"message":"${STOP}\\n"}`, /did not return the exact terminal stop message/],
-      ["a leading space", "500", `{"message":" ${STOP}"}`, /did not return the exact terminal stop message/],
-      ["a generic 5xx without the message", "500", '{"message":"UnknownError"}', /did not return the exact terminal stop message/],
-      ["the stop message at a non-pinned status", "503", `{"message":"${STOP}"}`, /did not return the pinned terminal stop status/],
-      ["the stop message nested under data (no fallback)", "500", `{"data":{"message":"${STOP}"}}`, /did not return the exact terminal stop message/],
-      ["a plain-text body", "500", STOP, /did not return the exact terminal stop message/],
-      ["a wrong-typed message", "500", `{"message":42}`, /did not return the exact terminal stop message/],
+      ["a non-pinned status", "500", '{"message":"UnknownError"}', /the warm-up session bind did not answer 200/],
+      ["a 401 with the usual body", "401", '{"message":"unauthorized"}', /the warm-up session bind did not answer 200/],
+      ["an empty body", "200", "", /the warm-up session bind carries no readable body/],
+      ["a non-JSON body", "200", "not json at all", /the warm-up session bind is not the recorded shape/],
+      ["no `data` member", "200", `{"id":"${SESSION}"}`, /the warm-up session bind does not carry the exact recorded pre-prompt key set/],
+      ["`data` nested under data (no fallback)", "200", `{"data":{"data":{"id":"${SESSION}"}}}`, /the warm-up session bind does not carry the exact recorded pre-prompt key set/],
+      ["`data` that is not an object", "200", `{"data":[]}`, /the warm-up session bind does not carry the exact recorded pre-prompt key set/],
+      ["the recorded shape at a non-`data` path", "200", `{"session":{"id":"${SESSION}"}}`, /the warm-up session bind does not carry the exact recorded pre-prompt key set/],
     ];
     for (const [label, status, payload, cause] of cases) {
       const root = libraryRoot(`b3-${label.replace(/\W+/g, "-")}`);
       const r = scripted(root, "b3", answers(
         ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-        [`POST /api/session/${SESSION}/prompt`, status, payload],
-        [`DELETE /api/session/${SESSION}`, "204", ""],
-      ));
-      expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
-      expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
-      // Exactly one prompt, no retry, and no cleanup/readback after a refused stop.
-      expect(`${label}:${count(r.requests, "POST", `/api/session/${SESSION}/prompt`)}`).toBe(`${label}:1`);
-      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
-    }
-  });
-
-  test("B3: absence requires the pinned authenticated not-found shape, not any 404", () => {
-    const cases: Array<[string, string, string, RegExp]> = [
-      ["a bare 404", "404", "", /not the pinned not-found response/],
-      ["a 404 with an unrelated message", "404", '{"message":"session is gone"}', /not the pinned not-found response/],
-      ["a 404 whose message is a prefix", "404", '{"message":"no session found"}', /not the pinned not-found response/],
-      ["a 404 with the message nested under data", "404", '{"data":{"message":"no session"}}', /not the pinned not-found response/],
-      ["a still-present session", "200", `{"id":"${SESSION}"}`, /still present after the delete/],
-      ["a non-pinned not-found status", "410", '{"message":"no session"}', /still present after the delete/],
-      // B3: an UNAUTHENTICATED 401 is never absence proof, whatever its body says.
-      ["an unauthenticated readback", "401", '{"message":"unauthorized"}', /absence readback was not authenticated/],
-    ];
-    for (const [label, status, payload, cause] of cases) {
-      const root = libraryRoot(`b3-absent-${label.replace(/\W+/g, "-")}`);
-      const r = scripted(root, "b3a", answers(
-        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-        ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-        [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-        [`DELETE /api/session/${SESSION}`, "204", ""],
+        ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
         [`GET /api/session/${SESSION}`, status, payload],
       ));
       expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
       expect(`${label}:${cause.test(r.error)}`).toBe(`${label}:true`);
+      // Exactly one bind read, no retry, and no cleanup/readback after a refused bind.
+      expect(`${label}:${count(r.requests, "GET", `/api/session/${SESSION}`)}`).toBe(`${label}:1`);
+      expect(`${label}:${count(r.requests, "DELETE", `/api/session/${SESSION}`)}`).toBe(`${label}:0`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
     }
   });
 
   /**
-   * B1 + B3 on a REAL loopback HTTP double: the shipped transport is exercised end to end, so the assertions observe the
-   * Authorization header a listener actually receives (never a source string), and the double proves the binding exists at
-   * the moment the prompt is served. The credential is compared inside the double and only MATCH/MISMATCH is logged.
+   * B3, S2A-4c-2a: the not-found FAMILY cannot satisfy this unit's one authenticated read. The bind is the only GET here,
+   * so the "any 404 is not proof" rule is asserted at it: every non-pinned status — including the recorded not-found
+   * shape, a 410 and an unauthenticated 401 — refuses by its own status sentence and publishes nothing.
+   *
+   * The DELETE/absence form of this matrix returns with the cleanup in 4c-3b, where the 404 is again compared as a
+   * three-key recorded body. No factor is dropped from the slice.
    */
-  test("B1: the shipped transport sends HTTP Basic, and the binding exists when the prompt is served", async () => {
+  test("B3: the bind is never satisfied by a not-found or unauthorised answer", () => {
+    const cases: Array<[string, string, string]> = [
+      // The recorded absence body, at the recorded status: still NOT a bind, because a bind is 200 with a session.
+      ["the recorded three-key absence body", "404", `{"_tag":"SessionNotFoundError","sessionID":"${SESSION}","message":"Session not found: ${SESSION}"}`],
+      // The OLD stub body (`{"message":"no session"}`) is a different, unmeasured shape; it is kept as its own row.
+      ["the old two-word stub body", "404", '{"message":"no session"}'],
+      ["an unrelated message", "404", '{"message":"session is gone"}'],
+      ["a 404 whose message is a prefix", "404", '{"message":"no session found"}'],
+      ["a 404 with the message nested under data", "404", '{"data":{"message":"no session"}}'],
+      ["a non-pinned not-found status", "410", '{"message":"no session"}'],
+      // An UNAUTHENTICATED 401 is never a bind, whatever its body says.
+      ["an unauthenticated read", "401", '{"message":"unauthorized"}'],
+    ];
+    for (const [label, status, payload] of cases) {
+      const root = libraryRoot(`b3-bind-absent-${label.replace(/\W+/g, "-")}`);
+      const r = scripted(root, "b3a", answers(
+        ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+        ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+        [`GET /api/session/${SESSION}`, status, payload],
+      ));
+      expect(`${label}:${r.rc === "0" ? "ran" : "refused"}`).toBe(`${label}:refused`);
+      // Every one of these is the STATUS refusal, so the row cannot pass on a different phase's sentence.
+      expect(`${label}:${r.error.includes("the warm-up session bind did not answer 200")}`).toBe(`${label}:true`);
+      expect(`${label}:${readdirSync(root.warmupDir).join(",")}`).toBe(`${label}:`);
+    }
+    // A 200 that is not a session is the SHAPE refusal, not the status one: one row, its own sentence, so the two
+    // refusals can never be confused with each other.
+    const shapeRoot = libraryRoot("b3-bind-bare-2xx");
+    const shape = scripted(shapeRoot, "b3s", answers(
+      ["GET /api/info", "200", `{"version":"${VERSION}"}`],
+      ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+      [`GET /api/session/${SESSION}`, "200", `{"id":"${SESSION}"}`],
+    ));
+    expect(shape.error).toBe("the warm-up session bind does not carry the exact recorded pre-prompt key set");
+    expect(readdirSync(shapeRoot.warmupDir)).toEqual([]);
+  });
+
+  /**
+   * B1 + B3 on a REAL loopback HTTP double: the shipped transport is exercised end to end, so the assertions observe the
+   * Authorization header a listener actually receives (never a source string), and the double proves the binding is ABSENT
+   * when the bind is served and PRESENT at the seam.
+   *
+   * S2A-4c-2a: the reachable BIND is the phase this row observes. The prompt-time form of the binding oracle returns in
+   * 4c-2b; the ABSENT-then-PRESENT oracle itself is kept here, at the phase that exists.
+   */
+  test("B1: the shipped transport sends HTTP Basic, and the binding is absent at the bind and present at the seam", async () => {
     const root = libraryRoot("b1-live");
     const body = [
       `${driverCall(root)}; rc=$?`,
@@ -9544,39 +9822,36 @@ server.serve_forever()
     ].join("\n");
     const result = await withLoopback(root, "b1", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
-      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
-      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}`, checkBinding: true },
-      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
-      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
+      // The bind route carries the binding-presence oracle: the publish must NOT have happened yet.
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root), checkBinding: true },
     ], body);
     const wire = wireOf(root, "b1");
-    // B3: the FIVE-request sequence really SUCCEEDED. Asserting only the wire rows cannot catch a driver that finished
-    // every request and then failed: the shell result is checked here, so a refusal after the final readback fails.
-    expect(result.out).toContain("RC=0");
-    expect(result.out).toContain("ERROR=");
-    expect(result.out).not.toMatch(/^ERROR=.+/m);
+    // The THREE-request sequence really RAN: asserting only the wire rows cannot catch a driver that finished every
+    // request and then failed. This unit ends at the seam, so the shell result is the exact seam refusal.
+    expectDriverSeam({ rc: /^RC=(.*)$/m.exec(result.out)?.[1] ?? "", error: /^ERROR=(.*)$/m.exec(result.out)?.[1] ?? "" });
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
-      `POST /api/session/${SESSION}/prompt`,
-      `DELETE /api/session/${SESSION}`,
       `GET /api/session/${SESSION}`,
     ]);
     // EVERY request is authenticated with Basic and with the expected value: the independent derivation agrees.
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH"]);
     expect(EXPECTED_AUTH.startsWith("Basic ")).toBe(true);
-    // The binding really existed at the moment the prompt was served (not merely after the driver returned).
-    expect(wire[2]![4]).toBe("PRESENT");
-    // Positive control for the double's own oracle: it reports ABSENT when the binding path does not exist. The request
-    // is made by the SHIPPED transport against the bound session's info route, so the row is real.
-    const absentRoot = libraryRoot("b1-oracle-control");
-    await withLoopback(absentRoot, "b1c", [
+    // The binding did NOT exist when the bind was served (D3), and it DOES exist once the run reaches the seam.
+    expect(wire[2]![4]).toBe("ABSENT");
+    expect(readdirSync(root.warmupDir)).toEqual([`${START}.binding.json`]);
+    // Positive control for the double's own oracle: it reports PRESENT once the binding path exists. The request is made
+    // by the SHIPPED transport against the info route, so the row is real.
+    const presentRoot = libraryRoot("b1-oracle-control");
+    writeFileSync(join(presentRoot.warmupDir, `${START}.binding.json`), "{}\n");
+    await withLoopback(presentRoot, "b1c", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}`, checkBinding: true },
     ], [`v2r_warmup_http "${PYTHON}" "${ORIGIN}" "GET" "/api/info" "" "${USERNAME}" <<<"${PASSWORD}"`, 'printf "PROBE=%s\\n" "$V2R_HTTP_STATUS"'].join("\n"));
-    const control = wireOf(absentRoot, "b1c");
+    const control = wireOf(presentRoot, "b1c");
     expect(control).toHaveLength(1);
-    expect(control[0]![4]).toBe("ABSENT"); // the oracle really distinguishes absent from present
+    expect(control[0]![4]).toBe("PRESENT"); // the oracle really distinguishes absent from present
   });
 
   test("B1: the double refuses a wrong credential, so the MATCH above is not vacuous", async () => {
@@ -9598,33 +9873,43 @@ server.serve_forever()
     expect(result.out).toContain("ERROR=the authenticated /api/info probe did not answer 200");
   });
 
-  test("W8: a failed DELETE after a proven stop refuses without any success claim and without a readback", () => {
+  /**
+   * S2A-4c-2a: the "a phase that cannot complete refuses without a success claim and without a later request" contract,
+   * at the phase this unit owns. W8's DELETE form and W8b's post-DELETE readback form both belong to 4c-3b; the SHAPE of
+   * the contract — refuse, name the failing phase, send nothing after it, publish nothing — is kept here against the
+   * persisted bind, which is the only write-adjacent phase the unit reaches.
+   */
+  test("W8: a bind that fails after a successful create refuses without a success claim and sends nothing after it", () => {
     const root = libraryRoot("w8");
     const r = scripted(root, "w8", answers(
       ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-      [`DELETE /api/session/${SESSION}`, "500", '{"message":"delete failed"}'],
+      ["POST /api/session", "200", `{"data":{"id":"${SESSION}"}}`],
+      [`GET /api/session/${SESSION}`, "500", '{"message":"bind failed"}'],
     ));
     expect(r.rc).not.toBe("0");
-    expect(r.error).toBe("the warm-up session delete failed after a proven stop");
-    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(1);
-    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(0);
+    expect(r.error).toBe("the warm-up session bind did not answer 200");
+    // Exactly ONE create (no second create after the failed bind) and exactly ONE bind read (no retry).
+    expect(count(r.requests, "POST", "/api/session")).toBe(1);
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
+    // Nothing follows the refusal: no prompt, no DELETE.
+    expect(count(r.requests, "POST", `/api/session/${SESSION}/prompt`)).toBe(0);
+    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(0);
+    expect(readdirSync(root.warmupDir)).toEqual([]);
   });
 
-  test("W8b: a 2xx DELETE whose authenticated readback still finds the session fails the run", () => {
+  test("W8b: a create that succeeds but yields no usable ID never reaches the bind, and claims no binding", () => {
     const root = libraryRoot("w8b");
     const r = scripted(root, "w8b", answers(
       ["GET /api/info", "200", `{"version":"${VERSION}"}`],
-      ["POST /api/session", "200", `{"id":"${SESSION}"}`],
-      [`POST /api/session/${SESSION}/prompt`, "500", `{"message":"${STOP}"}`],
-      [`DELETE /api/session/${SESSION}`, "204", ""],
-      [`GET /api/session/${SESSION}`, "200", `{"id":"${SESSION}"}`],
+      // A create whose ID is not in the id charset: the shape check refuses it rather than binding a forged id.
+      ["POST /api/session", "200", `{"data":{"id":"ses with a space"}}`],
     ));
     expect(r.rc).not.toBe("0");
-    expect(r.error).toBe("the warm-up session is still present after the delete");
-    expect(count(r.requests, "DELETE", `/api/session/${SESSION}`)).toBe(1);
-    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(1);
+    expect(r.error).toBe("the warm-up session create returned no usable session ID");
+    expect(count(r.requests, "POST", "/api/session")).toBe(1);
+    // NO bind was attempted on a session the run could not name, and nothing was published.
+    expect(count(r.requests, "GET", `/api/session/${SESSION}`)).toBe(0);
+    expect(readdirSync(root.warmupDir)).toEqual([]);
   });
 
   test("pins the conf warm-up constants to the leaf literals and the measured binding", async () => {
@@ -9728,25 +10013,24 @@ server.serve_forever()
     expect(serve).toContain("S0e-b (OWNER evidence, NOT claimed here)");
   });
 
-  test("S2A-4b-2a-2: a verified warm-up publishes NOTHING and refuses with exit 8 (serve-path positive control)", () => {
+  test("S2A-4c-2a: the serve path drives info -> create -> bind, publishes the binding, and refuses at the 2a seam", () => {
     const f = fixture("serve-ok");
     const r = launch(f);
     expect(r.code).toBe(8);
-    expect(r.err).toMatch(/no S2a readiness record is published/);
-    // The driver really ran, and B4: every request carried an accepted Basic credential, with the binding PRESENT at the
-    // one prompt. The rows are `METHOD|PATH|SCHEME|VERDICT|BINDING` — redacted verdicts only, never the credential.
+    expect(r.err).toContain(WARMUP_SEAM);
+    // The driver really ran, and B4: every request carried an accepted Basic credential, with the binding ABSENT at the
+    // bind and PRESENT afterwards. The rows are `METHOD|PATH|SCHEME|VERDICT|BINDING` — redacted verdicts only, never the
+    // credential.
     const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
-      "POST /api/session/ses_warmup-1/prompt",
-      "DELETE /api/session/ses_warmup-1",
       "GET /api/session/ses_warmup-1",
     ]);
-    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic", "Basic", "Basic"]);
-    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
-    // Binding presence at prompt time: a driver that published nothing, or published after the prompt, cannot pass.
-    expect(wire[2]![4]).toBe("PRESENT");
+    expect(wire.map(([, , scheme]) => scheme)).toEqual(["Basic", "Basic", "Basic"]);
+    expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH"]);
+    // D3 at the serve level: the publish happens AFTER the bind answered, so the bind row reports ABSENT.
+    expect(wire[2]![4]).toBe("ABSENT");
     // Nothing was published and no staged record was written or touched by this slice.
     expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
     expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
@@ -9755,25 +10039,25 @@ server.serve_forever()
     expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
   });
 
-  test("S2A-4b-2a-2: a failed terminal stop stops and reaps the server, publishes nothing and refuses with exit 8", () => {
+  test("S2A-4c-2a: a refused bind stops and reaps the server, publishes nothing and refuses with exit 8", () => {
     for (const [mode, cause] of [
-      ["queued", /queued, not stopped/],
-      ["generic", /did not return the exact terminal stop message/],
-      ["short", /the warm-up prompt transport failed/],
+      ["bind-refused", /does not carry the exact recorded pre-prompt key set/],
     ] as const) {
       const f = fixture(`serve-${mode}`, { serveStubMode: mode });
       const r = launch(f);
       expect(`${mode}:${r.code}`).toBe(`${mode}:8`);
       expect(`${mode}:${cause.test(r.err)}`).toBe(`${mode}:true`);
-      // Exactly one prompt and NO cleanup/absence request after the refused stop.
+      // Exactly one bind read and NO later request of any kind after the refused bind.
       const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
-      expect(`${mode}:${wire.filter(([, path]) => path!.endsWith("/prompt")).length}`).toBe(`${mode}:1`);
+      expect(`${mode}:${wire.filter(([method, path]) => `${method} ${path}` === "GET /api/session/ses_warmup-1").length}`).toBe(`${mode}:1`);
+      expect(`${mode}:${wire.filter(([, path]) => path!.endsWith("/prompt")).length}`).toBe(`${mode}:0`);
       expect(`${mode}:${wire.filter(([method]) => method === "DELETE").length}`).toBe(`${mode}:0`);
-      // B4: the refusal happened on an AUTHENTICATED request — the credential was accepted, so the failure is the stop.
+      // B4: the refusal happened on an AUTHENTICATED request — the credential was accepted, so the failure is the bind.
       expect(`${mode}:${wire.filter(([, , scheme, verdict]) => scheme === "Basic" && verdict === "MATCH").length}`).toBe(`${mode}:${wire.length}`);
-      // Nothing published or staged, and the process really started (so the stop path ran against a live server).
+      // Nothing published or staged, and no binding was adopted on a refused bind.
       expect(`${mode}:${readdirSync(join(f.root, "readiness")).length}`).toBe(`${mode}:0`);
       expect(`${mode}:${readdirSync(join(f.root, "readiness-staging")).length}`).toBe(`${mode}:0`);
+      expect(`${mode}:${readdirSync(join(f.root, "control/warmup")).length}`).toBe(`${mode}:0`);
       expect(`${mode}:${existsSync(f.log)}`).toBe(`${mode}:true`);
     }
   });
@@ -9799,7 +10083,7 @@ server.serve_forever()
     const copy = repoCopyWith("b2-order", instrumented, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
 
     /** Run one fixture path through the instrumented copy and return the marker's first line. */
-    const observe = (name: string, mode: "ok" | "generic" | "no-handoff", extra: Record<string, string> = {}) => {
+    const observe = (name: string, mode: "ok" | "bind-refused" | "no-handoff", extra: Record<string, string> = {}) => {
       const f = fixture(name, { serveStubMode: mode });
       const marker = join(f.home, "b2-marker");
       const bound = createHash("sha256").update(instrumented).digest("hex");
@@ -9809,13 +10093,13 @@ server.serve_forever()
       return { f: boundFixture, lines, result };
     };
 
-    // (1) SUCCESS (verified warm-up + positive absence) and (2) DRIVER FAILURE: both discard BEFORE the stop window.
-    for (const [label, mode] of [["success", "ok"], ["driver-failure", "generic"]] as const) {
+    // (1) REACHED-SEAM and (2) REFUSED BIND: both discard BEFORE the stop window. S2A-4c-2a retargets these two probes
+    // at the phases this unit can reach — the seam refusal (the run got all the way to it) and a refused bind (the run
+    // stops earlier) — so each still asserts its OWN terminal branch.
+    for (const [label, mode] of [["seam", "ok"], ["bind-refused", "bind-refused"]] as const) {
       const seen = observe(`b2-order-${label}`, mode);
-      // Each probe asserts its OWN terminal branch, so an earlier failure that reaches the helper with no accepted
-      // credential cannot satisfy the marker.
-      if (label === "success") expectPublished(seen.result);
-      else expect(seen.result.err).toMatch(/did not return the exact terminal stop message/);
+      if (label === "seam") expectPublished(seen.result);
+      else expect(seen.result.err).toMatch(/does not carry the exact recorded pre-prompt key set/);
       expect(`${label}:${seen.lines[0]}`).toMatch(new RegExp(`^${label}:(unset|set:0 exported:0)$`));
     }
     // (3) HANDOFF FAILURE: the no-handoff fixture never delivers a frame, so this row proves the handoff-failure path
@@ -9987,7 +10271,7 @@ server.serve_forever()
   test("4: a LIVE listener exists BEFORE the terminal branch (positive control for the proof above)", async () => {
     // Without this, "the port is free afterwards" could be vacuous: a run that never bound would pass trivially. The
     // double signals readiness exactly when it has bound, and the run is observed while still inside the driver.
-    const f = fixture("serve-teardown-live-check", { serveStubMode: "hold", serveStubGate: join(scratch, "teardown-gate") });
+    const f = fixture("serve-teardown-live-check", { serveStubMode: "hold-bind", serveStubGate: join(scratch, "teardown-gate") });
     const gate = join(scratch, "teardown-gate");
     rmSync(gate, { force: true });
     rmSync(`${gate}.entered`, { force: true });
@@ -10088,12 +10372,14 @@ server.serve_forever()
     }
   });
 
-  // ── The carried obligation: a full driver run whose non-2xx reply is INCOMPLETE ──────────────────────────────────
-  test("CARRY: a full driver run refuses an incomplete non-2xx reply and STOPS the request sequence", async () => {
+  // ── The carried obligation: a full driver run whose create reply is INCOMPLETE ───────────────────────────────────────
+  test("CARRY: a full driver run refuses an incomplete create reply (status 200, short body) and STOPS the request sequence before the bind", async () => {
     // worker_done (distinct baselines, recorded): this row is BEHAVIOURAL and is NOT red on `c9186e2` — the 2a-1 commit
     // already shipped both the library and the transport framing check, so the base behaves identically. Its RED evidence
-    // is a MUTATION: disabling the framing check (`if not framing(payload, headers)`) makes the short stop body pass the
-    // transport, so the run proceeds to the DELETE and fails there instead of at the prompt. The static row
+    // is a MUTATION: disabling the framing check (`if not framing(payload, headers)`) makes the short create reply (status
+    // 200, valid JSON with `data.id`, Content-Length larger than the bytes sent) pass the transport, so the run proceeds to
+    // the bind GET and then this unit's seam instead of stopping at the create. The separate non-2xx transport case is
+    // covered by its own row. The static row
     // "an absent handoff line is a warm-up failure" is, by contrast, statically RED on the unwired base (no serve-path
     // driver at all). Do not claim this row fails on `c9186e2`.
     const root = libraryRoot("carry-incomplete");
@@ -10102,25 +10388,26 @@ server.serve_forever()
       'printf "RC=%s\\n" "$rc"',
       'printf "ERROR=%s\\n" "$V2R_WARMUP_ERROR"',
     ].join("\n");
-    // The terminal stop's own 500 body is SHORT: it parses as a complete JSON document but arrives under its declared
-    // Content-Length, so the transport must refuse it rather than read the pinned message out of an interrupted message.
+    // B2: the framing fault is on the CREATE response. It declares MORE than it delivers and then closes: it parses as a
+    // complete JSON document with `data.id`, but is SHORT of its declared Content-Length, so the transport must refuse it
+    // rather than hand an interrupted message to the parser. The bind reply is complete, so only the create can stop it.
     const result = await withLoopback(root, "carry", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
-      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
-      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}`, short: 4096 },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}`, short: 4096 },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(root) },
     ], body);
     expect(result.out).toContain("RC=1");
-    expect(result.out).toContain("ERROR=the warm-up prompt transport failed");
+    expect(result.out).toContain("ERROR=the warm-up session create failed (an ambiguous create is never retried)");
     const wire = wireOf(root, "carry");
-    // The sequence STOPS at the refused prompt: one prompt, NO delete and NO absence readback.
+    // The sequence STOPS at the refused create: NO bind GET, no prompt and no DELETE.
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info",
       "POST /api/session",
-      `POST /api/session/${SESSION}/prompt`,
     ]);
-    expect(wire.filter(([method, path]) => `${method} ${path}` === `DELETE /api/session/${SESSION}`)).toHaveLength(0);
     expect(wire.filter(([method, path]) => `${method} ${path}` === `GET /api/session/${SESSION}`)).toHaveLength(0);
-    // Positive control: the SAME double and the SAME driver ACCEPT the complete body, so the refusal is about framing.
+    expect(wire.filter(([method, path]) => `${method} ${path}` === `POST /api/session/${SESSION}/prompt`)).toHaveLength(0);
+    expect(wire.filter(([method, path]) => `${method} ${path}` === `DELETE /api/session/${SESSION}`)).toHaveLength(0);
+    // Positive control: the SAME double and the SAME driver ACCEPT the complete create, so the refusal is about framing.
     const controlRoot = libraryRoot("carry-control");
     const controlBody = [
       `${driverCall(controlRoot)}; rc=$?`,
@@ -10129,12 +10416,12 @@ server.serve_forever()
     ].join("\n");
     const control = await withLoopback(controlRoot, "carryc", [
       { method: "GET", path: "/api/info", status: 200, body: `{"version":"${VERSION}"}` },
-      { method: "POST", path: "/api/session", status: 200, body: `{"id":"${SESSION}"}` },
-      { method: "POST", path: `/api/session/${SESSION}/prompt`, status: 500, body: `{"message":"${STOP}"}` },
-      { method: "DELETE", path: `/api/session/${SESSION}`, status: 204, body: "" },
-      { method: "GET", path: `/api/session/${SESSION}`, status: 404, body: '{"message":"no session"}' },
+      { method: "POST", path: "/api/session", status: 200, body: `{"data":{"id":"${SESSION}"}}` },
+      { method: "GET", path: `/api/session/${SESSION}`, status: 200, body: bindBody(controlRoot) },
     ], controlBody);
-    expect(control.out).toContain("RC=0");
+    // The complete create is ACCEPTED, the bind GET follows, and the run reaches this unit's seam.
+    expect(control.out).toContain(`ERROR=${WARMUP_SEAM}`);
+    expect(wireOf(controlRoot, "carryc").map(([method, path]) => `${method} ${path}`)).toContain(`GET /api/session/${SESSION}`);
   });
 
   test("pins the transport, the library boundary and the unwired version producer", () => {
@@ -10154,16 +10441,42 @@ server.serve_forever()
     expect(handoff.length).toBeGreaterThan(0);
     expect(handoff).not.toContain("BASH_REMATCH");
     expect(handoff).not.toMatch(/=~/);
-    // B3: one pinned wire-shape block, and the driver reads only those paths (no `data.` fallback anywhere).
+    // S2A-4c-2a (r5): the pin follows the block this unit SHIPS. The old stop-status constant and the blanket
+    // "the driver never contains `data.`" scan are gone, because the create ID is legitimately read from `data.id` and
+    // the stop constant belongs to 4c-2b. What is pinned instead are the exact paths THIS unit reads and the fact that
+    // the driver reaches them only through those variables (never a literal path or a guessed fallback).
     const wire = source.slice(source.indexOf("PINNED V2 2.3.2 WIRE SHAPE"), source.indexOf("v2r_json_literal()"));
-    expect(wire).toContain('V2R_WIRE_STOP_STATUS="500"');
-    expect(wire).toContain('V2R_WIRE_ABSENT_STATUS="404"');
+    expect(wire).toContain('V2R_WIRE_CREATE_STATUS="200"');
+    expect(wire).toContain('V2R_WIRE_CREATE_ID_PATH="data.id"');
+    expect(wire).toContain('V2R_WIRE_BIND_STATUS="200"');
+    expect(wire).toContain('V2R_WIRE_BIND_KEYS="agent cost id location model permissions projectID time title tokens"');
+    expect(wire).toContain('V2R_WIRE_BIND_PERMISSION_EFFECT="deny"');
+    // The recorded create omits the parent key and carries the deny list. The pin asserts BOTH directions: no parent key
+    // of any spelling, and the recorded one-element list present with its exact keys.
+    const createFn = source.slice(source.indexOf("v2r_warmup_create_json()"), source.indexOf("v2r_warmup_binding_json()"));
+    expect(createFn.length).toBeGreaterThan(0);
+    expect(createFn).not.toContain("parentID");
+    // The recorded one-element deny list is what the builder emits, with exact keys and the pinned values substituted.
+    expect(createFn).toContain('"permissions":[{"action":"%s","effect":"%s","resource":"%s"}]');
+    expect(createFn).toContain('"$V2R_WIRE_BIND_PERMISSION_ACTION" "$V2R_WIRE_BIND_PERMISSION_EFFECT" "$V2R_WIRE_BIND_PERMISSION_RESOURCE"');
+    // The legacy pattern-map form is gone: no singular `permission` key and no `"*":"deny"` shortcut survives.
+    expect(createFn).not.toContain('"permission":');
+    expect(createFn).not.toContain('"*":"deny"');
+    // The driver consults the pinned paths through the NAMED variables and adds no second place to look: the create ID
+    // path is bound in the session-ID reader, and the bind status is compared by variable in the driver itself.
     const driver = source.slice(source.indexOf("v2r_warmup_driver()"), source.indexOf("# Sourcing yields the library"));
     expect(driver.length).toBeGreaterThan(0);
-    expect(driver).not.toContain('"data.');
-    expect(driver).not.toContain("data.message");
-    expect(driver).not.toContain("data.id");
-    expect(driver).not.toContain("data.version");
+    expect(driver).toContain('"$V2R_WIRE_BIND_STATUS"');
+    expect(driver).toContain('v2r_warmup_session_id "$python" "$V2R_HTTP_BODY"');
+    const idReader = source.slice(source.indexOf("v2r_warmup_session_id()"), source.indexOf("# The persisted BIND"));
+    expect(idReader.length).toBeGreaterThan(0);
+    expect(idReader).toContain('"$V2R_WIRE_CREATE_ID_PATH"');
+    // The ONLY `data.` in the driver is the pinned create-ID path the wire block names: no second route, no fallback.
+    const dataPaths = driver.split("\n").filter((line) => line.includes("data."));
+    expect(dataPaths).toHaveLength(0);
+    // The bind program is the ONE reader of the persisted body, and the driver takes its sentence from it.
+    expect(source).toContain("v2r_validate_warmup_bind");
+    expect(source).toContain("the warm-up session bind carries a parentID key; the measured session has none");
     // B5: the no-replace primitive is `ln -T`, so an occupied DIRECTORY cannot receive the temp as a child.
     expect(source).toContain('ln -T -- "$temp" "$final"');
     // The secret travels on stdin only: every transport call that names it names it on the here-string.

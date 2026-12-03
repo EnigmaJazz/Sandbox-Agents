@@ -1,0 +1,128 @@
+{
+  "kind": "q178-warmup-wire/v1",
+  "note": "Every `measured` section holds the values the owner probe RECORDED (S0e-w, results-20261202T160021Z), including the probe's own stub model `q178stub/stub-model` with variant `medium`. Everything the launcher tests substitute or reduce is in an `adaptations` list, labelled ADAPTATION. The `high` overlay and the ABSENT overlay are separate sections and are NOT measured responses.",
+  "pin": {
+    "opencodeVersion": "2.3.2",
+    "binarySha256": "e6543f6e5c39c40971ba38afd1819ac852c29ac735b5a89065d3d148d47f27ad",
+    "note": "The full SHA-256 is recorded in the probe's pin.json (`results-20261202T160021Z/pin.json`, key `sha256`). The shortened form `e6543f6e...f27ad` appears only in earlier transcripts.",
+    "evidence": "S0e-w pin.json (`opencode v2.3.2`)"
+  },
+  "origin": "http://127.0.0.1:4198",
+  "warmupIdentity": {
+    "agent": "asi-review-risk",
+    "title": "q178-reviewer-warm-up",
+    "marker": "q178-reviewer-warm-up/v1"
+  },
+  "create": {
+    "evidence": "S0e-w b-create-bound-omit-permissions.json",
+    "measured": true,
+    "request": {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "agent": "asi-review-risk",
+        "title": "q178-reviewer-warm-up",
+        "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" },
+        "model": { "providerID": "q178stub", "id": "stub-model", "variant": "medium" },
+        "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }]
+      },
+      "acceptedKeys": ["agent", "title", "location", "model", "permissions"],
+      "omittedKeys": ["parentID"],
+      "permissionListLength": 1
+    },
+    "response": {
+      "status": 200,
+      "idPaths": ["data.id"],
+      "body": {
+        "data": {
+          "id": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "projectID": "ce28711d82fd8b8de0e6db22dc01eba427d06271",
+          "agent": "asi-review-risk",
+          "model": { "id": "stub-model", "providerID": "q178stub", "variant": "medium" },
+          "cost": 0,
+          "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+          "time": { "created": 1796227223159, "updated": 1796227223159 },
+          "title": "q178-reviewer-warm-up",
+          "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+          "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" }
+        }
+      },
+      "idShape": "1..64 [A-Za-z0-9_-]",
+      "note": "The ID exists at data.id ONLY. There is no top-level `id` fallback: an answer without that one path is an ambiguous create and is never retried."
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher tests substitute `/home/owner/.local/share/opencode-v2-reviewer/location` for the probe's temporary location directory.",
+      "ADAPTATION: the launcher tests substitute the configured model `openai/gpt-5.6-sol` for the probe's `q178stub/stub-model`; the variant is the recorded `medium` only in this measured section (the configured value is the `high` overlay).",
+      "ADAPTATION: the launcher test double answers the create with the REDUCED reply `{\"data\":{\"id\":\"ses_warmup-1\"}}`: the launcher reads only `data.id`, so the other recorded keys are not reproduced."
+    ]
+  },
+  "bind": {
+    "evidence": "S0e-w b-get-bound-omit-permissions.json",
+    "measured": true,
+    "request": { "method": "GET", "path": "/api/session/{id}" },
+    "response": {
+      "status": 200,
+      "prePrompt": true,
+      "dataKeys": ["agent", "cost", "id", "location", "model", "permissions", "projectID", "time", "title", "tokens"],
+      "absentKeys": ["parentID"],
+      "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+      "body": {
+        "data": {
+          "id": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "projectID": "ce28711d82fd8b8de0e6db22dc01eba427d06271",
+          "agent": "asi-review-risk",
+          "model": { "id": "stub-model", "providerID": "q178stub", "variant": "medium" },
+          "cost": 0,
+          "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+          "time": { "created": 1796227223159, "updated": 1796227223159 },
+          "title": "q178-reviewer-warm-up",
+          "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+          "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" }
+        }
+      },
+      "note": "This is the PRE-PROMPT form. The recorded post-prompt GET adds `outcome` and `time.busy/idle` (c-read-01.json), so any other key set is an unmeasured shape and refuses rather than being guessed at."
+    },
+    "savedSession": {
+      "evidence": "S0e-w b-get-bound-omit-permissions.json",
+      "measured": true,
+      "variant": "medium",
+      "parentKeyPresent": false
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher test double echoes the identity the launcher sent (configured model, test location, `proj_warmup`, zero timestamps, empty `tokens`) instead of the recorded probe values; the ten-key set, the absent `parentID` and the one-element deny list are the recorded shape."
+    ]
+  },
+  "variantOverlays": {
+    "note": "NEITHER section below is a measured warm-up response. They are recorded CONFIGURATION and synthetic POLICY respectively, kept in their own labelled sections so no consumer can mistake an overlay for probe evidence.",
+    "configuredHigh": {
+      "measured": false,
+      "kind": "configuration-overlay",
+      "source": "scripts/secure-launcher-v2-reviewer.conf:136 V2R_WARMUP_VARIANT=\"high\"",
+      "model": { "id": "gpt-5.6-sol", "providerID": "openai", "variant": "high" },
+      "note": "The active warm-up configuration. The probe's recorded value is `medium`; this overlay is what the launcher SENDS, and the bind must echo it because it follows the configured binding."
+    },
+    "absentVariant": {
+      "measured": false,
+      "kind": "synthetic-policy-overlay",
+      "model": { "id": "gpt-5.6-sol", "providerID": "openai" },
+      "note": "SYNTHETIC. No probe recorded a variant-less binding. When a binding declares no variant the launcher omits the key entirely (never `null`, empty or `default`), and the bind requires its ABSENCE — this is policy, not measurement."
+    }
+  },
+  "absence": {
+    "evidence": "S0e-w e-get-never-created.json, d-unknown-session-get.json",
+    "measured": true,
+    "status": 404,
+    "body": {
+      "_tag": "SessionNotFoundError",
+      "sessionID": "ses_00000000000000000000000000",
+      "message": "Session not found: ses_00000000000000000000000000"
+    }
+  },
+  "negativeBaseBody": {
+    "evidence": "S0e-w b-create-v4-launcher-exact.json, b-get-v4-launcher-exact.json",
+    "measured": true,
+    "requestSends": { "parentID": null, "permission": { "*": "deny" } },
+    "savedSession": { "permissionsKeyPresent": false, "parentKeyPresent": false },
+    "note": "The previous launcher body still answers 200, but the saved session carries NEITHER key: the request shape and the persisted shape disagree, which is the B4 defect this slice corrects."
+  }
+}
