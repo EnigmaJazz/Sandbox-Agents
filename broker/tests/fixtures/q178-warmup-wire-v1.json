@@ -147,6 +147,13 @@
       "message": "Session not found: ses_00000000000000000000000000"
     }
   },
+  "delete": {
+    "evidence": "S0e-w q178-s0e-w-probe/results-20261202T160021Z/e-delete.json",
+    "measured": true,
+    "request": { "method": "DELETE", "path": "/api/session/{id}" },
+    "response": { "status": 204, "bodyBytesRead": 0, "recordedHeadersSaved": ["Content-Type", "Location"] },
+    "note": "The recorder saved only Content-Type and Location; the 204 and the zero-byte read ARE recorded. Zero body bytes and NO positive Content-Length are the plan's acceptance RULE, not probe evidence."
+  },
   "message": {
     "evidence": "S0e-w2 q178-s0e-w2-probe/results-20261202T171459Z (w21-summary.json and the recorded bodies). Every value in `measured` below is RECORDED, not inferred.",
     "measured": true,

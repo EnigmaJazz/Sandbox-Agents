@@ -82,9 +82,20 @@ V2R_WIRE_ADMISSION_SESSION_PATH="data.sessionID"
 V2R_WIRE_ADMISSION_TYPE_PATH="data.type"
 V2R_WIRE_ADMISSION_TEXT_PATH="data.payload.text"
 V2R_WIRE_ADMISSION_TYPE="user"
+# S2A-4c-3b: the cleanup DELETE and the SEPARATE post-DELETE absence read. The DELETE accepts EXACTLY 204 with zero body
+# bytes and no positive Content-Length (enforced in the pinned helper, code 12). The absence read is its OWN request: a
+# 404 carrying the recorded SessionNotFoundError shape, with the bound session ID in BOTH the `sessionID` field and the
+# exact message. There is no "any 404" acceptance and no reuse of the bind's 200 body.
+V2R_WIRE_DELETE_STATUS="204"
+V2R_WIRE_DELETE_BODY_BYTES="0"
 V2R_WIRE_ABSENT_STATUS="404"
-V2R_WIRE_ABSENT_PATH="message"
-V2R_WIRE_ABSENT_TEXT="no session"
+# D6: an unauthenticated absence reply keeps its OWN sentence; a 200 "still present" has a different one.
+V2R_WIRE_UNAUTHORIZED_STATUS="401"
+V2R_WIRE_ABSENT_TAG_KEY="_tag"
+V2R_WIRE_ABSENT_TAG="SessionNotFoundError"
+V2R_WIRE_ABSENT_SESSION_KEY="sessionID"
+V2R_WIRE_ABSENT_MESSAGE_KEY="message"
+V2R_WIRE_ABSENT_MESSAGE_PREFIX="Session not found: "
 # S0e-w2 `GET /api/session/{id}/message`: one page of `?limit=3`, NO cursor, status EXACTLY 200, and an object with a
 # `data` ARRAY checked BEFORE any record classification. The default page is 50 of 60, so limit must be sent. A terminal
 # stop is exactly TWO records, newest (idle) first; one matching user record or an empty page is pending. Cursor keys are
@@ -1223,10 +1234,81 @@ v2r_warmup_wait() { # python deadlineAbs seconds -> 0 after ONE bounded wait, 1 
   [[ "$raw" == "0" ]]
 }
 #
+# S2A-4c-3b: the RECORDED post-DELETE absence shape (S0e-w d-unknown-session-get.json). Three keys exactly: the tag, the
+# bound session ID, and the message that repeats that SAME ID. Every comparison happens INSIDE the pinned interpreter, so
+# no shell substitution can normalize a byte away. A refusal names its own factor, never "any 404".
+Q178_WARMUP_JSON_ABSENCE='
+import json
+import sys
+ID_ALLOWED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+def emit(token):
+    sys.stdout.write(token + "\n")
+    return 0 if token == "OK" else 1
+def _main():
+    args = sys.argv[1:7]
+    if len(args) != 6:
+        return emit("ERR arguments")
+    tag_key, tag, session_key, message_key, want_session, prefix = args
+    raw = sys.stdin.buffer.read(65537)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if len(raw) > 65536:
+        return emit("ERR arguments")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except BaseException:
+        return emit("ERR arguments")
+    if not isinstance(document, dict) or sorted(document.keys()) != sorted([tag_key, session_key, message_key]):
+        return emit("ERR fields")
+    if document.get(tag_key) != tag:
+        return emit("ERR tag")
+    session = document.get(session_key)
+    if not isinstance(session, str) or not 1 <= len(session) <= 64 or any(char not in ID_ALLOWED for char in session):
+        return emit("ERR session-shape")
+    if session != want_session:
+        return emit("ERR session")
+    message = document.get(message_key)
+    if not isinstance(message, str):
+        return emit("ERR message")
+    if message != prefix + session:
+        return emit("ERR message-session")
+    return emit("OK")
+def main():
+    try:
+        return _main()
+    except BaseException:
+        return emit("ERR arguments")
+sys.exit(main())
+'
+v2r_warmup_absence_reason() { # token -> prints the exact named refusal sentence for that one factor
+  case "${1:-}" in
+    fields) printf '%s' "the warm-up absence reply does not carry the recorded error fields" ;;
+    tag) printf '%s' "the warm-up absence reply is not a SessionNotFoundError" ;;
+    session-shape) printf '%s' "the warm-up absence reply does not carry a usable session ID" ;;
+    session) printf '%s' "the warm-up absence reply does not name the bound session ID" ;;
+    message) printf '%s' "the warm-up absence reply does not carry the recorded message" ;;
+    message-session) printf '%s' "the warm-up absence reply message does not repeat the bound session ID" ;;
+    *) printf '%s' "the warm-up absence reply is not the recorded shape" ;;
+  esac
+}
+v2r_validate_warmup_absence() { # python json session -> 0/1, reason in V2R_ABSENCE_ERROR
+  local python="${1:-}" json="${2:-}" session="${3:-}" raw="" token=""
+  V2R_ABSENCE_ERROR=""
+  [[ -n "$python" && -n "$json" && -n "$session" && ${#json} -le 65536 ]] || {
+    V2R_ABSENCE_ERROR="$(v2r_warmup_absence_reason "")"; return 1;
+  }
+  raw="$("$python" -I -S -B -c "$Q178_WARMUP_JSON_ABSENCE" "$V2R_WIRE_ABSENT_TAG_KEY" \
+    "$V2R_WIRE_ABSENT_TAG" "$V2R_WIRE_ABSENT_SESSION_KEY" "$V2R_WIRE_ABSENT_MESSAGE_KEY" \
+    "$session" "$V2R_WIRE_ABSENT_MESSAGE_PREFIX" <<<"$json")" || :
+  token="${raw%%$'\n'*}"
+  [[ "$token" == "OK" ]] && return 0
+  V2R_ABSENCE_ERROR="$(v2r_warmup_absence_reason "${token#ERR }")"
+  return 1
+}
+
 # One ABSOLUTE deadline is produced by the pinned interpreter before the first request and handed to every transport
 # call; the driver re-checks the same clock after every call as a second net, and no success or later request can follow
 # a refusal. No guessed fallback path, no plain-text body, no "any non-2xx" and no "any 404".
-V2R_WARMUP_SEAM_REFUSAL="the warm-up cleanup is not wired in this unit: the stop is proven and no DELETE is issued"
 v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDir deadlineSeconds location startID password manifestSha256 version username
   local python="${1:-}" origin="${2:-}" agent="${3:-}" model="${4:-}" title="${5:-}" marker="${6:-}" stop="${7:-}"
   local warmup_dir="${8:-}" budget="${9:-0}" location="${10:-}" start_id="${11:-}"
@@ -1307,9 +1389,9 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
     return 1
   }
 
-  # ONE prompt, never repeated. The body is exactly {"text":"<marker>"}; an admission is NOT stop evidence, so after it
-  # the run refuses at its own seam BEFORE any DELETE, absence read or readiness write. Status is EXACTLY 200: the old
-  # 500 stop check is removed because it would refuse the measured reply.
+  # ONE prompt, never repeated. The body is exactly {"text":"<marker>"}; an admission is NOT stop evidence. Status is
+  # EXACTLY 200: the old 500 stop check is removed because it would refuse the measured reply. The readback below, then
+  # the cleanup DELETE and the separate absence read, are the only stop evidence this driver accepts.
   v2r_warmup_deadline_check "$python" "$deadline_abs" "prompt" 0 || return 1
   prompt_body="$(v2r_json_literal "$marker")" || {
     V2R_WARMUP_ERROR="the warm-up prompt body is not the pinned literal"
@@ -1332,7 +1414,7 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
 
   # The 3a readback. The admission is NOT stop evidence: only a terminal page proves the reviewer stopped. Every page is
   # the SAME helper against the SAME absolute instant, at `?limit=3` with NO cursor. A refusal is final: exactly one
-  # readback per refusal, no retry, no second prompt, no DELETE. Aggregate bytes are charged on what was RECEIVED BEFORE
+  # readback per refusal, no retry, no second prompt, no DELETE after a refusal. Aggregate bytes are charged on what was RECEIVED BEFORE
   # the body is converted or parsed; status and the data-array envelope are checked BEFORE any record classification.
   local attempt=1 readbacks=0 remaining_bytes="$V2R_WIRE_MESSAGE_AGGREGATE_BYTES" token=""
   while (( attempt <= V2R_WIRE_MESSAGE_ATTEMPTS )); do
@@ -1364,10 +1446,44 @@ v2r_warmup_driver() { # python origin agent modelJson title marker stop warmupDi
     [[ -n "$token" ]] || token="ERR arguments"
     case "$token" in
       "OK terminal")
-        # The stop is proven. The 3a seam follows IMMEDIATELY: no DELETE, no absence read, no publication, and no
-        # further readback of any kind. The refusal is a FAILURE; 4c-3b wires the cleanup and the publication.
-        V2R_WARMUP_ERROR="$V2R_WARMUP_SEAM_REFUSAL"
-        return 1
+        # The stop is proven. S2A-4c-3b: issue the ONE cleanup DELETE through the SAME helper and the SAME absolute
+        # instant, then a SEPARATE post-DELETE GET for the absence proof. Every reply is checked; nothing is published.
+        v2r_warmup_deadline_check "$python" "$deadline_abs" "cleanup" 0 || return 1
+        v2r_warmup_http "$python" "$origin" "DELETE" "/api/session/$session" "" "$username" "$deadline_abs" \
+          "cleanup" <<<"$password" || {
+          v2r_warmup_http_failure "the warm-up cleanup DELETE transport failed"; return 1;
+        }
+        v2r_warmup_deadline_check "$python" "$deadline_abs" "cleanup" 1 || return 1
+        # The pinned helper has already refused any DELETE that is not 204 with zero received bytes and no positive
+        # Content-Length (code 12), so the driver checks only the exact status here; no second byte rule is invented.
+        [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_DELETE_STATUS" ]] || {
+          V2R_WARMUP_ERROR="the warm-up cleanup DELETE did not answer $V2R_WIRE_DELETE_STATUS"
+          return 1
+        }
+        # The absence GET is its OWN request, never the bind's reply reused. The recorded 404 is accepted; an
+        # unauthenticated reply has its OWN sentence (below), and every other status keeps a plain status refusal.
+        v2r_warmup_deadline_check "$python" "$deadline_abs" "absence" 0 || return 1
+        v2r_warmup_http "$python" "$origin" "GET" "/api/session/$session" "" "$username" "$deadline_abs" \
+          "absence" <<<"$password" || {
+          v2r_warmup_http_failure "the warm-up absence read transport failed"; return 1;
+        }
+        v2r_warmup_deadline_check "$python" "$deadline_abs" "absence" 1 || return 1
+        if [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_UNAUTHORIZED_STATUS" ]]; then
+          V2R_WARMUP_ERROR="the warm-up session absence readback was not authenticated"
+          return 1
+        fi
+        [[ "$V2R_HTTP_STATUS" == "$V2R_WIRE_ABSENT_STATUS" ]] || {
+          V2R_WARMUP_ERROR="the warm-up absence read did not answer $V2R_WIRE_ABSENT_STATUS"
+          return 1
+        }
+        v2r_validate_warmup_absence "$python" "$V2R_HTTP_BODY" "$session" || {
+          V2R_WARMUP_ERROR="$V2R_ABSENCE_ERROR"
+          return 1
+        }
+        # Final clock check: a validation that crosses the ONE absolute instant refuses here, after all wire work and
+        # before any success. The same post-send sentence names the phase; no second, local deadline is invented.
+        v2r_warmup_deadline_check "$python" "$deadline_abs" "absence" 1 || return 1
+        return 0
         ;;
       "OK pending")
         if (( readbacks >= V2R_WIRE_MESSAGE_ATTEMPTS )); then
