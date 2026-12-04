@@ -42,12 +42,44 @@ const SEED_HEX = SEED.toString("hex");
 const STUB_START = "e".repeat(32);
 const STUB_PASSWORD = "ab".repeat(32);
 const SERVE_STUB = `
+import hashlib
+import importlib.util
 import os
+import signal
+import stat
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 log_path = sys.argv[1]
 mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
 gate = sys.argv[3] if len(sys.argv) > 3 else ""
+# 3b-0: the optional renderer, directory paths, term gate and adopted start ID. Every existing fixture passes the
+# same six values; an absent optional argument changes NO mode already in the suite.
+renderer_path = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else os.path.join(os.path.dirname(os.path.abspath(__file__)), "record-renderer.py")
+anchor_path = sys.argv[5] if len(sys.argv) > 5 else ""
+staging_dir = sys.argv[6] if len(sys.argv) > 6 else ""
+commit_dir = sys.argv[7] if len(sys.argv) > 7 else ""
+readiness_dir = sys.argv[8] if len(sys.argv) > 8 else ""
+term_gate = sys.argv[9] if len(sys.argv) > 9 else ""
+normal_gate = sys.argv[10] if len(sys.argv) > 10 else ""
+start_id = sys.argv[11] if len(sys.argv) > 11 else STUB_START_ID
+_spec = importlib.util.spec_from_file_location("q178_record_renderer", renderer_path)
+_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_module)
+_render_record = _module.render
+def record_bytes():
+    return _render_record(anchor_path, start_id)
+def write_staged(path, payload):
+    # B3: mode 0600 is set on the DESCRIPTOR, so an inherited umask cannot widen the staged record.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as staged:
+            staged.write(payload)
+    except BaseException:
+        os.close(fd)
+        raise
 SESSION = "ses_warmup-1"
 STOP = "reviewer isolation stopped: launcher warm-up"
 MARKER = "q178-reviewer-warm-up/v1"
@@ -80,13 +112,29 @@ PENDING_USER = ('{"data":[' + USER + ']' + CURSOR + '}').encode()
 # bound ID this double actually serves; the tag, the key set and the message template are the recorded ones).
 ABSENCE = ('{"_tag":"SessionNotFoundError","sessionID":"' + SESSION + '","message":"Session not found: ' + SESSION + '"}').encode()
 session_get_calls = [0]
+connection_ids = [0]
 # B2: the server records the NAMES (never the values) of the environment it was handed, so the harness can prove a
 # credential slot is absent without ever printing it.
 with open(log_path + ".env", "w", encoding="utf-8") as envlog:
     for key in sorted(os.environ):
         envlog.write(key + "\\n")
+REQUEST_LOG = log_path + ".requests"
+def _traced(handler):
+    def wrapped(self, *args):
+        try:
+            return handler(self, *args)
+        except BaseException:
+            with open(REQUEST_LOG, "a", encoding="utf-8") as out:
+                out.write(traceback.format_exc() + "\\n")
+            raise
+    return wrapped
 class H(BaseHTTPRequestHandler):
+    # B2: a held handler must not block the NEXT connection. Threading removes that hazard without changing any response.
     protocol_version = "HTTP/1.0"
+    def setup(self):
+        super().setup()
+        connection_ids[0] += 1  # ONE id per accepted connection, not per request
+        self.conn_id = connection_ids[0]
     def log_message(self, *args):
         return
     def _verdict(self):
@@ -103,6 +151,8 @@ class H(BaseHTTPRequestHandler):
             scheme, verdict = auth.split(" ", 1)[0], "UNKNOWN-SCHEME"
         return scheme, verdict
     def _serve(self):
+        with open(REQUEST_LOG, "a", encoding="utf-8") as out:
+            out.write("|".join([self.command, self.path, str(self.conn_id), repr(time.monotonic())]) + "\\n")
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         # The credential verdict follows what the REQUEST actually carried: the absence GET (the second session GET)
@@ -193,10 +243,33 @@ class H(BaseHTTPRequestHandler):
                     import time as _a
                     open(log_path + ".absence-reached", "w", encoding="utf-8").close()
                     _a.sleep(2)
+                elif mode in ("hold-absence", "stay", "stay-published", "stop-on-term-143", "stage-adopted"):
+                    # 3b-0: hold the SEPARATE absence read at a bounded gate so a row can observe the run between
+                    # the DELETE and the absence verdict. The gate is the SAME argv[3] the bind modes use.
+                    open(gate + ".entered", "w", encoding="utf-8").close()
+                    _until = time.monotonic() + 30
+                    while not os.path.exists(gate) and time.monotonic() < _until:
+                        time.sleep(0.02)
+                    with open(log_path, "a", encoding="utf-8") as released:
+                        released.write("ABSENCE|RELEASED\\n")
+                    # B2: the measured 404 MUST be sent by the common response code below. The independent normal
+                    # release is handled only AFTER that response, never here. hold-absence keeps its 3a-style hold.
         elif self.command == "POST" and self.path == prompt:
             # S2A-4c-2b: the old 500 stop reply is GONE (it would refuse the measured 200). prompt/ok serve the
             # recorded admission; each admission-* mode changes exactly one field or the status so D8 can name it.
-            if mode in ("prompt", "ok", "hold-bind") or mode.startswith(("message-", "pending-", "delete-", "absence-")):
+            if mode == "stage-adopted":
+                # The real-bootstrap recorder passes the ADOPTED start ID; render exactly that generation's record.
+                write_staged(staging_dir + "/" + start_id + ".json", _render_record(anchor_path, start_id))
+                with open(log_path + ".staged-adopted", "w", encoding="utf-8") as marker:
+                    marker.write(start_id + "\\n")
+            if mode == "stage-foreign":
+                # 3b-0: a record for ANOTHER generation, rendered by the ONE renderer, left in readiness-staging/.
+                foreign = "f" * 32
+                write_staged(staging_dir + "/" + foreign + ".json", _render_record(anchor_path, foreign))
+                with open(log_path + ".staged-foreign", "w", encoding="utf-8") as marker:
+                    marker.write(foreign + "\\n")
+            # B2: the four 3b-0 modes COMPLETE the measured warm-up; they must never answer the prompt with 500.
+            if mode in ("prompt", "ok", "hold-bind", "stage-foreign", "stage-adopted", "hold-absence", "stay", "stay-published", "stop-on-term-143") or mode.startswith(("message-", "pending-", "delete-", "absence-")):
                 # hold-bind holds the BIND gate for the lock/signal rows; once released it must still serve the measured
                 # admission. Every 3a readback mode still needs this ONE admission before it reaches /message.
                 status, payload = 200, ADMISSION
@@ -278,25 +351,106 @@ class H(BaseHTTPRequestHandler):
                 extra = 8
             with open(log_path + ".delete", "a", encoding="utf-8") as observed:
                 observed.write(str(status) + "|" + verdict + "\\n")
+        if self.command == "GET" and self.path == session and session_get_calls[0] > 1:
+            with open(log_path + ".absence", "wb") as observed:
+                observed.write(str(status).encode() + b"\\n" + payload)  # status + RECORDED body, on the wire path
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload) + extra))
         self.end_headers()
         if payload:
             self.wfile.write(payload)
-    do_GET = _serve
-    do_POST = _serve
-    do_DELETE = _serve
+        # B2: the response is on the wire BEFORE any normal-release wait; a stub that exits before this point
+        # cannot satisfy the request-through-path row.
+        if mode in ("stay", "stay-published") and self.command == "GET" and self.path == session and session_get_calls[0] > 1:
+            _normal_release()  # ONLY after the separate absence response
+    do_GET = _traced(_serve)
+    do_POST = _traced(_serve)
+    do_DELETE = _traced(_serve)
+# 3b-0 SIGTERM handler: it records the READ listing of both launcher-private directories, tolerates an unreadable
+# commit directory by naming it instead of failing, waits at a BOUNDED gate, writes the exit marker, and hard-exits.
+def _dir_listing():
+    rows = []
+    for label, path in (("readiness-staging", staging_dir), ("readiness-commit", commit_dir)):
+        try:
+            names = sorted(os.listdir(path))
+        except OSError:
+            rows.append(label + ":unreadable")
+        else:
+            rows.append(label + ":" + ",".join(names))
+    return "\\n".join(rows) + "\\n"
+def _checkpoint():
+    # TERM ONLY. A correct launcher must see no .term-exit and no TERM signal on the normal-release path.
+    deadline = time.monotonic() + 10
+    if term_gate:
+        while not os.path.exists(term_gate) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    with open(log_path + ".term-exit", "w", encoding="utf-8") as exited:
+        exited.write(_dir_listing())
+def _normal_release():
+    # Called ONLY after the common response code wrote the measured 404. Its gate is distinct from term_gate.
+    if mode not in ("stay", "stay-published") or not normal_gate:
+        return
+    deadline = time.monotonic() + 30
+    while not os.path.exists(normal_gate) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not os.path.exists(normal_gate):
+        with open(log_path + ".normal-missing", "w", encoding="utf-8") as missing:
+            missing.write("no normal release gate\\n")  # a timeout is a FAILURE, never a release
+        os._exit(9)
+    with open(log_path + ".normal-exit", "w", encoding="utf-8") as exited:
+        exited.write("released\\n")
+    os._exit(0)
+def _term_handler(signum, frame):
+    with open(log_path + ".term-held", "w", encoding="utf-8") as held:
+        held.write(_dir_listing())
+    _checkpoint()
+    os._exit(143 if mode == "stop-on-term-143" else 0)
+if term_gate or mode in ("stay", "stay-published", "stop-on-term-143"):
+    signal.signal(signal.SIGTERM, _term_handler)
+# ONE bounded publication snapshot: lstat, link count, exact rendered bytes and their digest. Never a post-run guess.
+def _publication_watcher():
+    if not readiness_dir or not anchor_path:
+        return
+    entry = readiness_dir + "/ready.json"
+    info = None
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            info = os.lstat(entry)
+            break
+        except OSError:
+            time.sleep(0.02)
+    if info is None:
+        return
+    try:
+        with open(entry, "rb") as source:
+            data = source.read()
+    except OSError:
+        data = b""
+    expected = record_bytes().encode()
+    with open(log_path + ".published", "w", encoding="utf-8") as snapshot:
+        snapshot.write("lstat:%s\\n" % ("regular" if stat.S_ISREG(info.st_mode) else "other"))
+        snapshot.write("nlink:%d\\n" % info.st_nlink)
+        snapshot.write("bytes:%s\\n" % ("match" if data == expected else "mismatch"))
+        snapshot.write("sha256:%s\\n" % hashlib.sha256(data).hexdigest())
+# 3b-0: the plugin stages and the LAUNCHER publishes. This double NEVER writes readiness/ready.json itself: a
+# stub-written record would let a later H1s row pass against a launcher that never published. The bounded watcher
+# below only SNAPSHOTS whatever appears; in this unit the test itself supplies that file as fixture INPUT.
+if readiness_dir and mode in ("stay", "stay-published", "hold-absence", "stop-on-term-143"):
+    import threading
+    threading.Thread(target=_publication_watcher, daemon=True).start()
 HTTPServer_READY = log_path + ".ready"
-_server = HTTPServer(("127.0.0.1", 4198), H)
+_server = ThreadingHTTPServer(("127.0.0.1", 4198), H)
 with open(log_path + ".pid", "w", encoding="utf-8") as pidfile:
     pidfile.write(str(os.getpid()) + "\\n")
 open(HTTPServer_READY, "w", encoding="utf-8").close()
 _server.serve_forever()
 `;
-function writeServeStub(home: string, options: { expectFixedCredential?: boolean; wrongCredential?: boolean; absenceWrongCredential?: boolean; bindModel?: string } = {}): { script: string; log: string } {
+function writeServeStub(home: string, options: { expectFixedCredential?: boolean; wrongCredential?: boolean; absenceWrongCredential?: boolean; bindModel?: string; termGate?: string; normalGate?: string; startID?: string } = {}): { script: string; log: string; args: string[] } {
   const script = join(home, "serve-stub.py");
   const log = join(home, "serve-stub.log");
+  const renderer = writeRecordRenderer(home);
   // B4: `expected` is the fixed synthetic Basic value the FIXED stub route matches exactly. For the real-bootstrap route
   // the double cannot know the bootstrap-derived password, so it is empty and only "a Basic credential arrived" is
   // required — the exact-value proof for that route lives in describe X, where the derivation is known.
@@ -315,6 +469,7 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
   const model = options.bindModel ?? `{"id":"gpt-5.6-sol","providerID":"openai","variant":"high"}`;
   const location = join(home, ".local/share/opencode-v2-reviewer/location");
   const constants = [
+    `STUB_START_ID = ${JSON.stringify(options.startID ?? STUB_START)}`,
     `STUB_AGENT = "asi-review-risk"`,
     `STUB_LOCATION = ${JSON.stringify(location)}`,
     `STUB_TITLE = "q178-reviewer-warm-up"`,
@@ -328,13 +483,18 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
   writeFileSync(log, "");
   writeFileSync(`${log}.delete`, "");
   chmodSync(log, 0o600);
-  return { script, log };
+  // The six extra argv values are the renderer, the trusted anchor, the three readiness directories, the term gate
+  // and the adopted start ID. They are optional in the double; every row can pass them without changing any base mode.
+  const root = join(home, ".local/share/opencode-v2-reviewer");
+  const args = [renderer, fixtureAnchorPath(home), join(root, "readiness-staging"), join(root, "readiness-commit"),
+    join(root, "readiness"), options.termGate ?? "", options.normalGate ?? "", options.startID ?? STUB_START].map((value) => JSON.stringify(value));
+  return { script, log, args };
 }
 /** The fake-nono tail: emit the ONE framed handoff on fd 9, close it, then run the committed HTTP double. */
-function serveStubTail(home: string, stub: { script: string; log: string }, mode = "ok", gate = ""): string {
+function serveStubTail(home: string, stub: { script: string; log: string; args?: string[] }, mode = "ok", gate = ""): string {
   if (mode === "no-handoff") return "exec 9>&- || true\nexit 0";
   const anchor = join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
-  const args = gate === "" ? `"${mode}"` : `"${mode}" "${gate}"`;
+  const args = [`"${mode}"`, `"${gate}"`, ...(stub.args ?? [])].join(" ");
   return [
     `digest=$(sha256sum "${anchor}" | cut -d' ' -f1) || exit 8`,
     `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
@@ -363,6 +523,26 @@ function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> }
  * sentence as well. The result object is returned unchanged, so each row keeps its own argv/log/state assertions.
  */
 const PUBLICATION_REFUSAL = "no S2a readiness record is published";
+
+/** B4: ONE ordered D2 check, shared by Z0-1 and Z A8. All sticky reads, in BOTH expansion forms, must follow reap. */
+function d2Order(body: string): void {
+  const code = body.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
+  const reapAt = code.indexOf("reap_server");
+  expect(reapAt).toBeGreaterThan(-1);
+  const reads = Array.from(code.matchAll(/\$\{?V2R_STOP_FORWARDED[^}\n]*/g), (match) => match.index ?? -1);
+  expect(reads.length).toBeGreaterThan(0);
+  const firstRead = Math.min(...reads);
+  expect(firstRead).toBeGreaterThan(reapAt); // ANY early read fails, even if a later braced read remains
+  const trapAt = code.indexOf("trap - TERM INT");
+  expect(trapAt).toBeGreaterThan(firstRead); // classification BEFORE disarming traps
+  // r3: the WHOLE status decision must live between reap and disarm; no classification may survive past disarm.
+  const decision = code.slice(reapAt, trapAt);
+  expect(decision).toContain('if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]');
+  expect(decision).toContain("decided=0");
+  expect(decision).toContain("decided=9");
+  expect(code.slice(trapAt)).not.toMatch(/V2R_SERVER_STATUS|V2R_STOP_FORWARDED/);
+  expect(code.indexOf("exec {V2R_LOCK_FD}>&-")).toBeGreaterThan(trapAt); // lock close LAST
+}
 
 function expectPublished<T extends { code: number; err: string }>(result: T): T {
   expect(result.code).toBe(8);
@@ -433,6 +613,42 @@ const FRAGMENT_AGENTS: Record<string, { model: string; variant?: string; prompt?
  * wildcard tool deny alone leaves the built-in invocable, so the projection contract is `disable: true` for each.
  */
 const PINNED_BUILTINS = ["build", "compaction", "explore", "general", "plan", "summary", "title"];
+
+/**
+ * S2A-4b-2b-3b-0: the ONE record renderer. Both the HTTP double and the expected-bytes comparison call THIS file, so a
+ * staged record in a fixture and the bytes a test compares it against cannot drift apart. It takes (anchorPath, startID)
+ * and hashes the anchor inside the pinned interpreter, exactly like the launcher's PREPARE child.
+ */
+function writeRecordRenderer(home: string): string {
+  const script = join(home, "record-renderer.py");
+  // B3: EVERY bound field comes from the fixture anchor. Repeating `"1" * 64` would let a renderer pass while
+  // disagreeing with PREPARE's exact-equality checks against the same anchor.
+  writeFileSync(script, [
+    "import hashlib, json, sys",
+    "def render(anchor_path, start_id):",
+    "    with open(anchor_path, 'rb') as source:",
+    "        raw = source.read()",
+    "    anchor = json.loads(raw.decode('utf-8'))",
+    "    return json.dumps({'schemaVersion': 1, 'startID': start_id,",
+    "                       'manifestSha256': hashlib.sha256(raw).hexdigest(),",
+    "                       'opencodeVersion': anchor['binary']['version'],",
+    "                       'configSha256': anchor['configSha256'],",
+    "                       'plugins': anchor['plugins'], 'agents': anchor['agents'],",
+    "                       'deniedBuiltins': sorted(anchor['deniedBuiltins'])},",
+    "                      separators=(',', ':'))",
+    "if __name__ == '__main__':",
+    "    sys.stdout.write(render(sys.argv[1], sys.argv[2]))",
+    "",
+  ].join("\n"));
+  chmodSync(script, 0o600);
+  return script;
+}
+/** The rendered bytes, from the SAME renderer the stub uses. */
+function renderedRecord(home: string, anchor: string, startID: string): string {
+  const renderer = join(home, "record-renderer.py");
+  if (!existsSync(renderer)) writeRecordRenderer(home);
+  return run([PYTHON, renderer, anchor, startID]).out;
+}
 
 /**
  * The reviewer projection the launcher measures and the installer binds: the six reviewer identities with REAL prompt
@@ -1352,11 +1568,15 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty";
+  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty" | "hold-absence" | "stage-foreign" | "stage-adopted" | "stay" | "stay-published" | "stop-on-term-143";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
   /** S11b: a DIFFERENT credential expectation at the post-DELETE absence GET only. */
   serveStubAbsenceWrongCredential?: boolean;
+  /** S2A-4b-2b-3b-0: the bounded term gate, the INDEPENDENT normal-release gate and the renderer start ID. */
+  serveStubTermGate?: string;
+  serveStubNormalGate?: string;
+  serveStubStartID?: string;
 } = {}): Fixture {
   const home = join(scratch, name);
   const realRoot = join(home, ".local/share/opencode-v2-reviewer");
@@ -1408,9 +1628,13 @@ function fixture(name: string, options: {
     // The recorder is written BEFORE the manifest, so the manifest binds these exact bytes.
     // The recorder runs AFTER the real confined bootstrap, so the double cannot know the derived password: it requires
     // only that a Basic credential ARRIVED (exact-value proof for that route lives in describe X).
-    const stub = writeServeStub(home, { expectFixedCredential: false });
+    const stub = writeServeStub(home, { expectFixedCredential: false, termGate: options.serveStubTermGate, normalGate: options.serveStubNormalGate, startID: options.serveStubStartID });
+    // The recorder runs AFTER the real bootstrap, so it adopts the GENERATED start ID from the environment rather than
+    // the double's fixed one and hands it to the ONE renderer. This is the real-bootstrap plumbing for 3b-0.
+    const adopted = stub.args.slice();
+    adopted[adopted.length - 1] = '"$OPENCODE_V2_REVIEWER_START_ID"';
     const recorder = options.serveRecorder
-      ? `if [ "$1" = "serve" ]; then umask 077; { env | sort; printf 'ARGV: %s\\n' "$*"; } > "${join(home, "server-env.log")}"; exec "/usr/bin/python3" "${stub.script}" "${stub.log}" "${options.serveStubMode ?? "ok"}"; fi\n`
+      ? `if [ "$1" = "serve" ]; then umask 077; { env | sort; printf 'ARGV: %s\\n' "$*"; } > "${join(home, "server-env.log")}"; exec "/usr/bin/python3" "${stub.script}" "${stub.log}" "${options.serveStubMode ?? "ok"}" "${options.serveStubGate ?? ""}" ${adopted.join(" ")}; fi\n`
       : "";
     writeFileSync(binTarget, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${options.version ?? pinnedVersion()}"; exit 0; fi\n${recorder}exit 0\n`);
     chmodSync(binTarget, 0o755);
@@ -1539,7 +1763,7 @@ function fixture(name: string, options: {
   // double, because the serve path calls the driver after listen. A refusal that happens BEFORE the spawn still leaves
   // `nono.log` absent (the fake nono is never invoked), so the zero-spawn assertions keep their meaning. `no-handoff`
   // withholds the line so the handoff-failure path has a fixture.
-  const stub = writeServeStub(home, { expectFixedCredential: !options.passThroughNono, wrongCredential: options.serveStubWrongCredential === true, absenceWrongCredential: options.serveStubAbsenceWrongCredential === true });
+  const stub = writeServeStub(home, { expectFixedCredential: !options.passThroughNono, wrongCredential: options.serveStubWrongCredential === true, absenceWrongCredential: options.serveStubAbsenceWrongCredential === true, termGate: options.serveStubTermGate, normalGate: options.serveStubNormalGate, startID: options.serveStubStartID });
   const tail = options.passThroughNono
     ? `while [ "$#" -gt 0 ]; do if [ "$1" = "--" ]; then shift; break; fi; shift; done\nexec "$@"\n`
     : `${serveStubTail(home, stub, options.serveStubMode ?? "ok", options.serveStubGate ?? "")}\n`;
@@ -4605,6 +4829,9 @@ describe("O. S2a-1 fix round 2 controls", () => {
   test("RED r3-6c: the trusted launcher keeps the lock, the serving child never inherits it, and it is re-acquirable", async () => {
     const { home, nono, credential } = installHome("lifetime");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    // 3b-0: ONLY the marker helpers 3b-1 will use. This row's refusal teardown and outcome are unchanged.
+    const stagedMarker = () => join(home, ".staged");
+    const checkpointMarker = () => join(home, ".checkpoint");
     const ready = join(home, "nono-serve.ready");
     const release = join(home, "nono-serve.release");
     const selfFds = join(home, "nono-self-fds.txt");
@@ -12593,11 +12820,18 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     expect(text.match(/exec \{V2R_LOCK_FD\}>>/g) ?? []).toHaveLength(1); // ONE open, under open_reviewer_operation_lock
     expect(text).not.toMatch(/flock\s+(-u|--unlock)/); // no unlock anywhere
     expect(text).not.toMatch(/lock_fd\}<&-|V2R_LOCK_FD\}\s*<\&-/); // the trusted descriptor is never closed
-    // Exactly TWO closes: the confined server's own copy on its way into nono, and the trusted terminal's descriptor
-    // after reap and BEFORE the buffered diagnostic write. No other path closes or unlocks the lock.
+    // Exactly THREE closes: the confined server's own copy on its way into nono, the trusted refusal terminal after
+    // reap and BEFORE its diagnostic write, and the D2 completion terminal defined for 3b-1 (still uncalled). No other
+    // path closes or unlocks the lock.
     const closes = text.split("\n").filter((line) => line.includes("{V2R_LOCK_FD}>&-"));
-    expect(closes).toHaveLength(2);
+    expect(closes).toHaveLength(3);
     expect(closes.some((line) => line.includes("serve --hostname"))).toBe(true);
+    const completeStart = text.indexOf("v2r_complete_warmup() {");
+    const completeBody = text.slice(completeStart, text.indexOf("\n}\n", completeStart));
+    expect(completeBody).toContain("exec {V2R_LOCK_FD}>&-");
+    expect(completeBody.indexOf("reap_server")).toBeLessThan(completeBody.indexOf("exec {V2R_LOCK_FD}>&-"));
+    expect(completeBody.indexOf("exec {V2R_LOCK_FD}>&-")).toBeLessThan(completeBody.indexOf('exit "$decided"'));
+    d2Order(completeBody); // B4: the SAME ordered D2 check in the 3a describe
     const from = text.indexOf("v2r_finish_warmup()");
     const finish = text.slice(from, text.indexOf('if [[ -z "$V2R_HANDOFF_READ_FD"', from));
     expect(finish).toContain("exec {V2R_LOCK_FD}>&-");
@@ -12623,7 +12857,7 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
 
   test("A10 (RED, method: named mutation — a deadline veto added after the real COMMIT child returns): deadline expiry after admission does not change the result, and the lock is HELD at that seam", () => {
     // B4: admission gets a 15 s budget, far more than PREPARE's tens of milliseconds, and the commit seam then holds for 16 s,
-    // so the deadline provably EXPIRES while the commit child is held. `V2R_COMMIT_AT` is set FIRST and the epoch upper bound
+    // The deadline expires after admission and before real COMMIT begins. `V2R_COMMIT_AT` is set FIRST and the epoch upper bound
     // is sampled AFTER it, so the bound is at or after the real deadline: SECONDS has whole-second resolution, so the real
     // deadline is at or before now + 15, and `date +%s` floors, so one more second keeps the bound on the safe side. The
     // epoch recorded in the seam AFTER the delay and BEFORE the real COMMIT child must reach that bound; the verdict comes
@@ -12860,4 +13094,462 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     expect(field(rr.out, "ERROR")).toContain(`the readiness entry exceeds the record cap of ${recCap} bytes`);
     expect(field(rr.out, "ERROR")).not.toMatch(/does not carry the validated bytes/);
   });
+});
+
+/**
+ * S2A-4b-2b-3b-0: DEFINITIONS ONLY. Every row here proves a phase ran (a seam marker, a source marker, a renderer
+ * snapshot or a written term marker) as well as its result. No serve outcome, terminal or dispatch case changes.
+ */
+describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
+  const text = readFileSync(LAUNCHER, "utf8");
+  const confText = readFileSync(CONF, "utf8");
+  /** One `NAME="literal"` declaration. A missing or empty declaration FAILS; the pin can never compare undefined. */
+  const literalOf = (source: string, name: string) => {
+    const found = new RegExp(`^${name}="([^"]+)"$`, "m").exec(source);
+    expect(found).not.toBeNull();
+    expect(found![1]!.length).toBeGreaterThan(0);
+    return found![1]!;
+  };
+  /** B4: order is checked on EXECUTABLE lines only; comments are stripped, and `${NAME...}` expansions are detected. */
+  const orderOf = (body: string) => d2Order(body); // B4: reap < first sticky read < trap disarm < lock close
+  const fn = (name: string) => {
+    const from = text.indexOf(`\n${name}() {`);
+    if (from < 0) throw new Error(`the launcher does not define ${name}`);
+    const line = text.slice(from + 1, text.indexOf("\n", from + 1));
+    return line.trimEnd().endsWith("}") ? line : text.slice(from + 1, text.indexOf("\n}\n", from) + 2);
+  };
+  const PRELUDE = ["refuse", "has_symlink_component", "check_readiness_dir", "check_readiness_devices", "check_warmup_dir", "check_readiness_slot", "inspect_readiness_slot", "clear_readiness_slot", "inspect_launcher_residue", "clear_launcher_residue"].map(fn).join("\n");
+  const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
+  const BIN = Bun.which("bun") ?? Bun.which("node") ?? "bun";
+  const START = "d".repeat(32);
+  const HEX = "1".repeat(64);
+  const plugins = { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX };
+  const agents = Object.fromEntries(Object.keys(FRAGMENT_AGENTS).sort().map((name) => {
+    const [providerID, id] = FRAGMENT_AGENTS[name]!.model.split("/");
+    return [name, { providerID, id, variant: FRAGMENT_AGENTS[name]!.variant ?? null, promptSha256: HEX }];
+  }));
+  const builtins = PINNED_BUILTINS.slice().sort();
+  let seq = 0;
+  function mk() {
+    seq += 1;
+    const home = join(scratch, `z0-${seq}`);
+    const root = join(home, "reviewer");
+    const paths = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
+    for (const dir of [root, join(root, "control"), ...Object.values(paths)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    const lock = join(home, "lock");
+    writeFileSync(lock, "");
+    const anchor = join(home, "anchor.json");
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
+    writeFileSync(anchor, anchorText);
+    return { home, root, anchor, lock, ...paths, staged: join(paths.staging, `${START}.json`), record: JSON.stringify({ schemaVersion: 1, startID: START, manifestSha256: sha256(anchorText), opencodeVersion: "2.3.2", configSha256: HEX, plugins, agents, deniedBuiltins: builtins }), digest: sha256(anchorText) };
+  }
+  type Store = ReturnType<typeof mk>;
+  const planted = (s: Store) => { writeFileSync(s.staged, s.record); chmodSync(s.staged, 0o600); };
+  const field = (out: string, key: string) => new RegExp(`^${key}=(.*)$`, "m").exec(out)?.[1] ?? "";
+  /** B6: the deadline decides ONLY when to kill; then await the handle, including signal exits, before any restore. */
+  async function settleChild(child: ReturnType<typeof Bun.spawn>, boundMs = 5000) {
+    const by = Date.now() + boundMs;
+    while (child.exitCode === null && child.signalCode === null && Date.now() < by) await Bun.sleep(20);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await child.exited; // resolves for a signal termination even when exitCode stays null
+  }
+  function shell(name: string, lines: string[], env: Record<string, string> = {}) {
+    const script = join(scratch, `z0-${name}.sh`);
+    writeFileSync(script, ["set -u", `source ${shq(LAUNCHER)}`, ...lines].join("\n"));
+    return run(["timeout", "60", "bash", script], { env: { HOME: join(scratch, `z0-home-${name}`), ...env } });
+  }
+  function seam(s: Store, name: string, lines: string[], launcher = LAUNCHER) {
+    const script = join(s.home, `${name}.sh`);
+    writeFileSync(script, [
+      "set -euo pipefail", `source ${shq(launcher)}`, PRELUDE,
+      ...Object.entries({ V2R_READINESS_DIR: s.ready, V2R_READINESS_STAGING_DIR: s.staging, V2R_READINESS_COMMIT_DIR: s.commit, V2R_WARMUP_DIR: s.warmup }).map(([key, value]) => `${key}=${shq(value)}`),
+      `ROOT_CANON=$(realpath -m ${shq(s.root)})`, 'SYMLINK_COMPONENT=""', "V2R_STALE=()", "V2R_RESIDUE=()",
+      `exec 7>>${shq(s.lock)}`, "flock -n 7", ...lines,
+    ].join("\n"));
+    const r = run(["timeout", "90", "bash", script], { env: { HOME: s.home } });
+    expect(r.code).not.toBe(124);
+    return r;
+  }
+  function commitSeam(s: Store, prologue: string[]) {
+    const wrapper = join(s.home, "commit-seam.sh");
+    writeFileSync(wrapper, ["#!/usr/bin/env bash", 'case "$2" in', "  *Q178-READINESS-REFUSE*)", ...prologue.map((line) => `    ${line}`), `    exec ${shq(BIN)} "$@"`, "    ;;", `  *) exec ${shq(BIN)} "$@" ;;`, "esac", ""].join("\n"));
+    chmodSync(wrapper, 0o755);
+    return wrapper;
+  }
+  const publish = (s: Store, runtime: string) => [
+    `if v2r_publish_readiness_record ${shq(runtime)} v2r_commit_preflight ${shq(s.ready)} ${shq(s.staging)} ${shq(s.commit)} ${shq(s.anchor)} ${shq(s.digest)} ${shq(START)} ".ready.json.tmp." 65536 7 ${shq(s.lock)}; then printf 'RC=0\\n'; else printf 'RC=1\\n'; fi`,
+    'printf "ERROR=%s\\n" "${V2R_COMMIT_ERROR:-}"',
+    'printf "CLEANUP=%s\\n" "${V2R_COMMIT_TEMP_CLEANUP:-}"',
+  ];
+
+  test("Z0-1 (control): the four variables are declared and never read, the three helpers are DEFINED, and the serve path still ends at the original refusal", () => {
+    for (const name of ["V2R_SERVE_STARTED", "V2R_WARMUP_PROVEN", "V2R_COMMIT_TEMP_PENDING", "V2R_COMMIT_RECOVERY_PENDING"]) {
+      expect(text).toMatch(new RegExp(`^${name}=`, "m"));
+      expect(text.match(new RegExp(`\\$\\{?${name}\\b`, "g")) ?? []).toHaveLength(0); // $NAME and ${NAME...} both count
+    }
+    for (const name of ["v2r_remove_commit_temp", "v2r_complete_warmup", "v2r_clear_staged_record", "v2r_readiness_recover"]) {
+      expect(text.match(new RegExp(`^${name}\\(\\) \\{`, "gm")) ?? []).toHaveLength(1);
+    }
+    // No caller for the new helpers anywhere in the shipped launcher; the old serve tail is byte-identical.
+    expect(text.match(/v2r_complete_warmup/g) ?? []).toHaveLength(1); // definition only
+    expect(text.match(/v2r_clear_staged_record/g) ?? []).toHaveLength(2); // definition + the uncalled D2 body
+    // F1: the completion body is the D2 sequence, NOT a delegate to the refusal terminal.
+    const complete = fn("v2r_complete_warmup");
+    expect(complete).toContain("v2r_clear_staged_record");
+    expect(complete).not.toContain("v2r_finish_warmup");
+    expect(complete).not.toMatch(/^\s*stop_server\b/m);
+    expect(complete).not.toMatch(/^\s*forward_signal\b/m);
+    expect(complete).toContain("reap_server");
+    expect(complete).toContain("V2R_STOP_FORWARDED");
+    expect(complete).toContain("V2R_SERVER_STATUS");
+    expect(complete).toContain("trap - TERM INT");
+    expect(complete).toContain('exit "$decided"');
+    expect(complete).not.toMatch(/refuse\s+8/);
+    // B1: the exact spec sentence, interpolating the observed status, and emitted after the lock close.
+    expect(complete).toContain('refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}');
+    expect(complete.lastIndexOf("exit9_reason")).toBeGreaterThan(complete.indexOf("exec {V2R_LOCK_FD}>&-")); // emit after release
+    orderOf(complete); // B4: executable D2 order, not token presence
+    const tail = text.slice(text.indexOf("if ! v2r_warmup_driver"));
+    expect(tail).toContain('v2r_finish_warmup "$V2R_READINESS_REFUSAL"\n');
+    expect(tail.trimEnd().endsWith('v2r_finish_warmup "$V2R_READINESS_REFUSAL"')).toBe(true);
+    expect(confText).toContain('V2R_READINESS_COMMIT_DEADLINE_SECONDS="15"');
+    expect(confText).toContain("The admission budget is for bounded work");
+    expect(confText).toContain('V2R_COMMIT_DEFER_TEMP_CLEANUP="0"');
+    expect(confText).toContain("the readiness commit temp cleanup did not run");
+    expect(confText).toContain("the readiness commit temp cleanup was deferred and is pending");
+    expect(confText).toContain('V2R_READINESS_REFUSAL="reviewer unavailable: no S2a readiness record is published (S2 dispatches nothing)"');
+  });
+
+  test("Z0-2 (RED, method: delete the confirmed-absence branch and leave return 0): an unsearchable directory reports cleanup not run and keeps the exact temp", () => {
+    const s = mk();
+    const temp = join(s.commit, ".ready.json.tmp.probe");
+    writeFileSync(temp, "exact temp bytes");
+    chmodSync(temp, 0o600);
+    chmodSync(s.commit, 0o000); // the lookup is indeterminate: both leaf tests fail without proving absence
+    const r = shell("absence-probe", [
+      "RC=0; v2r_remove_commit_temp " + shq(temp) + " " + shq(s.commit) + " || RC=$?",
+      'printf "RC=%s\\nCLEANUP=%s\\nPENDING=%s\\n" "$RC" "${V2R_COMMIT_TEMP_CLEANUP:-}" "${V2R_COMMIT_TEMP_PENDING:-}"',
+      `chmod 700 ${shq(s.commit)}`,
+    ]);
+    expect(field(r.out, "RC")).toBe("1");
+    expect(field(r.out, "CLEANUP")).toContain("the readiness commit temp cleanup did not run");
+    expect(field(r.out, "CLEANUP")).toContain("absence could not be confirmed");
+    expect(field(r.out, "PENDING")).toBe("");
+    expect(readdirSync(s.commit)).toEqual([".ready.json.tmp.probe"]); // the named assertion: the temp SURVIVES
+    expect(readFileSync(temp, "utf8")).toBe("exact temp bytes");
+  });
+
+  test("Z0-3 (control + deferral): a confirmed absence keeps the old success, and the deferral flag records the validated path without unlinking", () => {
+    const absent = mk();
+    const r1 = shell("absence-control", [
+      `RC=0; v2r_remove_commit_temp ${shq(join(absent.commit, ".ready.json.tmp.none"))} ${shq(absent.commit)} || RC=$?`,
+      'printf "RC=%s\\nCLEANUP=%s\\n" "$RC" "${V2R_COMMIT_TEMP_CLEANUP:-}"',
+    ]);
+    expect(field(r1.out, "RC")).toBe("0");
+    expect(field(r1.out, "CLEANUP")).toBe("");
+    const s = mk();
+    const temp = join(s.commit, ".ready.json.tmp.defer");
+    writeFileSync(temp, "deferred bytes");
+    chmodSync(temp, 0o600);
+    const r = shell("defer", [
+      "V2R_COMMIT_DEFER_TEMP_CLEANUP=1",
+      `RC=0; v2r_remove_commit_temp ${shq(temp)} ${shq(s.commit)} || RC=$?`,
+      'printf "RC=%s\\nCLEANUP=%s\\nPENDING=%s\\n" "$RC" "${V2R_COMMIT_TEMP_CLEANUP:-}" "${V2R_COMMIT_TEMP_PENDING:-}"',
+    ], { V2R_COMMIT_DEFER_TEMP_CLEANUP: "1" });
+    expect(field(r.out, "RC")).toBe("0");
+    expect(field(r.out, "CLEANUP")).toBe("");
+    expect(field(r.out, "PENDING")).toBe(temp);
+    expect(readdirSync(s.commit)).toEqual([".ready.json.tmp.defer"]);
+    expect(readFileSync(temp, "utf8")).toBe("deferred bytes");
+  });
+
+  test("Z0-4 (control): v2r_clear_staged_record removes ONLY this generation's exact staged path and refuses a bad ID or a symlink", () => {
+    const s = mk();
+    planted(s);
+    const cleared = shell("clear-record", [
+      `V2R_READINESS_DIR=${shq(s.ready)}`, `V2R_READINESS_STAGING_DIR=${shq(s.staging)}`, `V2R_READINESS_COMMIT_DIR=${shq(s.commit)}`,
+      `ROOT_CANON=$(realpath -m ${shq(s.root)}); SYMLINK_COMPONENT=""`, PRELUDE,
+      `RC=0; v2r_clear_staged_record ${START} || RC=$?`,
+      'printf "RC=%s\\nERROR=%s\\n" "$RC" "${V2R_CLEAR_STAGED_ERROR:-}"',
+    ]);
+    expect(field(cleared.out, "RC")).toBe("0");
+    expect(field(cleared.out, "ERROR")).toBe("");
+    expect(readdirSync(s.staging)).toEqual([]);
+    const bad = mk();
+    planted(bad);
+    writeFileSync(join(bad.staging, `${"z".repeat(32)}.json`), "foreign");
+    const refused = shell("clear-bad-id", [
+      `V2R_READINESS_DIR=${shq(bad.ready)}`, `V2R_READINESS_STAGING_DIR=${shq(bad.staging)}`, `V2R_READINESS_COMMIT_DIR=${shq(bad.commit)}`,
+      `ROOT_CANON=$(realpath -m ${shq(bad.root)}); SYMLINK_COMPONENT=""`, PRELUDE,
+      `RC=0; v2r_clear_staged_record ${"z".repeat(32)} || RC=$?`,
+      'printf "RC=%s\\nERROR=%s\\n" "$RC" "${V2R_CLEAR_STAGED_ERROR:-}"',
+    ]);
+    expect(field(refused.out, "RC")).toBe("1");
+    expect(field(refused.out, "ERROR")).toContain("32-hex start ID");
+    expect(readdirSync(bad.staging).sort()).toEqual([`${START}.json`, `${"z".repeat(32)}.json`]); // no glob sweep
+    const link = mk();
+    symlinkSync(link.root, join(link.staging, `${START}.json`));
+    const sym = shell("clear-symlink", [
+      `V2R_READINESS_DIR=${shq(link.ready)}`, `V2R_READINESS_STAGING_DIR=${shq(link.staging)}`, `V2R_READINESS_COMMIT_DIR=${shq(link.commit)}`,
+      `ROOT_CANON=$(realpath -m ${shq(link.root)}); SYMLINK_COMPONENT=""`, PRELUDE,
+      `RC=0; v2r_clear_staged_record ${START} || RC=$?`,
+      'printf "RC=%s\\nERROR=%s\\n" "$RC" "${V2R_CLEAR_STAGED_ERROR:-}"',
+    ]);
+    expect(field(sym.out, "RC")).toBe("1");
+    expect(lstatSync(join(link.staging, `${START}.json`)).isSymbolicLink()).toBe(true);
+  });
+
+  test("Z0-5 (RED, method: remove the result-only guard): the additive mode decides (b) identically but performs no unlink and appends no cleanup text", () => {
+    const verify = `process.stdout.write('Q178-READINESS-ABSENT\\n'); process.exit(3)`;
+    const runs: Array<[string, string, boolean]> = [["normal", "0", false], ["result-only", "1", true]];
+    for (const [label, mode, keep] of runs) {
+      const s = mk();
+      const temp = join(s.commit, ".ready.json.tmp.recover");
+      writeFileSync(temp, s.record);
+      chmodSync(temp, 0o600);
+      const r = shell(`recover-${label}`, [
+        `V2R_READINESS_DIR=${shq(s.ready)}`, `ROOT_CANON=$(realpath -m ${shq(s.root)}); SYMLINK_COMPONENT=""`, PRELUDE,
+        `Q178_READINESS_VERIFY=${shq(verify)}`,
+        `RC=0; v2r_readiness_recover ${shq(BIN)} ${shq(temp)} ${shq(s.ready)} ${shq(s.digest)} 65536 ${shq(s.commit)} ${mode} || RC=$?`,
+        'printf "RC=%s\\nERROR=%s\\nCLEANUP=%s\\n" "$RC" "${V2R_COMMIT_ERROR:-}" "${V2R_COMMIT_TEMP_CLEANUP:-}"',
+      ]);
+      expect(`${label}:${field(r.out, "RC")}`).toBe(`${label}:1`);
+      expect(field(r.out, "ERROR")).toBe("the readiness commit produced no verdict and the slot is confirmed absent, so nothing was published");
+      expect(field(r.out, "CLEANUP")).toBe("");
+      expect(`${label}:${existsSync(temp)}`).toBe(`${label}:${keep}`);
+      expect(`${label}:${existsSync(join(s.ready, "ready.json"))}`).toBe(`${label}:false`);
+    }
+  });
+
+  test("A3x (RED, method: original callback — the base reports a FALSE SUCCESS with no cleanup clause): chmod 000 at the source seam keeps the exact temp and reports cleanup not run", () => {
+    const s = mk();
+    planted(s);
+    const marker = join(s.home, "commit-seam-ran.txt");
+    const prologue = [`printf 'ran\\n' > ${shq(marker)}`, `chmod 000 ${shq(s.commit)}`];
+    const r = seam(s, "a3x", publish(s, commitSeam(s, prologue)));
+    chmodSync(s.commit, 0o700); // restore the mode before ANY check, including a failing one
+    expect(field(r.out, "RC")).toBe("1");
+    expect(readFileSync(marker, "utf8")).toBe("ran\n"); // the COMMIT seam really ran
+    // The NAMED commit refusal still DECIDES the result; the cleanup sentence is a SEPARATE clause.
+    const error = field(r.out, "ERROR");
+    expect(error).toContain(`the readiness commit refused: the reviewer readiness commit directory is not exactly mode 0700 at the readiness commit (found 00): ${s.commit}`);
+    expect(error).toContain("; and the readiness commit temp cleanup did not run");
+    expect(field(r.out, "CLEANUP")).toContain("the readiness commit temp cleanup did not run");
+    const temps = readdirSync(s.commit);
+    expect(temps).toHaveLength(1);
+    expect(temps[0]!.startsWith(".ready.json.tmp.")).toBe(true);
+    expect(readFileSync(join(s.commit, temps[0]!), "utf8")).toBe(s.record);
+    expect(readdirSync(s.ready)).toEqual([]);
+    expect(readdirSync(s.staging)).toEqual([`${START}.json`]);
+  });
+
+  test("C1 (RED, method: named mutation — delete the confirmed-absence branch leaving return 0): both runs keep the SAME primary COMMIT refusal and differ only in the cleanup result", () => {
+    // The mutation is applied to a disposable launcher copy; BOTH runs go through the real COMMIT seam and PREPARE.
+    const branch = [
+      '  if [[ -e "$temp" || -L "$temp" ]]; then', '    :', '  elif [[ -r "$approved" && -x "$approved" ]]; then', '    return 0', '  else',
+      `    V2R_COMMIT_TEMP_CLEANUP="\${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the temp's absence could not be confirmed): $temp"`,
+      '    return 1', '  fi',
+    ].join("\n") + "\n";
+    expect(text).toContain(branch);
+    const mutant = join(scratch, `c1-mutant-${++seq}`);
+    writeFileSync(mutant, text.replace(branch, "  return 0\n")); // the named mutation claims cleanup on an unsearchable directory
+    const primary = `the readiness commit refused: the reviewer readiness commit directory is not exactly mode 0700 at the readiness commit (found 00):`;
+    for (const [label, launcher] of [["control", LAUNCHER], ["mutation", mutant]] as const) {
+      const s = mk();
+      planted(s);
+      const marker = join(s.home, "commit-seam-ran.txt");
+      const prologue = [`printf 'ran\\n' > ${shq(marker)}`, `chmod 000 ${shq(s.commit)}`];
+      const r = seam(s, `c1-${label}`, publish(s, commitSeam(s, prologue)), launcher);
+      chmodSync(s.commit, 0o700); // restore before ANY check
+      expect(`${label}:${field(r.out, "RC")}`).toBe(`${label}:1`);
+      expect(`${label}:${existsSync(marker)}`).toBe(`${label}:true`); // the COMMIT seam ran
+      const error = field(r.out, "ERROR");
+      expect(`${label}:${error.includes(primary)}`).toBe(`${label}:true`); // the primary refusal is UNCHANGED
+      const clause = "; and the readiness commit temp cleanup did not run";
+      expect(`${label}:${error.includes(clause)}`).toBe(`${label}:${label === "control"}`); // control reports it; mutation does not
+      expect(`${label}:${field(r.out, "CLEANUP").includes("did not run")}`).toBe(`${label}:${label === "control"}`);
+      expect(`${label}:${readdirSync(s.commit).length}`).toBe(`${label}:1`); // the exact temp survives either way
+    }
+  });
+
+  test("Z0-6 (control): the stub renderer, bounded publication snapshot and SIGTERM listing all come from the fixtures and not from a post-run guess", async () => {
+    const home = join(scratch, `z0-term-${++seq}`);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const gate = join(home, "gate");
+    const termGate = join(home, "term-gate");
+    const stub = writeServeStub(home, { termGate, startID: START });
+    const raw = stub.args.map((value) => JSON.parse(value) as string); // argv values are shell-quoted for serveStubTail; unquote for a direct spawn
+    const [renderer, anchor, staging, commit, readiness] = raw as [string, string, string, string, string];
+    for (const dir of [readiness, staging, commit, dirname(anchor)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    // B3: a REAL anchor shape, so the ONE renderer derives every bound field from it (a `{}` fixture cannot).
+    writeFileSync(anchor, JSON.stringify({ binary: { version: "2.3.2" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
+    const expected = renderedRecord(home, anchor, START);
+    const aside = join(home, "commit-aside");
+    const child = Bun.spawn([PYTHON, stub.script, stub.log, "stay-published", gate, ...raw], { cwd: home, stdout: "ignore", stderr: "pipe" });
+    const until = Date.now() + 10000;
+    try {
+      while (!existsSync(`${stub.log}.ready`) && Date.now() < until) await Bun.sleep(20);
+      expect(existsSync(`${stub.log}.ready`)).toBe(true);
+      // F2: the stub itself never publishes. With the slot empty after startup, no ready.json may exist.
+      expect(existsSync(join(readiness, "ready.json"))).toBe(false);
+      // FIXTURE INPUT: the TEST writes this file so the bounded watcher has something to snapshot. It is NOT evidence
+      // of launcher publication; the stub never writes readiness/ready.json in any mode.
+      writeFileSync(join(readiness, "ready.json"), expected, { mode: 0o600 });
+      chmodSync(join(readiness, "ready.json"), 0o600);
+      while (!existsSync(`${stub.log}.published`) && Date.now() < until) await Bun.sleep(20);
+      const snapshot = readFileSync(`${stub.log}.published`, "utf8");
+      expect(snapshot).toContain("lstat:regular\n");
+      expect(snapshot).toContain("nlink:1\n");
+      expect(snapshot).toContain("bytes:match\n");
+      expect(snapshot).toContain(`sha256:${createHash("sha256").update(expected).digest("hex")}`);
+      // The commit directory is made UNREADABLE, and the handler names it rather than failing.
+      renameSync(commit, aside);
+      // B6: ONE deterministic SIGTERM by handle; every wait is a bounded poll. SIGKILL is only the explicit
+      // failure path when the marker never appears — it can never be the path that lets this row proceed.
+      child.kill(); // SIGTERM by handle, never by a saved PID
+      const heldBy = Date.now() + 5000;
+      while (!existsSync(`${stub.log}.term-held`) && Date.now() < heldBy) await Bun.sleep(20);
+      if (!existsSync(`${stub.log}.term-held`)) {
+        child.kill("SIGKILL"); // the bound decides WHEN to kill; exit is still awaited before any restore
+        await child.exited; // resolves even when Bun reports a signal and leaves exitCode null
+        throw new Error("Z0-6: .term-held was not written after SIGTERM by handle");
+      }
+      expect(existsSync(`${stub.log}.term-held`)).toBe(true);
+      const held = readFileSync(`${stub.log}.term-held`, "utf8");
+      expect(held).toContain("readiness-commit:unreadable");
+      expect(held).toContain("readiness-staging:");
+      expect(existsSync(`${stub.log}.term-exit`)).toBe(false); // the handler is WAITING at the bound gate
+      writeFileSync(termGate, "release\n");
+      const exitBy = Date.now() + 5000;
+      while (!existsSync(`${stub.log}.term-exit`) && Date.now() < exitBy) await Bun.sleep(20);
+      expect(readFileSync(`${stub.log}.term-exit`, "utf8")).toBe(held); // the SAME listing at both checkpoints
+      await child.exited; // await the handle BEFORE the finally block restores the directory
+      expect(child.exitCode).toBe(0);
+    } finally {
+      await settleChild(child); // exits by signal or code, always awaited before any restore
+      // B6: the source pin fails if the finalizer again races exit against a timer and restores too early.
+      const rowSource = readFileSync(join(import.meta.dir, "v2-reviewer-server.test.ts"), "utf8");
+      const from = rowSource.indexOf("    } finally {\n      await settleChild(child);");
+      const finalizer = rowSource.slice(from, rowSource.indexOf("\n  }, 30000); // this row starts a listener", from));
+      // ORDER, not presence: exit must be awaited BEFORE any fixture-state write or directory restore.
+      // Needles are ASSEMBLED: the pin's own source cannot supply a false first match.
+      const awaitNeedle = "await settle" + "Child(child)";
+      const gateNeedle = "writeFileSync(" + "gate";
+      const termNeedle = "writeFileSync(" + "termGate";
+      const renameNeedle = "renameSync(" + "aside, commit)";
+      const anchors: Array<[string, string]> = [["await-exit", awaitNeedle], ["gate-write", gateNeedle],
+        ["termGate-write", termNeedle], ["restore-rename", renameNeedle]];
+      const positions = anchors.map(([name, needle]) => {
+        const at = finalizer.indexOf(needle);
+        expect(at, `Z0-6 finalizer anchor missing: ${name}`).toBeGreaterThan(-1); // two -1s must never compare as ordered
+        return at;
+      });
+      expect(positions[0]!).toBeLessThan(positions[1]!);
+      expect(positions[0]!).toBeLessThan(positions[2]!);
+      expect(positions[0]!).toBeLessThan(positions[3]!);
+      expect(finalizer).not.toContain("Promise" + ".race"); // assembled: the pin text itself cannot match
+      writeFileSync(gate, "release\n");
+      writeFileSync(termGate, "release\n");
+      if (!existsSync(commit) && existsSync(aside)) renameSync(aside, commit);
+    }
+  }, 30000); // this row starts a listener; the 5 s default is not a safe bound
+
+  test("Z0-7 (control): the real bootstrap's recorder passes the ADOPTED start ID and a real request gate to the one renderer", () => {
+    const gate = join(scratch, `z0-request-gate-${++seq}`);
+    writeFileSync(gate, "open\n"); // pre-opened: the recorder must pass this REAL path, not an empty placeholder
+    const f = fixture("z0-adopted", { passThroughNono: true, serveRecorder: true, serveStubMode: "stage-adopted", serveStubGate: gate });
+    expectPublished(launch(f));
+    expect(existsSync(`${gate}.entered`)).toBe(true); // the held absence gate was really consulted on this route
+    const requests = readFileSync(join(f.home, "serve-stub.log"), "utf8").split("\n").map((line) => line.split("|").slice(0, 2).join(" "));
+    expect(requests.join(" ; ")).toMatch(/\/api\/info.*\/api\/session.*\/prompt.*\/message.*DELETE.*\/api\/session/);
+    const adopted = dumpedEnv(f.serverLog).get("OPENCODE_V2_REVIEWER_START_ID")!;
+    expect(adopted).toMatch(/^[0-9a-f]{32}$/);
+    expect(adopted).not.toBe(STUB_START);
+    const marker = join(f.home, "serve-stub.log.staged-adopted");
+    expect(readFileSync(marker, "utf8")).toBe(`${adopted}\n`);
+    const stagedPath = join(f.root, "readiness-staging", `${adopted}.json`);
+    expect(readFileSync(stagedPath, "utf8")).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), adopted));
+    // B3: the bound fields are the ANCHOR's, never repeated literals, and the mode is forced on the descriptor.
+    const anchor = JSON.parse(readFileSync(fixtureAnchorPath(f.home), "utf8"));
+    const stagedRecord = JSON.parse(readFileSync(stagedPath, "utf8"));
+    expect(stagedRecord.configSha256).toBe(anchor.configSha256);
+    expect(stagedRecord.configSha256).not.toBe("1".repeat(64)); // positive control: the fixture anchor is not the placeholder
+    expect(stagedRecord.opencodeVersion).toBe(anchor.binary.version);
+    expect(stagedRecord.plugins).toEqual(anchor.plugins);
+    expect(stagedRecord.agents).toEqual(anchor.agents);
+    expect(stagedRecord.deniedBuiltins).toEqual(anchor.deniedBuiltins.slice().sort());
+    expect(lstatSync(stagedPath).mode & 0o7777).toBe(0o600);
+  });
+
+  test("Z0-8 (F3 pin, RED method: change either literal): the two conf status sentences are byte-equal to the launcher literals", () => {
+    for (const name of ["V2R_COMMIT_TEMP_CLEANUP_NOT_RUN", "V2R_COMMIT_TEMP_PENDING_SENTENCE"]) {
+      const launcherLiteral = literalOf(text, name);
+      const confLiteral = literalOf(confText, name);
+      expect(`${name}:${launcherLiteral}`).toBe(`${name}:${confLiteral}`);
+    }
+    // Positive control: both authorities are NON-EMPTY and distinct from each other, so an empty extraction cannot pass.
+    const cleanup = literalOf(text, "V2R_COMMIT_TEMP_CLEANUP_NOT_RUN");
+    const pending = literalOf(text, "V2R_COMMIT_TEMP_PENDING_SENTENCE");
+    expect(cleanup).toBe("the readiness commit temp cleanup did not run");
+    expect(pending).toBe("the readiness commit temp cleanup was deferred and is pending");
+    expect(cleanup).not.toBe(pending);
+  });
+
+  test("Z0-9 (B2): stay sends the measured absence response before an INDEPENDENT normal release, with no TERM markers", async () => {
+    const home = join(scratch, `z0-normal-${++seq}`);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const gate = join(home, "request-gate");
+    const normalGate = join(home, "normal-gate");
+    writeFileSync(gate, "open\n"); // pre-opened: the request may proceed, but normal release stays pending
+    const stub = writeServeStub(home, { termGate: join(home, "term-gate"), normalGate, startID: START });
+    const raw = stub.args.map((value) => JSON.parse(value) as string);
+    const child = Bun.spawn([PYTHON, stub.script, stub.log, "stay", gate, ...raw], { cwd: home, stdout: "ignore", stderr: "pipe" });
+    void new Response(child.stderr as ReadableStream).text(); // drain: an undrained pipe is a candidate reset cause
+    const by = Date.now() + 10000;
+    // The double speaks HTTP/1.0 and closes each connection. Force a fresh connection per request; Bun's pooled
+    // reuse of an already-closed socket is what produced intermittent ECONNRESET on a later POST.
+    const headers = { Authorization: `Basic ${Buffer.from(`opencode:${STUB_PASSWORD}`).toString("base64")}`, "Content-Type": "application/json", Connection: "close" };
+    const base = "http://127.0.0.1:4198";
+    try {
+      while (!existsSync(`${stub.log}.ready`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${stub.log}.ready`)).toBe(true);
+      const steps: Array<[string, string, string | undefined]> = [
+        ["GET", "/api/info", undefined], ["POST", "/api/session", '{"agent":"asi-review-risk"}'],
+        ["GET", "/api/session/ses_warmup-1", undefined], ["POST", "/api/session/ses_warmup-1/prompt", '{"text":"q178-reviewer-warm-up/v1"}'],
+        ["GET", "/api/session/ses_warmup-1/message?limit=3", undefined], ["DELETE", "/api/session/ses_warmup-1", undefined],
+        ["GET", "/api/session/ses_warmup-1", undefined],
+      ];
+      const responses: Array<{ status: number; body: string }> = [];
+      for (const [method, path, body] of steps) {
+        const response = await fetch(base + path, { method, headers, body });
+        responses.push({ status: response.status, body: await response.text() }); // consume the REAL body
+        expect(response.status).toBeGreaterThan(0);
+      }
+      // The response, not a pre-send file, is the proof of status and body.
+      expect(responses[6]!.status).toBe(404);
+      expect(responses[6]!.body).toBe('{"_tag":"SessionNotFoundError","sessionID":"ses_warmup-1","message":"Session not found: ses_warmup-1"}');
+      const requests = readFileSync(`${stub.log}.requests`, "utf8").trim().split("\n");
+      expect(requests.length).toBeGreaterThanOrEqual(steps.length); // one diagnostic line per request
+      const connIds = requests.slice(0, steps.length).map((line) => line.split("|")[2]);
+      expect(new Set(connIds).size).toBe(steps.length); // option (a): one fresh connection per request, no reuse
+      const absencePath = `${stub.log}.absence`;
+      while (!existsSync(absencePath) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(absencePath)).toBe(true);
+      const recorded = readFileSync(absencePath, "utf8");
+      expect(recorded.split("\n")[0]).toBe("404"); // recorded status
+      expect(recorded).toContain('{"_tag":"SessionNotFoundError","sessionID":"ses_warmup-1","message":"Session not found: ses_warmup-1"}');
+      expect(existsSync(`${stub.log}.normal-exit`)).toBe(false); // still waiting on its OWN gate
+      expect(existsSync(`${stub.log}.normal-missing`)).toBe(false); // no timeout counted as release
+      writeFileSync(normalGate, "release\n");
+      while (!existsSync(`${stub.log}.normal-exit`) && Date.now() < by) await Bun.sleep(20);
+      expect(readFileSync(`${stub.log}.normal-exit`, "utf8")).toBe("released\n");
+      expect(existsSync(`${stub.log}.term-exit`)).toBe(false); // no TERM on the correct path
+      await child.exited;
+      expect(child.exitCode).toBe(0);
+    } finally {
+      writeFileSync(gate, "release\n");
+      writeFileSync(normalGate, "release\n");
+      await settleChild(child); // all paths await the handle before the finally releases fixture state
+    }
+  }, 30000); // this row starts a listener; the 5 s default is not a safe bound
 });

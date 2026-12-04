@@ -110,6 +110,15 @@ V2R_WIRE_MESSAGE_WAIT_SECONDS="1"
 V2R_WIRE_MESSAGE_AGGREGATE_BYTES="262144"
 # Buffered phase diagnostics: filled by v2r_warmup_http and emitted ONLY by the terminal, after stop/reap.
 V2R_WARMUP_DIAG=""
+# S2A-4b-2b-3b-0 (DEFINITION ONLY): these four facts are DECLARED, never read by any 3b-0 path. 3b-1 owns their wiring.
+V2R_SERVE_STARTED=0
+V2R_WARMUP_PROVEN=0
+V2R_COMMIT_TEMP_PENDING=""
+V2R_COMMIT_RECOVERY_PENDING=""
+# The two owner-facing status sentences, byte-pinned to the reviewer conf in Z0. They are values, not NEW flags: no
+# 3b-0 path reads the four declared state variables above. 3b-1 will report the pending status; 3b-0 only fixes the bytes.
+V2R_COMMIT_TEMP_CLEANUP_NOT_RUN="the readiness commit temp cleanup did not run"
+V2R_COMMIT_TEMP_PENDING_SENTENCE="the readiness commit temp cleanup was deferred and is pending"
 
 # A JSON string literal for one already-validated value. Anything outside printable ASCII except the quote and backslash
 # is refused rather than escaped: these values are fixed paths, IDs and titles, so an escape would hide a defect.
@@ -1948,29 +1957,103 @@ v2r_commit_preflight() { # READ-ONLY: the shipped gates plus a slot that must be
 # proven to still name that temp inside its APPROVED directory. O_NOFOLLOW in the commit child guards only the FINAL
 # component, so a commit directory replaced by a symlink after PREPARE would otherwise make `rm` delete a file elsewhere.
 # A failed verification KEEPS the entry — an unlink that cannot be justified is not run — and says so in V2R_COMMIT_TEMP_CLEANUP.
-v2r_remove_commit_temp() { # temp approvedDir -> 0 removed | 1 kept, reason in V2R_COMMIT_TEMP_CLEANUP
+v2r_remove_commit_temp() { # temp approvedDir -> 0 removed or confirmed absent and not deferred | 1 kept, reason in V2R_COMMIT_TEMP_CLEANUP
   local temp="${1:-}" approved="${2:-}" dir resolved=""
   V2R_COMMIT_TEMP_CLEANUP=""
-  [[ -n "$temp" && -n "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the temp or its approved directory is unknown)"; return 1; }
+  V2R_COMMIT_TEMP_PENDING=""
+  [[ -n "$temp" && -n "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the temp or its approved directory is unknown)"; return 1; }
   dir="$(dirname -- "$temp")"
-  [[ "$dir" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the temp is not in its approved directory): $temp"; return 1; }
-  [[ -d "$approved" && ! -L "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (its approved directory is not a real directory): $temp"; return 1; }
+  [[ "$dir" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the temp is not in its approved directory): $temp"; return 1; }
+  [[ -d "$approved" && ! -L "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (its approved directory is not a real directory): $temp"; return 1; }
   resolved="$(realpath -m -- "$approved" 2>/dev/null)" || resolved=""
-  [[ -n "$resolved" && "$resolved" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (its approved directory resolves elsewhere): $temp"; return 1; }
-  # Nothing to do when PREPARE never left a temp, but only AFTER the directory above proved it is the approved one.
-  [[ -e "$temp" || -L "$temp" ]] || return 0
-  [[ -f "$temp" && ! -L "$temp" ]] || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp cleanup did not run (the path no longer names a regular prepared temp): $temp"; return 1; }
+  [[ -n "$resolved" && "$resolved" == "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (its approved directory resolves elsewhere): $temp"; return 1; }
+  # 3b-0: "nothing to do" is SUCCESS only when ABSENCE IS CONFIRMED. Two failed leaf tests alone also describe an
+  # unsearchable directory, where the lookup is indeterminate; that KEEPS the entry and reports cleanup not run. A
+  # readable AND searchable approved directory is the confirmation that both negative leaf tests mean absence. This
+  # check still runs AFTER the directory above proved it is the approved one, so no undecided path is ever touched.
+  if [[ -e "$temp" || -L "$temp" ]]; then
+    :
+  elif [[ -r "$approved" && -x "$approved" ]]; then
+    return 0
+  else
+    V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the temp's absence could not be confirmed): $temp"
+    return 1
+  fi
+  [[ -f "$temp" && ! -L "$temp" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the path no longer names a regular prepared temp): $temp"; return 1; }
+  # An OPT-IN deferral records the validated path and leaves the exact bytes in place. NO caller sets this flag in 3b-0;
+  # the record exists only so the 3b-1 terminal can consume it under the same held lock.
+  if [[ "${V2R_COMMIT_DEFER_TEMP_CLEANUP:-0}" == "1" ]]; then
+    V2R_COMMIT_TEMP_PENDING="$temp"
+    return 0
+  fi
   rm -f -- "$temp" || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp could not be removed: $temp"; return 1; }
   return 0
+}
+
+# 3b-0 DEFINITION ONLY: no serve or recovery path calls this in this unit. The staged record belongs to the 3b-1
+# terminal, so this helper is defined here with its full checks and left uncalled. It removes ONLY the one exact
+# staged path of THIS generation: the start ID is re-validated as 32 hex, the directory chain is re-checked in a
+# subshell, there is no glob and no recursion, and an absent record is not an error.
+v2r_clear_staged_record() { # startID -> 0 cleared or absent | 1 refused, reason in V2R_CLEAR_STAGED_ERROR
+  local start="${1:-}" record=""
+  V2R_CLEAR_STAGED_ERROR=""
+  [[ ${#start} -eq 32 && "$start" != *[!0-9a-f]* ]] || { V2R_CLEAR_STAGED_ERROR="the staged record cleanup needs a 32-hex start ID"; return 1; }
+  if ! ( check_readiness_dir "$V2R_READINESS_DIR" && check_readiness_dir "$V2R_READINESS_STAGING_DIR" && check_readiness_dir "$V2R_READINESS_COMMIT_DIR" ) >/dev/null 2>&1; then
+    V2R_CLEAR_STAGED_ERROR="the staged record cleanup could not verify the reviewer readiness directory chain"
+    return 1
+  fi
+  record="$V2R_READINESS_STAGING_DIR/$start.json"
+  [[ -e "$record" || -L "$record" ]] || return 0
+  [[ -f "$record" && ! -L "$record" ]] || { V2R_CLEAR_STAGED_ERROR="the staged record is not a regular prepared file: $record"; return 1; }
+  rm -f -- "$record" || { V2R_CLEAR_STAGED_ERROR="the staged record could not be removed: $record"; return 1; }
+  return 0
+}
+# 3b-0 DEFINITION ONLY: the completion terminal is NOT CALLED here; the serve path still ends at the unchanged
+# `v2r_finish_warmup "$V2R_READINESS_REFUSAL"` call. This is the D2 SEQUENCE, written out so 3b-1 can wire ONE call
+# without replacing a successful publication with the refusal terminal. It is NOT a delegate: `v2r_finish_warmup`
+# discards, stops, refuses 8 and exits, and must never appear here.
+v2r_complete_warmup() { # startID -> decided exit status; no caller in 3b-0
+  local start="${1:-}" decided=0 cleanup_failure="" exit9_reason=""
+  # 1. Clear ONLY this generation's staged record. A failure is a LOCAL cleanup sentence; it never becomes the
+  #    publication's refusal or the reason a successful publication is reported as failed.
+  if ! v2r_clear_staged_record "$start"; then
+    cleanup_failure="${V2R_CLEAR_STAGED_ERROR:-the staged record cleanup failed without a reason}"
+  fi
+  # 2. ONE success line, then the DISTINCT durability warning and the buffered cleanup sentence, if any.
+  printf '%s\n' "the reviewer readiness record was published"
+  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]; then printf '%s\n' "$V2R_COMMIT_DURABILITY_WARNING"; fi
+  if [[ -n "$cleanup_failure" ]]; then printf '%s\n' "$cleanup_failure"; fi
+  # 3. REAP ONLY. D6 keeps the child LIVE until normal release; it has not been sent TERM here. Forwarding TERM or
+  #    calling stop_server here would replace an orderly completion with a signal-driven outcome.
+  reap_server
+  # 4. Classify with the TERM/INT traps STILL ARMED: a sticky successful forward of 143 is an orderly stop.
+  if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]; then
+    decided=0
+  elif [[ "${V2R_STOP_FORWARDED:-0}" != 0 && "${V2R_SERVER_STATUS:-}" == 143 ]]; then
+    decided=0
+  else
+    # B1: the exact spec sentence interpolates the OBSERVED status; it is emitted below, AFTER the lock is released.
+    exit9_reason="refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}"
+    decided=9
+  fi
+  # 5. Only NOW disarm the traps and release the operation lock.
+  trap - TERM INT
+  if [[ -n "${V2R_LOCK_FD:-}" ]]; then
+    exec {V2R_LOCK_FD}>&-
+    V2R_LOCK_FD=""
+  fi
+  # 6. The exit-9 line is DISTINCT from the success line and is emitted after the lock is free.
+  if [[ -n "$exit9_reason" ]]; then printf '%s\n' "$exit9_reason"; fi
+  exit "$decided"
 }
 # Recovery runs ONLY when there is no well-formed verdict of EITHER type, under the SAME held lock, and has exactly four
 # results. It never retries and never removes the final entry. An equal digest is NOT enough to call a publication (SEC1): the
 # DIRECTORY must pass the shipped readiness-directory rules first, and the entry must pass type, owner, exact mode and link count
 # on the OPENED DESCRIPTOR before its bytes are read. The exit CODE alone never decides either: a runtime can return 3 or 4 for
 # its OWN failure, so each result requires the code AND its exact line, and every other combination is result (d).
-v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCommitDir -> 0 published | 1 refused (V2R_COMMIT_ERROR)
+v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCommitDir [resultOnly] -> 0 published | 1 refused (V2R_COMMIT_ERROR)
   local runtime="${1:-}" temp="${2:-}" readiness_dir="${3:-}" expected="${4:-}" cap="${5:-}" approved_dir="${6:-}"
-  local out="" rc=0 line="" why=""
+  local out="" rc=0 line="" why="" result_only="${7:-0}"
   V2R_COMMIT_TEMP_CLEANUP=""
   if [[ -z "$runtime" || -z "$temp" || -z "$readiness_dir" || -z "$expected" || -z "$cap" ]]; then
     V2R_COMMIT_ERROR="the readiness recovery inputs are incomplete; publication state unknown"
@@ -1994,7 +2077,11 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   # (b) CONFIRMED ABSENT: the code AND the ABSENT line. Only ENOENT from the checked open yields that pair.
   if (( rc == 3 )) && [[ "$line" == "Q178-READINESS-ABSENT" ]]; then
     V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot is confirmed absent, so nothing was published"
-    if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    # 3b-0 additive RESULT-ONLY mode: every variable above is set exactly as before, but no unlink and no appended
+    # cleanup text run when a caller opts in. Sourced callers pass no seventh argument and keep today's behaviour byte for byte.
+    if [[ "$result_only" != 1 ]]; then
+      if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    fi
     return 1
   fi
   # (c) REFUSED ENTRY: the code AND an INVALID line naming the failed check (a symlink, a wrong owner/mode, an extra link),
@@ -2002,7 +2089,9 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   if (( rc == 4 )) && [[ "$line" == Q178-READINESS-INVALID\ * ]]; then
     why="${line#Q178-READINESS-INVALID }"
     V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot holds an entry that is not a valid publication: ${why:-an unnamed fault}"
-    if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    if [[ "$result_only" != 1 ]]; then
+      if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    fi
     return 1
   fi
   # (d) UNKNOWN: every other combination — a bare 3 or 4 with no verdict line, an indeterminate open/descriptor/read error,
