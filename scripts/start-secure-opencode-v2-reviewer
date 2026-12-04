@@ -1557,7 +1557,7 @@ const sameSet = (left, right) => {
 const exactKeys = (object, expected, label) => { if (!sameSet(Object.keys(object), expected)) fail("the " + label + " does not carry the exact v1 key set"); };
 // ONE bounded, no-follow read. The descriptor is inspected BEFORE the first byte, so a non-regular file is refused rather
 // than opened and blocked on, and the cap is enforced while reading rather than after allocation.
-function readBounded(file, label, exactMode) {
+function readBounded(file, label, exactMode, requireOneLink) {
   const flags = fs.constants;
   let fd;
   try { fd = fs.openSync(file, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK); }
@@ -1574,6 +1574,9 @@ function readBounded(file, label, exactMode) {
   if (exactMode) {
     const mode = stat.mode & 0o7777;
     if (mode !== 0o600) { fs.closeSync(fd); fail("the " + label + " must be exactly mode 0600 (found 0" + mode.toString(8) + ", refused before any read): " + file); }
+    // B8: a staged record with a second hard link is not a private prepared file. Check the OPENED descriptor link
+    // count before the first byte; the anchor read passes requireOneLink=false and keeps its existing behaviour.
+    if (requireOneLink && stat.nlink !== 1) { fs.closeSync(fd); fail("the " + label + " carries " + stat.nlink + " links (expected exactly 1, refused before any read): " + file); }
   }
   if (stat.size > CAP) { fs.closeSync(fd); fail("the " + label + " exceeds the record cap of " + CAP + " bytes: " + file); }
   const buffer = Buffer.alloc(CAP + 1);
@@ -1729,7 +1732,7 @@ function main() {
   if (!isStart(expectedStart) || !isHex(expectedManifest) || !Number.isSafeInteger(CAP) || CAP <= 0) fail("the commit arguments are not the validated readiness inputs");
   if (![stagingPath, anchorPath, tempPath, readinessDir, commitDir].every((value) => path.isAbsolute(value))) fail("the commit paths must be absolute");
   // 1 + 2: ONE bounded read, then strict validation of exactly those bytes.
-  const bytes = readBounded(stagingPath, "staged readiness record", true);
+  const bytes = readBounded(stagingPath, "staged readiness record", true, true);
   const record = validateRecord(parseDocument(decode(bytes, "staged readiness record"), "staged readiness record"));
   // 3: the CONTRACT SOURCE. The anchor is the authority, re-hashed before it is trusted for anything.
   const anchorBytes = readBounded(anchorPath, "reviewer manifest anchor");
@@ -1958,7 +1961,7 @@ v2r_commit_preflight() { # READ-ONLY: the shipped gates plus a slot that must be
 # component, so a commit directory replaced by a symlink after PREPARE would otherwise make `rm` delete a file elsewhere.
 # A failed verification KEEPS the entry — an unlink that cannot be justified is not run — and says so in V2R_COMMIT_TEMP_CLEANUP.
 v2r_remove_commit_temp() { # temp approvedDir -> 0 removed or confirmed absent and not deferred | 1 kept, reason in V2R_COMMIT_TEMP_CLEANUP
-  local temp="${1:-}" approved="${2:-}" dir resolved=""
+  local temp="${1:-}" approved="${2:-}" dir resolved="" rm_out=""
   V2R_COMMIT_TEMP_CLEANUP=""
   V2R_COMMIT_TEMP_PENDING=""
   [[ -n "$temp" && -n "$approved" ]] || { V2R_COMMIT_TEMP_CLEANUP="${V2R_COMMIT_TEMP_CLEANUP_NOT_RUN} (the temp or its approved directory is unknown)"; return 1; }
@@ -1986,7 +1989,8 @@ v2r_remove_commit_temp() { # temp approvedDir -> 0 removed or confirmed absent a
     V2R_COMMIT_TEMP_PENDING="$temp"
     return 0
   fi
-  rm -f -- "$temp" || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp could not be removed: $temp"; return 1; }
+  # B4: capture the unlink's own stderr; only the named sentence reaches the terminal, after the lock is free.
+  rm_out="$(rm -f -- "$temp" 2>&1)" || { V2R_COMMIT_TEMP_CLEANUP="the readiness commit temp could not be removed: $temp"; return 1; }
   return 0
 }
 
@@ -1995,47 +1999,62 @@ v2r_remove_commit_temp() { # temp approvedDir -> 0 removed or confirmed absent a
 # staged path of THIS generation: the start ID is re-validated as 32 hex, the directory chain is re-checked in a
 # subshell, there is no glob and no recursion, and an absent record is not an error.
 v2r_clear_staged_record() { # startID -> 0 cleared or absent | 1 refused, reason in V2R_CLEAR_STAGED_ERROR
-  local start="${1:-}" record=""
+  local start="${1:-}" record="" rm_out=""
   V2R_CLEAR_STAGED_ERROR=""
   [[ ${#start} -eq 32 && "$start" != *[!0-9a-f]* ]] || { V2R_CLEAR_STAGED_ERROR="the staged record cleanup needs a 32-hex start ID"; return 1; }
-  if ! ( check_readiness_dir "$V2R_READINESS_DIR" && check_readiness_dir "$V2R_READINESS_STAGING_DIR" && check_readiness_dir "$V2R_READINESS_COMMIT_DIR" ) >/dev/null 2>&1; then
-    V2R_CLEAR_STAGED_ERROR="the staged record cleanup could not verify the reviewer readiness directory chain"
+  # B3: the staged record lives in staging/, not in readiness-commit/. Validating the commit directory here made a
+  # fault in that unrelated directory suppress cleanup of THIS generation's staged record after reap.
+  if ! ( check_readiness_dir "$V2R_READINESS_DIR" && check_readiness_dir "$V2R_READINESS_STAGING_DIR" ) >/dev/null 2>&1; then
+    V2R_CLEAR_STAGED_ERROR="the staged record cleanup could not verify the reviewer readiness record or staging directory"
     return 1
   fi
   record="$V2R_READINESS_STAGING_DIR/$start.json"
   [[ -e "$record" || -L "$record" ]] || return 0
   [[ -f "$record" && ! -L "$record" ]] || { V2R_CLEAR_STAGED_ERROR="the staged record is not a regular prepared file: $record"; return 1; }
-  rm -f -- "$record" || { V2R_CLEAR_STAGED_ERROR="the staged record could not be removed: $record"; return 1; }
+  # B4: no raw unlink stderr; the named cleanup sentence is emitted by the terminal after the lock closes.
+  rm_out="$(rm -f -- "$record" 2>&1)" || { V2R_CLEAR_STAGED_ERROR="the staged record could not be removed: $record"; return 1; }
   return 0
 }
-# 3b-0 DEFINITION ONLY: the completion terminal is NOT CALLED here; the serve path still ends at the unchanged
-# `v2r_finish_warmup "$V2R_READINESS_REFUSAL"` call. This is the D2 SEQUENCE, written out so 3b-1 can wire ONE call
-# without replacing a successful publication with the refusal terminal. It is NOT a delegate: `v2r_finish_warmup`
-# discards, stops, refuses 8 and exits, and must never appear here.
-v2r_complete_warmup() { # startID -> decided exit status; no caller in 3b-0
-  local start="${1:-}" decided=0 cleanup_failure="" exit9_reason=""
+# ONE child-status rule, used by BOTH terminals. It runs AFTER the child is reaped, with the TERM/INT traps STILL
+# ARMED and the operation lock STILL HELD. V2R_STOP_FORWARDED is read at its STICKY value: never a copy taken before
+# stop_server and never a copy taken before an armed wait. Status 0, or a successfully forwarded 143, is an orderly
+# completion; every other status is the distinct exit-9 refusal. No call site may classify before reap or after disarm.
+v2r_publication_child_decision() { # -> V2R_PUBLICATION_DECIDED, V2R_PUBLICATION_EXIT9_REASON
+  local decided=0 exit9_reason=""
+  if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]; then
+    decided=0
+  elif [[ "${V2R_STOP_FORWARDED:-0}" != 0 && "${V2R_SERVER_STATUS:-}" == 143 ]]; then
+    decided=0
+  else
+    # B1: the exact spec sentence interpolates the OBSERVED status; emitted by the caller AFTER the lock is released.
+    exit9_reason="refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}"
+    decided=9
+  fi
+  V2R_PUBLICATION_DECIDED="$decided"
+  V2R_PUBLICATION_EXIT9_REASON="$exit9_reason"
+}
+# 3b-1: the completion terminal is CALLED by the wired dispatch on an accepted COMMIT. It is NOT a delegate: the
+# refusal terminal discards, stops, refuses 8 and exits, and must never appear here.
+v2r_complete_warmup() { # startID -> decided exit status
+  local start="${1:-}" cleanup_failure=""
   # 1. Clear ONLY this generation's staged record. A failure is a LOCAL cleanup sentence; it never becomes the
   #    publication's refusal or the reason a successful publication is reported as failed.
   if ! v2r_clear_staged_record "$start"; then
     cleanup_failure="${V2R_CLEAR_STAGED_ERROR:-the staged record cleanup failed without a reason}"
   fi
   # 2. ONE success line, then the DISTINCT durability warning and the buffered cleanup sentence, if any.
-  printf '%s\n' "the reviewer readiness record was published"
-  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]; then printf '%s\n' "$V2R_COMMIT_DURABILITY_WARNING"; fi
-  if [[ -n "$cleanup_failure" ]]; then printf '%s\n' "$cleanup_failure"; fi
+  # B5: an early stdout failure (closed pipe/SIGPIPE) is NOT allowed to abort before reap and classification.
+  # The ignored PIPE disposition is set HERE, after the child exists, and restored before reap.
+  trap '' PIPE
+  printf '%s\n' "the reviewer readiness record was published" || true
+  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]; then printf '%s\n' "$V2R_COMMIT_DURABILITY_WARNING" || true; fi
+  if [[ -n "$cleanup_failure" ]]; then printf '%s\n' "$cleanup_failure" || true; fi
+  trap - PIPE
   # 3. REAP ONLY. D6 keeps the child LIVE until normal release; it has not been sent TERM here. Forwarding TERM or
   #    calling stop_server here would replace an orderly completion with a signal-driven outcome.
   reap_server
-  # 4. Classify with the TERM/INT traps STILL ARMED: a sticky successful forward of 143 is an orderly stop.
-  if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]; then
-    decided=0
-  elif [[ "${V2R_STOP_FORWARDED:-0}" != 0 && "${V2R_SERVER_STATUS:-}" == 143 ]]; then
-    decided=0
-  else
-    # B1: the exact spec sentence interpolates the OBSERVED status; it is emitted below, AFTER the lock is released.
-    exit9_reason="refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}"
-    decided=9
-  fi
+  # 4. Classify with the TERM/INT traps STILL ARMED, by the ONE rule both terminals use. No output yet.
+  v2r_publication_child_decision
   # 5. Only NOW disarm the traps and release the operation lock.
   trap - TERM INT
   if [[ -n "${V2R_LOCK_FD:-}" ]]; then
@@ -2043,8 +2062,8 @@ v2r_complete_warmup() { # startID -> decided exit status; no caller in 3b-0
     V2R_LOCK_FD=""
   fi
   # 6. The exit-9 line is DISTINCT from the success line and is emitted after the lock is free.
-  if [[ -n "$exit9_reason" ]]; then printf '%s\n' "$exit9_reason"; fi
-  exit "$decided"
+  if [[ -n "${V2R_PUBLICATION_EXIT9_REASON:-}" ]]; then trap '' PIPE; printf '%s\n' "$V2R_PUBLICATION_EXIT9_REASON" || true; trap - PIPE; fi
+  exit "${V2R_PUBLICATION_DECIDED:-0}"
 }
 # Recovery runs ONLY when there is no well-formed verdict of EITHER type, under the SAME held lock, and has exactly four
 # results. It never retries and never removes the final entry. An equal digest is NOT enough to call a publication (SEC1): the
@@ -2055,14 +2074,17 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   local runtime="${1:-}" temp="${2:-}" readiness_dir="${3:-}" expected="${4:-}" cap="${5:-}" approved_dir="${6:-}"
   local out="" rc=0 line="" why="" result_only="${7:-0}"
   V2R_COMMIT_TEMP_CLEANUP=""
+  V2R_RECOVERY_RESULT=""
   if [[ -z "$runtime" || -z "$temp" || -z "$readiness_dir" || -z "$expected" || -z "$cap" ]]; then
     V2R_COMMIT_ERROR="the readiness recovery inputs are incomplete; publication state unknown"
+    V2R_RECOVERY_RESULT="d" # B2: indeterminate, so the caller must perform NO cleanup
     return 1
   fi
   # (a/b/d): the DIRECTORY is checked first, in a subshell so a refusal is a status and never an exit. A directory fault is
   # NOT absence: it is result (d), because nothing about the slot's entry can be decided from a broken directory.
   if ! ( check_readiness_dir "$readiness_dir" ) >/dev/null 2>&1; then
     V2R_COMMIT_ERROR="the readiness commit produced no verdict and the reviewer readiness directory cannot be verified; publication state unknown"
+    V2R_RECOVERY_RESULT="d" # B2: a directory fault is indeterminate, never absence
     return 1
   fi
   out="$("$runtime" -e "$Q178_READINESS_VERIFY" "$readiness_dir/ready.json" "$expected" "$cap" 2>&1)" || rc=$?
@@ -2072,11 +2094,13 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   if (( rc == 0 )) && [[ "$line" =~ ^Q178-READINESS-VERIFIED\ ([0-9a-f]{64})$ && "${BASH_REMATCH[1]}" == "$expected" ]]; then
     V2R_COMMIT_SHA256="$expected"
     V2R_COMMIT_DURABILITY_WARNING="the record was published by a commit whose verdict did not arrive: its durability is not confirmed"
+    V2R_RECOVERY_RESULT="a"
     return 0
   fi
   # (b) CONFIRMED ABSENT: the code AND the ABSENT line. Only ENOENT from the checked open yields that pair.
   if (( rc == 3 )) && [[ "$line" == "Q178-READINESS-ABSENT" ]]; then
     V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot is confirmed absent, so nothing was published"
+    V2R_RECOVERY_RESULT="b"
     # 3b-0 additive RESULT-ONLY mode: every variable above is set exactly as before, but no unlink and no appended
     # cleanup text run when a caller opts in. Sourced callers pass no seventh argument and keep today's behaviour byte for byte.
     if [[ "$result_only" != 1 ]]; then
@@ -2089,6 +2113,7 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   if (( rc == 4 )) && [[ "$line" == Q178-READINESS-INVALID\ * ]]; then
     why="${line#Q178-READINESS-INVALID }"
     V2R_COMMIT_ERROR="the readiness commit produced no verdict and the slot holds an entry that is not a valid publication: ${why:-an unnamed fault}"
+    V2R_RECOVERY_RESULT="c"
     if [[ "$result_only" != 1 ]]; then
       if ! v2r_remove_commit_temp "$temp" "$approved_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     fi
@@ -2099,17 +2124,33 @@ v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCo
   # with the state unknown, OUR temp is also left for the next launch's CHECKED sweep.
   why="${line#Q178-READINESS-UNKNOWN }"
   V2R_COMMIT_ERROR="the readiness commit produced no verdict; publication state unknown (${why:-the slot could not be read})"
+  V2R_RECOVERY_RESULT="d"
   return 1
 }
-v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir commitDir anchor manifestSha256 startID tempPrefix maxBytes lockFd lockPath
+# 3b-1 wired mode has ONE cleanup owner: the refusal terminal. The publisher therefore NEVER unlinks in wired mode;
+# it records the validated temp path in V2R_COMMIT_TEMP_PENDING and leaves the bytes untouched. Sourced seam callers
+# pass no flag and keep the 2b/3a synchronous path byte for byte.
+v2r_publish_temp_disposition() { # temp commitDir wired -> 0 removed/confirmed/deferred | 1 kept, reason in V2R_COMMIT_TEMP_CLEANUP
+  local temp="${1:-}" dir="${2:-}" wired="${3:-0}"
+  if [[ "$wired" == 1 ]]; then
+    V2R_COMMIT_TEMP_PENDING="$temp"
+    return 0
+  fi
+  v2r_remove_commit_temp "$temp" "$dir"
+}
+v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir commitDir anchor manifestSha256 startID tempPrefix maxBytes lockFd lockPath [wired]
   local runtime="${1:-}" preflight="${2:-}" readiness_dir="${3:-}" staging_dir="${4:-}" commit_dir="${5:-}"
   local anchor="${6:-}" manifest="${7:-}" start_id="${8:-}" prefix="${9:-}" cap="${10:-}" lock_fd="${11:-}"
-  local lock_path="${12:-${V2R_APPLY_LOCK:-}}" staging temp verdict line fd_target probe_rc=0 commit_lines=0 refuse_lines=0
+  local lock_path="${12:-${V2R_APPLY_LOCK:-}}" wired="${13:-0}" staging temp verdict line fd_target probe_rc=0 commit_lines=0 refuse_lines=0
   local probe_fd prepared="" refused="" commit_sha="" pending_durability=""
   V2R_COMMIT_ERROR=""
   V2R_COMMIT_SHA256=""
   V2R_COMMIT_PREPARE_SHA256=""
   V2R_COMMIT_DURABILITY_WARNING=""
+  if [[ "$wired" == 1 ]]; then
+    V2R_COMMIT_TEMP_PENDING="$commit_dir/$prefix$start_id.$$"
+    V2R_COMMIT_RECOVERY_PENDING=""
+  fi
   [[ -n "$runtime" ]] || { V2R_COMMIT_ERROR="the readiness commit needs the pinned JSON runtime"; return 1; }
   # The generation names a PATH COMPONENT here, so its shape is checked before it can name a file; so is every other
   # argument the child trusts. The commit is only ever made UNDER the operation lock, so a caller holding no descriptor is
@@ -2169,12 +2210,12 @@ v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir com
     V2R_COMMIT_ERROR="${prepared%%$'\n'*}"
     V2R_COMMIT_ERROR="${V2R_COMMIT_ERROR#refusing: }"
     [[ -n "$V2R_COMMIT_ERROR" ]] || V2R_COMMIT_ERROR="the readiness prepare child failed without a reason"
-    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    if ! v2r_publish_temp_disposition "$temp" "$commit_dir" "$wired"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   }
   [[ "$prepared" =~ ^Q178-READINESS-PREPARE\ ([0-9a-f]{64})$ ]] || {
     V2R_COMMIT_ERROR="the readiness prepare produced no verdict"
-    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    if ! v2r_publish_temp_disposition "$temp" "$commit_dir" "$wired"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   }
   V2R_COMMIT_PREPARE_SHA256="${BASH_REMATCH[1]}"
@@ -2187,7 +2228,7 @@ v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir com
     else
       V2R_COMMIT_ERROR="the publication deadline passed before admission, so the publication phase never opened"
     fi
-    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    if ! v2r_publish_temp_disposition "$temp" "$commit_dir" "$wired"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   fi
   # 3. COMMIT: the short child. After admission ONLY the verdict decides, and a verdict is EXACTLY ONE line of one type: a COMMIT
@@ -2217,12 +2258,18 @@ v2r_publish_readiness_record() { # runtime preflight readinessDir stagingDir com
   if (( refuse_lines == 1 && commit_lines == 0 )); then
     # A well-formed REFUSE: a refusal BEFORE the rename, so recovery does NOT start and the entry is never touched.
     V2R_COMMIT_ERROR="the readiness commit refused: $refused"
-    if ! v2r_remove_commit_temp "$temp" "$commit_dir"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
+    if ! v2r_publish_temp_disposition "$temp" "$commit_dir" "$wired"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi
     return 1
   fi
   # 4. NO valid verdict: the slot is READ under the same held lock and one of the four recovery results decides. The digest
   #    variable is cleared FIRST, so nothing from a malformed verdict can leak out as a reported publication.
   V2R_COMMIT_SHA256=""
+  if [[ "$wired" == 1 ]]; then
+    # NO verdict: the refusal terminal owns the single result-only readback under the still-held lock.
+    V2R_COMMIT_RECOVERY_PENDING="1"
+    V2R_COMMIT_ERROR="the readiness commit produced no verdict; publication state unknown"
+    return 2
+  fi
   v2r_readiness_recover "$runtime" "$temp" "$readiness_dir" "$V2R_COMMIT_PREPARE_SHA256" "$cap" "$commit_dir"
 }
 
@@ -2259,7 +2306,9 @@ unset POOL_PROXY_KEY OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
 # environment below never carried it either).
 unset NODE_PATH
 
-refuse() { local code="$1"; shift; echo "refusing: $*" >&2; exit "$code"; }
+# B5: a closed stderr pipe must not replace the decided exit with SIGPIPE (141). The ignored disposition is set
+# only when a child already exists, so no pre-spawn path can pass it across exec to the server.
+refuse() { local code="$1"; shift; [[ -z "${V2R_CHILD_PID:-}" ]] || trap '' PIPE; echo "refusing: $*" >&2 || true; trap - PIPE; exit "$code"; }
 
 # Every reviewer path below must be reached through real directory entries, never through a symlinked component, and the
 # bytes the server loads must be owner-controlled and not group/other writable. `realpath -m` alone would silently
@@ -3467,30 +3516,80 @@ V2R_HANDOFF_WRITE_FD="${V2R_HANDOFF[1]:-}"
 # the reverse.
 export -n V2R_WARMUP_PASSWORD 2>/dev/null || true
 unset V2R_WARMUP_START V2R_WARMUP_MANIFEST 2>/dev/null || true
+# B6: define the slot BEFORE the first terminal call, so the early pipe-failure path can take its named exit-8
+# cleanup branch under `set -u` instead of dying on an unset ${#V2R_WARMUP_START}.
+V2R_WARMUP_START=""
 v2r_discard_warmup_secret() {
   V2R_WARMUP_PASSWORD=""
   unset V2R_WARMUP_PASSWORD 2>/dev/null || true
 }
-v2r_finish_warmup() { # reason -> discards the credential, stops/reaps under the lock, then refuses
-  local reason="${1:-the reviewer warm-up failed}"
-  # 1. The credential is no longer needed: clear it BEFORE the stop/reap window opens.
+v2r_finish_warmup() { # reason -> discard, stop/reap under the lock, classify, then refuse
+  local reason="${1:-the reviewer warm-up failed}" rc=0 final_diag="" report=""
+  # 1. The credential is no longer needed: clear it BEFORE the stop/reap window opens (idempotent).
   v2r_discard_warmup_secret
-  # 2. Account for the sandboxed server under the operation lock.
+  # 2. Account for the sandboxed server under the operation lock. stop_server forwards TERM and reaps;
+  #    BOTH traps and the lock stay held, and no copy of V2R_STOP_FORWARDED is taken before it.
   stop_server
+  # 3. The confined bootstrap's own exit 6 is authoritative ONLY before the server listened or the warm-up was
+  #    proven: a child that listens and then exits 6 during the wire exchange keeps the driver's reason and exits 8.
+  if [[ "${V2R_SERVER_STATUS:-}" == "6" && "${V2R_SERVE_STARTED:-0}" == 0 && "${V2R_WARMUP_PROVEN:-0}" == 0 ]]; then
+    trap - TERM INT
+    if [[ -n "${V2R_LOCK_FD:-}" ]]; then exec {V2R_LOCK_FD}>&-; V2R_LOCK_FD=""; fi
+    if [[ -n "${V2R_WARMUP_DIAG:-}" ]]; then printf '%s' "$V2R_WARMUP_DIAG" >&2; fi
+    exit 6
+  fi
+  # 4. NO verdict: ONE result-only readback under the SAME held lock. Traps stay armed; the child is NOT
+  #    stopped or reaped again. Result (a) is classified here, after reap, by the ONE shared child-status rule.
+  if [[ -n "${V2R_COMMIT_RECOVERY_PENDING:-}" ]]; then
+    v2r_readiness_recover "$CONFIG_RUNTIME" "${V2R_COMMIT_TEMP_PENDING:-}" "$V2R_READINESS_DIR" \
+      "${V2R_COMMIT_PREPARE_SHA256:-}" "${V2R_READINESS_MAX_BYTES:-65536}" "$V2R_READINESS_COMMIT_DIR" 1 || rc=$?
+    if [[ "${V2R_RECOVERY_RESULT:-}" == "a" && $rc == 0 ]]; then
+      v2r_publication_child_decision
+      trap - TERM INT
+      if [[ -n "${V2R_LOCK_FD:-}" ]]; then exec {V2R_LOCK_FD}>&-; V2R_LOCK_FD=""; fi
+      # B5: ignore PIPE only around these writes; the child was spawned before this terminal, so exec cannot inherit it.
+      trap '' PIPE
+      printf '%s\n' "the reviewer readiness record was published" || true
+      if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]; then printf '%s\n' "$V2R_COMMIT_DURABILITY_WARNING" || true; fi
+      # The exit-9 line is DISTINCT and emitted only AFTER the operation lock is free.
+      if [[ -n "${V2R_PUBLICATION_EXIT9_REASON:-}" ]]; then printf '%s\n' "$V2R_PUBLICATION_EXIT9_REASON" || true; fi
+      trap - PIPE
+      exit "${V2R_PUBLICATION_DECIDED:-0}"
+    fi
+  fi
+  # B1: after a recovery verdict of (b), (c) or (d) the CURRENT recovery reason is authoritative. The
+  # provisional reason passed by the dispatch describes the absence of a verdict, not what recovery found.
+  # Result (a) and runs without recovery keep the saved argument unchanged.
+  report="$reason"
+  if [[ -n "${V2R_COMMIT_RECOVERY_PENDING:-}" && "${V2R_RECOVERY_RESULT:-}" != "a" && -n "${V2R_COMMIT_ERROR:-}" ]]; then
+    report="$V2R_COMMIT_ERROR"
+  fi
+  # 6. Disarm the traps. Cleanup and every diagnostic write happen with NO lock held.
   trap - TERM INT
-  # 3. The confined bootstrap's own refusal status is authoritative over any warm-up diagnostic.
-  if [[ "${V2R_SERVER_STATUS:-}" == "6" ]]; then exit 6; fi
-  # 4. Release the LAUNCHER'S OWN lock descriptor now, after reap and before any diagnostic write: a full stderr pipe
-  #    must not leave another operation blocked on the lock. (The child's copy was closed at spawn.)
+  # 7. Result (d) owns NO cleanup: temp, staged record and the slot entry stay untouched. Every other
+  #    outcome removes the pending temp (if any) and clears ONLY this generation's staged record.
+  if [[ "${V2R_RECOVERY_RESULT:-}" != "d" ]]; then
+    if [[ -n "${V2R_COMMIT_TEMP_PENDING:-}" ]]; then
+      if ! v2r_remove_commit_temp "$V2R_COMMIT_TEMP_PENDING" "$V2R_READINESS_COMMIT_DIR"; then
+        final_diag+="${V2R_COMMIT_TEMP_CLEANUP:-the readiness commit temp cleanup reported no reason}"$'\n'
+      fi
+    fi
+    if [[ ${#V2R_WARMUP_START} -eq 32 ]]; then
+      if ! v2r_clear_staged_record "$V2R_WARMUP_START"; then
+        # B2r: an indeterminate cleanup is its OWN sentence, never folded into the primary refusal.
+        final_diag+="the staged record cleanup did not run: ${V2R_CLEAR_STAGED_ERROR:-no reason reported}"$'\n'
+      fi
+    fi
+  fi
+  # 8. Release the LAUNCHER'S OWN lock descriptor now, after reap/cleanup and before any diagnostic write.
   if [[ -n "${V2R_LOCK_FD:-}" ]]; then
     exec {V2R_LOCK_FD}>&-
     V2R_LOCK_FD=""
   fi
-  # 5. Buffered diagnostics are emitted HERE: the credential is gone, the child is reaped and the lock is free, so a
-  #    backpressured stderr pipe cannot hold up cleanup. PRE then POST, then the refusal line.
+  # 9. Buffered diagnostics are emitted HERE: credential gone, child reaped, lock free. PRE then POST, refusal last.
   if [[ -n "${V2R_WARMUP_DIAG:-}" ]]; then printf '%s' "$V2R_WARMUP_DIAG" >&2; fi
-  # 6. Refuse with the path-specific reason. Exit 8 is the unchanged publication/admission refusal.
-  refuse 8 "$reason"
+  if [[ -n "$final_diag" ]]; then printf '%s' "$final_diag" >&2; fi
+  refuse 8 "$report"
 }
 
 if [[ -z "$V2R_HANDOFF_READ_FD" || -z "$V2R_HANDOFF_WRITE_FD" ]]; then
@@ -3518,6 +3617,8 @@ if ! v2r_wait_for_listen "$V2R_HOSTNAME" "$V2R_PORT" "$((SECONDS + V2R_WARMUP_LI
   # The credential was accepted but never used on the wire: it is no longer needed from here on.
   v2r_finish_warmup "the reviewer warm-up failed: $V2R_WARMUP_ERROR"
 fi
+# D2 exit-6 guard: from here the server DID listen, so a later bootstrap exit 6 cannot override the driver's reason.
+V2R_SERVE_STARTED=1
 # S2A-4c-2b: the deadline argument below is the BUDGET, not a remaining duration. The driver asks this SAME pinned
 # interpreter for time.monotonic() + budget ONCE before its first request and passes that absolute instant to every call.
 if ! v2r_warmup_driver "$V2R_BOOTSTRAP_PYTHON_REAL" "$V2R_WARMUP_ORIGIN" "$V2R_WARMUP_AGENT" \
@@ -3527,5 +3628,19 @@ if ! v2r_warmup_driver "$V2R_BOOTSTRAP_PYTHON_REAL" "$V2R_WARMUP_ORIGIN" "$V2R_W
   # The driver consumed the credential; discard it BEFORE the stop/reap window.
   v2r_finish_warmup "the reviewer warm-up failed: $V2R_WARMUP_ERROR"
 fi
-# Verified stop + positive absence. This slice has NO commit path, so publication still refuses (exit 8); 2b adds it.
-v2r_finish_warmup "$V2R_READINESS_REFUSAL"
+# D2 exit-6 guard: the measured warm-up completed, so a bootstrap exit 6 is a child fault, not the run's cause.
+V2R_WARMUP_PROVEN=1
+# D9: the publisher entry is a credential boundary. Discard BEFORE the commit path opens, on both terminals.
+v2r_discard_warmup_secret
+# D1: bound ONLY the work before admission (read-only preflight and PREPARE). COMMIT after admission is unbounded.
+V2R_COMMIT_AT=$((SECONDS + V2R_READINESS_COMMIT_DEADLINE_SECONDS))
+# D7: the publisher receives the LAUNCHER'S OWN lock descriptor and the canonical lock path, in that order.
+V2R_COMMIT_RC=0
+v2r_publish_readiness_record "$CONFIG_RUNTIME" v2r_commit_preflight \
+  "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" \
+  "$V2R_MANIFEST_ANCHOR" "$V2R_MANIFEST_SHA256" "$V2R_WARMUP_START" "$V2R_COMMIT_TEMP_PREFIX" \
+  "$V2R_READINESS_MAX_BYTES" "$V2R_LOCK_FD" "$V2R_APPLY_LOCK" 1 || V2R_COMMIT_RC=$?
+case "$V2R_COMMIT_RC" in
+  0) v2r_complete_warmup "$V2R_WARMUP_START" ;;
+  *) v2r_finish_warmup "${V2R_COMMIT_ERROR:-$V2R_READINESS_REFUSAL}" ;;
+esac

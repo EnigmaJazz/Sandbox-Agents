@@ -214,7 +214,7 @@ class H(BaseHTTPRequestHandler):
             call = session_get_calls[0]
             session_get_calls[0] += 1
             if call == 0:
-                if mode == "bind-refused":
+                if mode in ("bind-refused", "bind-refused-exit-6"):
                     # A bind that does not carry the recorded pre-prompt shape: one key short. The driver must refuse by
                     # name, publish nothing and never prompt.
                     status, payload = 200, BIND.replace(b'"projectID":"proj_warmup",', b"")
@@ -257,8 +257,9 @@ class H(BaseHTTPRequestHandler):
         elif self.command == "POST" and self.path == prompt:
             # S2A-4c-2b: the old 500 stop reply is GONE (it would refuse the measured 200). prompt/ok serve the
             # recorded admission; each admission-* mode changes exactly one field or the status so D8 can name it.
-            if mode == "stage-adopted":
-                # The real-bootstrap recorder passes the ADOPTED start ID; render exactly that generation's record.
+            # 3b-1: EVERY measured-admission run stages exactly this generation's record, so the wired commit path
+            # has validated bytes to publish. The ID is the one handed to the recorder (fixed or adopted).
+            if staging_dir and anchor_path and os.path.isfile(anchor_path) and (mode in ("prompt", "ok", "hold-bind", "stage-adopted", "hold-absence", "stay", "stay-published", "stop-on-term-143") or mode.startswith(("message-", "pending-", "delete-", "absence-"))):
                 write_staged(staging_dir + "/" + start_id + ".json", _render_record(anchor_path, start_id))
                 with open(log_path + ".staged-adopted", "w", encoding="utf-8") as marker:
                     marker.write(start_id + "\\n")
@@ -362,7 +363,13 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         # B2: the response is on the wire BEFORE any normal-release wait; a stub that exits before this point
         # cannot satisfy the request-through-path row.
-        if mode in ("stay", "stay-published") and self.command == "GET" and self.path == session and session_get_calls[0] > 1:
+        # B3x: a child that LISTENS and then exits 6 during the wire exchange. The launcher must keep its own
+        # driver reason; only a bootstrap exit 6 BEFORE listen may override it.
+        if mode == "bind-refused-exit-6" and self.command == "GET" and self.path == session and session_get_calls[0] == 1:
+            with open(log_path + ".exit6", "w", encoding="utf-8") as exited:
+                exited.write("after-listen\\n")
+            os._exit(6)
+        if self.command == "GET" and self.path == session and session_get_calls[0] > 1:
             _normal_release()  # ONLY after the separate absence response
     do_GET = _traced(_serve)
     do_POST = _traced(_serve)
@@ -389,8 +396,15 @@ def _checkpoint():
         exited.write(_dir_listing())
 def _normal_release():
     # Called ONLY after the common response code wrote the measured 404. Its gate is distinct from term_gate.
-    if mode not in ("stay", "stay-published") or not normal_gate:
-        return
+    # The wired success terminal REAPS the child, so every completing run must end: an explicit normal_gate holds
+    # it for a row that asserts the success line first, a term_gate holds it for a refusal/TERM row, and the rest
+    # exit normally. A run with both gates set is held at normal_gate by the caller's own gate.
+    if not normal_gate:
+        if term_gate:
+            return
+        with open(log_path + ".normal-exit", "w", encoding="utf-8") as exited:
+            exited.write("released\\n")
+        os._exit(0)
     deadline = time.monotonic() + 30
     while not os.path.exists(normal_gate) and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -525,26 +539,35 @@ function run(cmd: string[], opts: { cwd?: string; env?: Record<string, string> }
 const PUBLICATION_REFUSAL = "no S2a readiness record is published";
 
 /** B4: ONE ordered D2 check, shared by Z0-1 and Z A8. All sticky reads, in BOTH expansion forms, must follow reap. */
-function d2Order(body: string): void {
-  const code = body.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
+function d2Order(terminal: string, decision: string): void {
+  const strip = (s: string) => s.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
+  const code = strip(terminal);
   const reapAt = code.indexOf("reap_server");
   expect(reapAt).toBeGreaterThan(-1);
-  const reads = Array.from(code.matchAll(/\$\{?V2R_STOP_FORWARDED[^}\n]*/g), (match) => match.index ?? -1);
-  expect(reads.length).toBeGreaterThan(0);
-  const firstRead = Math.min(...reads);
-  expect(firstRead).toBeGreaterThan(reapAt); // ANY early read fails, even if a later braced read remains
+  const decideAt = code.indexOf("v2r_publication_child_decision");
+  expect(decideAt).toBeGreaterThan(reapAt); // the ONE rule runs only after reap
   const trapAt = code.indexOf("trap - TERM INT");
-  expect(trapAt).toBeGreaterThan(firstRead); // classification BEFORE disarming traps
-  // r3: the WHOLE status decision must live between reap and disarm; no classification may survive past disarm.
-  const decision = code.slice(reapAt, trapAt);
-  expect(decision).toContain('if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]');
-  expect(decision).toContain("decided=0");
-  expect(decision).toContain("decided=9");
+  expect(trapAt).toBeGreaterThan(decideAt); // classification BEFORE disarming traps
+  const db = strip(decision);
+  const reads = Array.from(db.matchAll(/\$\{?V2R_STOP_FORWARDED[^}\n]*/g), (match) => match.index ?? -1);
+  expect(reads.length).toBeGreaterThan(0);
+  expect(Math.min(...reads)).toBeGreaterThan(-1);
+  // r3: the WHOLE status decision lives in the shared rule; no classification may survive past disarm in the caller.
+  expect(db).toContain('if [[ "${V2R_SERVER_STATUS:-}" == 0 ]]');
+  expect(db).toContain("decided=0");
+  expect(db).toContain("decided=9");
   expect(code.slice(trapAt)).not.toMatch(/V2R_SERVER_STATUS|V2R_STOP_FORWARDED/);
   expect(code.indexOf("exec {V2R_LOCK_FD}>&-")).toBeGreaterThan(trapAt); // lock close LAST
 }
 
-function expectPublished<T extends { code: number; err: string }>(result: T): T {
+function expectPublished<T extends { code: number; out: string; err: string }>(result: T): T {
+  expect(result.code).toBe(0);
+  expect(result.out.match(/the reviewer readiness record was published/g) ?? []).toHaveLength(1);
+  return result;
+}
+
+/** Negative serve controls: a refusal BEFORE admission keeps the fixed readiness sentence and exit 8. */
+function expectRefused<T extends { code: number; err: string }>(result: T): T {
   expect(result.code).toBe(8);
   expect(result.err).toContain(PUBLICATION_REFUSAL);
   return result;
@@ -552,7 +575,7 @@ function expectPublished<T extends { code: number; err: string }>(result: T): T 
 
 /**
  * S2A-4c-3b: the sourced-DRIVER path is a SEPARATE oracle from the serve path. The driver now SUCCEEDS (RC=0, no error)
- * after its full sequence; the serve rows still observe exit 8 through the launcher's terminal publication refusal.
+ * after its full sequence; the serve rows now observe exit 0 and ONE publication line on stdout.
  */
 function expectDriverSuccess(result: { rc: string; error: string }): void {
   expect(result.rc).toBe("0");
@@ -1568,7 +1591,7 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty" | "hold-absence" | "stage-foreign" | "stage-adopted" | "stay" | "stay-published" | "stop-on-term-143";
+  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty" | "hold-absence" | "stage-foreign" | "stage-adopted" | "stay" | "stay-published" | "stop-on-term-143" | "bind-refused-exit-6";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
   /** S11b: a DIFFERENT credential expectation at the post-DELETE absence GET only. */
@@ -1914,11 +1937,10 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(r.err).toMatch(/127\.0\.0\.1/);
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the default loopback hostname starts.
-    // S2A-4c-2a (moved to the 2a seam): the serve path drives info -> create -> bind and then refuses at its unit seam;
-    // the exact sentence is asserted, not merely the code.
+    // 3b-1: the serve path drives info -> create -> bind and publishes; the ONE success line is asserted,
+    // not merely the exit code.
     const started = launch(fixture("hostname-ok"));
-    expect(started.code).toBe(8);
-    expect(started.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(started);
   });
 
   test("structural config refusals: no agent map, a missing identity, a non-string variant, a foreign plugin", () => {
@@ -1940,16 +1962,14 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
 
   test("accepts a projection with an empty plugins array: local discovery needs no registration string", () => {
     const f = fixture("no-registration", { configBody: reviewerConfig({ plugins: [] }) });
-    // S2A-4c-2a: serve drives info -> create -> bind; the run then refuses at this unit's seam. The EXACT sentence is
-    // asserted, so a bare driver failure cannot pass as the seam refusal.
+    // 3b-1: serve drives info -> create -> bind and publishes. The success line is asserted, so a bare driver
+    // failure cannot pass as publication.
     const published = launch(f);
-    expect(published.code).toBe(8);
-    expect(published.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(published);
     expect(existsSync(f.log)).toBe(true);
     // An ABSENT plugins key is equally fine: discovery scans the directory either way.
     const absentKey = launch(fixture("no-plugins-key", { configBody: reviewerConfig() }));
-    expect(absentKey.code).toBe(8);
-    expect(absentKey.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(absentKey);
   });
 
   test("refuses an unset or unknown {env:NAME} referenced ANYWHERE in the projected config (exhaustive scan)", () => {
@@ -2061,8 +2081,7 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
   test("refuses a dispatch request: no S2a readiness record exists (V10 / BLOCKER-1)", () => {
     const f = fixture("dispatch");
     const r = launch(f, {}, ["--dispatch"]);
-    expect(r.code).toBe(8);
-    expect(r.err).toContain("no S2a readiness record is published");
+    expectRefused(r);
     // No spawn, no bind, no directory creation: the refusal is before every side effect.
     expect(existsSync(f.log)).toBe(false);
     // It is not a version decision: the sentence names no version and the pin is unrelated.
@@ -2075,9 +2094,8 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(f.log)).toBe(false);
     // Identical artifacts, identical environment, only the flag differs.
     const r = launch(f);
-    // S2A-4c-2a: the same fixture starts and drives info -> create -> bind, then refuses at this unit's seam.
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+    // 3b-1: the same fixture starts, drives the full warm-up and publishes; only --dispatch refuses.
+    expectPublished(r);
     expect(existsSync(f.log)).toBe(true);
     expect(readFileSync(f.log, "utf8").split("ARGS: ")[1]).toContain("serve --hostname 127.0.0.1 --port 4198");
   });
@@ -2101,10 +2119,8 @@ describe("F. reviewer launcher positive control", () => {
   test("starts exactly once with the reviewer profile, port and isolated roots", () => {
     const f = fixture("ok");
     const r = launch(f);
-    // S2A-4c-2a: the single spawn still happens and the driver runs info -> create -> bind, then refuses at this unit's
-    // seam because no stop proof exists yet.
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+    // 3b-1: the single spawn drives the full warm-up and publishes; ONE success line on stdout.
+    expectPublished(r);
     const text = readFileSync(f.log, "utf8");
     const argLines = text.split("\n").filter((line) => line.startsWith("ARGS: "));
     expect(argLines).toHaveLength(1); // exactly one spawn
@@ -2303,10 +2319,9 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
       expect(existsSync(f.log)).toBe(false);
     }
     // Positive control: the owner-only modes (0600 files) start.
-    // S2A-4c-2a: accepted modes still reach info -> create -> bind and refuse at this unit's seam.
+    // 3b-1: accepted modes reach the full warm-up and publish.
     const accepted = launch(fixture("v07-mode-ok", { moduleMode: 0o600, configMode: 0o600 }));
-    expect(accepted.code).toBe(8);
-    expect(accepted.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(accepted);
   });
 
   test("V07: the launcher and BOTH sourced confs are validated BEFORE the first source", () => {
@@ -2414,10 +2429,9 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(r.err).toMatch(/unexpected entry/);
     expect(existsSync(evil)).toBe(true); // refused, never deleted
     // Positive control: the clean tree starts.
-    // S2A-4c-2a: the clean tree starts and drives info -> create -> bind; the refusal is this unit's seam sentence.
+    // 3b-1: the clean tree starts, drives the full warm-up and publishes.
     const cleanNewline = launch(fixture("newline-module-ok"));
-    expect(cleanNewline.code).toBe(8);
-    expect(cleanNewline.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(cleanNewline);
   });
 
   test("C2-1: a valid plugins:[] projection with ONE extra on-disk module as the only change is REFUSED, never deleted", () => {
@@ -2531,8 +2545,8 @@ describe("L. launcher hardening (V03, V07, C2-1, C2-2, C2-3)", () => {
     expect(readFileSync(CONF, "utf8")).not.toContain("OPENCODE_V2_REVIEWER_PORT");
     const overridden = fixture("port-override");
     const r = launch(overridden, { OPENCODE_V2_REVIEWER_PORT: "4199" });
-    // S2A-4b-2a-2 (moved 0 -> 8): the override is still IGNORED (the pinned literal is used); publication refuses.
-    expectPublished(r); // the override is IGNORED, not honoured: the run reached the publication refusal
+    // 3b-1: the override is still IGNORED (the pinned literal is used); the run publishes on port 4198.
+    expectPublished(r); // the override is IGNORED, not honoured: the run published on the pinned endpoint
     expect(readFileSync(overridden.log, "utf8").split("ARGS: ")[1]).toContain("serve --hostname 127.0.0.1 --port 4198");
 
     // (b) Even an EDITED conf cannot select another endpoint: the launcher itself requires the literal before probing.
@@ -3417,11 +3431,10 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(row[5]).toBe(sha256(readFileSync(backup, "utf8")));
     expect(statSync(join(f.root, "backups")).mode & 0o077).toBe(0); // owner-private store
     // A clean launch after the install proves the store is outside discovery.
-    // S2A-4c-2a: the store is still outside discovery (the launch spawns and reaches the bind); the refusal is this
-    // unit's seam sentence, so "spawned but refused" is distinguishable from any other exit 8.
+    // 3b-1: the store is still outside discovery. The launch spawns, completes the warm-up and publishes; the
+    // published record proves the store was not replaced and that "spawned but published" is observable.
     const cleanLaunch = launch(f);
-    expect(cleanLaunch.code).toBe(8);
-    expect(cleanLaunch.err).toContain(PUBLICATION_REFUSAL);
+        expectPublished(cleanLaunch);
     // Rollback restores the recorded backup (the owner edit) and not a guessed one.
     expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(f.home) }).code).toBe(0);
     expect(readFileSync(isolation, "utf8")).toBe("// owner edit\n");
@@ -3680,10 +3693,9 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
   test("positive control: the exact pinned inputs are measured and admitted to serve", () => {
     const f = fixture("s2a-ok");
     const r = launch(f);
-    // S2A-4c-2a: the exact pinned inputs are still measured and admitted to serve; the run then reaches the bind and
-    // refuses at this unit's seam.
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+    // 3b-1: the exact pinned inputs are still measured and admitted to serve; the run completes the warm-up
+    // and publishes.
+    expectPublished(r);
     expect(readFileSync(f.log, "utf8").split("\n").filter((line) => line.startsWith("ARGS: "))).toHaveLength(1);
     // The manifest v1 is byte-identical in both copies and carries NO self-digest.
     expect(readFileSync(fixtureManifestPath(f.home))).toEqual(readFileSync(fixtureAnchorPath(f.home)));
@@ -3721,12 +3733,10 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(existsSync(f.log)).toBe(false);
     // Positive control: the same prompt-bearing config with a CORRECT binding starts, and the manifest binds the bytes.
     const ok = fixture("s2a-prompt-ok", { configObject: { agent: agentsWithPrompts(), plugins: [] } });
-    // S2A-4c-2a: the correct binding is still accepted and serves; the run reaches the bind and refuses at this unit's
-    // seam, with the EXACT sentence, not merely the code.
+    // 3b-1: the correct binding is still accepted and serves; the run completes the warm-up and publishes the
+    // validated record, not merely an exit code.
     const published = launch(ok);
-    expect(published.code).toBe(8);
-    expect(published.err).toContain(PUBLICATION_REFUSAL);
-    expect(published.err).toMatch(/^refusing: /m);
+    expectPublished(published);
     expect(JSON.parse(readFileSync(fixtureManifestPath(ok.home), "utf8")).agents["asi-review-risk"].promptSha256).toBe(sha256(raw["asi-review-risk"].prompt));
   });
 
@@ -3959,10 +3969,9 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     expect(realpathSync(alias)).toBe(real);
     const r = launch(f);
-    // S2A-4c-2a: the resolved executable is still what serves; the run reaches the bind and refuses at this unit's seam,
-    // with the EXACT sentence, while the argv assertions below keep the resolved-binary-served proof intact.
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+    // 3b-1: the resolved executable is still what serves; the run completes the warm-up and publishes, while the
+    // argv assertions below keep the resolved-binary-served proof intact.
+    expectPublished(r);
     const args = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     // The handoff is the resolved file, and the alias is nowhere in the spawned argv.
     expect(args).toContain(`${real} serve --hostname 127.0.0.1 --port 4198`);
@@ -4060,7 +4069,7 @@ describe("M. S2a-1 manifest v1 measured launch", () => {
     const fakeLog = join(home, "nono.log");
     const fakeNono = join(home, "nono");
     // S2A-4b-2a-2: the fake nono must now hand the launcher a framed handoff line and LISTEN, because the serve path
-    // drives the warm-up before the publication refusal. The line's manifest digest is the anchor the real launcher measured.
+    // drives the warm-up before publication. The line's manifest digest is the anchor the real launcher measured.
     const stub = writeServeStub(home);
     writeFileSync(fakeNono, `#!/bin/sh\ncase "$*" in *validate*|*--dry-run*) exit 0;; esac\n{ printf 'ARGS: %s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')"; env | sort; } > "${fakeLog}"\n${serveStubTail(home, stub)}\n`);
     chmodSync(fakeNono, 0o755);
@@ -4271,13 +4280,12 @@ describe("N. S2a-1 installer guards (stop-before-replacement, checked publish)",
     expect(bound.path).toBe(real);
     expect(bound.sha256).toBe(sha256File(real));
     // The REAL launcher then measures and serves that same resolved file.
-    // S2A-4c-2a: the alias row asserts THIS UNIT's seam refusal (the run reaches serve, creates, binds and refuses
-    // there), while the resolved executable proof stays: the installer checks above are untouched, and the spawn argv
-    // names the resolved file.
+    // 3b-1: the alias row asserts THIS UNIT's publication (the run reaches serve, completes the warm-up and
+    // publishes), while the resolved executable proof stays: the installer checks above are untouched, and the
+    // spawn argv names the resolved file.
     const f = fixture("n-alias-launch", { aliasedBinary: true });
     const served = launch(f);
-    expect(served.code).toBe(8);
-    expect(served.err).toContain(PUBLICATION_REFUSAL);
+    expectPublished(served);
     const spawnArgs = readFileSync(f.log, "utf8").split("\n").find((line) => line.startsWith("ARGS: "))!;
     expect(spawnArgs).toContain(`${realpathSync(join(f.home, "real-bin/opencode2-real"))} serve --hostname 127.0.0.1 --port 4198`);
     expect(spawnArgs).not.toContain("/node_modules/.bin/opencode2");
@@ -4454,7 +4462,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     chmodSync(credential, 0o600);
     const nono = join(home, "nono");
     // S2A-4b-2a-2: the O-group fake nono must hand a framed line and LISTEN, because every `launchInstalled` below now
-    // reaches the warm-up before the publication refusal.
+    // reaches the warm-up before publication.
     const stub = writeServeStub(home);
     writeFileSync(nono, `#!/bin/sh\nm=0\nfor a in "$@"; do\n  case "$a" in validate) : > "${nonoValidated(home)}"; m=1;; --dry-run) : > "${nonoDryRan(home)}"; m=1;; esac\ndone\n[ "$m" = 1 ] && exit 0\n: > "${nonoRan(home)}"\n${serveStubTail(home, stub)}\n`);
     chmodSync(nono, 0o755);
@@ -4935,14 +4943,13 @@ describe("O. S2a-1 fix round 2 controls", () => {
       writeFileSync(release, "release\n");
     }
     // The child exited with its own status and released the lock; the SAME lock is re-acquirable.
-    // S2A-4c-2a: this row proves the LOCK's lifetime, not a verified warm-up. The gate answers the held bind, so the
-    // run completes the warm-up and is REFUSED (exit 8) at the publication refusal, where the launcher stops and reaps the fake — which is now the only terminal
-    // this unit has. The exact sentence is asserted, so the row cannot pass on a different exit-8 path; it is also the proof
-    // that the bind COMPLETED (a bind transport failure carries a different sentence).
+    // 3b-1: this row still proves the LOCK's lifetime. The installer drifted a measured input while the generation
+    // served, so PREPARE refuses with its OWN named diagnostic; the old blanket publication refusal is GONE.
     expect(child!.exitCode).toBe(8);
     const lifetimeErr = await new Response(child!.stderr as ReadableStream).text();
     expect(lifetimeErr).not.toContain("the warm-up cleanup is not wired in this unit");
-    expect(lifetimeErr).toContain(PUBLICATION_REFUSAL);
+    expect(lifetimeErr).not.toContain(PUBLICATION_REFUSAL);
+    expect(lifetimeErr).toMatch(/^refusing: /m);
     const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lockOf(home)], { env: {} });
     expect(reacquire.code).toBe(0);
   }, 30000); // B1: the row runs several installer processes; the default 5 s is within load noise of its normal runtime
@@ -6870,11 +6877,13 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     const f = fixture("q3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file", ".tmp-2": "file", dangling: "symlink" } });
     const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
     const r = launch(f);
-    // S2A-4b-2a-2 (moved 0 -> 8): the stale slot is still cleared and the server still spawns; publication refuses.
+    // 3b-1: the stale slot is cleared first, then the wired commit publishes THIS generation's record.
     expectPublished(r);
     expect(existsSync(f.log)).toBe(true);
     expect(readFileSync(f.log, "utf8")).toContain("ARGS:");
-    expect(slot(f)).toEqual([[], []]);
+    expect(slot(f)[0].map(([name]) => name)).toEqual(["ready.json"]); // H2q: only the published record remains
+    expect(slot(f)[1]).toEqual([]);
+    expect(slot(f)[0][0]![1]).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), STUB_START));
     expect(["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino)).toEqual(inodes);
   });
 
@@ -7287,7 +7296,7 @@ exec /usr/bin/stat "$@"
       expect(`${label}:${existsSync(f.log)}`).toBe(`${label}:false`);
       expect(`${label}:${existsSync(nonoTouched(f))}`).toBe(`${label}:false`);
     }
-    // Positive control: the same fixture, unmutated, reaches the serve path (and its unchanged publication refusal).
+    // Positive control: the same fixture, unmutated, reaches the serve path and publishes.
     const ok = fixture("q17a-control");
     expectPublished(launch(ok));
     expect(existsSync(ok.log)).toBe(true);
@@ -7343,7 +7352,7 @@ exec /usr/bin/stat "$@"
     const inodes = [dirs.commit, dirs.warmup].map((dir) => statSync(dir).ino);
     expect(names(dirs.commit)).toEqual([`.ready.json.tmp.${"b".repeat(32)}.7`, OWN_TEMP].sort()); // positive control: the residue exists
     expect(names(dirs.warmup)).toEqual([BINDING]);
-    // First launch: the residue is cleared under the lock and the run reaches the serve path, then its own publication refusal.
+    // First launch: the residue is cleared under the lock and the run reaches the serve path, then publishes.
     expectPublished(launch(f));
     expect(names(dirs.commit)).toEqual([]);
     // The generation's own binding is written by the driver AFTER the sweep, so the sweep is not a blanket wipe.
@@ -10453,14 +10462,16 @@ server.serve_forever()
     // stops and reaps under the lock. The order is asserted structurally here and behaviourally below.
     expect(serve).toContain("v2r_finish_warmup()");
     expect((serve.match(/^  v2r_finish_warmup "/gm) ?? []).length).toBe(5); // 2 pipe branches, handoff, listen, driver
-    expect((serve.match(/^v2r_finish_warmup "/gm) ?? []).length).toBe(1); // plus the success path
+    // 3b-1: the old unconditional top-level refusal call is GONE; success and refusal now dispatch on the verdict.
+    expect((serve.match(/^v2r_finish_warmup "/gm) ?? []).length).toBe(0);
+    expect(serve).toContain('0) v2r_complete_warmup "$V2R_WARMUP_START" ;;');
     const helper = serve.slice(serve.indexOf("v2r_finish_warmup()"), serve.indexOf("if [[ -z \"$V2R_HANDOFF_READ_FD\""));
     expect(helper.indexOf("v2r_discard_warmup_secret")).toBeGreaterThan(0);
     expect(helper.indexOf("stop_server")).toBeGreaterThan(helper.indexOf("v2r_discard_warmup_secret"));
     // The confined bootstrap's own exit 6 is preserved instead of being folded into the warm-up failure.
-    expect(serve).toContain('if [[ "${V2R_SERVER_STATUS:-}" == "6" ]]; then exit 6; fi');
-    // The successful path STOPS and then refuses publication: no readiness write, no rename, no commit path.
-    expect(serve).toContain('v2r_finish_warmup "$V2R_READINESS_REFUSAL"');
+    expect(serve).toContain('if [[ "${V2R_SERVER_STATUS:-}" == "6" && "${V2R_SERVE_STARTED:-0}" == 0 && "${V2R_WARMUP_PROVEN:-0}" == 0 ]]; then');
+    // 3b-1: the successful path PUBLISHES; the refusal terminal is reached only through the verdict case.
+    expect(serve).toContain('*) v2r_finish_warmup "${V2R_COMMIT_ERROR:-$V2R_READINESS_REFUSAL}" ;;');
     expect(serve).not.toMatch(/ready\.json/);
     expect(serve).not.toContain("readiness-commit");
   });
@@ -10496,8 +10507,7 @@ server.serve_forever()
   test("S2A-4c-2b: the serve path drives info -> create -> bind -> prompt and refuses at the 2b seam", () => {
     const f = fixture("serve-ok");
     const r = launch(f);
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+        expectPublished(r);
     // The driver really ran, and B4: every request carried an accepted Basic credential, with the binding ABSENT at the
     // bind and PRESENT afterwards. The rows are `METHOD|PATH|SCHEME|VERDICT|BINDING` — redacted verdicts only, never the
     // credential.
@@ -10515,11 +10525,11 @@ server.serve_forever()
     expect(wire.map(([, , , verdict]) => verdict)).toEqual(["MATCH", "MATCH", "MATCH", "MATCH", "MATCH", "MATCH", "MATCH"]);
     // D3 at the serve level: the publish happens AFTER the bind answered, so the bind row reports ABSENT.
     expect(wire[2]![4]).toBe("ABSENT");
-    // The cleanup DELETE and the SEPARATE absence GET both ran before the publication refusal.
+    // The cleanup DELETE and the SEPARATE absence GET both ran before publication.
     expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(1);
     expect(wire.filter(([method, path]) => method === "GET" && path === "/api/session/ses_warmup-1")).toHaveLength(2);
-    // Nothing was published and no staged record was written or touched by this slice.
-    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    // 3b-1: the accepted COMMIT published the record; the success terminal cleared the staged copy.
+    expect(readdirSync(join(f.root, "readiness"))).toEqual(["ready.json"]);
     expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
     // The warm-up bound its ONE binding record for the adopted generation, and the server was stopped and reaped.
     expect(readdirSync(join(f.root, "control/warmup"))).toEqual([`${STUB_START}.binding.json`]);
@@ -10565,19 +10575,32 @@ server.serve_forever()
       "  fi",
       "",
     ].join("\n");
-    const instrumented = text.replace(needle, probe);
+    // D9: the publisher entry is a SECOND credential boundary. On the wired success path stop_server is never
+    // called, so the refusal-side probe alone cannot observe the credential; the publisher-entry probe can.
+    const publisherNeedle = '  V2R_COMMIT_DURABILITY_WARNING=""\n';
+    expect(text).toContain(publisherNeedle);
+    const publisherProbe = '  V2R_COMMIT_DURABILITY_WARNING=""\n' +
+      '  if declare -p V2R_WARMUP_PASSWORD >/dev/null 2>&1; then\n' +
+      '    printf "set:%s exported:%s\\n" "${#V2R_WARMUP_PASSWORD}" "$(export -p | grep -c "^declare -x V2R_WARMUP_PASSWORD=" )" >> "${Q178_B2_PUBLISHER_MARKER:?}"\n' +
+      '  else\n' +
+      '    printf "unset\\n" >> "${Q178_B2_PUBLISHER_MARKER:?}"\n' +
+      '  fi\n';
+    const instrumented = text.replace(needle, probe).replace(publisherNeedle, publisherProbe);
     expect(instrumented).not.toBe(text);
+    expect(instrumented).toContain('>> "${Q178_B2_PUBLISHER_MARKER:?}"'); // the probe really landed
     const copy = repoCopyWith("b2-order", instrumented, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
 
-    /** Run one fixture path through the instrumented copy and return the marker's first line. */
+    /** Run one fixture path through the instrumented copy and return both markers' first lines. */
     const observe = (name: string, mode: "ok" | "bind-refused" | "no-handoff", extra: Record<string, string> = {}) => {
       const f = fixture(name, { serveStubMode: mode });
       const marker = join(f.home, "b2-marker");
+      const publisherMarker = join(f.home, "b2-publisher-marker");
       const bound = createHash("sha256").update(instrumented).digest("hex");
       const boundFixture = fixture(`${name}-m`, { serveStubMode: mode, manifestOverride: (m) => { m.launchPolicy.launcherSha256 = bound; return m; } });
-      const result = launch(boundFixture, { ...extra, Q178_B2_MARKER: marker }, [], copy);
+      const result = launch(boundFixture, { ...extra, Q178_B2_MARKER: marker, Q178_B2_PUBLISHER_MARKER: publisherMarker }, [], copy);
       const lines = existsSync(marker) ? readFileSync(marker, "utf8").trim().split("\n") : [];
-      return { f: boundFixture, lines, result };
+      const publisherLines = existsSync(publisherMarker) ? readFileSync(publisherMarker, "utf8").trim().split("\n") : [];
+      return { f: boundFixture, lines, publisherLines, result };
     };
 
     // (1) REACHED-SEAM and (2) REFUSED BIND: both discard BEFORE the stop window. S2A-4c-2a retargets these two probes
@@ -10585,9 +10608,15 @@ server.serve_forever()
     // stops earlier) — so each still asserts its OWN terminal branch.
     for (const [label, mode] of [["seam", "ok"], ["bind-refused", "bind-refused"]] as const) {
       const seen = observe(`b2-order-${label}`, mode);
-      if (label === "seam") expectPublished(seen.result);
-      else expect(seen.result.err).toMatch(/does not carry the exact recorded pre-prompt key set/);
-      expect(`${label}:${seen.lines[0]}`).toMatch(new RegExp(`^${label}:(unset|set:0 exported:0)$`));
+      if (label === "seam") {
+        expectPublished(seen.result);
+        // The success terminal reaps only: it never calls stop_server, so no stop probe exists on this terminal.
+        expect(`${label}:${seen.lines.length}`).toBe(`${label}:0`);
+        expect(`${label}:${seen.publisherLines[0]}`).toBe(`${label}:unset`); // D9 publisher-entry boundary
+      } else {
+        expect(seen.result.err).toMatch(/does not carry the exact recorded pre-prompt key set/);
+        expect(`${label}:${seen.lines[0]}`).toMatch(new RegExp(`^${label}:(unset|set:0 exported:0)$`));
+      }
     }
     // (3) HANDOFF FAILURE: the no-handoff fixture never delivers a frame, so this row proves the handoff-failure path
     // reaches the helper (and discards first); it does NOT exercise the listen wait. The listen-failure branch shares the
@@ -10607,13 +10636,13 @@ server.serve_forever()
     // assertion sees the defect rather than always reading `unset`.
     const reversed = instrumented
       .replace(
-        "  # 1. The credential is no longer needed: clear it BEFORE the stop/reap window opens.\n  v2r_discard_warmup_secret\n  # 2. Account for the sandboxed server under the operation lock.\n  stop_server",
-        "  # REVERSED (negative control): stop first, discard afterwards.\n  stop_server\n  v2r_discard_warmup_secret",
+        "  # 1. The credential is no longer needed: clear it BEFORE the stop/reap window opens (idempotent).\n  v2r_discard_warmup_secret\n  # 2. Account for the sandboxed server under the operation lock. stop_server forwards TERM and reaps;\n  #    BOTH traps and the lock stay held, and no copy of V2R_STOP_FORWARDED is taken before it.\n  stop_server",
+        "  # REVERSED (negative control): stop first, discard afterwards.\n  stop_server\n  v2r_discard_warmup_secret\n  # 2. Account for the sandboxed server under the operation lock.",
       );
     expect(reversed).not.toBe(instrumented); // positive control: the reversal applied ON TOP of the probe
     const reversedCopy = repoCopyWith("b2-order-reversed", reversed, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8")).launcher;
     const reversedBound = createHash("sha256").update(reversed).digest("hex");
-    const negFixture = fixture("b2-order-negative", { manifestOverride: (m) => { m.launchPolicy.launcherSha256 = reversedBound; return m; } });
+    const negFixture = fixture("b2-order-negative", { serveStubMode: "bind-refused", manifestOverride: (m) => { m.launchPolicy.launcherSha256 = reversedBound; return m; } });
     const negMarker = join(negFixture.home, "b2-marker");
     launch(negFixture, { Q178_B2_MARKER: negMarker }, [], reversedCopy);
     const negLines = existsSync(negMarker) ? readFileSync(negMarker, "utf8").trim().split("\n") : [];
@@ -11135,11 +11164,10 @@ server.serve_forever()
     expect(r.out).toBe(`OK msg_1\n`);
   });
 
-  test("D9b: the serve path reaches the publication refusal AFTER DELETE and the separate absence GET, with the child reaped", () => {
+  test("D9b: the serve path publishes AFTER DELETE and the separate absence GET, with the child reaped and the record in place", () => {
     const f = fixture("serve-2b-seam", { serveStubMode: "prompt" });
     const r = launch(f);
-    expect(r.code).toBe(8);
-    expect(r.err).toContain(PUBLICATION_REFUSAL);
+        expectPublished(r);
     const wire = readFileSync(join(f.home, "serve-stub.log"), "utf8").trim().split("\n").map((line) => line.split("|"));
     expect(wire.map(([method, path]) => `${method} ${path}`)).toEqual([
       "GET /api/info", "POST /api/session", "GET /api/session/ses_warmup-1", "POST /api/session/ses_warmup-1/prompt",
@@ -11147,7 +11175,7 @@ server.serve_forever()
     ]);
     expect(wire.filter(([method]) => method === "DELETE")).toHaveLength(1);
     expect(wire.filter(([method, path]) => method === "GET" && path === "/api/session/ses_warmup-1")).toHaveLength(2);
-    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "readiness"))).toEqual(["ready.json"]);
     expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
     const pid = readFileSync(join(f.home, "serve-stub.log.pid"), "utf8").trim();
     expect(pid).toMatch(/^[0-9]+$/);
@@ -11681,7 +11709,7 @@ server.serve_forever()
     expect(doc.delete.response.recordedHeadersSaved).toEqual(["Content-Type", "Location"]);
   });
 
-  // ── S2A-4c-3b: the DELETE, the SEPARATE absence GET, the final clock and the serve publication refusal ─────────────
+  // ── S2A-4c-3b: the DELETE, the SEPARATE absence GET, the final clock and the wired serve publication ─────────────
   const DELETE_PATH = `/api/session/${SESSION}`;
   const DELETE_REFUSAL = "the warm-up cleanup response is not the recorded 204 with zero body bytes and no positive Content-Length";
   const AUTH_REFUSAL = "the warm-up session absence readback was not authenticated";
@@ -11803,14 +11831,13 @@ server.serve_forever()
       expect(`${label}:${readFileSync(join(f.home, "serve-stub.log.delete"), "utf8").trim()}`).toBe(`${label}:204|MATCH`);
       if (wrongAbsenceCredential === true) expect(`${label}:${wire[6]![2]}:${wire[6]![3]}`).toBe(`${label}:Basic:MISMATCH`);
       if (cause === "") {
-        expect(`${label}:${r.code}`).toBe(`${label}:8`);
-        expect(`${label}:${r.err.includes(PUBLICATION_REFUSAL)}`).toBe(`${label}:true`);
+        expectPublished(r);
       } else {
         expect(`${label}:${r.code}`).toBe(`${label}:8`);
         expect(`${label}:${r.err.includes(cause)}`).toBe(`${label}:true`);
         expect(`${label}:${r.err.includes(PUBLICATION_REFUSAL)}`).toBe(`${label}:false`);
       }
-      expect(`${label}:${readdirSync(join(f.root, "readiness")).length}`).toBe(`${label}:0`);
+      expect(`${label}:${readdirSync(join(f.root, "readiness")).length}`).toBe(`${label}:${cause === "" ? 1 : 0}`);
     }
   }, 30000);
 
@@ -11851,7 +11878,7 @@ server.serve_forever()
     expect(walk(root.root).filter((path) => path.endsWith("ready.json"))).toEqual([]);
   }, 30000);
 
-  test("S13 (RED, method: base prefix — the base publishes no record at all): the serve sequence ends in the publication refusal with no ready.json and the child reaped", () => {
+  test("S13 (3b-1 positive): the serve sequence ends in a published ready.json and the child reaped", () => {
     const f = fixture("serve-3b-s13");
     const r = launch(f);
     expectPublished(r);
@@ -11863,9 +11890,9 @@ server.serve_forever()
     const pid = readFileSync(join(f.home, "serve-stub.log.pid"), "utf8").trim();
     expect(pid).toMatch(/^[0-9]+$/);
     expect(existsSync(`/proc/${pid}`)).toBe(false);
-    expect(readdirSync(join(f.root, "readiness"))).toEqual([]);
+    expect(readdirSync(join(f.root, "readiness"))).toEqual(["ready.json"]);
     expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
-    // CARRY guards: none of the earlier phase refusals may be relabelled as the publication refusal.
+    // CARRY guards: none of the earlier phase refusals may be relabelled as a success.
     expect(r.err).not.toContain("the warm-up session bind does not carry the exact recorded pre-prompt key set");
     expect(r.err).not.toContain("the warm-up prompt was not admitted");
     expect(r.err).not.toContain("the warm-up absence reply");
@@ -12820,18 +12847,20 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     expect(text.match(/exec \{V2R_LOCK_FD\}>>/g) ?? []).toHaveLength(1); // ONE open, under open_reviewer_operation_lock
     expect(text).not.toMatch(/flock\s+(-u|--unlock)/); // no unlock anywhere
     expect(text).not.toMatch(/lock_fd\}<&-|V2R_LOCK_FD\}\s*<\&-/); // the trusted descriptor is never closed
-    // Exactly THREE closes: the confined server's own copy on its way into nono, the trusted refusal terminal after
-    // reap and BEFORE its diagnostic write, and the D2 completion terminal defined for 3b-1 (still uncalled). No other
-    // path closes or unlocks the lock.
+    // FIVE closes: the confined server's own copy on its way into nono, the wired completion terminal, and the three
+    // refusal-terminal outcomes (exit 6, recovered publication, ordinary refusal). Every one is after reap and before
+    // its own diagnostic write. No path unlocks the lock.
     const closes = text.split("\n").filter((line) => line.includes("{V2R_LOCK_FD}>&-"));
-    expect(closes).toHaveLength(3);
+    expect(closes).toHaveLength(5);
     expect(closes.some((line) => line.includes("serve --hostname"))).toBe(true);
     const completeStart = text.indexOf("v2r_complete_warmup() {");
     const completeBody = text.slice(completeStart, text.indexOf("\n}\n", completeStart));
     expect(completeBody).toContain("exec {V2R_LOCK_FD}>&-");
     expect(completeBody.indexOf("reap_server")).toBeLessThan(completeBody.indexOf("exec {V2R_LOCK_FD}>&-"));
-    expect(completeBody.indexOf("exec {V2R_LOCK_FD}>&-")).toBeLessThan(completeBody.indexOf('exit "$decided"'));
-    d2Order(completeBody); // B4: the SAME ordered D2 check in the 3a describe
+    expect(completeBody.indexOf("exec {V2R_LOCK_FD}>&-")).toBeLessThan(completeBody.indexOf('exit "${V2R_PUBLICATION_DECIDED:-0}"'));
+    const decisionBody = text.slice(text.indexOf("v2r_publication_child_decision() {"),
+      text.indexOf("\n}\n", text.indexOf("v2r_publication_child_decision() {")));
+    d2Order(completeBody, decisionBody); // B4: the SAME ordered D2 check in the 3a describe
     const from = text.indexOf("v2r_finish_warmup()");
     const finish = text.slice(from, text.indexOf('if [[ -z "$V2R_HANDOFF_READ_FD"', from));
     expect(finish).toContain("exec {V2R_LOCK_FD}>&-");
@@ -13111,7 +13140,7 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     return found![1]!;
   };
   /** B4: order is checked on EXECUTABLE lines only; comments are stripped, and `${NAME...}` expansions are detected. */
-  const orderOf = (body: string) => d2Order(body); // B4: reap < first sticky read < trap disarm < lock close
+  const orderOf = (terminal: string, decision: string) => d2Order(terminal, decision); // B4: reap < rule < disarm < close
   const fn = (name: string) => {
     const from = text.indexOf(`\n${name}() {`);
     if (from < 0) throw new Error(`the launcher does not define ${name}`);
@@ -13182,17 +13211,19 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     'printf "CLEANUP=%s\\n" "${V2R_COMMIT_TEMP_CLEANUP:-}"',
   ];
 
-  test("Z0-1 (control): the four variables are declared and never read, the three helpers are DEFINED, and the serve path still ends at the original refusal", () => {
+  test("Z0-1 (wired control): the four variables are declared and read, the helpers are DEFINED, and the serve tail dispatches on the publisher verdict", () => {
     for (const name of ["V2R_SERVE_STARTED", "V2R_WARMUP_PROVEN", "V2R_COMMIT_TEMP_PENDING", "V2R_COMMIT_RECOVERY_PENDING"]) {
       expect(text).toMatch(new RegExp(`^${name}=`, "m"));
-      expect(text.match(new RegExp(`\\$\\{?${name}\\b`, "g")) ?? []).toHaveLength(0); // $NAME and ${NAME...} both count
+      expect((text.match(new RegExp(`\\$\\{?${name}\\b`, "g")) ?? []).length).toBeGreaterThan(0); // 3b-1 reads every one
     }
     for (const name of ["v2r_remove_commit_temp", "v2r_complete_warmup", "v2r_clear_staged_record", "v2r_readiness_recover"]) {
       expect(text.match(new RegExp(`^${name}\\(\\) \\{`, "gm")) ?? []).toHaveLength(1);
     }
     // No caller for the new helpers anywhere in the shipped launcher; the old serve tail is byte-identical.
-    expect(text.match(/v2r_complete_warmup/g) ?? []).toHaveLength(1); // definition only
-    expect(text.match(/v2r_clear_staged_record/g) ?? []).toHaveLength(2); // definition + the uncalled D2 body
+    expect(text.match(/v2r_complete_warmup/g) ?? []).toHaveLength(2); // definition + the wired success call
+    expect(text.match(/v2r_clear_staged_record/g) ?? []).toHaveLength(3); // definition + success terminal + refusal terminal
+    expect(text.match(/v2r_publication_child_decision\(\) \{/g) ?? []).toHaveLength(1); // ONE shared status rule
+    expect(text.match(/v2r_publish_temp_disposition\(\) \{/g) ?? []).toHaveLength(1); // ONE publisher-side disposition
     // F1: the completion body is the D2 sequence, NOT a delegate to the refusal terminal.
     const complete = fn("v2r_complete_warmup");
     expect(complete).toContain("v2r_clear_staged_record");
@@ -13200,18 +13231,30 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     expect(complete).not.toMatch(/^\s*stop_server\b/m);
     expect(complete).not.toMatch(/^\s*forward_signal\b/m);
     expect(complete).toContain("reap_server");
-    expect(complete).toContain("V2R_STOP_FORWARDED");
-    expect(complete).toContain("V2R_SERVER_STATUS");
+    expect(complete).toContain("v2r_publication_child_decision");
     expect(complete).toContain("trap - TERM INT");
-    expect(complete).toContain('exit "$decided"');
+    expect(complete).toContain('exit "${V2R_PUBLICATION_DECIDED:-0}"');
     expect(complete).not.toMatch(/refuse\s+8/);
-    // B1: the exact spec sentence, interpolating the observed status, and emitted after the lock close.
-    expect(complete).toContain('refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}');
-    expect(complete.lastIndexOf("exit9_reason")).toBeGreaterThan(complete.indexOf("exec {V2R_LOCK_FD}>&-")); // emit after release
-    orderOf(complete); // B4: executable D2 order, not token presence
+    // D2 decision pin: ONE shared rule holds the status decision, BEFORE disarm, with the sticky flag read after reap.
+    const decision = fn("v2r_publication_child_decision");
+    expect(decision).toContain("V2R_STOP_FORWARDED");
+    expect(decision).toContain("V2R_SERVER_STATUS");
+    expect(decision).toContain('refusing: the reviewer server exited unexpectedly after publication: status ${V2R_SERVER_STATUS:-unknown}');
+    orderOf(complete, decision); // B4: reap < rule < trap disarm < lock close, with the sticky read in the SHARED rule
+    // The success terminal emits the buffered exit-9 line AFTER the lock is free.
+    expect(complete.lastIndexOf("V2R_PUBLICATION_EXIT9_REASON")).toBeGreaterThan(complete.indexOf("exec {V2R_LOCK_FD}>&-"));
     const tail = text.slice(text.indexOf("if ! v2r_warmup_driver"));
-    expect(tail).toContain('v2r_finish_warmup "$V2R_READINESS_REFUSAL"\n');
-    expect(tail.trimEnd().endsWith('v2r_finish_warmup "$V2R_READINESS_REFUSAL"')).toBe(true);
+    expect(tail).toContain("v2r_discard_warmup_secret"); // credential boundary before publisher
+    expect(tail).toContain('V2R_COMMIT_AT=$((SECONDS + V2R_READINESS_COMMIT_DEADLINE_SECONDS))');
+    const publishAt = tail.indexOf("v2r_publish_readiness_record \"$CONFIG_RUNTIME\"");
+    expect(publishAt).toBeGreaterThan(-1);
+    expect(tail.indexOf("v2r_discard_warmup_secret")).toBeLessThan(publishAt);
+    expect(tail.indexOf("V2R_COMMIT_AT=")).toBeLessThan(publishAt);
+    expect(tail.slice(publishAt)).toContain('"$V2R_LOCK_FD" "$V2R_APPLY_LOCK" 1'); // lock descriptor, then canonical path
+    expect(tail).toContain("case \"$V2R_COMMIT_RC\" in");
+    expect(tail).toContain('0) v2r_complete_warmup "$V2R_WARMUP_START" ;;');
+    expect(tail).toContain('*) v2r_finish_warmup "${V2R_COMMIT_ERROR:-$V2R_READINESS_REFUSAL}" ;;');
+    expect(tail).not.toContain('v2r_finish_warmup "$V2R_READINESS_REFUSAL"\n');
     expect(confText).toContain('V2R_READINESS_COMMIT_DEADLINE_SECONDS="15"');
     expect(confText).toContain("The admission budget is for bounded work");
     expect(confText).toContain('V2R_COMMIT_DEFER_TEMP_CLEANUP="0"');
@@ -13423,7 +13466,9 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
       const exitBy = Date.now() + 5000;
       while (!existsSync(`${stub.log}.term-exit`) && Date.now() < exitBy) await Bun.sleep(20);
       expect(readFileSync(`${stub.log}.term-exit`, "utf8")).toBe(held); // the SAME listing at both checkpoints
-      await child.exited; // await the handle BEFORE the finally block restores the directory
+      // Gap 3: the normal exit is awaited under a bound; the fixture restore in finally still awaits the handle.
+      const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(5000).then(() => false)]);
+      expect(exited).toBe(true);
       expect(child.exitCode).toBe(0);
     } finally {
       await settleChild(child); // exits by signal or code, always awaited before any restore
@@ -13467,8 +13512,10 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     expect(adopted).not.toBe(STUB_START);
     const marker = join(f.home, "serve-stub.log.staged-adopted");
     expect(readFileSync(marker, "utf8")).toBe(`${adopted}\n`);
-    const stagedPath = join(f.root, "readiness-staging", `${adopted}.json`);
+    // The success terminal owns the staged record and clears it; the PUBLISHED record is the durable copy.
+    const stagedPath = join(f.root, "readiness", "ready.json");
     expect(readFileSync(stagedPath, "utf8")).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), adopted));
+    expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
     // B3: the bound fields are the ANCHOR's, never repeated literals, and the mode is forced on the descriptor.
     const anchor = JSON.parse(readFileSync(fixtureAnchorPath(f.home), "utf8"));
     const stagedRecord = JSON.parse(readFileSync(stagedPath, "utf8"));
@@ -13479,7 +13526,7 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     expect(stagedRecord.agents).toEqual(anchor.agents);
     expect(stagedRecord.deniedBuiltins).toEqual(anchor.deniedBuiltins.slice().sort());
     expect(lstatSync(stagedPath).mode & 0o7777).toBe(0o600);
-  });
+  }, 30000); // this row starts a listener; the 5 s default is not a safe bound
 
   test("Z0-8 (F3 pin, RED method: change either literal): the two conf status sentences are byte-equal to the launcher literals", () => {
     for (const name of ["V2R_COMMIT_TEMP_CLEANUP_NOT_RUN", "V2R_COMMIT_TEMP_PENDING_SENTENCE"]) {
@@ -13521,7 +13568,9 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
       ];
       const responses: Array<{ status: number; body: string }> = [];
       for (const [method, path, body] of steps) {
-        const response = await fetch(base + path, { method, headers, body });
+        // Gap 1: bound EACH fetch and its body read well below the 30 s row bound, so an early-release
+        // mutation fails at the named absence-response assertion, never at the Bun row timeout.
+        const response = await fetch(base + path, { method, headers, body, signal: AbortSignal.timeout(3000) });
         responses.push({ status: response.status, body: await response.text() }); // consume the REAL body
         expect(response.status).toBeGreaterThan(0);
       }
@@ -13544,7 +13593,9 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
       while (!existsSync(`${stub.log}.normal-exit`) && Date.now() < by) await Bun.sleep(20);
       expect(readFileSync(`${stub.log}.normal-exit`, "utf8")).toBe("released\n");
       expect(existsSync(`${stub.log}.term-exit`)).toBe(false); // no TERM on the correct path
-      await child.exited;
+      // Gap 3: bound the NORMAL-path wait and OBSERVE the status; a stuck child fails this named assertion.
+      const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(5000).then(() => false)]);
+      expect(exited).toBe(true);
       expect(child.exitCode).toBe(0);
     } finally {
       writeFileSync(gate, "release\n");
@@ -13552,4 +13603,932 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
       await settleChild(child); // all paths await the handle before the finally releases fixture state
     }
   }, 30000); // this row starts a listener; the 5 s default is not a safe bound
+});
+
+describe("Z1. S2A-4b-2b-3b-1 wired publication (publication flip)", () => {
+  const text = readFileSync(LAUNCHER, "utf8");
+  const confText = readFileSync(CONF, "utf8");
+  const BIN = Bun.which("bun") ?? Bun.which("node") ?? "bun";
+  const shq = (value: string) => `'${value.split("'").join(`'\\''`)}'`;
+  let seq = 0;
+  const nm = (name: string) => `z1-${name}-${++seq}`;
+  const SUCCESS = "the reviewer readiness record was published";
+
+  type Serve = { child: ReturnType<typeof Bun.spawn>; outP: Promise<string>; errP: Promise<string> };
+  /** Async launcher: the success terminal reaps the child, so a held fixture must be released from the test. */
+  async function startServe(f: Fixture, extra: Record<string, string> = {}, launcher: string = defaultLauncher()): Promise<Serve> {
+    const child = Bun.spawn(["bash", launcher], {
+      cwd: f.cwd,
+      env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile, ...extra },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    return { child, outP: new Response(child.stdout as ReadableStream).text(), errP: new Response(child.stderr as ReadableStream).text() };
+  }
+  /** ONE bounded wait, then ALWAYS await the handle — including a signal exit — before any fixture restore. */
+  async function finish(s: Serve, boundMs = 10000) {
+    const by = Date.now() + boundMs;
+    while (s.child.exitCode === null && s.child.signalCode === null && Date.now() < by) await Bun.sleep(20);
+    if (s.child.exitCode === null && s.child.signalCode === null) s.child.kill("SIGKILL");
+    await s.child.exited; // resolves for a signal termination even when exitCode stays null
+    // A grandchild can keep the pipe open after the launcher exits; never block the row on that.
+    const out = await Promise.race([s.outP, Bun.sleep(1000).then(() => "")]);
+    const err = await Promise.race([s.errP, Bun.sleep(1000).then(() => "")]);
+    return { code: s.child.exitCode, out, err };
+  }
+  function fn(name: string, source: string = text) {
+    const from = source.indexOf(`\n${name}() {`);
+    if (from < 0) throw new Error(`the launcher does not define ${name}`);
+    return source.slice(from + 1, source.indexOf("\n}\n", from) + 2);
+  }
+  /** RED evidence: execute the named mutation's assertion, record its verbatim Bun message, require failure. */
+  function red(label: string, assertion: () => void) {
+    let caught: unknown;
+    try { assertion(); } catch (error) { caught = error; }
+    expect(caught, `${label}: the one-factor mutation MUST fail its named assertion`).toBeDefined();
+    console.error(`RED ${label}: ${(caught as Error).message}`);
+  }
+  async function redAsync(label: string, assertion: () => Promise<void>) {
+    let caught: unknown;
+    try { await assertion(); } catch (error) { caught = error; }
+    expect(caught, `${label}: the one-factor mutation MUST fail its named assertion`).toBeDefined();
+    console.error(`RED ${label}: ${(caught as Error).message}`);
+  }
+  /** Stop by exact argv, never by a saved PID; a PID is read only to assert absence. */
+  function stubPids(script: string) {
+    return readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d)).filter((d) => {
+      try { return readFileSync(`/proc/${d}/cmdline`, "utf8").includes(script); } catch { return false; }
+    });
+  }
+  async function stopStub(script: string) {
+    for (const pid of stubPids(script)) { try { process.kill(Number(pid), "SIGKILL"); } catch {} }
+    const by = Date.now() + 3000;
+    while (stubPids(script).length > 0 && Date.now() < by) await Bun.sleep(20);
+    expect(stubPids(script)).toEqual([]); // no listener remains after the bound and its control
+  }
+  function mutant(name: string, from: string, to: string) {
+    expect(text).toContain(from);
+    return repoCopyWith(nm(name), text.replace(from, to), confText, readFileSync(PROFILE, "utf8")).launcher;
+  }
+  function bound(copy: string) {
+    const digest = createHash("sha256").update(readFileSync(copy)).digest("hex");
+    return { copy, digest, override: (m: any) => { m.launchPolicy.launcherSha256 = digest; return m; } };
+  }
+
+  test("S1: the serve tail passes the launcher's lock descriptor and canonical path, once, after the lock open", () => {
+    const from = text.indexOf("open_reviewer_operation_lock\n");
+    expect(from).toBeGreaterThan(0);
+    const call = text.indexOf('v2r_publish_readiness_record "$CONFIG_RUNTIME"', from);
+    expect(call).toBeGreaterThan(from);
+    const site = text.slice(call, text.indexOf(" || V2R_COMMIT_RC=$?", call));
+    expect(site).toContain('"$V2R_LOCK_FD" "$V2R_APPLY_LOCK" 1'); // descriptor, then canonical path, in that order
+    expect((text.match(/v2r_publish_readiness_record "\$CONFIG_RUNTIME"/g) ?? []).length).toBe(1); // no second call site
+    // The ordered serve seam: driver -> flags -> credential discard -> commit deadline -> publisher -> verdict case.
+    const tail = text.slice(text.indexOf("if ! v2r_warmup_driver"));
+    const marks = ["if ! v2r_warmup_driver", "V2R_WARMUP_PROVEN=1", "v2r_discard_warmup_secret",
+      "V2R_COMMIT_AT=$((SECONDS + V2R_READINESS_COMMIT_DEADLINE_SECONDS))", "v2r_publish_readiness_record",
+      'case "$V2R_COMMIT_RC" in', "v2r_complete_warmup", "v2r_finish_warmup"];
+    let at = -1;
+    for (const mark of marks) {
+      const next = tail.indexOf(mark, at + 1);
+      expect(next, `S1 order: ${mark}`).toBeGreaterThan(at);
+      at = next;
+    }
+    expect(text).toContain("v2r_complete_warmup");
+    expect(text).toContain("v2r_finish_warmup");
+    // The full ordered D2 check is pinned in Z0-1 / CARRY A8 by d2Order on the shared decision rule.
+    expect((text.match(/v2r_publication_child_decision/g) ?? []).length).toBe(3); // definition + two terminals
+    expect(confText).toContain('V2R_READINESS_COMMIT_DEADLINE_SECONDS="15"');
+    expect(confText).toContain('V2R_COMMIT_DEFER_TEMP_CLEANUP="0"');
+    expect(text).toContain("V2R_COMMIT_TEMP_CLEANUP_NOT_RUN=\"the readiness commit temp cleanup did not run\"");
+    expect(text).toContain("V2R_COMMIT_TEMP_PENDING_SENTENCE=\"the readiness commit temp cleanup was deferred and is pending\"");
+  });
+
+  test("H1s: fixed-handoff serve publishes, reaps normally, and sends NO TERM to the child", async () => {
+    const gate = join(scratch, `${nm("h1s")}-absence-gate`);
+    writeFileSync(gate, "open\n"); // pre-opened: the absence reply proceeds, normal release stays pending
+    const termGate = `${gate}-term-gate`;
+    const normalGate = `${termGate}-normal`;
+    const f = fixture(nm("h1s"), { serveStubMode: "stay-published", serveStubGate: gate, serveStubTermGate: termGate, serveStubNormalGate: normalGate, serveStubStartID: STUB_START });
+    const s = await startServe(f);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.published`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.published`)).toBe(true); // bounded snapshot ran
+      const snapshot = readFileSync(`${f.home}/serve-stub.log.published`, "utf8");
+      expect(snapshot).toContain("lstat:regular\n");
+      expect(snapshot).toContain("nlink:1\n");
+      expect(snapshot).toContain("bytes:match\n");
+      while (!existsSync(join(f.root, "readiness", "ready.json")) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(join(f.root, "readiness", "ready.json"))).toBe(true);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(false);
+      expect(existsSync(`${f.home}/serve-stub.log.term-exit`)).toBe(false);
+      expect(existsSync(normalGate)).toBe(false); // still serving: the stub is released only after the assertion
+      expect(existsSync(`${f.home}/serve-stub.log.normal-exit`)).toBe(false);
+      writeFileSync(normalGate, "release\n"); // the bound, not a fixed sleep
+      const r = await finish(s);
+      expectPublished(r);
+      expect((r.out.match(new RegExp(SUCCESS, "g")) ?? []).length).toBe(1); // ONE success line
+      expect(readFileSync(join(f.root, "readiness/ready.json"), "utf8")).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), STUB_START));
+      expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+      expect(readdirSync(join(f.root, "control/warmup"))).toEqual([`${STUB_START}.binding.json`]); // current binding only
+      expect(existsSync(`${f.home}/serve-stub.log.normal-exit`)).toBe(true);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(false);
+      expect(existsSync(`${f.home}/serve-stub.log.term-exit`)).toBe(false);
+    } finally {
+      writeFileSync(normalGate, "release\n");
+      await finish(s); // the handle is awaited before any fixture restore
+      await stopStub(join(f.home, "serve-stub.py")); // exact argv, never a saved PID
+    }
+  }, 30000); // this row starts a listener; a 5 s default is not a safe bound
+
+  test("H1r: real-bootstrap serve publishes with the ADOPTED id and a byte-equal staged copy", async () => {
+    const gate = join(scratch, `${nm("h1r")}-gate`);
+    writeFileSync(gate, "open\n");
+    const f = fixture(nm("h1r"), { passThroughNono: true, serveRecorder: true, serveStubMode: "stage-adopted", serveStubGate: gate });
+    const r = launch(f);
+    expectPublished(r);
+    const adopted = dumpedEnv(f.serverLog).get("OPENCODE_V2_REVIEWER_START_ID")!;
+    expect(adopted).toMatch(/^[0-9a-f]{32}$/);
+    expect(adopted).not.toBe(STUB_START); // the test never guesses the real-bootstrap id
+    expect(readFileSync(join(f.home, "serve-stub.log.staged-adopted"), "utf8")).toBe(`${adopted}\n`);
+    const record = readFileSync(join(f.root, "readiness", "ready.json"), "utf8");
+    expect(record).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), adopted));
+    const anchor = JSON.parse(readFileSync(fixtureAnchorPath(f.home), "utf8"));
+    const parsed = JSON.parse(record);
+    expect(parsed.startID).toBe(adopted);
+    expect(parsed.configSha256).toBe(anchor.configSha256); // structural checks against the anchor
+    expect(parsed.opencodeVersion).toBe(anchor.binary.version);
+    expect(parsed.plugins).toEqual(anchor.plugins);
+    expect(parsed.agents).toEqual(anchor.agents);
+    expect(parsed.deniedBuiltins).toEqual(anchor.deniedBuiltins.slice().sort());
+    expect(lstatSync(join(f.root, "readiness", "ready.json")).mode & 0o7777).toBe(0o600);
+    expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+  }, 30000);
+
+  test("B2p: a failed absence proof publishes nothing and keeps the staged entry until after reap", async () => {
+    const termGate = join(scratch, `${nm("b2p")}-term-gate`);
+    const f = fixture(nm("b2p"), { serveStubMode: "absence-wrong-tag", serveStubTermGate: termGate });
+    const s = await startServe(f);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(true);
+      const held = readFileSync(`${f.home}/serve-stub.log.term-held`, "utf8");
+      expect(held).toContain("readiness-staging:");
+      expect(held).toMatch(new RegExp(`${STUB_START}\\.json`)); // staged record still present with child alive
+      expect(existsSync(`${f.home}/serve-stub.log.term-exit`)).toBe(false);
+      expect(existsSync(join(f.root, "readiness", "ready.json"))).toBe(false);
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(8);
+      expect(r.err).toContain("the warm-up absence"); // the driver's own absence sentence
+      expect(existsSync(join(f.root, "readiness", "ready.json"))).toBe(false);
+      expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]); // cleared only after reap
+      expect(readFileSync(`${f.home}/serve-stub.log.term-exit`, "utf8")).toContain(`${STUB_START}.json`); // listing at both checkpoints
+    } finally {
+      writeFileSync(termGate, "release\n");
+      await finish(s);
+      await stopStub(join(f.home, "serve-stub.py"));
+    }
+  }, 30000);
+
+  test("B2q: a refused DELETE publishes nothing and keeps the staged entry until after reap", async () => {
+    const termGate = join(scratch, `${nm("b2q")}-term-gate`);
+    const f = fixture(nm("b2q"), { serveStubMode: "delete-500", serveStubTermGate: termGate });
+    const s = await startServe(f);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(true);
+      expect(readFileSync(`${f.home}/serve-stub.log.term-held`, "utf8")).toMatch(new RegExp(`${STUB_START}\\.json`));
+      expect(readFileSync(`${f.home}/serve-stub.log.delete`, "utf8")).toContain("500|MATCH");
+      expect(existsSync(`${f.home}/serve-stub.log.absence`)).toBe(false); // no second session GET
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(8);
+      expect(r.err).toContain("the warm-up cleanup response is not the recorded 204 with zero body bytes");
+      expect(existsSync(join(f.root, "readiness", "ready.json"))).toBe(false);
+      expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+      expect(readFileSync(`${f.home}/serve-stub.log.term-exit`, "utf8")).toContain(`${STUB_START}.json`);
+    } finally {
+      writeFileSync(termGate, "release\n");
+      await finish(s);
+      await stopStub(join(f.home, "serve-stub.py"));
+    }
+  }, 30000);
+
+  test("M-B4 RED: routing rc 0 through stop_server sends TERM and fails H1s's no-TERM assertion", async () => {
+    const original = "  0) v2r_complete_warmup \"$V2R_WARMUP_START\" ;;";
+    const m = mutant("b4", original, "  0) v2r_finish_warmup \"$V2R_COMMIT_ERROR\" ;;");
+    const b = bound(m);
+    const gate = join(scratch, `${nm("b4")}-absence-gate`);
+    writeFileSync(gate, "open\n");
+    const termGate = `${gate}-term-gate`;
+    const normalGate = `${termGate}-normal`;
+    const f = fixture(nm("b4"), { serveStubMode: "stay-published", serveStubGate: gate, serveStubTermGate: termGate, serveStubNormalGate: normalGate, serveStubStartID: STUB_START, manifestOverride: b.override });
+    await redAsync("M-B4", async () => {
+      const s = await startServe(f, {}, b.copy);
+      try {
+        writeFileSync(normalGate, "release\n");
+        writeFileSync(termGate, "release\n"); // let a mutant that forwarded TERM complete its child
+        const r = await finish(s);
+        expect(r.code).toBe(0); // named assertion: an accepted COMMIT completes; routing it through stop_server refuses
+      } finally { writeFileSync(normalGate, "release\n"); writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+    });
+  }, 30000);
+
+  test("M-A5a RED: replacing the sticky forwarded-143 branch with a pre-stop copy turns an orderly stop into exit 9", () => {
+    const from = '  elif [[ "${V2R_STOP_FORWARDED:-0}" != 0 && "${V2R_SERVER_STATUS:-}" == 143 ]]; then';
+    const to = '  elif [[ "${V2R_STOP_COPY:-0}" != 0 && "${V2R_SERVER_STATUS:-}" == 143 ]]; then';
+    expect(text).toContain(from);
+    const m = mutant("a5a", from, to);
+    const body = [
+      "set -euo pipefail", `source ${shq(m)}`,
+      "V2R_SERVER_STATUS=143", "V2R_STOP_FORWARDED=1", "V2R_STOP_COPY=0", // the pre-stop copy is stale
+      "v2r_publication_child_decision",
+      'printf "DECIDED=%s\\nREASON=%s\\n" "$V2R_PUBLICATION_DECIDED" "$V2R_PUBLICATION_EXIT9_REASON"',
+    ].join("\n");
+    const seam = (launcher: string) => {
+      const script = join(scratch, `${nm("a5a-seam")}.sh`);
+      writeFileSync(script, body.replace(shq(m), shq(launcher)));
+      return run(["bash", script], { env: { HOME: join(scratch, "z1-a5a-home") } });
+    };
+    const control = seam(LAUNCHER);
+    expect(control.out).toContain("DECIDED=0");
+    expect(control.out).not.toContain("exited unexpectedly after publication");
+    red("M-A5a", () => {
+      const r = seam(m); // the mutation makes the stale copy decide
+      expect(r.out).toContain("DECIDED=0"); // named assertion: sticky flag still decides 0
+    });
+  });
+
+  /** A5r: retarget the publisher's runtime to a wrapper that emits ONE well-formed REFUSE before the real COMMIT. */
+  function refuseRuntime(name: string) {
+    const home = join(scratch, nm(name));
+    mkdirSync(home, { recursive: true });
+    const wrapper = join(home, "commit-wrapper.sh");
+    const log = join(home, "commit-programs.log");
+    writeFileSync(wrapper, [
+      "#!/usr/bin/env bash",
+      `printf 'PROGRAM|%s\\n' "$2" >> ${shq(log)}`,
+      'case "$2" in',
+      '  *Q178-READINESS-REFUSE*) printf "Q178-READINESS-REFUSE x\\n"; exit 1 ;;',
+      `  *) exec ${shq(BIN)} "$@" ;;`,
+      "esac",
+      "",
+    ].join("\n"));
+    chmodSync(wrapper, 0o755);
+    const copy = mutant(name, 'v2r_publish_readiness_record "$CONFIG_RUNTIME" v2r_commit_preflight',
+      'v2r_publish_readiness_record "${Q178_COMMIT_WRAPPER:-$CONFIG_RUNTIME}" v2r_commit_preflight');
+    return { copy, wrapper, log, b: bound(copy) };
+  }
+
+  test("A5r: a well-formed REFUSE defers temp and staged cleanup past the verdict and reap", async () => {
+    const rt = refuseRuntime("a5r");
+    const gate = join(scratch, `${nm("a5r")}-gate`);
+    writeFileSync(gate, "open\n");
+    const termGate = `${gate}-term-gate`;
+    const f = fixture(nm("a5r"), { serveStubMode: "stage-adopted", serveStubGate: gate, serveStubTermGate: termGate, manifestOverride: rt.b.override });
+    const s = await startServe(f, { Q178_COMMIT_WRAPPER: rt.wrapper }, rt.copy);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(true);
+      const held = readFileSync(`${f.home}/serve-stub.log.term-held`, "utf8");
+      expect(held).toMatch(new RegExp(`${STUB_START}\\.json`)); // staged record still present after verdict
+      expect(readdirSync(join(f.root, "readiness-commit")).some((n) => n.startsWith(".ready.json.tmp."))).toBe(true); // temp retained
+      expect(readFileSync(rt.log, "utf8")).not.toContain("Q178-READINESS-VERIFY"); // no verify call on a REFUSE
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(8);
+      expect(r.err).toContain("the readiness commit refused: x");
+      expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(false);
+      expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+      expect(readdirSync(join(f.root, "readiness-commit"))).toEqual([]);
+      expect(readFileSync(rt.log, "utf8")).not.toContain("Q178-READINESS-VERIFY"); // still none
+    } finally {
+      writeFileSync(termGate, "release\n");
+      await finish(s);
+      await stopStub(join(f.home, "serve-stub.py"));
+    }
+  }, 30000);
+
+  test("M-A5r RED: restoring the inline unlink at the publisher REFUSE path loses the deferred temp", async () => {
+    const rt = refuseRuntime("a5r");
+    const inlineCopy = mutant("a5r-inline",
+      '    if ! v2r_publish_temp_disposition "$temp" "$commit_dir" "$wired"; then V2R_COMMIT_ERROR="$V2R_COMMIT_ERROR; and $V2R_COMMIT_TEMP_CLEANUP"; fi\n    return 1',
+      '    rm -f -- "$temp"\n    return 1');
+    const b = bound(inlineCopy);
+    const gate = join(scratch, `${nm("a5r-inline")}-gate`);
+    writeFileSync(gate, "open\n");
+    const termGate = `${gate}-term-gate`;
+    const f = fixture(nm("a5r-inline"), { serveStubMode: "stage-adopted", serveStubGate: gate, serveStubTermGate: termGate, manifestOverride: b.override });
+    await redAsync("M-A5r", async () => {
+      const s = await startServe(f, { Q178_COMMIT_WRAPPER: rt.wrapper }, inlineCopy);
+      try {
+        const by = Date.now() + 10000;
+        while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+        expect(readdirSync(join(f.root, "readiness-commit")).some((n) => n.startsWith(".ready.json.tmp."))).toBe(true); // named assertion: deferred temp still present
+      } finally { writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+    });
+  }, 30000);
+
+  test("M-B2 RED: clearing the staged record above stop_server makes the held-child checkpoint lose it", async () => {
+    const earlyClear = '  if [[ ${#V2R_WARMUP_START} -eq 32 ]]; then v2r_clear_staged_record "$V2R_WARMUP_START" || true; fi\n  stop_server\n';
+    const from = "  stop_server\n  # 3. The confined bootstrap's own exit 6";
+    expect(text).toContain(from);
+    const m = mutant("b2", from, earlyClear + "  # 3. The confined bootstrap's own exit 6");
+    const b = bound(m);
+    const termGate = join(scratch, `${nm("b2")}-term-gate`);
+    const f = fixture(nm("b2"), { serveStubMode: "absence-wrong-tag", serveStubTermGate: termGate, manifestOverride: b.override });
+    await redAsync("M-B2", async () => {
+      const s = await startServe(f, {}, m);
+      try {
+        const by = Date.now() + 10000;
+        while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+        const held = readFileSync(`${f.home}/serve-stub.log.term-held`, "utf8");
+        expect(held).toMatch(new RegExp(`${STUB_START}\\.json`)); // named assertion: staged entry still present at the held checkpoint
+      } finally { writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+    });
+  }, 30000);
+
+  /** A5a: the real COMMIT publishes, but its verdict line is swallowed: no verdict reaches the publisher. */
+  function silentRuntime(name: string) {
+    const home = join(scratch, nm(name));
+    mkdirSync(home, { recursive: true });
+    const wrapper = join(home, "silent-wrapper.sh");
+    const log = join(home, "silent-programs.log");
+    writeFileSync(wrapper, [
+      "#!/usr/bin/env bash",
+      `printf 'PROGRAM|%s\\n' "$2" >> ${shq(log)}`,
+      'case "$2" in',
+      '  *Q178-READINESS-COMMIT*)',
+      `    out=$(${shq(BIN)} "$@" 2>&1)`,
+      `    printf 'OUT|%s\\n' "$out" >> ${shq(log)}`,
+      "    exit 0 ;;",
+      `  *) exec ${shq(BIN)} "$@" ;;`,
+      "esac",
+      "",
+    ].join("\n"));
+    chmodSync(wrapper, 0o755);
+    const copy = mutant(name, 'v2r_publish_readiness_record "$CONFIG_RUNTIME" v2r_commit_preflight',
+      'v2r_publish_readiness_record "${Q178_COMMIT_WRAPPER:-$CONFIG_RUNTIME}" v2r_commit_preflight');
+    return { copy, wrapper, log, b: bound(copy) };
+  }
+
+  test("A5a: recovered publication after a forwarded 143 is an orderly exit 0 with the durability warning", async () => {
+    const rt = silentRuntime("a5a");
+    const gate = join(scratch, `${nm("a5a")}-gate`);
+    writeFileSync(gate, "open\n");
+    const termGate = `${gate}-term-gate`;
+    const f = fixture(nm("a5a"), { serveStubMode: "stop-on-term-143", serveStubGate: gate, serveStubTermGate: termGate, manifestOverride: rt.b.override });
+    const s = await startServe(f, { Q178_COMMIT_WRAPPER: rt.wrapper }, rt.copy);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(true); // TERM came from stop_server
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(0); // sticky forwarded 143 is an orderly completion, classified AFTER reap
+      expect(r.out).toContain(SUCCESS);
+      expect(r.out).toContain("its durability is not confirmed"); // recovered publication's DISTINCT warning
+      expect(readFileSync(join(f.root, "readiness/ready.json"), "utf8")).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), STUB_START));
+      expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([`${STUB_START}.json`]); // result (a) owns no cleanup
+      expect(readFileSync(rt.log, "utf8")).toContain("Q178-READINESS-COMMIT"); // the real commit ran
+    } finally { writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+  }, 30000);
+
+  test("B3x: an after-listen child exit 6 keeps the driver's reason and exits 8", async () => {
+    const f = fixture(nm("b3x"), { serveStubMode: "bind-refused-exit-6" });
+    const r = launch(f);
+    expect(r.code).toBe(8);
+    expect(r.err).toContain("does not carry the exact recorded pre-prompt key set"); // driver's own reason
+    expect(r.err).not.toMatch(/refusing: the reviewer warm-up failed: the reviewer warm-up session bind/);
+    expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(false);
+    expect(readFileSync(`${f.home}/serve-stub.log.exit6`, "utf8")).toBe("after-listen\n"); // status 6 OBSERVED after listen
+    await stopStub(join(f.home, "serve-stub.py"));
+  }, 30000);
+
+  test("M-B3x RED: removing the after-listen guard lets the child's exit 6 override the driver reason", async () => {
+    const from = 'if [[ "${V2R_SERVER_STATUS:-}" == "6" && "${V2R_SERVE_STARTED:-0}" == 0 && "${V2R_WARMUP_PROVEN:-0}" == 0 ]]; then';
+    const to = 'if [[ "${V2R_SERVER_STATUS:-}" == "6" ]]; then';
+    expect(text).toContain(from);
+    const m = mutant("b3x", from, to);
+    const b = bound(m);
+    const f = fixture(nm("b3x-mut"), { serveStubMode: "bind-refused-exit-6", manifestOverride: b.override });
+    red("M-B3x", () => {
+      const r = launch(f, {}, [], m);
+      expect(r.code).toBe(8); // named assertion: the driver reason still decides after listen
+    });
+    await stopStub(join(f.home, "serve-stub.py"));
+  }, 30000);
+
+  test("control B2: the shipped launcher keeps the staged record through the same held-child checkpoint", async () => {
+    const termGate = join(scratch, `${nm("b2-control")}-term-gate`);
+    const f = fixture(nm("b2-control"), { serveStubMode: "absence-wrong-tag", serveStubTermGate: termGate });
+    const s = await startServe(f);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(readFileSync(`${f.home}/serve-stub.log.term-held`, "utf8")).toMatch(new RegExp(`${STUB_START}\\.json`));
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(8);
+      expect(r.err).toContain("the warm-up absence");
+    } finally { writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+  }, 30000);
+
+  test("B1inv: every converted positive site publishes, the negative set still refuses, and an always-refuse mutant is RED", async () => {
+    const source = readFileSync(join(import.meta.dir, "v2-reviewer-server.test.ts"), "utf8");
+    expect((source.match(/expectPublished\(/g) ?? []).length).toBeGreaterThan(10); // the single success oracle
+    expect(source).toContain("function expectRefused"); // negative helper is distinct from the positive one
+    // Direct positives, each with its own record/slot evidence.
+    const h1s = fixture(nm("b1inv-ok"));
+    const ok = launch(h1s);
+    expectPublished(ok);
+    expect(readFileSync(join(h1s.root, "readiness/ready.json"), "utf8")).toBe(renderedRecord(h1s.home, fixtureAnchorPath(h1s.home), STUB_START));
+    expect(readdirSync(join(h1s.root, "readiness-staging"))).toEqual([]);
+    const neg = fixture(nm("b1inv-neg"), { serveStubMode: "bind-refused" });
+    const refused = launch(neg);
+    expect(refused.code).toBe(8);
+    expect(refused.err).toContain("does not carry the exact recorded pre-prompt key set");
+    expect(existsSync(join(neg.root, "readiness/ready.json"))).toBe(false);
+    // Base conversion: an always-refuse tail fails the SAME positive assertion.
+    const alwaysRefuse = mutant("b1inv", '  0) v2r_complete_warmup "$V2R_WARMUP_START" ;;',
+      '  0) v2r_finish_warmup "$V2R_READINESS_REFUSAL" ;;');
+    const b = bound(alwaysRefuse);
+    const f = fixture(nm("b1inv-mut"), { manifestOverride: b.override });
+    red("B1inv", () => { expectPublished(launch(f, {}, [], alwaysRefuse)); });
+  }, 30000);
+
+  test("B2: publication waits for the absence reply, then publishes the FIRST verified record", async () => {
+    const gate = join(scratch, `${nm("b2-wait")}-gate`);
+    const f = fixture(nm("b2-wait"), { serveStubMode: "stage-adopted", serveStubGate: gate });
+    const s = await startServe(f);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${gate}.entered`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${gate}.entered`)).toBe(true); // held at the separate absence GET
+      expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(false);
+      expect(existsSync(join(f.root, "readiness-staging", `${STUB_START}.json`))).toBe(true);
+      expect(readFileSync(`${f.home}/serve-stub.log.delete`, "utf8")).toContain("204|MATCH");
+      writeFileSync(gate, "release\n");
+      const r = await finish(s);
+      expectPublished(r);
+      const record = join(f.root, "readiness", "ready.json");
+      expect(readFileSync(record, "utf8")).toBe(renderedRecord(f.home, fixtureAnchorPath(f.home), STUB_START));
+      expect(lstatSync(record).mode & 0o7777).toBe(0o600);
+      expect(lstatSync(record).nlink).toBe(1);
+      const wire = readFileSync(`${f.home}/serve-stub.log`, "utf8").trim().split("\n")
+        .map((line) => line.split("|").slice(0, 2).join(" ")).filter((line) => /^(GET|POST|DELETE) /.test(line));
+      expect(wire[wire.length - 1]).toBe("GET /api/session/ses_warmup-1"); // last REQUEST is the absence GET
+    } finally { writeFileSync(gate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+  }, 30000);
+
+  test("B2r: an indeterminate staged cleanup is reported on its own line beside the unchanged refusal", async () => {
+    const from = "stop_server() { # stop and reap the sandboxed server under the lock, on EVERY outcome\n";
+    expect(text).toContain(from);
+    const fault = from + '  if [[ -n "${V2R_B2R_STAGING:-}" ]]; then chmod 000 "${V2R_B2R_STAGING:?}"; fi\n';
+    const m = mutant("b2r", from, fault);
+    const b = bound(m);
+    const termGate = join(scratch, `${nm("b2r")}-term`);
+    const f = fixture(nm("b2r"), { serveStubMode: "absence-wrong-tag", serveStubTermGate: termGate, manifestOverride: b.override });
+    const staged = join(f.root, "readiness-staging");
+    try {
+      const s = await startServe(f, { V2R_B2R_STAGING: staged }, m);
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(true);
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      chmodSync(staged, 0o700); // restore before ANY check: a 000 directory makes existsSync report false
+      expect(r.code).toBe(8);
+      expect(r.err).toContain("the warm-up absence"); // primary refusal UNCHANGED
+      expect(r.err).toMatch(/^the staged record cleanup did not run:/m); // separate line
+      expect(existsSync(join(staged, `${STUB_START}.json`))).toBe(true); // entry untouched
+      expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(false);
+      await stopStub(join(f.home, "serve-stub.py"));
+    } finally { chmodSync(staged, 0o700); writeFileSync(termGate, "release\n"); }
+  }, 30000);
+
+  test("P1: PREPARE is reached only after a clean preflight, and a foreign staged entry is never deleted", async () => {
+    const needle = 'prepared="$("$runtime" -e "$Q178_READINESS_PREPARE"';
+    expect(text).toContain(needle);
+    const m = mutant("p1", needle, ': > "${V2R_P1_MARKER:?}"\n  prepared="$("$runtime" -e "$Q178_READINESS_PREPARE"');
+    const b = bound(m);
+    const marker = join(scratch, `${nm("p1")}-marker`);
+    const prelude = ["refuse", "has_symlink_component", "check_readiness_dir", "check_readiness_devices", "check_warmup_dir",
+      "check_readiness_slot", "inspect_readiness_slot", "clear_readiness_slot", "inspect_launcher_residue", "clear_launcher_residue"].map((n) => fn(n)).join("\n");
+    const seam = (label: string, foreign: boolean) => {
+      const home = join(scratch, nm(`p1-${label}`));
+      const root = join(home, "reviewer");
+      const d = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
+      for (const dir of [root, join(root, "control"), ...Object.values(d)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+      const anchor = join(home, "anchor.json");
+      writeFileSync(anchor, JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
+      const lock = join(home, "lock");
+      writeFileSync(lock, "");
+      if (foreign) writeFileSync(join(d.ready, "ready.json"), "foreign\n");
+      else writeFileSync(join(d.staging, `${STUB_START}.json`), renderedRecord(home, anchor, STUB_START), { mode: 0o600 });
+      const marker = join(home, "prepared.marker");
+      const script = join(home, "seam.sh");
+      writeFileSync(script, [
+        "set -euo pipefail", `source ${shq(m)}`, prelude,
+        ...([["READINESS", d.ready], ["READINESS_STAGING", d.staging], ["READINESS_COMMIT", d.commit], ["WARMUP", d.warmup]] as const)
+          .map(([k, v]) => `V2R_${k}_DIR=${shq(v)}`),
+        `ROOT_CANON=$(realpath -m ${shq(root)})`, 'SYMLINK_COMPONENT=""', "V2R_STALE=()", "V2R_RESIDUE=()",
+        `exec 7>>${shq(lock)}`, "flock -n 7",
+        `v2r_publish_readiness_record ${shq(BIN)} v2r_commit_preflight ${shq(d.ready)} ${shq(d.staging)} ${shq(d.commit)} ${shq(anchor)} ${sha256(readFileSync(anchor, "utf8"))} ${STUB_START} ".ready.json.tmp." 65536 7 ${shq(lock)} 1 || printf 'RC=%s\\n' "$?"`,
+        'printf "ERROR=%s\\n" "${V2R_COMMIT_ERROR:-}"',
+        'printf "MARKER=%s\\n" "$([ -e "$V2R_P1_MARKER" ] && echo yes || echo no)"',
+      ].join("\n"));
+      const r = run(["timeout", "60", "bash", script], { env: { HOME: home, V2R_P1_MARKER: marker } });
+      expect(r.code).not.toBe(124);
+      return { home, d, marker, r };
+    };
+    const foreign = seam("foreign", true);
+    expect(foreign.r.out).toContain("the reviewer readiness slot is not empty before the publication commit");
+    expect(foreign.r.out).toContain("MARKER=no"); // PREPARE never ran
+    expect(readFileSync(join(foreign.d.ready, "ready.json"), "utf8")).toBe("foreign\n"); // never deleted
+    const clean = seam("clean", false);
+    expect(clean.r.out).toContain("MARKER=yes");
+    expect(readFileSync(join(clean.d.ready, "ready.json"), "utf8")).toBe(renderedRecord(clean.home, join(clean.home, "anchor.json"), STUB_START));
+  }, 30000);
+
+  test("A5w: one reap, no second stop, and recovery entered only after the reap-completed marker", async () => {
+    const rt = silentRuntime("a5w");
+    const source = readFileSync(rt.copy, "utf8");
+    const stopNeedle = "  forward_signal TERM\n  reap_server\n}";
+    const recoverNeedle = "v2r_readiness_recover() { # runtime temp readinessDir expectedSha cap approvedCommitDir [resultOnly] -> 0 published | 1 refused (V2R_COMMIT_ERROR)";
+    expect(source).toContain(stopNeedle);
+    expect(source).toContain(recoverNeedle);
+    const instrumented = source
+      .replace(stopNeedle, '  forward_signal TERM\n  reap_server\n  printf "reap\\n" >> "${Q178_A5W_MARKER:?}"\n}')
+      .replace(recoverNeedle, recoverNeedle + '\n  printf "recover-entry reap=%s stop=%s\\n" "$([ -f "${Q178_A5W_MARKER:-}" ] && grep -c reap "${Q178_A5W_MARKER}" || echo 0)" "$([ -f "${Q178_A5W_MARKER:-}" ] && grep -c stop "${Q178_A5W_MARKER}" || echo 0)" >> "${Q178_A5W_MARKER:?}"');
+    const m = repoCopyWith(nm("a5w"), instrumented, confText, readFileSync(PROFILE, "utf8")).launcher;
+    const b = bound(m);
+    const marker = join(scratch, `${nm("a5w")}-marker`);
+    const gate = join(scratch, `${nm("a5w")}-gate`);
+    writeFileSync(gate, "open\n");
+    const termGate = join(scratch, `${nm("a5w")}-term`);
+    const f = fixture(nm("a5w"), { serveStubMode: "stop-on-term-143", serveStubGate: gate, serveStubTermGate: termGate, manifestOverride: b.override });
+    const s = await startServe(f, { Q178_COMMIT_WRAPPER: rt.wrapper, Q178_A5W_MARKER: marker }, m);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(marker) && Date.now() < by) await Bun.sleep(20);
+      writeFileSync(termGate, "release\n");
+      const r = await finish(s);
+      expect(r.code).toBe(0); // recovery result (a), classified after the single reap
+      const lines = readFileSync(marker, "utf8").trim().split("\n");
+      expect(lines.filter((line) => line === "reap")).toHaveLength(1); // exactly one real reap
+      expect(lines.filter((line) => line.startsWith("recover-entry"))).toHaveLength(1); // exactly one recovery attempt
+      expect(lines.filter((line) => line.startsWith("recover-entry"))[0]).toContain("reap=1 stop=0"); // marker present at entry, no second reap
+      expect(r.out).toContain(SUCCESS);
+      expect(r.out).toContain("its durability is not confirmed");
+    } finally { writeFileSync(termGate, "release\n"); await finish(s); await stopStub(join(f.home, "serve-stub.py")); }
+  }, 30000);
+
+  test("A11w: an auto-exiting success fixture publishes, and the held lock fixture releases after its snapshot", async () => {
+    const autoGate = join(scratch, `${nm("a11w-auto")}-gate`);
+    writeFileSync(autoGate, "open\n");
+    const auto = fixture(nm("a11w-auto"), { serveStubMode: "stage-adopted", serveStubGate: autoGate });
+    const r = launch(auto); // no gates: the double exits normally, the success terminal reaps it
+    expectPublished(r);
+    expect(existsSync(`${auto.home}/serve-stub.log.normal-exit`)).toBe(true);
+    expect(readdirSync(join(auto.root, "readiness-staging"))).toEqual([]);
+    await stopStub(join(auto.home, "serve-stub.py"));
+    // The lock-lifetime variant holds normal release until the snapshot is asserted.
+    const gate = join(scratch, `${nm("a11w-lock")}-gate`);
+    writeFileSync(gate, "open\n");
+    const normalGate = `${gate}-normal`;
+    const held = fixture(nm("a11w-lock"), { serveStubMode: "stay-published", serveStubGate: gate, serveStubNormalGate: normalGate });
+    const s = await startServe(held);
+    try {
+      const by = Date.now() + 10000;
+      while (!existsSync(`${held.home}/serve-stub.log.published`) && Date.now() < by) await Bun.sleep(20);
+      expect(readFileSync(`${held.home}/serve-stub.log.published`, "utf8")).toContain("bytes:match\n");
+      expect(existsSync(normalGate)).toBe(false);
+      writeFileSync(normalGate, "release\n"); // bounded release, then await the launcher
+      const done = await finish(s);
+      expectPublished(done);
+      expect(existsSync(`${held.home}/serve-stub.log.term-held`)).toBe(false);
+      const reacquire = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", join(held.home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock")], { env: {} });
+      expect(reacquire.code).toBe(0); // the trusted descriptor is closed; the lock is reacquirable
+    } finally { writeFileSync(normalGate, "release\n"); await finish(s); await stopStub(join(held.home, "serve-stub.py")); }
+  }, 30000);
+
+  test("H2/H2q: after a proven stop the slot holds only ready.json, with stale entries cleared first", async () => {
+    const gate = join(scratch, `${nm("h2")}-gate`);
+    writeFileSync(gate, "open\n");
+    const f = fixture(nm("h2"), {
+      serveStubMode: "stay-published", serveStubGate: gate,
+      stagingEntries: { "stale.json": "file" },
+    });
+    const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
+    const normalGate = join(scratch, `${gate}-normal`);
+    // stay-published auto-exits when no normal gate is supplied, so the success terminal can reap directly.
+    const r = launch(f);
+    expectPublished(r);
+    expect(readdirSync(join(f.root, "readiness"))).toEqual(["ready.json"]);
+    expect(readdirSync(join(f.root, "readiness-staging"))).toEqual([]);
+    expect(readdirSync(join(f.root, "control/warmup"))).toEqual([`${STUB_START}.binding.json`]); // current binding only
+    expect(["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino)).toEqual(inodes); // Q3 inodes unchanged
+    expect(existsSync(`${f.home}/serve-stub.log.term-held`)).toBe(false); // proven normal stop
+    expect(existsSync(normalGate)).toBe(false);
+    await stopStub(join(f.home, "serve-stub.py"));
+  }, 30000);
+
+  /** B9 seam: drive the refusal terminal under a held lock with an undrained, filled stderr pipe. */
+  async function backpressureSeam(label: string, launcher: string, brokenStaging: boolean) {
+    const name = nm(label);
+    const home = join(scratch, name);
+    const root = join(home, "reviewer");
+    const d = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
+    for (const dir of [root, join(root, "control"), ...Object.values(d)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    if (brokenStaging) {
+      writeFileSync(join(d.staging, `${STUB_START}.json`), "staged\n");
+      chmodSync(d.staging, 0o000); // indeterminate cleanup, set BEFORE the terminal runs
+    }
+    const lock = join(home, "lock");
+    writeFileSync(lock, "");
+    // A bounded 200 KiB diagnostic guarantees ANY early stderr write blocks; a backpressured pipe cannot
+    // absorb it. The shipped terminal writes only AFTER the lock is free, so the lock stays re-acquirable.
+    const padFile = join(home, "diag-pad");
+    writeFileSync(padFile, "x".repeat(200000));
+    const source = readFileSync(launcher, "utf8").replace('final_diag=""', `final_diag="$(cat ${shq(padFile)})"`);
+    const prelude = ["refuse", "has_symlink_component", "check_readiness_dir", "check_readiness_devices", "check_warmup_dir",
+      "check_readiness_slot", "inspect_readiness_slot", "clear_readiness_slot", "inspect_launcher_residue", "clear_launcher_residue"].map((n) => fn(n, source)).join("\n");
+    const script = join(home, "seam.sh");
+    writeFileSync(script, [
+      "set -euo pipefail", `source ${shq(launcher)}`, prelude,
+      ...["v2r_discard_warmup_secret", "forward_signal", "reap_server", "stop_server", "v2r_finish_warmup"].map((n) => fn(n, source)),
+      'V2R_CHILD_PID=""', 'V2R_SERVER_STATUS=""', "V2R_STOP_FORWARDED=0", "V2R_WARMUP_INTERRUPTED=0", "V2R_SIGNALLED=0",
+      ...([["READINESS", d.ready], ["READINESS_STAGING", d.staging], ["READINESS_COMMIT", d.commit], ["WARMUP", d.warmup]] as const)
+        .map(([k, v]) => `V2R_${k}_DIR=${shq(v)}`),
+      `ROOT_CANON=$(realpath -m ${shq(root)})`, 'SYMLINK_COMPONENT=""', "V2R_STALE=()", "V2R_RESIDUE=()",
+      `exec 7>>${shq(lock)}`, "flock -n 7", "V2R_LOCK_FD=7",
+      `V2R_WARMUP_START=${STUB_START}`, "V2R_COMMIT_TEMP_PENDING=", "V2R_WARMUP_DIAG=",
+      "V2R_FINAL_DIAG_TEST=1", `: > ${shq(join(home, "entered.marker"))}`, "v2r_finish_warmup 'the readiness commit refused: x'",
+    ].join("\n"));
+    const fifo = join(home, "diag.fifo");
+    const drained = join(home, "diag.out");
+    run(["mkfifo", fifo]);
+    let holder: ReturnType<typeof Bun.spawn> | null = null;
+    let filler: ReturnType<typeof Bun.spawn> | null = null;
+    let drainer: ReturnType<typeof Bun.spawn> | null = null;
+    let child: ReturnType<typeof Bun.spawn> | null = null;
+    try {
+      holder = Bun.spawn(["bash", "-c", `exec 3<${shq(fifo)}; sleep 60`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      filler = Bun.spawn(["bash", "-c", `head -c 4194304 /dev/zero > ${shq(fifo)}`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      await Bun.sleep(300); // fill the pipe; its only reader never reads
+      child = Bun.spawn(["bash", "-c", `exec 2>${shq(fifo)}\nexec bash ${shq(script)}`], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+      const entered = join(home, "entered.marker");
+      const waitBy = Date.now() + 5000;
+      while (!existsSync(entered) && Date.now() < waitBy) await Bun.sleep(20); // the terminal has started
+      await Bun.sleep(300); // let a blocked write reach the full pipe
+      const by = Date.now() + 5000; // lock bound stays BELOW the row's 30000 ms timeout
+      let lockOk = false;
+      while (Date.now() < by) {
+        lockOk = run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lock], { env: {} }).code === 0;
+        if (lockOk) break;
+        await Bun.sleep(50);
+      }
+      const diagAbsent = !existsSync(drained);
+      drainer = Bun.spawn(["bash", "-c", `cat ${shq(fifo)} > ${shq(drained)}`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      const exitBy = Date.now() + 5000;
+      while (child.exitCode === null && child.signalCode === null && Date.now() < exitBy) await Bun.sleep(50);
+      return { lockOk, diagAbsent, code: child.exitCode, diag: existsSync(drained) ? readFileSync(drained, "utf8") : "" };
+    } finally {
+      if (child) { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await child.exited; }
+      for (const p of [drainer, filler, holder]) if (p) { try { p.kill(); await p.exited; } catch {} }
+      chmodSync(d.staging, 0o700);
+    }
+  }
+
+  test("B9: the wired refusal frees the lock before any stderr write under backpressure", async () => {
+    const control = await backpressureSeam("b9-control", LAUNCHER, false);
+    expect(control.lockOk).toBe(true);
+    expect(control.diagAbsent).toBe(true); // no drain at the lock check
+    expect(control.code).toBe(8);
+    const r = await backpressureSeam("b9", LAUNCHER, true); // fault: indeterminate staged cleanup
+    expect(r.lockOk).toBe(true); // flock -n within 5 s, pipe still full
+    expect(r.diagAbsent).toBe(true);
+    expect(r.code).toBe(8);
+    expect(r.diag).toContain("the readiness commit refused: x"); // primary refusal
+    expect(r.diag).toMatch(/the staged record cleanup did not run/m); // SEPARATE cleanup line
+  }, 30000);
+
+  test("M-B9 RED: moving only the final-diagnostic printf above the lock close blocks the lock", async () => {
+    const shifted = text
+      .replace("  # 8. Release the LAUNCHER'S OWN lock descriptor now, after reap/cleanup and before any diagnostic write.\n",
+        "  if [[ -n \"$final_diag\" ]]; then printf '%s' \"$final_diag\" >&2; fi\n")
+      .replace("  if [[ -n \"$final_diag\" ]]; then printf '%s' \"$final_diag\" >&2; fi\n  refuse 8 \"$reason\"",
+        "  refuse 8 \"$reason\"");
+    const moved = repoCopyWith(nm("b9-moved"), shifted, confText, readFileSync(PROFILE, "utf8")).launcher;
+    expect(readFileSync(moved, "utf8")).not.toBe(text);
+    const r = await backpressureSeam("b9-mut", moved, true);
+    red("M-B9", () => {
+      expect(r.lockOk).toBe(true); // named assertion: lock free within 5 s before any drain
+    });
+  }, 30000);
+});
+
+describe("Z2. fix cycle 1 blockers B1-B8", () => {
+  const text = readFileSync(LAUNCHER, "utf8");
+  let seq = 0;
+  const nm = (s: string) => `z2-${s.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 40)}-${++seq}`;
+  function red(label: string, check: () => void) {
+    let caught: unknown;
+    try { check(); } catch (error) { caught = error; }
+    expect(caught, `${label}: the one-factor mutation MUST fail its named assertion`).toBeDefined();
+    console.error(`RED ${label}: ${(caught as Error).message}`);
+  }
+  function pin(label: string, from: string, to: string, needle: string) {
+    test(label, () => {
+      expect(text).toContain(needle); // control: the shipped launcher carries the fix
+      expect(text).toContain(from); // the pre-fix form is the single mutation target
+      const copyPath = join(scratch, nm(label));
+      writeFileSync(copyPath, text.replace(from, to));
+      const mutated = readFileSync(copyPath, "utf8");
+      red(label, () => { expect(mutated.includes(needle)).toBe(true); });
+    });
+  }
+
+  pin("B1: recovery (b)/(c)/(d) reports the CURRENT recovery reason, not the saved provisional reason",
+    '    report="$V2R_COMMIT_ERROR"\n', '    report="$reason"\n', 'report="$V2R_COMMIT_ERROR"');
+
+  pin("B2: incomplete recovery inputs are result (d) and own no cleanup",
+    '    V2R_COMMIT_ERROR="the readiness recovery inputs are incomplete; publication state unknown"\n    V2R_RECOVERY_RESULT="d" # B2: indeterminate, so the caller must perform NO cleanup\n    return 1',
+    '    V2R_COMMIT_ERROR="the readiness recovery inputs are incomplete; publication state unknown"\n    return 1',
+    'V2R_RECOVERY_RESULT="d" # B2: indeterminate');
+
+  test("B2: a readiness-directory fault is also result (d)", () => {
+    const needle = 'V2R_RECOVERY_RESULT="d" # B2: a directory fault is indeterminate, never absence';
+    expect(text).toContain(needle);
+    const from = '    V2R_COMMIT_ERROR="the readiness commit produced no verdict and the reviewer readiness directory cannot be verified; publication state unknown"\n    V2R_RECOVERY_RESULT="d" # B2: a directory fault is indeterminate, never absence\n    return 1';
+    expect(text).toContain(from);
+    const copyPath = join(scratch, nm("b2-dir"));
+    writeFileSync(copyPath, text.replace(from, from.replace(needle + "\n", "")));
+    red("B2-directory", () => { expect(readFileSync(copyPath, "utf8").includes(needle)).toBe(true); });
+  });
+
+  pin("B3: staged cleanup validates readiness and staging, not the unrelated commit directory",
+    '  if ! ( check_readiness_dir "$V2R_READINESS_DIR" && check_readiness_dir "$V2R_READINESS_STAGING_DIR" ) >/dev/null 2>&1; then',
+    '  if ! ( check_readiness_dir "$V2R_READINESS_DIR" && check_readiness_dir "$V2R_READINESS_STAGING_DIR" && check_readiness_dir "$V2R_READINESS_COMMIT_DIR" ) >/dev/null 2>&1; then',
+    'V2R_READINESS_STAGING_DIR" ) >/dev/null 2>&1; then');
+
+  pin("B4: an unlink failure is captured, never written raw to stderr",
+    '  rm_out="$(rm -f -- "$temp" 2>&1)" ||', '  rm -f -- "$temp" ||',
+    'rm_out="$(rm -f -- "$temp" 2>&1)"');
+
+  pin("B5: the early success notification cannot abort before reap and classification",
+    '  printf \'%s\\n\' "the reviewer readiness record was published" || true\n  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]',
+    '  printf \'%s\\n\' "the reviewer readiness record was published"\n  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]',
+    '  printf \'%s\\n\' "the reviewer readiness record was published" || true\n  if [[ -n "${V2R_COMMIT_DURABILITY_WARNING:-}" ]]');
+
+  pin("B6: the start-ID slot exists before the first terminal call",
+    'unset V2R_WARMUP_START V2R_WARMUP_MANIFEST 2>/dev/null || true\n# B6: define the slot BEFORE the first terminal call',
+    'unset V2R_WARMUP_START V2R_WARMUP_MANIFEST 2>/dev/null || true\n# no early slot',
+    '# B6: define the slot BEFORE the first terminal call');
+
+  test("B7: PREPARE receives the trusted manifest anchor; the positional argument is named anchor", () => {
+    expect(text).toContain('local anchor="${6:-}"'); // the signature name, reported to the owner
+    const from = '  "$V2R_MANIFEST_ANCHOR" "$V2R_MANIFEST_SHA256" "$V2R_WARMUP_START" "$V2R_COMMIT_TEMP_PREFIX" \\';
+    expect(text).toContain(from);
+    const copyPath = join(scratch, nm("b7"));
+    writeFileSync(copyPath, text.replace(from, from.replace("V2R_MANIFEST_ANCHOR", "V2R_MANIFEST_PATH")));
+    const mutated = readFileSync(copyPath, "utf8");
+    red("B7", () => { expect(mutated.includes('"$V2R_MANIFEST_ANCHOR" "$V2R_MANIFEST_SHA256"')).toBe(true); });
+  });
+
+  pin("B8: a staged record with extra hard links is refused before the first byte",
+    '  const bytes = readBounded(stagingPath, "staged readiness record", true, true);',
+    '  const bytes = readBounded(stagingPath, "staged readiness record", true);',
+    'readBounded(stagingPath, "staged readiness record", true, true)');
+
+  test("B5b: a closed stdout cannot replace the recovered-publication decided exit", async () => {
+    const runtimeBin = Bun.which("bun") ?? "bun";
+    const shq = (v: string) => `'${v.split("'").join(`'\\''`)}'`;
+    const from = 'v2r_publish_readiness_record "$CONFIG_RUNTIME" v2r_commit_preflight';
+    const to = 'v2r_publish_readiness_record "${Q178_COMMIT_WRAPPER:-$CONFIG_RUNTIME}" v2r_commit_preflight';
+    expect(text).toContain(from);
+    const runtimeDir = join(scratch, nm("b5b-runtime"));
+    mkdirSync(runtimeDir, { recursive: true });
+    const wrapper = join(runtimeDir, "silent.sh");
+    writeFileSync(wrapper, [
+      "#!/bin/sh", 'case "$2" in',
+      `  *Q178-READINESS-COMMIT*) exec ${shq(runtimeBin)} "$@" >/dev/null 2>&1 ;;`,
+      `  *) exec ${shq(runtimeBin)} "$@" ;;`, "esac", "",
+    ].join("\n"));
+    chmodSync(wrapper, 0o755);
+    const make = (label: string, src: string) => {
+      // Instrument ONLY the private copy: redirect stdout to /dev/full at the recovered-publication branch, so
+      // startup output still works and only the four guarded writes can fail.
+      const full = src.replace('      printf \'%s\\n\' "the reviewer readiness record was published"',
+        '      exec 1>/dev/full\n      printf \'%s\\n\' "the reviewer readiness record was published"');
+      expect(full).not.toBe(src);
+      const repo = repoCopyWith(nm(label), full, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8"));
+      const digest = sha256(full);
+      return { path: repo.launcher, override: (m: any) => { m.launchPolicy.launcherSha256 = digest; return m; } };
+    };
+    const runIt = async (label: string, made: ReturnType<typeof make>) => {
+      const gate = join(scratch, `${nm(label)}-gate`);
+      writeFileSync(gate, "open\n");
+      const termGate = `${gate}-term`;
+      const f = fixture(nm(label), { serveStubMode: "stop-on-term-143", serveStubGate: gate, serveStubTermGate: termGate, manifestOverride: made.override });
+      const child = Bun.spawn(["bash", made.path], {
+        cwd: f.cwd, stdin: "ignore", stderr: "ignore",
+        env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile, Q178_COMMIT_WRAPPER: wrapper },
+      });
+      const by = Date.now() + 10000;
+      while (!existsSync(`${f.home}/serve-stub.log.term-held`) && Date.now() < by) await Bun.sleep(20);
+      writeFileSync(termGate, "release\n");
+      while (child.exitCode === null && child.signalCode === null && Date.now() < by) await Bun.sleep(20);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+      for (const pid of readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d))) {
+        let cmd = ""; try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8"); } catch { continue; }
+        if (cmd.includes(join(f.home, "serve-stub.py"))) { try { process.kill(Number(pid), "SIGKILL"); } catch {} }
+      }
+      return child.exitCode;
+    };
+    const control = await runIt("b5b-control", make("b5b-control", text.replace(from, to)));
+    expect(control).toBe(0); // unmutated: decided exit survives a full stdout
+    const successLine = '      printf \'%s\\n\' "the reviewer readiness record was published" || true\n';
+    expect(text).toContain(successLine);
+    const mutatedSrc = text.replace(from, to).replace(successLine, '      printf \'%s\\n\' "the reviewer readiness record was published"\n');
+    expect(mutatedSrc).not.toBe(text.replace(from, to));
+    let caught: unknown;
+    try { expect(await runIt("b5b-mut", make("b5b-mut", mutatedSrc))).toBe(0); } catch (error) { caught = error; }
+    expect(caught, "B5b: the one-factor mutation MUST fail").toBeDefined();
+    console.error(`RED B5b: ${(caught as Error).message}`);
+  }, 30000);
+
+  test("B5c: a closed stdout pipe cannot replace the decided exit with SIGPIPE", async () => {
+    const shq = (v: string) => `'${v.split("'").join(`'\\''`)}'`;
+    const runCase = async (label: string, launcherPath: string, digest: string, healthy = true) => {
+      const gate = join(scratch, `${nm(label)}-gate`);
+      writeFileSync(gate, "open\n");
+      const normalGate = `${gate}-normal`;
+      const f = fixture(nm(label), {
+        serveStubMode: "stay-published", serveStubGate: gate, serveStubNormalGate: normalGate,
+        manifestOverride: (m: any) => { m.launchPolicy.launcherSha256 = digest; return m; },
+      });
+      const fifo = join(f.home, "out.fifo");
+      run(["mkfifo", fifo]);
+      const reader = Bun.spawn(["bash", "-c", `exec cat ${shq(fifo)} >/dev/null`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      const child = Bun.spawn(["bash", "-c", `exec 1>${shq(fifo)}\nexec bash "$1"`, "bash", launcherPath], {
+        cwd: f.cwd, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+        env: { PATH: `${stubBin}:${process.env.PATH ?? ""}`, HOME: f.home, NONO_BIN: f.fakeNono, Q178_REVIEWER_CREDENTIAL_FILE: f.credentialFile },
+      });
+      const errText = new Response(child.stderr as ReadableStream).text();
+      const by = Date.now() + 10000;
+      try {
+        while (!existsSync(`${f.home}/serve-stub.log.ready`) && Date.now() < by) await Bun.sleep(20);
+        expect(existsSync(`${f.home}/serve-stub.log.ready`)).toBe(true); // server really listening; child exists
+        // Close the only READ end of the launcher's stdout pipe; later writes get EPIPE/SIGPIPE.
+        reader.kill();
+        await reader.exited;
+        while (!existsSync(`${f.home}/serve-stub.log.published`) && Date.now() < by) await Bun.sleep(20);
+        expect(existsSync(`${f.home}/serve-stub.log.published`)).toBe(true); // publication happened before release
+        const lock = join(f.home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
+        const lockProbe = () => run(["bash", "-c", 'exec 9>>"$1" || exit 97; flock -n 9 || exit 98', "bash", lock], { env: {} }).code;
+        if (healthy) expect(lockProbe()).toBe(98); // lock still held while the stub is alive
+        writeFileSync(normalGate, "release\n");
+        const exitBy = Date.now() + 5000;
+        while (child.exitCode === null && child.signalCode === null && Date.now() < exitBy) await Bun.sleep(20);
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child.exited; // every process awaited before fixture restore
+        const pid = readFileSync(`${f.home}/serve-stub.log.pid`, "utf8").trim();
+        expect(pid).toMatch(/^[0-9]+$/);
+        // Base bytes: a SIGPIPE death can leave the stub alive (the B5 defect), so reap and lock are asserted only on
+        // the fixed launcher; the finally block kills any stub that is left.
+        if (healthy) {
+          expect(existsSync(`/proc/${pid}`)).toBe(false); // stub reaped
+          expect(lockProbe()).toBe(0); // lock free only after the launcher exited
+        }
+        void errText; // drain stderr so a full pipe cannot block the child
+        return child.exitCode;
+      } finally {
+        writeFileSync(normalGate, "release\n");
+        if (reader.exitCode === null && reader.signalCode === null) { try { reader.kill(); } catch {} }
+        try { await reader.exited; } catch {}
+        await child.exited;
+        for (const d of readdirSync("/proc").filter((x) => /^[0-9]+$/.test(x))) {
+          let cmd = ""; try { cmd = readFileSync(`/proc/${d}/cmdline`, "utf8"); } catch { continue; }
+          if (cmd.includes(join(f.home, "serve-stub.py"))) { try { process.kill(Number(d), "SIGKILL"); } catch {} }
+        }
+      }
+    };
+    // Run a private copy: the worktree file mode follows the checkout umask, and the launcher refuses 0775.
+    const controlRepo = repoCopyWith(nm("b5c-control"), text, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8"));
+    const control = await runCase("b5c-control", controlRepo.launcher, sha256(text));
+    expect(control).toBe(0); // accepted COMMIT: decided status survives a closed stdout pipe
+    const baseResult = run(["git", "show", "cabeb7a9:scripts/start-secure-opencode-v2-reviewer"], { cwd: ROOT });
+    expect(baseResult.code).toBe(0);
+    expect(baseResult.out).not.toBe(text);
+    const baseRepo = repoCopyWith(nm("b5c-base"), baseResult.out, readFileSync(CONF, "utf8"), readFileSync(PROFILE, "utf8"));
+    const base = await runCase("b5c-base", baseRepo.launcher, sha256(baseResult.out), false);
+    red("B5c-base", () => { expect(base).toBe(0); }); // base loses the decided status to SIGPIPE
+  }, 30000);
 });
