@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
+import type { CheckedBinding, ReviewDispatchOptions, ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
+import { parseReviewClonePath, reviewCloneRoot, type ReviewCloneIdentity } from "./review-clone.ts";
 import type {
   ApprovalContext,
   BrokerRequestEnvelope,
@@ -10,7 +11,7 @@ import type {
   OwnerConsentRequired,
   PendingApproval,
 } from "./types.ts";
-import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
+import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, findProject, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
@@ -20,7 +21,7 @@ import {
   reserveReviewConsent,
   type ConsentReservation,
 } from "./review-consent.ts";
-import { chainConsentBinding } from "./staging-chain.ts";
+import { assertStageReviewEligible, chainConsentBinding, loadChainForBinding, stagePinState, stageRef } from "./staging-chain.ts";
 import { assertLegacySddEnabled } from "./legacy-sdd.ts";
 import {
   CAPTURE_LINEAGE_MISSING,
@@ -816,6 +817,98 @@ function consentRefusal(code: ConsentDecisionCode, detail: string): ValidationEr
   return new ValidationError(`${code}: ${detail}`);
 }
 
+/**
+ * D1: everything resolved for a staged START, or a typed refusal. Dormant until
+ * S0-b: this resolver is exported for tests and called by nothing in the broker.
+ */
+export interface ReviewStartBinding {
+  projectID: string;
+  /** The canonical derived clone path (the root the provider must run in). */
+  projectRoot: string;
+  clone: ReviewCloneIdentity;
+  binding: CheckedBinding;
+  /** All fields below come from trusted broker state, never from the request. */
+  label: string;
+  baseline: string;
+  ref: string;
+  result: string;
+  ownerSessionID: string;
+}
+
+const START_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+/** Resolve a staged START into ONE trusted, pinned, review-eligible clone identity. */
+export async function resolveReviewStartBinding(
+  ctx: SddOpContext,
+  projectDir: unknown,
+  sessionID: string,
+  requestChainID: unknown,
+): Promise<ReviewStartBinding> {
+  if (typeof projectDir !== "string" || projectDir.length === 0 || !isAbsolute(projectDir) || START_CONTROL_CHARACTERS.test(projectDir)) {
+    throw new ValidationError("projectDir must be a non-empty string");
+  }
+  if (typeof sessionID !== "string" || sessionID.length === 0) {
+    throw new ValidationError("review start requires a session id");
+  }
+  const clone = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+  if (clone === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review start path is not a derived review clone identity");
+  }
+  // D2: one boolean over all four sources; no source may pass on its own. The
+  // label comes ONLY from the stored chain record, keyed by the registered root
+  // id, so a virtual <root>~<p>~<w> id is refused here as well. A request naming
+  // another chain cannot verify against this clone, even with a matching path.
+  const chain = loadChainForBinding(ctx, clone.chainID);
+  const holds =
+    findProject(ctx.config.projects, clone.projectID) !== undefined &&
+    chain !== undefined &&
+    chain.projectID === clone.projectID &&
+    chain.id === clone.chainID &&
+    chain.label !== undefined &&
+    clone.chainID === requestChainID &&
+    baseProjectID(clone.projectID) === clone.projectID;
+  if (!holds || chain === undefined || chain.label === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone does not name one trusted project and chain");
+  }
+  // D3a: ownership comes from the store, never from the caller's session id.
+  const owners = ctx.store.list().filter((record) => {
+    const member = record.chain;
+    return member !== undefined &&
+      member.id === clone.chainID &&
+      member.n === clone.n &&
+      (member.attempt ?? 1) === clone.attempt &&
+      record.state !== "FAILED_CLOSED";
+  });
+  const member = owners[0]?.chain;
+  if (owners.length !== 1 || member === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone has no single owning worker session for its stage");
+  }
+  const ownerSessionID = owners[0]!.sessionID;
+  const pin = await stagePinState(ctx, clone.chainID, clone.n, clone.attempt);
+  if (pin.pinned === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone's stage ref does not resolve to its pinned result");
+  }
+  const result = pin.pinned;
+  const head = await directGitStdout(ctx, clone.path, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+  if (head === null || !DIRECT_COMMIT_RE.test(head) || head !== result) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone HEAD is not the pinned stage result");
+  }
+  // D3b/D4: eligibility is read synchronously AFTER the HEAD await, so a
+  // decision recorded during that await cannot be missed (B2).
+  assertStageReviewEligible(ctx, clone.chainID, clone.n, clone.attempt);
+  return {
+    projectID: clone.projectID,
+    projectRoot: clone.path,
+    clone,
+    binding: { projectID: clone.projectID, projectRoot: clone.path, clone },
+    label: chain.label,
+    baseline: member.baseline,
+    ref: stageRef(clone.chainID, clone.n, clone.attempt),
+    result,
+    ownerSessionID,
+  };
+}
+
 /** Canonical fingerprint from broker-built values: sorted keys, never a caller digest. */
 function startArgsFingerprint(args: SddPayload): string {
   const keys = Object.keys(args).sort();
@@ -1542,4 +1635,13 @@ export function buildReviewRecoverOp(ctx: SddOpContext) {
       ]),
     });
   };
+}
+
+/**
+ * The per-call dispatch options a verified binding needs. Dormant until S0-b:
+ * no operation supplies these options yet, so every bound refusal stays
+ * unreachable in production.
+ */
+export function verifiedReviewDispatch(ctx: SddOpContext, binding: ReviewStartBinding): ReviewDispatchOptions {
+  return { verifiedReviewClone: binding.binding, reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir) };
 }

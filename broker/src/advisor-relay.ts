@@ -46,14 +46,28 @@ const BROKER_SUPPLIED = [
   "preflight",
 ] as const;
 
-/** Refuse free-form capture input or a runtime agent on an external-lens lineage. */
-export function guardExternalLensCapture(ctx: OpContext, projectDir: string, payload: Record<string, unknown>): void {
+/**
+ * Refuse free-form capture input or a runtime agent on an external-lens lineage.
+ * A broker-verified project id cannot be bypassed by an unresolvable spelling:
+ * when supplied, it is used directly (still through `baseProjectID`) and the
+ * early return never fires. Dormant until S0-b supplies a verified binding.
+ */
+export function guardExternalLensCapture(
+  ctx: OpContext,
+  projectDir: string,
+  payload: Record<string, unknown>,
+  verifiedProjectId?: string,
+): void {
   if (typeof payload.lineage !== "string") return;
   let projectId: string;
-  try {
-    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
-  } catch {
-    return; // the runtime refuses an unresolvable project on its own
+  if (verifiedProjectId !== undefined) {
+    projectId = baseProjectID(verifiedProjectId);
+  } else {
+    try {
+      projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
+    } catch {
+      return; // the runtime refuses an unresolvable project on its own
+    }
   }
   if (!/^review-[A-Za-z0-9]{1,64}$/.test(payload.lineage)) return;
   if (!isExternalLensLineage(ctx, projectId, payload.lineage)) return;

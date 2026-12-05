@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, basename, dirname, relative, resolve, sep } from "node:path";
 import type { ProjectConfig } from "./config.ts";
-import { REVIEW_CLONE_DIR_NAME, reviewClonePathFor } from "./review-clone.ts";
+import { parseReviewClonePath, REVIEW_CLONE_DIR_NAME, reviewClonePathFor, type ReviewCloneIdentity } from "./review-clone.ts";
 import { addClosureGuidance, addOperatorGuidance } from "./review-guidance.ts";
 import type { SpawnFn } from "./msb.ts";
 import type { ReviewLens } from "./types.ts";
@@ -186,6 +186,24 @@ export interface SddRuntimeExecutorOptions {
    * accept a broker-derived clone path inside it, while every other method and
    * every non-clone path keep ordinary approved-root resolution.
    */
+  reviewCloneRoot?: string;
+}
+
+/**
+ * D5: one verified review binding for a lifecycle dispatch. `projectRoot` is the
+ * root the provider runs in: the clone path when `clone` is present, else the
+ * trusted project root. It is never derived from a request payload.
+ */
+export interface CheckedBinding {
+  projectID: string;
+  projectRoot: string;
+  clone?: ReviewCloneIdentity;
+}
+
+/** Optional per-call dispatch options; no key is ever read from a payload. */
+export interface ReviewDispatchOptions {
+  verifiedReviewClone?: CheckedBinding;
+  /** Trusted broker-derived namespace, supplied per call from broker config. */
   reviewCloneRoot?: string;
 }
 
@@ -631,6 +649,41 @@ export class SddRuntimeExecutor {
   }
 
   /**
+   * D5: revalidate a broker-owned binding before any lifecycle dispatch. The
+   * supplied directory is checked against the record BEFORE substitution, and a
+   * clone binding must parse back to its exact derived identity. Dormant until
+   * S0-b supplies a verified binding at a lifecycle call site.
+   */
+  private resolveVerifiedRoot(projectDir: unknown, binding: CheckedBinding, root: string | undefined): string {
+    assertProjectRootInput(projectDir);
+    if (projectDir !== binding.projectRoot) {
+      throw new ValidationError("the supplied projectDir does not match the verified review binding");
+    }
+    let canonical: string;
+    try {
+      canonical = realpathSync(projectDir);
+    } catch {
+      throw new ValidationError("the verified review clone does not resolve on the host");
+    }
+    if (canonical !== projectDir) throw new ValidationError("the verified review clone is not a canonical path");
+    if (binding.clone === undefined) return this.resolveProjectRoot(projectDir);
+    if (root === undefined || root.length === 0) throw new ValidationError("the review clone root is not configured");
+    const parsed = parseReviewClonePath(root, canonical);
+    if (
+      parsed === undefined ||
+      parsed.root !== binding.clone.root ||
+      parsed.path !== binding.clone.path ||
+      parsed.projectID !== binding.clone.projectID ||
+      parsed.chainID !== binding.clone.chainID ||
+      parsed.n !== binding.clone.n ||
+      parsed.attempt !== binding.clone.attempt
+    ) {
+      throw new ValidationError("the verified review clone does not revalidate to its canonical derived identity");
+    }
+    return canonical;
+  }
+
+  /**
    * Private clone-aware resolver for `reviewAssess`/`reviewStatus` only.
    *
    * A path outside the trusted review-clone root keeps ordinary approved-root
@@ -826,8 +879,12 @@ export class SddRuntimeExecutor {
     intendedUntrackedSelection?: unknown;
     lenses?: unknown;
     lensesReason?: unknown;
-  }): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveReviewProjectRoot(payload.projectDir);
+  }, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    // The one-argument path keeps `resolveReviewProjectRoot` byte-for-byte:
+    // reviewAssess/status have always accepted broker-derived clone paths.
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveReviewProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     const result = await this.run(
       buildReviewStatusArgv({
         binary: this.options.binary,
@@ -997,8 +1054,10 @@ export class SddRuntimeExecutor {
     target: unknown;
     expectedRevision: unknown;
     lens: unknown;
-  }): Promise<SddRawResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+  }, options: ReviewDispatchOptions = {}): Promise<SddRawResult> {
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     return this.runRaw(
       buildReviewLensContextArgv({
         binary: this.options.binary,
@@ -1046,16 +1105,19 @@ export class SddRuntimeExecutor {
   private async runReview(
     operation: string,
     payload: Record<string, unknown>,
-    options: { pinnedHead?: string } = {},
+    startOptions: { pinnedHead?: string } = {},
+    options: ReviewDispatchOptions = {},
   ): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     // The probe is only an early refusal. Provider target evidence below binds
     // content at START's own freeze, including moves AFTER this check.
-    if (options.pinnedHead !== undefined && !(await this.headMatches(projectRoot, options.pinnedHead))) {
+    if (startOptions.pinnedHead !== undefined && !(await this.headMatches(projectRoot, startOptions.pinnedHead))) {
       throw new SddRuntimeError("pinned review head is no longer the repository HEAD");
     }
-    if (options.pinnedHead !== undefined) {
-      payload = await this.bindPinnedReviewStart(projectRoot, payload, options.pinnedHead);
+    if (startOptions.pinnedHead !== undefined) {
+      payload = await this.bindPinnedReviewStart(projectRoot, payload, startOptions.pinnedHead);
     }
     const result = await this.run(
       buildReviewArgv(operation, {
@@ -1075,9 +1137,9 @@ export class SddRuntimeExecutor {
     // It is NOT provenance: an A->B->A sequence across the provider freeze passes
     // both reads. Full refusal needs a provider contract that freezes or reports
     // the commit object (Q167 parked prerequisite).
-    if (options.pinnedHead !== undefined && result.status === 0) {
+    if (startOptions.pinnedHead !== undefined && result.status === 0) {
       const frozen = await this.resolveHeadCommit(projectRoot);
-      if (frozen !== options.pinnedHead) {
+      if (frozen !== startOptions.pinnedHead) {
         throw new SddRuntimeError("frozen review commit does not match the consented commit");
       }
     }
@@ -1252,8 +1314,10 @@ export class SddRuntimeExecutor {
     }
   }
 
-  async reviewCaptureResult(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+  async reviewCaptureResult(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     const rawInput = payload.input;
     const rawInputJson = payload.inputJson;
     if (rawInput !== undefined && rawInputJson !== undefined) {
@@ -1293,8 +1357,10 @@ export class SddRuntimeExecutor {
     }
   }
 
-  async reviewAcknowledgeApproved(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    const projectRoot = this.resolveProjectRoot(payload.projectDir);
+  async reviewAcknowledgeApproved(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     return this.run(
       buildReviewAcknowledgeApprovedArgv({
         binary: this.options.binary,
@@ -1305,7 +1371,7 @@ export class SddRuntimeExecutor {
     );
   }
 
-  async reviewStart(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
+  async reviewStart(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
     // Q172: the base is a REQUIRED, caller-supplied input. Validated at the entry so
     // neither the pinned-head probe, bindPinnedReviewStart (git/preflight spawn), nor
     // any consent-envelope construction can run without one. Reuses the one
@@ -1318,20 +1384,20 @@ export class SddRuntimeExecutor {
     if (pinnedHead !== undefined && typeof pinnedHead !== "string") {
       throw new ValidationError("pinnedHead must be a commit id string");
     }
-    return this.runReview("reviewStart", rest, pinnedHead === undefined ? {} : { pinnedHead });
+    return this.runReview("reviewStart", rest, pinnedHead === undefined ? {} : { pinnedHead }, options);
   }
-  async reviewCaptureUnachievable(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    return this.runReview("reviewCaptureUnachievable", payload);
+  async reviewCaptureUnachievable(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    return this.runReview("reviewCaptureUnachievable", payload, {}, options);
   }
-  async reviewCaptureCorrectionPlan(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    return this.runReview("reviewCaptureCorrectionPlan", payload);
+  async reviewCaptureCorrectionPlan(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    return this.runReview("reviewCaptureCorrectionPlan", payload, {}, options);
   }
-  async reviewCaptureRefuter(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    const result = await this.runReview("reviewCaptureRefuter", payload);
+  async reviewCaptureRefuter(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    const result = await this.runReview("reviewCaptureRefuter", payload, {}, options);
     return { ...result, json: addClosureGuidance(result.json) };
   }
-  async reviewCaptureValidation(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
-    return this.runReview("reviewCaptureValidation", payload);
+  async reviewCaptureValidation(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
+    return this.runReview("reviewCaptureValidation", payload, {}, options);
   }
   async reviewValidate(payload: Record<string, unknown>): Promise<SddRuntimeResult> {
     return this.runReview("reviewValidate", payload);

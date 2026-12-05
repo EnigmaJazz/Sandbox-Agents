@@ -1,5 +1,5 @@
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { GitGuardError } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
 
@@ -57,6 +57,61 @@ export function reviewClonePathFor(
     fail("composed path escapes review clone root");
   }
   return result;
+}
+
+/** The parsed identity of one canonical review clone path. */
+export interface ReviewCloneIdentity {
+  /** Absolute review-clone root the path was derived under. */
+  root: string;
+  /** Absolute canonical clone path. */
+  path: string;
+  projectID: string;
+  chainID: string;
+  n: number;
+  attempt: number;
+}
+
+/**
+ * Parse a canonical clone path back into its derived identity. Returns
+ * `undefined` for ANY path that is not exactly the canonical
+ * `reviewClonePathFor` result of its own components (non-canonical spelling,
+ * symlink, `.`/`..`/`//`/trailing slash, wrong depth, malformed stage
+ * component, foreign project or chain shape). Callers MUST treat `undefined`
+ * as a refusal: this function never falls back to an ordinary project root.
+ *
+ * Dormant until S0-b wires the staged-START resolver into the START op.
+ */
+export function parseReviewClonePath(cloneRoot: string, candidate: string): ReviewCloneIdentity | undefined {
+  if (typeof candidate !== "string" || candidate.length === 0 || !isAbsolute(candidate) || CONTROL_CHARACTERS.test(candidate)) return undefined;
+  if (candidate.split(sep).includes("..")) return undefined;
+  let root: string;
+  try {
+    root = resolve(cloneRoot);
+  } catch {
+    return undefined;
+  }
+  if (basename(root) !== REVIEW_CLONE_DIR_NAME) return undefined;
+  let canonical: string;
+  try {
+    canonical = realpathSync(candidate);
+  } catch {
+    return undefined;
+  }
+  if (canonical !== candidate || !isWithin(root, canonical)) return undefined;
+  const parts = relative(root, canonical).split(sep);
+  if (parts.length !== 3) return undefined;
+  const stage = /^stage-([1-9][0-9]*)\.([1-9][0-9]*)$/.exec(parts[2]!);
+  if (!stage) return undefined;
+  const n = Number(stage[1]);
+  const attempt = Number(stage[2]);
+  let expected: string;
+  try {
+    expected = reviewClonePathFor(dirname(root), parts[0]!, parts[1]!, n, attempt);
+  } catch {
+    return undefined;
+  }
+  if (expected !== candidate) return undefined;
+  return { root, path: candidate, projectID: parts[0]!, chainID: parts[1]!, n, attempt };
 }
 
 /** Build argv for a shared clone without checking out its default branch. */
