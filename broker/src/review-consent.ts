@@ -155,6 +155,18 @@ export type ConsentConsumptionTarget = "reviewStart";
  */
 export type ConsentEventName = "RECORDED" | "REVOKED" | "RESERVED" | "CONSUMED" | "CONSUME_FAILED";
 
+/**
+ * D7: staged-start audit. Broker-derived from the verified clone binding and
+ * echo-only in the terminal events; never read from a payload.
+ */
+export interface ConsentStageAudit {
+  n: number;
+  attempt: number;
+  ref: string;
+  commit: string;
+  baseline: string;
+}
+
 /** One append-only audit event: what was stated, when, and on which local day. */
 export interface ConsentEvent {
   event: ConsentEventName;
@@ -191,6 +203,8 @@ export interface ConsentEvent {
    * a finalize resolves ITS arm, never whichever arm is current at that moment.
    */
   arm?: number;
+  /** D7: staged-start audit echoed from the verified binding; legacy events carry none. */
+  stage?: ConsentStageAudit;
 }
 
 /**
@@ -252,6 +266,8 @@ export interface ConsentReservation {
    * arm even after a re-arm or a newer arm.
    */
   arm: number;
+  /** D7: broker-derived staged audit; echo-only, never read from a payload. */
+  stage?: ConsentStageAudit;
 }
 
 export interface ConsentConsumeInput {
@@ -259,6 +275,8 @@ export interface ConsentConsumeInput {
   chainID: string;
   /** The label read from the STORED chain record, never from a request. */
   label: string;
+  /** D7: broker-derived staged audit; echo-only, never read from a payload. */
+  stage?: ConsentStageAudit;
   /** Test seam only; a request can never supply it. */
   now?: Date;
 }
@@ -614,6 +632,22 @@ function consentPath(ctx: OpContext, projectID: string): string {
   return join(ctx.config.stateDir, "review-consent", `${projectID}.json`);
 }
 
+/** The exact full stage ref shape a staged audit may echo. */
+const STAGE_REF_EVENT_RE = /^refs\/opencode-sandbox\/chain\/c[0-9a-f]{12}\/stage\/[1-9][0-9]*(\.[1-9][0-9]*)?$/;
+/** Permissive for absence, strict for a present staged audit. */
+function isStageAudit(value: unknown): value is ConsentStageAudit {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const stage = value as Record<string, unknown>;
+  if (Object.keys(stage).length !== 5) return false;
+  return (
+    Number.isSafeInteger(stage.n) && (stage.n as number) > 0 &&
+    Number.isSafeInteger(stage.attempt) && (stage.attempt as number) > 0 &&
+    typeof stage.ref === "string" && STAGE_REF_EVENT_RE.test(stage.ref) &&
+    typeof stage.commit === "string" && COMMIT_CANDIDATE_RE.test(stage.commit) &&
+    typeof stage.baseline === "string" && COMMIT_CANDIDATE_RE.test(stage.baseline)
+  );
+}
+
 /** Per-kind discrimination: the reload gate is what keeps the consumption names broker-only. */
 function isConsentEvent(value: unknown): value is ConsentEvent {
   if (typeof value !== "object" || value === null) return false;
@@ -621,6 +655,7 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   if (typeof event.at !== "string" || !Number.isFinite(Date.parse(event.at))) return false;
   if (typeof event.day !== "string" || !DAY_KEY_RE.test(event.day)) return false;
   if (event.candidate !== undefined && !isConsentCandidate(event.candidate)) return false;
+  if (event.stage !== undefined && !isStageAudit(event.stage)) return false;
   if (event.event === "RECORDED" || event.event === "REVOKED") {
     // Q162: `candidate` is the ONE field a statement event may add (the echo of
     // its record's candidate). Everything else stays forbidden, unchanged.
@@ -632,7 +667,8 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
       event.target === undefined &&
       event.lineage === undefined &&
       event.reason === undefined &&
-      event.arm === undefined
+      event.arm === undefined &&
+      event.stage === undefined
     );
   }
   if (event.event !== "RESERVED" && event.event !== "CONSUMED" && event.event !== "CONSUME_FAILED") return false;
@@ -941,6 +977,7 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
   const at = now.toISOString();
   const day = localDayKey(now);
   const arm = recordedArmCount(record.events);
+  const stage = input.stage;
   const reservation: ConsentReservation = {
     projectID: input.projectID,
     chainID: input.chainID,
@@ -948,6 +985,7 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
     at,
     day,
     arm,
+    ...(stage === undefined ? {} : { stage }),
   };
   record.consumedAt = at;
   record.events.push({
@@ -959,6 +997,7 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
     label: record.label,
     target: "reviewStart",
     arm,
+    ...(stage === undefined ? {} : { stage }),
   });
   writeConsent(ctx, input.projectID, records);
   return reservation;
@@ -1070,6 +1109,8 @@ function appendConsumptionEvent(
     label: reservation.label,
     target: "reviewStart",
     arm: reservation.arm,
+    // D7: only terminal events echo the staged audit; legacy reservations carry none.
+    ...(reservation.stage === undefined ? {} : { stage: reservation.stage }),
   });
   writeConsent(ctx, reservation.projectID, records);
   return true;

@@ -94,6 +94,12 @@ export interface ReviewStartCandidateEvidence {
   candidateTree: string;
   /** The provider-negotiated base-tree field the evidence names (a 40-hex tree the broker verifies). */
   baseTree: string;
+  /**
+   * The provider-negotiated `base-ref` argument token from the same transition.
+   * Broker-internal: `negotiateStartCandidate` requests it explicitly, and a
+   * stand-in runtime that omits it cannot claim a selector binding.
+   */
+  baseSelector?: string;
 }
 
 export interface SddStatusArgvInput {
@@ -939,8 +945,12 @@ export class SddRuntimeExecutor {
     lensesReason?: unknown;
     target?: unknown;
     targetEvidence?: unknown;
-  }): Promise<ReviewStartCandidateEvidence> {
-    const projectRoot = this.resolveReviewProjectRoot(payload.projectDir);
+    /** Broker-internal: request the provider's base-ref selector token for binding. */
+    includeBaseSelector?: unknown;
+  }, options: ReviewDispatchOptions = {}): Promise<ReviewStartCandidateEvidence> {
+    const projectRoot = options.verifiedReviewClone === undefined
+      ? this.resolveReviewProjectRoot(payload.projectDir)
+      : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
     const argv = buildReviewStatusArgv({
       binary: this.options.binary,
       projectRoot,
@@ -1039,7 +1049,15 @@ export class SddRuntimeExecutor {
     if (payload.targetEvidence !== undefined && payload.targetEvidence !== targetEvidence) {
       throw new SddRuntimeError("the requested target evidence does not match the negotiated candidate");
     }
-    return { target, targetEvidence, candidateTree, baseTree: fields[3]! };
+    return {
+      target,
+      targetEvidence,
+      candidateTree,
+      baseTree: fields[3]!,
+      ...(payload.includeBaseSelector === true
+        ? { baseSelector: negotiatedArgumentToken(executeArguments, "base-ref") }
+        : {}),
+    };
   }
 
   /**
@@ -1105,18 +1123,24 @@ export class SddRuntimeExecutor {
   private async runReview(
     operation: string,
     payload: Record<string, unknown>,
-    startOptions: { pinnedHead?: string } = {},
+    startOptions: { pinnedHead?: string; verifiedPinnedHead?: string } = {},
     options: ReviewDispatchOptions = {},
   ): Promise<SddRuntimeResult> {
     const projectRoot = options.verifiedReviewClone === undefined
       ? this.resolveProjectRoot(payload.projectDir)
       : this.resolveVerifiedRoot(payload.projectDir, options.verifiedReviewClone, options.reviewCloneRoot);
+    // One shared pin for both START arms. The early probe and the post-start
+    // frozen check are identical; only the legacy binder is arm-specific.
+    const pin = startOptions.verifiedPinnedHead ?? startOptions.pinnedHead;
     // The probe is only an early refusal. Provider target evidence below binds
     // content at START's own freeze, including moves AFTER this check.
-    if (startOptions.pinnedHead !== undefined && !(await this.headMatches(projectRoot, startOptions.pinnedHead))) {
+    if (pin !== undefined && !(await this.headMatches(projectRoot, pin))) {
       throw new SddRuntimeError("pinned review head is no longer the repository HEAD");
     }
-    if (startOptions.pinnedHead !== undefined) {
+    // The staged arm already verified evidence and both trees in the service;
+    // its legacy binder would demand field 2 "workspace" and a selector in
+    // field 3 and would burn consent on a valid staged envelope.
+    if (startOptions.verifiedPinnedHead === undefined && startOptions.pinnedHead !== undefined) {
       payload = await this.bindPinnedReviewStart(projectRoot, payload, startOptions.pinnedHead);
     }
     const result = await this.run(
@@ -1137,9 +1161,9 @@ export class SddRuntimeExecutor {
     // It is NOT provenance: an A->B->A sequence across the provider freeze passes
     // both reads. Full refusal needs a provider contract that freezes or reports
     // the commit object (Q167 parked prerequisite).
-    if (startOptions.pinnedHead !== undefined && result.status === 0) {
+    if (pin !== undefined && result.status === 0) {
       const frozen = await this.resolveHeadCommit(projectRoot);
-      if (frozen !== startOptions.pinnedHead) {
+      if (frozen !== pin) {
         throw new SddRuntimeError("frozen review commit does not match the consented commit");
       }
     }
@@ -1380,11 +1404,18 @@ export class SddRuntimeExecutor {
     // Q162 AC3: `pinnedHead` is a BROKER-INTERNAL argument (never a reviewStart
     // wire payload key: validation.ts's allowlist does not admit it), so it is
     // removed before argv construction and converted to negotiated tree evidence.
-    const { pinnedHead, ...rest } = payload;
+    // Both pin fields are broker-internal: strip them before argv construction.
+    const { pinnedHead, verifiedPinnedHead, ...rest } = payload;
     if (pinnedHead !== undefined && typeof pinnedHead !== "string") {
       throw new ValidationError("pinnedHead must be a commit id string");
     }
-    return this.runReview("reviewStart", rest, pinnedHead === undefined ? {} : { pinnedHead }, options);
+    if (verifiedPinnedHead !== undefined && typeof verifiedPinnedHead !== "string") {
+      throw new ValidationError("verifiedPinnedHead must be a commit id string");
+    }
+    return this.runReview("reviewStart", rest, {
+      ...(pinnedHead === undefined ? {} : { pinnedHead }),
+      ...(verifiedPinnedHead === undefined ? {} : { verifiedPinnedHead }),
+    }, options);
   }
   async reviewCaptureUnachievable(payload: Record<string, unknown>, options: ReviewDispatchOptions = {}): Promise<SddRuntimeResult> {
     return this.runReview("reviewCaptureUnachievable", payload, {}, options);

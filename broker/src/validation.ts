@@ -202,6 +202,24 @@ export function assertSandboxPath(path: unknown, maxBytes = 4096): asserts path 
   }
 }
 
+/**
+ * Segment-wise path prefix: true when `candidate` sits strictly below `prefix`
+ * on a path-separator boundary. Unlike `startsWith(prefix + sep)` this walks
+ * segments explicitly, so a raw spelling containing `..` still counts as a
+ * namespace claim before any caller normalizes it away.
+ */
+export function hasPathSegmentPrefix(candidate: string, prefix: string): boolean {
+  // Empty and single-dot segments are non-canonical spellings being screened,
+  // so they are skipped on BOTH sides of the comparison. The leading empty
+  // segment of an absolute path is normal. `..` is deliberately NOT collapsed:
+  // a trailing traversal must leave the claim in place and fail the derived
+  // identity parser, never escape classification into ordinary resolution.
+  const segments = candidate.split(sep).filter((segment) => segment !== "" && segment !== ".");
+  const root = prefix.split(sep).filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length <= root.length) return false;
+  return root.every((segment, index) => segments[index] === segment);
+}
+
 /** Length + charset guard for `since` values passed to journalctl. */
 export function assertSince(since: unknown): asserts since is string | undefined {
   if (since === undefined || since === null) return;

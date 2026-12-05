@@ -98,6 +98,12 @@ function validCloneRecord(value: unknown): value is LineageCloneRecord {
   );
 }
 
+/** Deep equality over the eight immutable clone fields; absence counts too. */
+function sameLineageClone(a: LineageCloneRecord | undefined, b: LineageCloneRecord | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return CLONE_KEYS.every((key) => a[key] === b[key]);
+}
+
 function lineagesDir(ctx: Pick<OpContext, "config">, projectId: string): string {
   if (!PROJECT_ID_RE.test(projectId)) throw new ValidationError("invalid project id");
   const dir = join(ctx.config.stateDir, "advisor", projectId, "external-lineages");
@@ -202,6 +208,12 @@ export function recordLineageOwner(
     }
     if (existing.sessionID !== ownerSession) {
       throw new PolicyError(`review lineage ${lineage} is already bound to another session`);
+    }
+    // Same-session replay is idempotent ONLY for the exact same binding. A
+    // different clone, or a clone present on just one side, is a contradiction:
+    // refuse it and never rewrite the existing immutable record.
+    if (!sameLineageClone(existing.clone, clone)) {
+      throw new PolicyError(`review lineage ${lineage} is already bound to a different review binding`);
     }
   }
 }
