@@ -753,7 +753,7 @@ function contextEvent(over: Record<string, unknown> = {}) {
 
 function guardFor(
   leaf: any,
-  options: { env?: Record<string, string | undefined>; session?: unknown; pluginDirectory?: string; config?: string | (() => string); noConfigReader?: boolean } = {},
+  options: { env?: Record<string, string | undefined>; session?: unknown; pluginDirectory?: string; config?: string | (() => string); noConfigReader?: boolean; readiness?: (sessionID: string) => unknown } = {},
 ) {
   // `session: null` means the session record cannot be read at all; any other value is the record the hook would see.
   const session = options.session === undefined ? persisted() : options.session;
@@ -763,6 +763,7 @@ function guardFor(
     env: options.env ?? armEnv(),
     session: async () => session,
     ...(options.noConfigReader ? {} : { readReviewerConfig: () => (typeof config === "function" ? config() : config) }),
+    readiness: options.readiness ?? (() => ({ ok: true })),
   });
 }
 
@@ -1250,6 +1251,7 @@ describe("C. context hook binds the EVENT agent and effective model against the 
       env: armEnv(),
       session: async () => persisted(),
       readReviewerConfig: () => undefined,
+      readiness: () => ({ ok: true }),
     });
     await expect(guard.context(contextEvent())).rejects.toThrow(/reviewer isolation refused/);
   });
@@ -1283,6 +1285,7 @@ describe("C. context hook binds the EVENT agent and effective model against the 
       env: armEnv(),
       session: async () => record,
       readReviewerConfig: () => reviewerConfig(),
+      readiness: () => ({ ok: true }),
     });
     const first = contextEvent();
     await guard.context(first);
@@ -1309,6 +1312,7 @@ describe("C. context hook binds the EVENT agent and effective model against the 
       env: armEnv(),
       session: async () => record,
       readReviewerConfig: () => reviewerConfig(),
+      readiness: () => ({ ok: true }),
     });
     // Both bindings are individually valid: risk@sol/high and resilience@luna/high. Only the identity differs.
     await guard.context(contextEvent());
@@ -1329,6 +1333,7 @@ describe("C. context hook binds the EVENT agent and effective model against the 
       env: armEnv(),
       session: async () => record,
       readReviewerConfig: () => reviewerConfig(),
+      readiness: () => ({ ok: true }),
     });
     await guard.context(contextEvent());
     await guard.context(contextEvent()); // identical identity + metadata: a true replay
@@ -7308,7 +7313,7 @@ exec /usr/bin/stat "$@"
     const ok = fixture("q17a-control");
     expectPublished(launch(ok));
     expect(existsSync(ok.log)).toBe(true);
-  });
+  }, 30_000); // six launcher rows plus a full warm-up control exceed the 5 s default on the host
 
   test("Q17b: readiness-commit/ on a different filesystem from readiness/ refuses (three-way st_dev), never a one-way check", () => {
     const shim = statShim("q17b-stat");
@@ -7962,7 +7967,6 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
 // Every fixture is a PRIVATE temporary reviewer root carrying the shipped entry bytes, so `import.meta.dir` is the honest
 // evidence of where V2 loaded the plugin from. The launcher itself is never invoked here (S2A-4b-2 owns the driver).
 
-describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", () => {
   const START = "d".repeat(32);
   const VERSION = "2.3.2";
   const WARMUP_SESSION = "ses_warmup-1";
@@ -8125,16 +8129,17 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
   }
 
   /** Runs one context event through the surviving callback and reports the throw message (or null). */
-  const runCallback = async (callback: ((event: any) => Promise<never>) | null, event: unknown): Promise<string | null> => {
-    if (!callback) return "no context callback was registered";
-    try {
-      await callback(event);
-      return null;
-    } catch (error) {
-      return (error as Error).message;
-    }
+  const runCallback = async (callback: ((event: any) => Promise<any>) | null, event: unknown): Promise<string | null> =>
+    (await runEvent(callback, event)).message;
+
+  /** Runs one context event and reports BOTH the resolved decision (when accepted) and the throw message (when refused). */
+  const runEvent = async (callback: ((event: any) => Promise<any>) | null, event: unknown) => {
+    if (!callback) return { decision: null as any, message: "no context callback was registered" };
+    try { return { decision: await callback(event), message: null as string | null }; }
+    catch (error) { return { decision: null as any, message: (error as Error).message }; }
   };
 
+describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", () => {
   test("W0: a complete measured init arms, and the ONE warm-up event stages exactly one record then stops", async () => {
     const f = warmupRoot("w0");
     const armed = await arm(f);
@@ -8218,8 +8223,14 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
     const f = warmupRoot("w5");
     const armed = await arm(f);
     expect(armed.failure).toBeNull();
-    expect(await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v2" }] }] }))).toMatch(/exact marker/);
-    expect(await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1 " }] }] }))).toMatch(/exact marker/);
+    // r3 B2: an altered marker is not a warm-up ATTEMPT, so it can never reach the stop branch: no stop string, no staging.
+    // The normal path refuses it for its own reasons; what matters here is that the warm-up selection did not match.
+    const v2 = await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v2" }] }] }));
+    expect(v2).not.toBe("reviewer isolation stopped: launcher warm-up");
+    expect(v2).not.toBeNull();
+    const trailing = await runCallback(armed.callback, markerEvent({ messages: [{ role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1 " }] }] }));
+    expect(trailing).not.toBe("reviewer isolation stopped: launcher warm-up");
+    expect(trailing).not.toBeNull();
     const twoParts = { role: "user", content: [{ type: "text", text: "q178-reviewer-warm-up/v1" }, { type: "text", text: "second part" }] };
     expect(await runCallback(armed.callback, markerEvent({ messages: [twoParts] }))).toMatch(/exact marker/);
     expect(stagedOf(f)).toEqual([]);
@@ -8314,10 +8325,12 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
     const f = warmupRoot("w6d");
     const armed = await arm(f);
     expect(armed.failure).toBeNull();
-    // An ordinary relay-shaped event (metadata binding, arbitrary prompt) is refused by name: no readiness is published.
-    // It names a DIFFERENT reviewer identity, so it is not even a warm-up attempt — it is plain pre-readiness traffic.
     const relay = contextEvent({ sessionID: "ses_relay1", agent: "asi-review-validator", model: effectiveModel("asi-review-validator") });
-    expect(await runCallback(armed.callback, relay)).toMatch(/pre-readiness traffic is refused/);
+    // r3 B2: an ordinary relay-shaped event is not a warm-up attempt, so it takes the normal path — and with no readiness
+    // record published it can never be accepted. Assert the property (refused, never the stop, nothing published).
+    const relayMessage = await runCallback(armed.callback, relay);
+    expect(relayMessage).not.toBeNull();
+    expect(relayMessage).not.toBe("reviewer isolation stopped: launcher warm-up");
     // The reserved marker on a session that is NOT the warm-up session is refused, and never accepted as ordinary traffic.
     expect(await runCallback(armed.callback, markerEvent({ sessionID: "ses_relay1" }))).toMatch(/not the launcher-bound session/);
     // A relay-metadata-bearing event in the warm-up session is refused too (W4's second half, reached from this side).
@@ -8984,6 +8997,300 @@ describe("W. S2A-4b-1 deny-only start, measured arming and the warm-up stop", ()
     await expect(guardFor(leaf, { session: persisted({ parentID: "ses_parent1" }) }).context(contextEvent())).rejects.toThrow(
       /the reviewer session must not have a parent/,
     );
+  });
+});
+
+// ── Z3. S2A-5: the normal relay path is gated on measured readiness ────────────────────────────────────────────────
+// Every fixture is a PRIVATE reviewer root holding the shipped entry bytes, so `import.meta.dir` is honest evidence.
+// A valid record is published the same way the launcher does: the warm-up stages it, then the exact staged bytes are
+// copied to readiness/ready.json at mode 0600. No row invents its own encoder.
+describe("Z3. S2A-5 readiness gate on the normal relay path", () => {
+  const RELAY_SESSION = "ses_relay1";
+  const readyPath = (f: Fixture) => join(f.readinessDir, "ready.json");
+  const stagedPath = (f: Fixture) => join(f.stagingDir, `${START}.json`);
+  const writeReady = (f: Fixture, text: string) => { writeFileSync(readyPath(f), text); chmodSync(readyPath(f), 0o600); };
+  const publish = (f: Fixture) => { copyFileSync(stagedPath(f), readyPath(f)); chmodSync(readyPath(f), 0o600); };
+  const relayRecord = (f: Fixture, over: Record<string, unknown> = {}) => ({
+    id: RELAY_SESSION, agent: "asi-review-risk", model: null,
+    location: { directory: `${f.root}/location` },
+    metadata: {
+      expectedSha256: sha256(USER_TEXT), relayOwner: "q178-reviewer-relay/v1",
+      relayGeneration: "a".repeat(32), invocationID: "b".repeat(32),
+    },
+    ...over,
+  });
+  const relayEvent = (over: Record<string, unknown> = {}) => ({
+    sessionID: RELAY_SESSION, agent: "asi-review-risk", model: effectiveModel("asi-review-risk"),
+    system: [{ type: "text", text: "inherited project instructions" }],
+    messages: [{ role: "user", content: [{ type: "text", text: USER_TEXT }] }],
+    ...over,
+  });
+  /** The shared arm helper selects by session ID: warm-up records for the marker, relay records for normal events. */
+  const zSession = (f: Fixture) => (id: string) => (id === WARMUP_SESSION ? warmupRecord() : relayRecord(f));
+  /** REFUSAL ROWS ONLY: no decision, no in-place system replacement, and the row's own sentence. */
+  const expectRefusal = async (armed: any, event: any, cause: RegExp) => {
+    const before = JSON.stringify(event.system);
+    const result = await runEvent(armed.callback, event);
+    expect(result.message).not.toBeNull();
+    expect(result.message).toMatch(cause);
+    expect(result.decision).toBeNull();
+    expect(JSON.stringify(event.system)).toBe(before);
+    return result;
+  };
+
+  test("N1: a valid risk review under a fresh exact record is ACCEPTED and replaces the inherited system", async () => {
+    const leaf = await loadLeaf();
+    const f = warmupRoot("n1");
+    const armed = await arm(f, { session: zSession(f) });
+    expect(armed.failure).toBeNull();
+    expect(await runCallback(armed.callback, markerEvent())).toBe("reviewer isolation stopped: launcher warm-up");
+    publish(f);
+    const event = relayEvent();
+    const result = await runEvent(armed.callback, event);
+    // The acceptance row: do NOT also assert "no acceptance" here.
+    expect(result.message).toBeNull();
+    expect(result.decision).not.toBeNull();
+    expect(result.decision.system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
+    expect(event.system).toEqual([{ type: "text", text: leaf.TRANSPORT_ISOLATION_SYSTEM }]);
+    expect(result.decision.agent).toBe("asi-review-risk");
+  });
+
+  test("N2: cold absence - no record ever published refuses by name", async () => {
+    const f = warmupRoot("n2");
+    const armed = await arm(f, { session: zSession(f) });
+    expect(armed.failure).toBeNull();
+    expect(existsSync(readyPath(f))).toBe(false); // positive control: the record really is absent
+    await expectRefusal(armed, relayEvent(), /no readiness record is published/);
+    expect(stagedOf(f)).toEqual([]);
+  });
+
+  test("N3: a stale start ID or manifest digest refuses, naming the generation", async () => {
+    const f = warmupRoot("n3");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    const good = JSON.parse(readFileSync(stagedPath(f), "utf8"));
+    // A fresh valid event is the base for BOTH faults; each changes exactly one generation field.
+    writeReady(f, JSON.stringify({ ...good, startID: "c".repeat(32) }));
+    await expectRefusal(armed, relayEvent(), /names a different generation start ID/);
+    writeReady(f, JSON.stringify({ ...good, manifestSha256: "f".repeat(64) }));
+    await expectRefusal(armed, relayEvent(), /names a different manifest digest/);
+  });
+
+  test("N4: a symlink at ready.json refuses and is never followed", async () => {
+    const f = warmupRoot("n4");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    unlinkSync(readyPath(f));
+    symlinkSync(stagedPath(f), readyPath(f));
+    expect(lstatSync(readyPath(f)).isSymbolicLink()).toBe(true); // positive control: the planted entry is a symlink
+    await expectRefusal(armed, relayEvent(), /is a symlink \(refused, never followed\)/);
+  });
+
+  test("N5: a 0644 record and a non-0700 readiness directory each refuse with their own sentence", async () => {
+    const f = warmupRoot("n5");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    chmodSync(readyPath(f), 0o644);
+    await expectRefusal(armed, relayEvent(), /not exactly mode 0600/);
+    chmodSync(readyPath(f), 0o600);
+    chmodSync(f.readinessDir, 0o755);
+    await expectRefusal(armed, relayEvent(), /not exactly mode 0700/);
+    chmodSync(f.readinessDir, 0o700);
+  });
+
+  test("N6: a second hard link refuses by its link count", async () => {
+    const f = warmupRoot("n6");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    linkSync(readyPath(f), join(f.readinessDir, "ready-second.json"));
+    expect(lstatSync(readyPath(f)).nlink).toBe(2); // positive control: the count really changed
+    await expectRefusal(armed, relayEvent(), /carries 2 links/);
+  });
+
+  test("N7: chain validation is AT USE - the first call accepts, a changed readiness directory refuses the second", async () => {
+    const f = warmupRoot("n7");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    const first = await runEvent(armed.callback, relayEvent());
+    expect(first.message).toBeNull(); // control: the same fixture accepts before the chain changes
+    expect(first.decision).not.toBeNull();
+    // The readiness reader does not receive the staging `afterDirectoryIdentity` seam and no production seam is added.
+    // The observable chain check is the directory's revalidation at each use: a real 0700 -> 0755 drift is refused.
+    chmodSync(f.readinessDir, 0o755);
+    await expectRefusal(armed, relayEvent(), /not exactly mode 0700/);
+    chmodSync(f.readinessDir, 0o700);
+  });
+
+  test("N8: wrong bytes, an extra key, truncation, growth past the bound and a FIFO each refuse separately", async () => {
+    const f = warmupRoot("n8");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    const good = readFileSync(stagedPath(f), "utf8");
+    const parsed = JSON.parse(good);
+    // Wrong bytes: a valid record with one changed value fails the exact-staged-bytes comparison.
+    writeReady(f, JSON.stringify({ ...parsed, configSha256: "a".repeat(64) }));
+    await expectRefusal(armed, relayEvent(), /differs from the exact staged bytes for this generation/);
+    // B2: a trailing newline is JSON whitespace, so EVERY parsed value is identical and only the raw bytes differ. A
+    // parsed-value comparison would accept this record; only the exact-byte comparison refuses it (r9:338-340).
+    writeReady(f, good + "\n");
+    await expectRefusal(armed, relayEvent(), /differs from the exact staged bytes for this generation/);
+    // An extra top-level key fails the closed v1 key set.
+    writeReady(f, JSON.stringify({ ...parsed, extra: 1 }));
+    await expectRefusal(armed, relayEvent(), /exact v1 key set/);
+    // Truncated bytes fail before any generation comparison.
+    writeReady(f, good.slice(0, 40));
+    await expectRefusal(armed, relayEvent(), /not valid JSON/);
+    // A FIFO at the name is refused before a byte is read.
+    unlinkSync(readyPath(f));
+    expect(run(["mkfifo", readyPath(f)]).code).toBe(0);
+    await expectRefusal(armed, relayEvent(), /not a regular file \(refused before any read\)/);
+    unlinkSync(readyPath(f));
+    // "Grown after stat" needs an in-call drift seam the shipped reader does not expose; this is a CONTROL, not a RED
+    // row. The observable size guard refuses an over-bound record before it is decoded.
+    writeReady(f, good + "\n" + "x".repeat(70000));
+    await expectRefusal(armed, relayEvent(), /outside the accepted size bound/);
+  });
+
+  test("N9: absent, invalid and bound-session binding records each refuse", async () => {
+    const f = warmupRoot("n9");
+    let published = false;
+    const armed = await arm(f, {
+      session: (id) => published
+        ? relayRecord(f, id === WARMUP_SESSION ? { id: WARMUP_SESSION } : {})
+        : warmupRecord(),
+    });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    published = true;
+    // Absent binding.
+    rmSync(f.bindingPath);
+    await expectRefusal(armed, relayEvent(), /warm-up binding record is unreadable/);
+    // Invalid (partial) binding.
+    writeFileSync(f.bindingPath, JSON.stringify({ schemaVersion: 1, startID: START }));
+    chmodSync(f.bindingPath, 0o600);
+    await expectRefusal(armed, relayEvent(), /warm-up binding record does not carry the exact v1 key set/);
+    // Restore the exact binding; the bound warm-up session still cannot reach normal inference.
+    writeFileSync(f.bindingPath, JSON.stringify({ schemaVersion: 1, startID: START, manifestSha256: f.manifestSha256, sessionID: WARMUP_SESSION }) + "\n");
+    chmodSync(f.bindingPath, 0o600);
+    await expectRefusal(armed, relayEvent({ sessionID: WARMUP_SESSION }), /bound warm-up session cannot reach normal inference/);
+  });
+
+  test("N10: CONTROL - a wrong or missing LIVE ctx.location refuses on the normal path too", async () => {
+    // CONTROL, not RED: base already refuses this event at the warm-up branch's own live-location check. The row exists to
+    // prove the NEW normal path preserves that boundary rather than to demonstrate new behaviour.
+    const wrong = warmupRoot("n10-wrong");
+    const armedWrong = await arm(wrong, { session: zSession(wrong), location: "/home/owner/project" });
+    expect(armedWrong.failure).toBeNull();
+    await expectRefusal(armedWrong, relayEvent(), /live context location is not the fixed reviewer location/);
+    const missing = warmupRoot("n10-missing");
+    const armedMissing = await arm(missing, { session: zSession(missing), noLocation: true });
+    expect(armedMissing.failure).toBeNull();
+    await expectRefusal(armedMissing, relayEvent(), /live context location is not the fixed reviewer location/);
+  });
+
+  test("N11: readiness removed while the session lookup or the config read is pending still refuses (B1 checkpoint)", async () => {
+    // Session-pending: delete before resolving the session callback.
+    const fs1 = warmupRoot("n11-session");
+    let published1 = false;
+    const armed1 = await arm(fs1, {
+      session: () => {
+        if (published1) { try { unlinkSync(readyPath(fs1)); } catch { /* already absent */ } }
+        return published1 ? relayRecord(fs1) : warmupRecord();
+      },
+    });
+    await runCallback(armed1.callback, markerEvent());
+    publish(fs1);
+    published1 = true;
+    await expectRefusal(armed1, relayEvent(), /no readiness record is published/);
+
+    // Config-read-pending (B1): readiness must disappear WHILE the guard is suspended inside its LAST await. The shipped
+    // reader is synchronous, so this fixture rewrites ONLY the guard-facing reader into an awaitable one under test
+    // control; the manifest digests are recomputed over the mutated bytes, so arming is unaffected. The mutation touches
+    // only `readConfigBytes` — the measured init uses `readConfigRaw()` directly and is unchanged.
+    const fs2 = warmupRoot("n11-config", {
+      sources: {
+        entry: (text) => text.replace(
+          "const readConfigBytes = (): string => decodeStrictUtf8(readConfigRaw());",
+          "const readConfigBytes = async (): Promise<string> => { const g = globalThis as any; g.__q178ConfigEntered?.(); await g.__q178ConfigGate; return decodeStrictUtf8(readConfigRaw()); };",
+        ),
+      },
+    });
+    expect(readFileSync(join(fs2.armDir, "reviewer-server-isolation.ts"), "utf8")).toContain("__q178ConfigGate"); // the mutation really landed
+    let published2 = false;
+    const armed2 = await arm(fs2, { session: () => (published2 ? relayRecord(fs2) : warmupRecord()) });
+    expect(armed2.failure).toBeNull();
+    await runCallback(armed2.callback, markerEvent());
+    publish(fs2);
+    published2 = true;
+    try {
+      let entered!: () => void;
+      const atConfigRead = new Promise<void>((resolve) => { entered = resolve; });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      (globalThis as any).__q178ConfigEntered = entered;
+      (globalThis as any).__q178ConfigGate = gate;
+      const pending = runEvent(armed2.callback, relayEvent());
+      await atConfigRead; // the guard is now suspended INSIDE the config read, after the session lookup returned
+      // Control: the record was still published at the instant the last await began, so the deletion below is the only cause.
+      expect(existsSync(readyPath(fs2))).toBe(true);
+      unlinkSync(readyPath(fs2)); // readiness disappears while the last await is pending
+      release();
+      const result = await pending;
+      expect(result.message).toMatch(/no readiness record is published/);
+      expect(result.decision).toBeNull();
+    } finally {
+      delete (globalThis as any).__q178ConfigEntered;
+      delete (globalThis as any).__q178ConfigGate;
+    }
+  });
+
+  test("N12: deletion after a first accepted event makes the second event refuse with absence", async () => {
+    const f = warmupRoot("n12");
+    let published = false;
+    let normalCalls = 0;
+    const armed = await arm(f, {
+      session: () => {
+        if (!published) return warmupRecord();
+        normalCalls += 1;
+        if (normalCalls > 1) { try { unlinkSync(readyPath(f)); } catch { /* already absent */ } }
+        return relayRecord(f);
+      },
+    });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    published = true;
+    const first = await runEvent(armed.callback, relayEvent());
+    expect(first.message).toBeNull(); // control: the first event really was accepted
+    expect(first.decision).not.toBeNull();
+    await expectRefusal(armed, relayEvent(), /no readiness record is published/);
+  });
+
+  test("N13: REGRESSION CONTROL - refusals return no decision, so no model/provider call can follow", async () => {
+    const f = warmupRoot("n13");
+    const armed = await arm(f, { session: zSession(f) });
+    expect(armed.failure).toBeNull();
+    // This fixture exposes no model/provider surface: the callback is the ONLY route to a decision. A refusal throws,
+    // so downstream inference is never reached. Nothing is claimed as RED by this row.
+    const event = relayEvent();
+    const result = await runEvent(armed.callback, event);
+    expect(result.message).toMatch(/no readiness record is published/);
+    expect(result.decision).toBeNull();
+    expect(event.system).toEqual([{ type: "text", text: "inherited project instructions" }]);
+  });
+
+  test("N14: the W5 and W6d controls stay; routing is marker-only, never by agent name", () => {
+    const source = readFileSync(ENTRY, "utf8");
+    expect(source).not.toMatch(/event\.agent === WARMUP_AGENT/);
+    expect(source).toMatch(/part\.text === WARMUP_MARKER/);
+    const suite = readFileSync(join(ROOT, "broker/tests/v2-reviewer-server.test.ts"), "utf8");
+    expect(suite).toMatch(/W5: a marker altered by one byte/);
+    expect(suite).toMatch(/W6d: all PRE-READINESS traffic is refused explicitly/);
   });
 });
 

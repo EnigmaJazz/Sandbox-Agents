@@ -51,16 +51,17 @@
  */
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import {
+  type ContextDecision, type ReadinessVerdict,
   buildReadinessRecord, createIsolationGuard, hasAbsentParent, isExactDenyOnlyPolicy, loadReviewerConfig, matchesWarmupIdentity, measuredReadinessBody,
   parseWarmupBindingRecord, REVIEWER_ENV_CONFIG, REVIEWER_ENV_MANIFEST_SHA256, REVIEWER_ENV_START_ID, REVIEWER_ENV_VERSION,
-  REVIEWER_ENV_ROOT, REVIEWER_ENV_LOCATION, REVIEWER_REQUIRED_AGENTS, sha256Hex, TOOL_REFUSAL, WARMUP_AGENT, WARMUP_MARKER,
+  REVIEWER_ENV_ROOT, REVIEWER_ENV_LOCATION, REVIEWER_REQUIRED_AGENTS, sha256Hex, TOOL_REFUSAL, validateReadinessRecord, WARMUP_AGENT, WARMUP_MARKER,
 } from "./lib/reviewer-isolation-policy.ts";
 
 interface V2IsolationContext {
   location?: { directory?: string };
   session: {
     get(input: { sessionID: string }): Promise<unknown>;
-    hook(name: "context", fn: (event: any) => Promise<never>): Promise<unknown>;
+    hook(name: "context", fn: (event: any) => Promise<never | ContextDecision>): Promise<unknown>;
   };
   tool: { hook(name: "execute.before", fn: (event: unknown) => Promise<never>): Promise<unknown> };
 }
@@ -70,6 +71,7 @@ const STOP_REFUSAL = "reviewer isolation stopped: launcher warm-up";
 const MANIFEST_RELATIVE = "control/q178-reviewer-manifest-v1.json";
 const BINDING_RELATIVE = "control/warmup";
 const STAGING_RELATIVE = "readiness-staging";
+const READINESS_RELATIVE = "readiness";
 const PLUGINS = ["reviewer-server-isolation.ts", "lib/reviewer-isolation-policy.ts"];
 const READ_BOUND = 65536;
 const BINDING_BOUND = 4096;
@@ -366,11 +368,11 @@ function soleUserText(messages: unknown): string | null {
 }
 
 /**
- * A warm-up ATTEMPT, never an acceptance: the reserved marker appears as a text part anywhere, or the event names the
- * configured warm-up agent. Such an event is judged by the stop branch only and can never fall through to acceptance.
+ * A warm-up ATTEMPT is selected ONLY by the reserved marker text. S2A-5 (r3 B2): the configured warm-up agent is
+ * `asi-review-risk`, one of the six ordinary reviewer identities, so selecting by agent name would route a valid risk
+ * review into the stop branch. The marker is the one selector, and a marker event never falls through to acceptance.
  */
 function warmupAttempt(event: Record<string, unknown>): boolean {
-  if (event.agent === WARMUP_AGENT) return true;
   if (!Array.isArray(event.messages)) return false;
   return event.messages.some((message) => {
     const content = isRecord(message) ? message.content : undefined;
@@ -416,19 +418,29 @@ export default {
     /** The same bytes, decoded with FATAL UTF-8 for the structured checks (malformed encoding is a refusal). */
     const readConfigBytes = (): string => decodeStrictUtf8(readConfigRaw());
 
-    /** The context hook: deny-only until `armed`, then either the ONE warm-up stop or an explicit refusal. */
-    const contextHook = async (event: any): Promise<never> => {
+    // S2A-5: the normal-path readiness supplier is installed after measured arming. The guard receives a stable
+    // delegate, so an early callback (before arming) still refuses through the deny-only state check below.
+    let readinessSupplier: (sessionID: string) => ReadinessVerdict = () => ({
+      ok: false, refusal: "the readiness record cannot be read before the measured init validation",
+    });
+
+    /** The context hook: deny-only until `armed`, then either the normal relay path or the ONE warm-up stop. */
+    const contextHook = async (event: any): Promise<never | ContextDecision> => {
       const state = armed;
       if (state === null) throw refuse("the entry is deny-only: its measured init validation has not passed");
       if (!isRecord(event)) throw refuse("malformed context event");
-      if (!warmupAttempt(event)) {
-        throw refuse("pre-readiness traffic is refused: no readiness record is published (this entry stages the warm-up only)");
-      }
 
-      // 1. The fixed canonical reviewer location, taken from the live context.
+      // S2A-5 (r3 B3): the LIVE location is checked on every path, before either branch runs. The leaf checks the
+      // PERSISTED location; this is the live `ctx.location.directory`, refused identically when missing or wrong.
       const directory = isRecord(ctx.location) ? ctx.location.directory : undefined;
       if (typeof directory !== "string" || directory !== state.location) {
         throw refuse("the live context location is not the fixed reviewer location");
+      }
+
+      if (!warmupAttempt(event)) {
+        // S2A-5 (D1/D4): the normal path. The guard's own synchronous readiness gate runs inside `context()`, after
+        // the last await; the entry only supplies it.
+        return guard.context(event);
       }
 
       // 2. The launcher-bound session, read from the persisted record.
@@ -497,18 +509,22 @@ export default {
       throw new Error(TOOL_REFUSAL);
     };
 
+    // S2A-5: the guard is constructed BEFORE registration so the context callback can close over it. `armed` is still
+    // null here, so an early callback refuses through the deny-only state check, never through the normal path.
+    const guard = createIsolationGuard({
+      pluginDirectory,
+      env: environment,
+      session: async (sessionID: string) => await ctx.session.get({ sessionID }),
+      readReviewerConfig: readConfigBytes,
+      readiness: (sessionID) => readinessSupplier(sessionID),
+    });
+
     // DENY-ONLY START: the context guard first, the blanket veto second, while `armed` is still null. A rejection throws
     // out of `setup`, and a context callback already registered stays deny-only.
     await ctx.session.hook("context", contextHook);
     await ctx.tool.hook("execute.before", toolHook);
 
     // Both registrations completed. Only now does the measured init validation run, and only its full pass arms.
-    const guard = createIsolationGuard({
-      pluginDirectory,
-      env: environment,
-      session: async (sessionID: string) => await ctx.session.get({ sessionID }),
-      readReviewerConfig: readConfigBytes,
-    });
     if (!guard.armed) throw refuse(`the isolation guard is not armed${guard.armingRefusal ? ` (${guard.armingRefusal})` : ""}`);
 
     const startID = environment[REVIEWER_ENV_START_ID];
@@ -607,6 +623,82 @@ export default {
       stagingSegments: STAGING_RELATIVE.split("/"),
       plugins: manifestPlugins,
     };
+
+    /**
+     * S2A-5 (D2): the fixed readiness record is checked AT USE, on every call, with no cache. Chain and mode are
+     * revalidated, the leaf is opened non-blocking and no-follow, the descriptor is checked before any byte, the chain
+     * identity is rechecked, the bytes are read to EOF at exactly the stat size, and the record must be byte-identical
+     * to what this generation's staged encoder produces.
+     */
+    const readinessVerdict = (sessionID: string): ReadinessVerdict => {
+      const state = armed;
+      if (state === null) return { ok: false, refusal: "the readiness record cannot be read before the measured init validation" };
+      let fd: number | undefined;
+      try {
+        const chain = requireTrustedDirectoryChain(state.root, [READINESS_RELATIVE]);
+        const directory = chain[chain.length - 1]!.directory;
+        try {
+          fd = openSync(`${directory}/ready.json`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT") return { ok: false, refusal: "no readiness record is published" };
+          if (code === "ELOOP") return { ok: false, refusal: "the readiness record is a symlink (refused, never followed)" };
+          return { ok: false, refusal: "the readiness record could not be opened" };
+        }
+        const stat = fstatSync(fd);
+        const mode = stat.mode & 0o7777;
+        if (!stat.isFile()) return { ok: false, refusal: "the readiness record is not a regular file (refused before any read)" };
+        if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return { ok: false, refusal: "the readiness record is not owned by this process (refused before any read)" };
+        if (mode !== 0o600) return { ok: false, refusal: `the readiness record is not exactly mode 0600 (found 0${mode.toString(8)}), refused before any read` };
+        if (stat.nlink !== 1) return { ok: false, refusal: `the readiness record carries ${stat.nlink} links (refused, expected exactly 1)` };
+        if (stat.size <= 0 || stat.size > READ_BOUND) return { ok: false, refusal: "the readiness record is outside the accepted size bound" };
+        requireSameChain(chain);
+        // The extra byte is only an overflow probe: EOF is a 0-return at exactly st_size, never a full buffer.
+        const buffer = Buffer.alloc(stat.size + 1);
+        let total = 0;
+        for (;;) {
+          const got = readSync(fd, buffer, total, stat.size + 1 - total, total);
+          if (got === 0) break;
+          total += got;
+        }
+        if (total !== stat.size) return { ok: false, refusal: "the readiness record is not exactly the recorded size (short or grown)" };
+        const bytes = buffer.subarray(0, total);
+        let text: string;
+        try { text = decodeStrictUtf8(bytes); } catch { return { ok: false, refusal: "the readiness record is not valid UTF-8" }; }
+        const validated = validateReadinessRecord(text, state.contract);
+        if (typeof validated === "string") return { ok: false, refusal: validated };
+        if (validated.startID !== state.startID) return { ok: false, refusal: "the readiness record names a different generation start ID" };
+        if (validated.manifestSha256 !== state.manifestSha256) return { ok: false, refusal: "the readiness record names a different manifest digest" };
+        const rebuilt = buildReadinessRecord(
+          { startID: state.startID, manifestSha256: state.manifestSha256, opencodeVersion: state.opencodeVersion },
+          state.body,
+          state.contract,
+        );
+        if (typeof rebuilt === "string") return { ok: false, refusal: rebuilt };
+        const expected = Buffer.from(JSON.stringify(rebuilt), "utf8");
+        if (Buffer.compare(expected, bytes) !== 0) return { ok: false, refusal: "the readiness record differs from the exact staged bytes for this generation" };
+        // S2A-5 (D4): the bound warm-up session is refused on the normal path, and an absent or invalid binding refuses
+        // outright rather than degrading into "no bound session, therefore allow".
+        let bindingText: string;
+        try {
+          bindingText = decodeStrictUtf8(readBoundedInDirectory(state.root, state.bindingSegments, `${state.startID}.binding.json`, BINDING_BOUND, { private: true }, {}));
+        } catch {
+          return { ok: false, refusal: "the warm-up binding record is unreadable" };
+        }
+        const binding = parseWarmupBindingRecord(bindingText);
+        if (typeof binding === "string") return { ok: false, refusal: binding };
+        if (binding.startID !== state.startID) return { ok: false, refusal: "the warm-up binding start ID differs from this generation" };
+        if (binding.manifestSha256 !== state.manifestSha256) return { ok: false, refusal: "the warm-up binding manifest digest differs from this generation" };
+        if (binding.sessionID === sessionID) return { ok: false, refusal: "the bound warm-up session cannot reach normal inference" };
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, refusal: (error as Error).message || "the readiness record could not be checked" };
+      } finally {
+        if (fd !== undefined) { try { closeSync(fd); } catch { /* the descriptor is already unusable */ } }
+      }
+    };
+    readinessSupplier = readinessVerdict;
+
     console.log("[reviewer-isolation] armed=true");
   },
 };

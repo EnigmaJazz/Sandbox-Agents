@@ -957,8 +957,8 @@ for (const relative of pinnedPlugins) {
 // THESE two files only and is not a general closure proof: a later change to either reviewed file must update this pin
 // in the same commit.
 const pinnedSourceSha256 = {
-  "lib/reviewer-isolation-policy.ts": "90f90785795f72704add283205814a5028b19494f39ea10d4a206eebb1633bb0",
-  "reviewer-server-isolation.ts": "c89ef43eafc23a41fb6305aabbb27439ab6b0d5d99f8b4bacfca74abae3021aa",
+  "lib/reviewer-isolation-policy.ts": "7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b",
+  "reviewer-server-isolation.ts": "6276299837ef57bef4fece5cb34e5c0b2e06f4b1801dcd7aa6ca296256d78bef",
 };
 for (const relative of pinnedPlugins) {
   if (digest(path.join(pluginsDir, relative)) !== pinnedSourceSha256[relative]) fail("the installed source of " + relative + " is not the independently pinned reviewed bytes");
@@ -1411,8 +1411,8 @@ validate_plan() {
     for entry in "${PLAN[@]}"; do
       IFS='|' read -r _root _src _dest <<<"$entry"
       case "${_dest##*/}" in
-        reviewer-server-isolation.ts) _pinned="c89ef43eafc23a41fb6305aabbb27439ab6b0d5d99f8b4bacfca74abae3021aa" ;;
-        reviewer-isolation-policy.ts) _pinned="90f90785795f72704add283205814a5028b19494f39ea10d4a206eebb1633bb0" ;;
+        reviewer-server-isolation.ts) _pinned="6276299837ef57bef4fece5cb34e5c0b2e06f4b1801dcd7aa6ca296256d78bef" ;;
+        reviewer-isolation-policy.ts) _pinned="7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b" ;;
         *) continue ;;
       esac
       _actual="$(sha256sum -- "$_src")" || { log "error: could not hash the reviewer source $_src" >&2; exit 1; }

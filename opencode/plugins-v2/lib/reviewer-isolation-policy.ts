@@ -220,6 +220,12 @@ export interface ContextDecision {
   invocationID: string;
 }
 
+/**
+ * S2A-5: the synchronous verdict the normal relay path must supply. Exactly one of the two shapes: `ok: true` accepts,
+ * `ok: false` carries a fixed refusal sentence. There is no third "skip" outcome, so an absent check is never silent.
+ */
+export type ReadinessVerdict = { ok: true } | { ok: false; refusal: string };
+
 export interface IsolationGuardOptions {
   /** The directory V2 loaded this plugin from. REQUIRED: a missing path is a refusal, never a default. */
   pluginDirectory?: string;
@@ -234,6 +240,12 @@ export interface IsolationGuardOptions {
    * canonical-form check and the launcher's `realpath` validation is the enforcement point for symlinked roots.
    */
   realpath?: (path: string) => string;
+  /**
+   * S2A-5: the synchronous readiness gate. Called inside `context()` AFTER the last await (the config read) and
+   * BEFORE the binding update and the system replacement, with the guard's own validated session ID. A guard with no
+   * gate refuses every event: an absent check is never "no gate".
+   */
+  readiness?: (sessionID: string) => ReadinessVerdict;
 }
 
 export interface IsolationGuard {
@@ -518,6 +530,7 @@ export function createIsolationGuard(options: IsolationGuardOptions = {}): Isola
   const armed = armingRefusal === null;
   const fixedLocation = location;
   const readConfig = options.readReviewerConfig;
+  const readiness = options.readiness;
   // One binding per session: the first accepted input fixes it — the relay metadata AND the reviewer identity — and a
   // later event that changes either part refuses.
   const bound = new Map<
@@ -583,6 +596,16 @@ export function createIsolationGuard(options: IsolationGuardOptions = {}): Isola
       const text = soleUserText(event.messages);
       if (text === null) throw refuse("exactly one user message with exactly one text part is required");
       if (sha256(text) !== metadata.expectedSha256) throw refuse("the user input does not match expectedSha256");
+
+      // S2A-5 (D1): the readiness gate is the LAST check before any acceptance state changes, and it is synchronous:
+      // the last await above is the config read, so no record or binding can change between this verdict and the
+      // binding freeze and system replacement below. A missing gate refuses rather than skipping.
+      if (typeof readiness !== "function") throw refuse("the normal relay path supplies no readiness check");
+      const verdict = readiness(sessionID);
+      if (!isRecord(verdict) || verdict.ok !== true) {
+        const detail = isRecord(verdict) && typeof verdict.refusal === "string" ? verdict.refusal : "the readiness check returned no verdict";
+        throw refuse(detail);
+      }
 
       // C1-3 (r4:141-146): the accepted binding freezes the reviewer IDENTITY as well as the relay metadata, so a later
       // event for the same session cannot arrive under a different — individually valid — agent/model/variant.
