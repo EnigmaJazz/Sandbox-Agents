@@ -23,16 +23,20 @@
  *
  * P2 (read half) exposes them as broker operations: chainCreate / chainAttach
  * (orchestrator mutations), chainStatus (host read) and stageList / stageShow
- * (stage-review role only; they read the stage refs, never a session result
- * ref, which can move ahead of the pinned stage).
+ * (stage-review role only, and for `gentle-orchestrator` only, a broker-derived
+ * read-only orchestrator identity, for these two reads; they read the stage
+ * refs, never a session result ref, which can move ahead of the pinned stage).
+ * The content diff is attached only for the broker-bound stage-review identity.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { buildChangedPathsArgv, buildCheckArgv, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
+import { buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
+import { isStageReviewAgent } from "./role-policy.ts";
+import { buildStagePatchArgv, stripBinaryBodies } from "./sandbox-result.ts";
 import { removeCreatedReviewClone } from "./review-clone.ts";
 import {
   assessmentTier,
@@ -174,7 +178,14 @@ function loadChain(ctx: OpContext, id: string): ChainRecord {
 /** The chain's project repository, as a git argv runner (GIT_DIR pinned like the other snapshot code). */
 function gitFor(ctx: OpContext, chain: ChainRecord) {
   const repoDir = projectDirFor(ctx, chain.projectID);
-  return (argv: string[]) => ctx.git.spawn(argv, { env: { GIT_DIR: gitDirFor(repoDir) }, cwd: repoDir, timeoutMs: 60_000 });
+  return (argv: string[], options?: { maxOutputBytes?: number }) =>
+    ctx.git.spawn(argv, {
+      env: { GIT_DIR: gitDirFor(repoDir) },
+      cwd: repoDir,
+      timeoutMs: 60_000,
+      // Existing callers pass no cap and keep their current spawn options.
+      ...(options?.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
+    });
 }
 type Git = ReturnType<typeof gitFor>;
 
@@ -624,12 +635,61 @@ export async function stageList(ctx: OpContext, id: string): Promise<{ chain: Ch
   return { chain, stages: stages.map(boundedStageView) };
 }
 
-export async function stageShow(ctx: OpContext, id: string, n: unknown): Promise<{ chain: ChainRecord; stage: StageStatus }> {
+/** Reviewer-facing cap for one stage's content diff; a capped tail makes the stage undecidable. */
+export const STAGE_DIFF_MAX_BYTES = 64 * 1024;
+/** Raw read allowance ABOVE the review cap: redaction may shrink the patch below the review cap. */
+export const STAGE_DIFF_RAW_MAX_BYTES = 4 * STAGE_DIFF_MAX_BYTES;
+
+export interface StageDiff {
+  text: string;
+  truncated: boolean;
+  /** True when a hunk (binary or Git binary patch) cannot be shown to the reviewer. */
+  opaque: boolean;
+  maxBytes: number;
+}
+
+export interface StageShowResult {
+  chain: ChainRecord;
+  stage: StageStatus;
+  /** Absent for a BUILDING stage, and for every caller that did not ask for it. */
+  diff?: StageDiff;
+}
+
+/**
+ * The pinned `baseline..result` patch. The spawn drains stdout past the raw cap, so a large
+ * diff can never block git. Retain up to `STAGE_DIFF_RAW_MAX_BYTES`, strip encoded binary
+ * bodies, redact the retained text, then apply the reviewer cap with `capAndRedactWithFlag`,
+ * whose flag distinguishes a dropped tail from an exactly-at-cap result. An opaque or
+ * undecodable hunk is reported, never silently summarised: an undecodable patch lost bytes,
+ * so it is not decision-grade and both decisions must refuse it.
+ */
+async function readStageDiff(git: Git, baseline: string, result: string): Promise<StageDiff> {
+  const r = await git(buildStagePatchArgv(baseline, result), { maxOutputBytes: STAGE_DIFF_RAW_MAX_BYTES });
+  if (r.status !== 0 || r.timedOut) throw new StateError(`cannot read the diff of stage ${baseline}..${result}`);
+  // Detect opacity on the raw bytes: the marker replaces the GIT binary patch line below.
+  const opaque = r.stdout
+    .split("\n")
+    .some((line) => line.startsWith("GIT binary patch") || /^Binary files .* differ$/.test(line));
+  // Strip BEFORE redaction and the cap: a dropped body must not inflate the size.
+  const stripped = stripBinaryBodies(r.stdout);
+  const redacted = redact(stripped);
+  const capped = capAndRedactWithFlag(redacted, STAGE_DIFF_MAX_BYTES);
+  return {
+    text: capped.text,
+    truncated: r.outputTruncated === true || capped.truncated || r.stdoutLossy === true,
+    opaque,
+    maxBytes: STAGE_DIFF_MAX_BYTES,
+  };
+}
+
+export async function stageShow(ctx: OpContext, id: string, n: unknown, options?: { diff?: boolean }): Promise<StageShowResult> {
   if (typeof n !== "number" || !Number.isInteger(n) || n < 1) throw new ValidationError("n must be a positive integer");
-  const { chain, stages } = await chainStages(ctx, id);
+  const { chain, git, stages } = await chainStages(ctx, id);
   const stage = stages.find((s) => s.n === n);
   if (!stage) throw new StateError(`chain ${id} has no stage ${n}`);
-  return { chain, stage: boundedStageView(stage) };
+  // A BUILDING stage has no pinned result, hence no delta; three-argument callers keep their exact shape.
+  const diff = options?.diff === true && stage.result !== undefined ? await readStageDiff(git, stage.baseline, stage.result) : undefined;
+  return { chain, stage: boundedStageView(stage), ...(diff === undefined ? {} : { diff }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +705,22 @@ type Decider = { sessionID: string; agent: string };
 function assertViewComplete(stage: StageStatus): void {
   if (viewTruncated(stage)) {
     throw new StateError(`stage ${stage.n} changes more than the reviewer can be shown (over ${VIEW_PATHS_MAX} paths or a name over ${VIEW_PATH_CHARS_MAX} characters) and cannot be shown to the reviewer in full; reject it and rebuild it smaller`);
+  }
+}
+
+/**
+ * A stage whose pinned content diff does not fit the reviewer's cap can be rejected, but never
+ * approved or applied. Recomputed from the create-only stage refs at decision time, so neither a
+ * cached size nor a moved session ref can widen what the reviewer was shown.
+ */
+async function assertDiffComplete(ctx: OpContext, chain: ChainRecord, stage: StageStatus): Promise<void> {
+  if (!stage.result) return;
+  const diff = await readStageDiff(gitFor(ctx, chain), stage.baseline, stage.result);
+  if (diff.truncated) {
+    throw new StateError(`stage ${stage.n}'s content diff is larger than the reviewer can be shown (over ${STAGE_DIFF_MAX_BYTES} bytes); reject it and rebuild it smaller`);
+  }
+  if (diff.opaque) {
+    throw new StateError(`stage ${stage.n}'s content diff includes a binary or opaque change the reviewer cannot be shown; the stage cannot be approved or applied through the review path`);
   }
 }
 const NOTE_MAX = 4000;
@@ -722,8 +798,9 @@ async function assessStageForApproval(ctx: OpContext, chainID: string, n: number
 }
 
 export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string, unknown>) {
-  const { id, n, result, stage } = await decisionTarget(ctx, by, p);
+  const { id, n, result, chain, stage } = await decisionTarget(ctx, by, p);
   assertViewComplete(stage);
+  await assertDiffComplete(ctx, chain, stage);
   const confirmed = protectedConfirmed(p, stage);
   // Refuse a decided stage BEFORE any clone or assessment effect (identity = chain id + stage number only).
   // R3-001: the ONE exception is a legacy approval (no reviewed candidate): it is re-assessed and
@@ -789,6 +866,7 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
   if (ctx.git.runnerMode !== "real") throw new StateError("stage apply requires the real git runner");
   const { id, n, result, chain, stage, stages } = await decisionTarget(ctx, by, p);
   assertViewComplete(stage);
+  await assertDiffComplete(ctx, chain, stage);
   const attempt = attemptOf(stage);
   recordEvent(ctx, id, { n, event: "APPLYING", result, by, ...attemptField(stage) }, (events) => {
     const state = decidedState(events, n, attempt);
@@ -1013,7 +1091,10 @@ export function buildStageShowOp(ctx: OpContext): OpHandler {
   return async (req) => {
     authorizeHostDispatch(ctx, "stageShow", req.sessionID, req.agent);
     const p = payloadFor("stageShow", req.payload);
-    return stageShow(ctx, strictString(p.chainID, "chainID"), p.n);
+    // Only the broker-bound stage-review identity gets the content diff. The envelope's
+    // `agent` claim is caller-controlled and never decides what the reviewer may see.
+    const diff = isStageReviewAgent(ctx.store.get(req.sessionID)?.agent, ctx.config);
+    return stageShow(ctx, strictString(p.chainID, "chainID"), p.n, { diff });
   };
 }
 

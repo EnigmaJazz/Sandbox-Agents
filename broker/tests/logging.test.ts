@@ -5,7 +5,7 @@ import type { WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
-import { Logger } from "../src/logging.ts";
+import { Logger, redact } from "../src/logging.ts";
 import { buildMetricsOp, type OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 
@@ -15,6 +15,73 @@ async function closeLogger(logger: Logger, stream: WriteStream, root: string): P
   await closed;
   rmSync(root, { recursive: true, force: true });
 }
+
+describe("redact secret assignments", () => {
+  test("a colon assignment whose value contains = is fully redacted", () => {
+    expect(redact("password: hunter2=x")).toBe("password: REDACTED");
+    expect(redact("password: hunter2=x")).not.toContain("hunter2");
+  });
+
+  test("spacing and both quotes survive an assignment", () => {
+    expect(redact('password = "abc"')).toBe('password = "REDACTED"');
+  });
+
+  test("other assignment spellings keep their current behaviour", () => {
+    expect(redact("api-key: value")).toBe("api-key: REDACTED");
+    expect(redact("authorization: Bearer xyz")).toBe("authorization: REDACTED");
+    expect(redact("password=hunter2; target staging")).toBe("password=REDACTED target staging");
+  });
+
+  test("a plain line with no secret is returned unchanged", () => {
+    const plain = "a plain line with ordinary text and no assignments";
+    expect(redact(plain)).toBe(plain);
+  });
+});
+
+describe("redact bearer values", () => {
+  test("an authorization bearer value is fully redacted", () => {
+    const out = redact("authorization: Bearer xyz");
+    expect(out).toBe("authorization: REDACTED");
+    expect(out).not.toContain("xyz");
+    expect(out).toContain("authorization: ");
+  });
+
+  test("a capitalised authorization bearer value is fully redacted", () => {
+    const out = redact("Authorization: Bearer abc123");
+    expect(out).toBe("Authorization: REDACTED");
+    expect(out).not.toContain("abc123");
+  });
+
+  test("a quoted bearer assignment keeps balanced quotes", () => {
+    expect(redact('authorization: "Bearer xyz"')).toBe('authorization: "REDACTED"');
+  });
+
+  test("a lone bearer token loses the token and keeps the word", () => {
+    const out = redact("curl -H 'Bearer sk-999'");
+    expect(out).toBe("curl -H 'Bearer REDACTED'");
+    expect(out).not.toContain("sk-999");
+    expect(out).toContain("Bearer");
+  });
+
+  test("a bare token assignment is redacted as its own row", () => {
+    expect(redact("x token=abcdef123456")).toBe("x token=REDACTED");
+  });
+
+  test("redaction is idempotent for bearer and assignment cases", () => {
+    const samples = [
+      "authorization: Bearer xyz",
+      "Authorization: Bearer abc123",
+      'authorization: "Bearer xyz"',
+      "curl -H 'Bearer sk-999'",
+      "x token=abcdef123456",
+      "password: hunter2=x",
+    ];
+    for (const sample of samples) {
+      const once = redact(sample);
+      expect(redact(once), sample).toBe(once);
+    }
+  });
+});
 
 describe("Logger failure accounting", () => {
   test("counts a synchronous stream-write failure and emits one fallback", async () => {

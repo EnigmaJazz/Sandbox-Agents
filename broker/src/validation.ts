@@ -1020,7 +1020,7 @@ export const HOST_READ_OPERATIONS: readonly string[] = [
   "advisorList",
   "toolAdmission",
   "orcaReport",
-  // Staging chains: stageList/stageShow are further restricted to stageReviewAgents by authorizeHostDispatch.
+  // Staging chains: the two stage reads are restricted at dispatch (stage-review role, plus the read-only orchestrator's O4 grant); decisions stay reviewer-only.
   "chainStatus",
   "stageList",
   "stageShow",
@@ -1038,8 +1038,11 @@ export const STAGE_DECISION_OPERATIONS: readonly string[] = ["stageApprove", "st
  */
 export const GATE_ROUTER_OPERATIONS: readonly string[] = ["gateVerdictAuto"];
 
-/** Operations only a session bound to a `stageReviewAgents` name may call (deny by default). */
-export const STAGE_REVIEW_OPERATIONS: readonly string[] = ["stageList", "stageShow", ...STAGE_DECISION_OPERATIONS];
+/** The two stage reads also granted to the broker-derived read-only orchestrator identity (O4). */
+export const STAGE_ORCHESTRATOR_READ_OPERATIONS: readonly string[] = ["stageList", "stageShow"];
+
+/** Stage operations: the two reads (also admitted for the O4 orchestrator) plus reviewer-only decisions. One source of truth. */
+export const STAGE_REVIEW_OPERATIONS: readonly string[] = [...STAGE_ORCHESTRATOR_READ_OPERATIONS, ...STAGE_DECISION_OPERATIONS];
 
 /** Host mutation names; HOST_MUTATION_IDENTITY_OPERATIONS grants each identity its explicit subset. */
 export const HOST_MUTATION_OPERATIONS: readonly string[] = [

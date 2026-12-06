@@ -239,12 +239,16 @@ this repository already has:
    by default (`role-agents.jsonc`: `"task": { "*": "deny" }`) or uses an explicit allowlist
    (the orchestrator); the stage-review agent is in none of them.
 2. **No other agent has its tools.** `host_stage_*` are denied in the global permission
-   fragment and enabled only inside the stage-review agent's own block, whose `tools` map
-   starts from `"*": false`. The three decision tools are `ask` there.
-3. **The broker refuses everyone else.** A new `stageReviewAgents` allowlist in the broker
-   configuration, enforced like `readOnlyAgents` in `HostToolPolicy`: stage operations from any
-   other agent name are refused, and the stage-review agent is refused every worker operation.
-   The agent name comes from OpenCode's tool context (`ctx.agent`), not from the model.
+   fragment and enabled inside the stage-review agent's own block, whose `tools` map starts
+   from `"*": false`. The four decision tools (approve, reject, apply and reconcile) are `ask` there. Broker-side, the two reads
+   (`host_stage_list` / `host_stage_show`) are also allowed for the broker-derived
+   `gentle-orchestrator` identity named in `readOnlyAgents` (O4); decisions stay stage-review only.
+3. **The broker refuses everyone else except the O4 reads.** A `stageReviewAgents` allowlist in
+   the broker configuration, enforced like `readOnlyAgents` in `HostToolPolicy`: stage operations
+   from any other agent name are refused, and the stage-review agent is refused every worker
+   operation. The two reads are additionally admitted for `gentle-orchestrator` while it is
+   named in `readOnlyAgents` (O4); every decision stays stage-review only. The agent identity
+   comes from OpenCode's tool context (`ctx.agent`), not from the model.
 
 Explicit denial, not reliance on defaults (decided 2026-10-12): every other agent gets an
 explicit `"<stage-review agent>": "deny"` entry in its `permission.task`, including the
@@ -263,7 +267,10 @@ globally and grants them per agent as `allow` or `ask` (for example `general` an
 
 Further broker-side enforcement, because a permission prompt alone is a plugin-side control:
 
-- The three decision operations are accepted only from a session bound to the stage-review
+- The two reads (`host_stage_list` / `host_stage_show`) are also admitted for the broker-derived
+  `gentle-orchestrator` identity while it is named in `readOnlyAgents` (O4). The content diff is
+  attached only for the stage-review identity.
+- The four decision operations (approve, reject, apply and reconcile) are accepted only from a session bound to the stage-review
   role (`bindSessionAgent`, `role-policy.ts`), and never from a session that owns a worker in
   that chain. An agent cannot decide on its own stage.
 - Every decision names the stage's result commit. The broker refuses if it no longer matches,
@@ -337,7 +344,7 @@ All code is under S17 paths: test-first in `broker/tests/`, one work-unit commit
 |---|---|---|
 | P0 | This plan accepted; threat-model update; `odd/tasks/staging-chains.md` | Docs only. Spike: can native review run on a stage commit (needs a checked-out candidate; try a shared clone in the state directory, never a worktree in the project). Result decides the burst-time review design. |
 | P1 | Chain and stage records, refs, `chainCreate` / `chainStatus`, worker starts from the tip via the existing `snapshot.resultRef`, stage registered on finish | Broker derives baselines. No apply change yet. |
-| P2 | Stage-review role, the `stageReviewAgents` allowlist and its broker policy; global deny of `host_stage_*`; `host_stage_list/show/approve/reject/apply` tools with `ask` on the three decisions; the stage-review agent definition and prompt; in-order apply reusing the existing apply path; read-only `sandboxctl stages` | First point where the user can work in bursts. Touches `opencode/plugins/**`, `opencode/config-fragments/**` and both installer parity lists. Includes the handover to workflow_optimisation for the task-deny override and its verifier checks. |
+| P2 | Stage-review role, the `stageReviewAgents` allowlist and its broker policy; global deny of `host_stage_*`; `host_stage_list/show/approve/reject/apply/reconcile` tools with `ask` on the four decisions (approve, reject, apply and reconcile); the stage-review agent definition and prompt; in-order apply reusing the existing apply path; read-only `sandboxctl stages` | First point where the user can work in bursts. Touches `opencode/plugins/**`, `opencode/config-fragments/**` and both installer parity lists. Includes the handover to workflow_optimisation for the task-deny override and its verifier checks. |
 | P3 | Internal advisor pre and post each stage, broker-recorded verdicts, pause on CRITICAL; external advisor hooks at feature start, feature end and bug-fix planning | Internal lane is TODO Tier 2 item 13. External advisors (`docs/advisor/`, A2 and A5-A9) are needed only for the burst-time hooks, so they do not block P1-P2. |
 | P4 | Reject, `STALE`, replay with `merge-tree`, conflict hand-back | Highest risk of subtle bugs; needs adversarial tests. |
 | P5 | Working-agent side: the orchestrator keeps working on the tip, respects the limits, picks up revision notes, never holds the review role | Touches `opencode/plugins/**`. |

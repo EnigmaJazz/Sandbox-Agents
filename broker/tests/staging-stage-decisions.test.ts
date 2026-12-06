@@ -1226,8 +1226,10 @@ describe("existing behaviour is unchanged", () => {
       { n: 1, sessionID: "w1", state: "READY", baseline: e.base, result: e.s1, changedPaths: ["b.txt"], touchesProtected: false },
       { n: 2, sessionID: "w2", state: "READY", baseline: e.s1, result: e.s2, changedPaths: ["broker/src/x.ts"], touchesProtected: true },
     ]);
-    // list/show stay reader-only; orchestrators are still refused them
-    await expect(e.dispatch("stageList", "orch", { chainID: e.chain })).rejects.toBeInstanceOf(PolicyError);
+    // O4: the two reads are admitted for the read-only orchestrator; its decision is still refused.
+    expect((await e.dispatch("stageList", "orch", { chainID: e.chain })).stages).toHaveLength(2);
+    expect((await e.dispatch("stageShow", "orch", { chainID: e.chain, n: 1 })).stage.n).toBe(1);
+    await expect(e.dispatch("stageApprove", "orch", { chainID: e.chain, n: 1, result: e.s1 })).rejects.toThrow(/STAGE_REVIEW_ONLY/);
     // a comparable existing host mutation keeps its policy
     expect(authorizeHostDispatch(e.ctx, "gitCommit", "orch")).toBe("mutation");
     expect(() => authorizeHostDispatch(e.ctx, "gitCommit", "rev")).toThrow(PolicyError);

@@ -27,15 +27,33 @@ export interface LogEntry {
 }
 
 const SECRET_VALUE_RE =
-  /(token|secret|password|credential|api[_-]?key|authorization)\s*[=:]\s*["']?[^\s"'&]+/gi;
+  /(token|secret|password|credential|api[_-]?key|authorization)(\s*)([=:])(\s*)(["']?)(?:(?:bearer|basic|token)\s+)?[^\s"'&]+(\5)?/gi;
 
-/** Redact inline secret assignments from any free text we do log. */
+/**
+ * A bearer value without an assignment (a shell snippet or a tool answer). The
+ * scheme word and its spacing are re-emitted, the token is replaced: feeding the
+ * result back through `redact` leaves it unchanged.
+ */
+const LONE_BEARER_RE = /(\bBearer)(\s+)[^\s"']+/gi;
+
+/**
+ * Redact inline secret assignments from any free text we do log. Key, spacing,
+ * separator and the optional opening quote come from their own capture groups,
+ * so a value that contains `=` can never keep part of a colon assignment. An
+ * optional auth scheme is consumed with the value, so `authorization: Bearer
+ * xyz` leaves no token. This is the SHARED redactor: the orca answer path leaks
+ * identically, and one rule cannot drift into a second implementation.
+ */
 export function redact(text: string): string {
-  return text.replace(SECRET_VALUE_RE, (match, _key) => {
-    const eq = match.includes("=") ? "=" : ":";
-    const quote = match.includes('"') ? '"' : match.includes("'") ? "'" : "";
-    return `${match.split(eq)[0]}${eq}${quote}REDACTED${quote}`;
-  });
+  const assigned = text.replace(
+    SECRET_VALUE_RE,
+    (_match: string, key: string, ws1: string, sep: string, ws2: string, quote: string): string =>
+      `${key}${ws1}${sep}${ws2}${quote}REDACTED${quote}`,
+  );
+  return assigned.replace(
+    LONE_BEARER_RE,
+    (_match: string, word: string, ws: string): string => `${word}${ws}REDACTED`,
+  );
 }
 
 export class Logger {

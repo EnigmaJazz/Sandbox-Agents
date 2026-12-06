@@ -37,6 +37,15 @@ export interface SpawnResult {
   outputTruncated?: boolean;
   /** True when stderr exceeded `maxOutputBytes` (see {@link outputTruncated}). */
   stderrTruncated?: boolean;
+  /**
+   * True when the retained stdout bytes are not valid UTF-8, so `stdout` lost
+   * bytes in decoding (invalid sequences became U+FFFD). The text is never
+   * rewritten: this flag is additive and every existing caller keeps its text.
+   * Absent only on synthetic spawn results that do not model byte decoding.
+   */
+  stdoutLossy?: boolean;
+  /** True when the retained stderr bytes are not valid UTF-8 (see {@link stdoutLossy}). */
+  stderrLossy?: boolean;
 }
 
 export interface SpawnOptions {
@@ -101,6 +110,16 @@ export function childEnvironment(
  * never killed on overflow) so the child cannot block on a full pipe; only
  * retention stops. Exactly-at-cap is not truncated; one byte over is.
  */
+/** Fatal decode: a throw means the retained bytes cannot be rendered exactly. */
+function isLossyUtf8(bytes: Buffer): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function spawnCore(
   argv: readonly string[],
   opts: SpawnOptions,
@@ -185,15 +204,19 @@ function spawnCore(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const stdoutBytes = stdout.bytes();
+      const stderrBytes = stderr.bytes();
       resolve({
         status,
         stdout: stdout.text(),
         stderr: spawnErrorText ?? stderr.text(),
-        stdoutBytes: stdout.bytes(),
-        stderrBytes: stderr.bytes(),
+        stdoutBytes,
+        stderrBytes,
         timedOut,
         outputTruncated: stdout.truncated(),
         stderrTruncated: stderr.truncated(),
+        stdoutLossy: isLossyUtf8(stdoutBytes),
+        stderrLossy: isLossyUtf8(stderrBytes),
       });
     };
     const timer = setTimeout(() => {

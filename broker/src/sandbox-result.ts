@@ -43,6 +43,69 @@ export function buildResultPatchArgv(from: string, to: string): string[] {
   return ["git", "diff", from, to, "--", "."];
 }
 
+/**
+ * Reviewer-facing patch between two pinned stage refs. External diff drivers and
+ * text conversion are disabled, and binary content is emitted in full, so a short
+ * opaque summary can never stand in for the pinned content.
+ */
+export function buildStagePatchArgv(from: string, to: string): string[] {
+  return ["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", from, to, "--", "."];
+}
+
+/**
+ * Reviewer rendering of a stage patch: keep `--binary` on the argv (its
+ * `GIT binary patch` line is the signal that opaque content exists) but drop
+ * the reversible base85/delta body before it can reach a model.
+ *
+ * A body starts at a `GIT binary patch` line and ends just before the next
+ * line starting with `diff --git `; the whole block becomes one marker line.
+ * `<path>` is a DISPLAY LABEL, never authority: it is rendered for the reviewer
+ * and is never compared, matched, resolved or used to choose a file. Resolution
+ * order: the nearest preceding `+++ b/<path>`; then the b/ side of the nearest
+ * preceding `diff --git a/<x> b/<y>` header (with `--binary`, git emits neither
+ * `+++` nor a `Binary files ... differ` summary for a binary file); then the b/
+ * side of a `Binary files a/<x> and b/<y> differ` summary inside the block;
+ * else `unknown path`. A header whose paths git quote-escapes (a path with a
+ * space) does not match this form and falls back to the summary or `unknown
+ * path`: never a crash and never a wrong path. A plain `Binary files ... differ`
+ * line stays: it is a summary, not a body.
+ */
+export function stripBinaryBodies(text: string): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let lastAddedPath: string | undefined;
+  let lastHeaderPath: string | undefined;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (line.startsWith("GIT binary patch")) {
+      let label: string = lastAddedPath ?? lastHeaderPath ?? "unknown path";
+      let j = i + 1;
+      while (j < lines.length && !lines[j]!.startsWith("diff --git ")) {
+        if (label === "unknown path") {
+          const summary = /^Binary files .* and b\/(.+) differ$/.exec(lines[j]!);
+          if (summary) label = summary[1]!;
+        }
+        j += 1;
+      }
+      out.push(`[binary content omitted: ${label}]`);
+      i = j;
+      continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      lastAddedPath = undefined;
+      lastHeaderPath = undefined;
+      const header = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+      if (header) lastHeaderPath = header[2]!;
+    }
+    const added = /^\+\+\+ b\/(.+)$/.exec(line);
+    if (added) lastAddedPath = added[1]!;
+    out.push(line);
+    i += 1;
+  }
+  return out.join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // T2 install argv (fixed vectors; working-tree only, index never staged)
 // ---------------------------------------------------------------------------

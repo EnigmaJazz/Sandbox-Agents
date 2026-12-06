@@ -152,14 +152,18 @@ describe("registry and classification", () => {
 });
 
 describe("stage-review role policy (deny by default)", () => {
-  test("only a session bound to a stageReviewAgents name may list or show stages", async () => {
+  // O4: the broker-derived read-only orchestrator is admitted to the two stage reads, never to a decision.
+  test("the orchestrator gets the two stage reads under O4; other unbound sessions keep the old refusal", async () => {
     const e = fixture();
     const id = seededChain(e);
-    for (const session of ["orch", "plain", "wrk", "unknown-session"]) {
-      await expect(e.dispatch("stageList", session, { chainID: id })).rejects.toBeInstanceOf(PolicyError);
-      await expect(e.dispatch("stageShow", session, { chainID: id, n: 1 })).rejects.toBeInstanceOf(PolicyError);
+    for (const session of ["plain", "wrk", "unknown-session"]) {
+      await expect(e.dispatch("stageList", session, { chainID: id }), session).rejects.toBeInstanceOf(PolicyError);
+      await expect(e.dispatch("stageShow", session, { chainID: id, n: 1 }), session).rejects.toBeInstanceOf(PolicyError);
     }
-    expect((await e.dispatch("stageList", "rev", { chainID: id })).stages).toHaveLength(2);
+    expect((await e.dispatch("stageList", "orch", { chainID: id })).stages).toHaveLength(2);
+    expect((await e.dispatch("stageShow", "orch", { chainID: id, n: 1 })).stage.n).toBe(1);
+    await expect(e.dispatch("stageApprove", "orch", { chainID: id, n: 1, result: e.s1 })).rejects.toThrow(/STAGE_REVIEW_ONLY/);
+    expect((await e.dispatch("stageList", "rev", { chainID: id })).stages).toHaveLength(2); // positive control
     expect((await e.dispatch("stageShow", "rev", { chainID: id, n: 1 })).stage.n).toBe(1);
   });
 

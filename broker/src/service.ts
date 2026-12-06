@@ -60,6 +60,7 @@ import {
   assertSandboxPath,
   HostToolPolicy,
   GATE_ROUTER_OPERATIONS,
+  STAGE_ORCHESTRATOR_READ_OPERATIONS,
   STAGE_REVIEW_OPERATIONS,
   resolveProjectID,
   ValidationError,
@@ -144,7 +145,7 @@ import { PolicyError, checkAdmission, type Admission } from "./policy.ts";
 // parks. Both modules only call each other's functions at runtime (no
 // module-init dependency), which ESM/Bun resolve through live bindings.
 import { releaseUnderPressure } from "./reaper.ts";
-import { classifyAft, classifyOperation, decide, decideGateRouter, decideStageReview, isGateRouterAgent, isRole, isStageReviewAgent, normalizeRoleKey } from "./role-policy.ts";
+import { classifyAft, classifyOperation, decide, decideGateRouter, decideStageReview, isGateRouterAgent, isReadOnlyOrchestratorAgent, isRole, isStageReviewAgent, normalizeRoleKey } from "./role-policy.ts";
 import {
   PendingQueue,
   QueuedTimedOutError,
@@ -252,13 +253,19 @@ export function authorizeHostDispatch(
   if (isGateRouterAgent(trusted, ctx.config)) {
     throw new PolicyError(`the gate-router identity may call only gateVerdictAuto, not "${operation}" (GATE_ROUTER_ONLY)`);
   }
-  // Stage queries are open to the stage-review role only (broker-derived identity, never the envelope claim).
-  if (STAGE_REVIEW_OPERATIONS.includes(operation) && !isStageReviewAgent(trusted, ctx.config)) {
-    throw new PolicyError(`host read tool "${operation}" is stage-review-only (STAGE_REVIEW_ONLY)`);
+  // O4: the two stage READS are open to the stage-review role and, only while still named in
+  // `readOnlyAgents`, to the broker-derived read-only orchestrator identity. Decisions stay
+  // reviewer-only. `trusted` is the session record's agent, never the caller's envelope claim.
+  if (STAGE_REVIEW_OPERATIONS.includes(operation)) {
+    const reviewer = isStageReviewAgent(trusted, ctx.config);
+    const readOnlyOrchestrator = STAGE_ORCHESTRATOR_READ_OPERATIONS.includes(operation) && isReadOnlyOrchestratorAgent(trusted, ctx.config);
+    if (!reviewer && !readOnlyOrchestrator) {
+      throw new PolicyError(`host read tool "${operation}" is stage-review-only (STAGE_REVIEW_ONLY)`);
+    }
+    // Reviewer decisions keep their "mutation" access; the two reads keep "read".
+    return policy.access(operation);
   }
   const access = policy.access(operation);
-  // The stage-review role is not an orchestrator identity: the gate above is its whole authorization.
-  if (STAGE_REVIEW_OPERATIONS.includes(operation)) return access;
   // chainStatus is a read that exposes chain internals (stage refs, session ids): only an identity that may create a chain sees it.
   if (operation === "chainStatus" && !policy.decide("chainCreate", trusted).allowed) {
     throw new PolicyError(`host read tool "${operation}" is orchestrator-only (CHAIN_STATUS_ORCHESTRATOR_ONLY)`);

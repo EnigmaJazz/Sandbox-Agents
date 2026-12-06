@@ -62,10 +62,10 @@
     // Orca report bridge: fixed binary/argv, broker-validated fields, no approval
     // (low impact). V2 silently allows a tool with NO rule, so this rule is required.
     "host_orca_report": "allow",
-    // Staging chains: denied for every agent; the stage-review agent's own block enables them. The broker also refuses any other identity (stageReviewAgents).
+    // Staging chains: denied for every agent here; the stage-review agent's own block enables them. The broker refuses decisions from any other identity (stageReviewAgents); the two reads are additionally open to the broker-derived read-only orchestrator (gentle-orchestrator).
     "host_stage_list": "deny",
     "host_stage_show": "deny",
-    // The three owner decisions: denied here; the stage-review agent block enables them as "ask" (a prompt per call). The broker also refuses every other identity.
+    // The four owner decisions (approve, reject, apply and reconcile): denied here; the stage-review agent block enables them as "ask" (a prompt per call). The broker also refuses every other identity.
     "host_stage_approve": "deny",
     "host_stage_reject": "deny",
     "host_stage_apply": "deny",

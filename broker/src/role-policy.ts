@@ -530,6 +530,9 @@ export function decide(ctx: AuthorizationContext): DecisionResult {
   return { decision: "allow", reasonCode: "ALLOWED" };
 }
 
+/** The only stored identity allowed the O4 stage reads; a fixed policy name, not a role key. */
+export const STAGE_READ_ORCHESTRATOR_AGENT = "gentle-orchestrator";
+
 /**
  * Stage-review role (staging-chain.ts): an identity from the broker `stageReviewAgents`
  * allowlist. Read-only: structured host reads only, never a mutation, execution or worker.
@@ -540,6 +543,23 @@ export function isStageReviewAgent(
   config: { stageReviewAgents?: readonly string[] },
 ): boolean {
   return agent !== undefined && (config.stageReviewAgents ?? []).includes(agent);
+}
+
+/**
+ * The O4 grant is fixed to the stored gentle-orchestrator identity and stays revocable: the
+ * identity must still be named in the current `readOnlyAgents` allowlist. Both conditions matter.
+ * A PM read-only agent writes plans; the stage reads expose another role's queue, so a PM must
+ * never inherit them through `readOnlyAgents` membership. The envelope claim is never consulted.
+ */
+export function isReadOnlyOrchestratorAgent(
+  agent: string | undefined,
+  config: { readOnlyAgents?: readonly string[] },
+): boolean {
+  return (
+    agent !== undefined &&
+    agent === STAGE_READ_ORCHESTRATOR_AGENT &&
+    (config.readOnlyAgents ?? []).includes(agent)
+  );
 }
 
 /** The only tools the stage-review role is admitted to: the two stage reads, and the owner's decisions (each behind an `ask` prompt). */

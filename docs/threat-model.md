@@ -359,7 +359,8 @@ from the worker or the review agent. The review agent has no write or decision c
 |---|---|
 | Stage-baseline forgery: a worker supplies a false parent | The broker derives the baseline; the worker cannot name it. |
 | Approval forgery: an agent approves or applies its own stage | A stage never applies without the owner's approval. Decisions come only from the stage-review role, never from a session with a worker in the chain, behind an `ask` prompt bound to the result commit. |
-| Persuasion by the review agent: a wrong or manipulated summary | The approval prompt shows the broker's real diff, not the agent's summary. |
+| Orchestrator's read grant widened to a diff or a decision | The pinned content diff is attached only for the broker-bound stage-review identity; a broker-derived read-only orchestrator gets the two stage reads and no diff; `authorizeHostDispatch` refuses every decision from that identity with `STAGE_REVIEW_ONLY`. |
+| Persuasion by the review agent: a wrong or manipulated summary | The approval prompt shows the stage identity, the pinned result commit, the changed paths and the S17 flag, not the diff text; no broker decision is based on the agent's summary. |
 | Stale or reordered apply: stage n without n-1, or after the host moved | Stages apply in order only, reusing the existing divergence check (S16). A rejection marks dependent stages `STALE`; they are re-run from the current tip, with no merge-tree replay. |
 | S17 content in a stage | Protected paths (S17) stay rejected at apply; S17 stages are excluded from the stage-review path and keep the manual review. |
 | Chain growth as a denial of service | Stage and line limits per lane (broker configuration). |
