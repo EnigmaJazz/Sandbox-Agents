@@ -4,14 +4,18 @@
  * NOT INSTALLED and has NO production caller. This is staged source for the owner to
  * review and install by hand; nothing here wires a plugin, a launcher or a service.
  *
- * This module performs NO I/O and opens NO socket: every export is a pure function over
- * bytes and plain objects. The readers, the gated attestation path and the two probes
- * belong to later slices and are deliberately absent here.
+ * This module performs bounded at-use filesystem reads only: chain inspection, a
+ * no-follow non-blocking open, fstat, a bounded read and close. It opens NO socket
+ * and makes NO network request in this slice. The HTTP wire and the two probes are
+ * S3a-3; the gated attestation path is absent here.
  *
  * It must never import the isolation-policy leaf or the server-isolation entry module:
  * install-user-files-v2:1247-1253 refuses those two files in the main inventory (r9 :409-410).
  */
 import { createHash, createHmac } from "node:crypto";
+import { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } from "node:constants";
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
 
 /** The KDF label and separator are byte-exact with the bootstrap's q178_basic_password_v1. */
 const BASIC_KDF_LABEL = "q178-reviewer-basic/v1";
@@ -286,4 +290,210 @@ export function validateRecordBytes(bytes: Uint8Array, anchor: AnchorContract): 
   const mismatch = measuredValueMismatch(record, plugins.value, agents.value, anchor);
   if (mismatch !== null) return fail("record-measured-mismatch", mismatch);
   return { ok: true, value: record };
+}
+
+// ── S3a-2: at-use readers, seed read and invocation binding. No HTTP wire in this slice. ──────────────────────
+
+const ANCHOR_RELATIVE = ".q178-reviewer-manifest-v1.anchor";
+const RECORD_RELATIVE = "readiness/ready.json";
+const SEED_RELATIVE = "secrets/server-password";
+const READ_MAX_BYTES = 65536;
+const SEED_BYTES = 32;
+
+/** This slice has no wire. A fetching default would be a lie, so the default seam refuses. */
+const refuseWire = (): never => {
+  throw new Error("S3a-2 has no HTTP wire");
+};
+
+export interface FileStatsLike {
+  isFile(): boolean;
+  uid: number;
+  mode: number;
+  nlink: number;
+  size: number;
+}
+
+/** Override points for deterministic tests. Defaults are the real at-use primitives. */
+export interface ReviewerClientSeams {
+  nowMs?: () => number;
+  openAtUse?: (path: string, flags: number) => number;
+  fetchImpl?: () => unknown;
+  fstatAtUse?: (fd: number) => FileStatsLike;
+  readAtUseFd?: (fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) => number;
+  closeAtUse?: (fd: number) => void;
+  derivePassword?: (seed: Uint8Array, startID: string, manifestSha256: string) => string;
+  onAfterFstat?: () => void;
+  onBeforeRead?: () => void;
+}
+
+export function makeSeams(overrides: Partial<ReviewerClientSeams> = {}): ReviewerClientSeams {
+  return {
+    nowMs: overrides.nowMs ?? Date.now,
+    openAtUse: overrides.openAtUse ?? ((path, flags) => openSync(path, flags)),
+    fetchImpl: overrides.fetchImpl ?? refuseWire,
+    fstatAtUse: overrides.fstatAtUse ?? ((fd) => fstatSync(fd)),
+    readAtUseFd: overrides.readAtUseFd ?? ((fd, buffer, offset, length, position) => readSync(fd, buffer, offset, length, position)),
+    closeAtUse: overrides.closeAtUse ?? ((fd) => closeSync(fd)),
+    derivePassword: overrides.derivePassword ?? deriveBasicPassword,
+    onAfterFstat: overrides.onAfterFstat,
+    onBeforeRead: overrides.onBeforeRead,
+  };
+}
+
+interface ChainIdentity {
+  dev: number;
+  ino: number;
+  mode: number;
+  uid: number;
+}
+
+interface ReadSpec {
+  min: number;
+  max: number;
+  unsafe: ReviewerClientCause;
+  absent?: ReviewerClientCause;
+  /** Installed main-tree artifact (the anchor): owner-owned, no special bits, not group/other writable (installer
+   * policy, install-user-files-v2 require_safe_existing_dir and the 0644 anchor). Record and seed keep exact modes. */
+  installed?: boolean;
+}
+
+/** Exact mode for reviewer-owned paths; installer policy for an installed artifact path. */
+function modeOk(mode: number, exact: number, installed: boolean): boolean {
+  const bits = mode & 0o7777;
+  return installed ? (bits & 0o7022) === 0 : bits === exact;
+}
+
+/** Root and every directory below it down to the file's parent: no ancestor above the trusted root is inspected. */
+function chainFor(root: string, relative: string): string[] {
+  const parts = relative.split("/");
+  const chain = [root];
+  for (let index = 0; index < parts.length - 1; index += 1) chain.push(join(root, ...parts.slice(0, index + 1)));
+  return chain;
+}
+
+function inspectChain(dirs: readonly string[], unsafe: ReviewerClientCause, installed = false): ReviewerClientOutcome<ChainIdentity[]> {
+  const uid = process.getuid?.() ?? -1;
+  const out: ChainIdentity[] = [];
+  for (const dir of dirs) {
+    let stat;
+    try {
+      stat = lstatSync(dir);
+    } catch {
+      return fail(unsafe, `directory chain component is absent: ${dir}`);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return fail(unsafe, `directory chain component is not a real directory: ${dir}`);
+    if (stat.uid !== uid) return fail(unsafe, `directory chain component is not owned by this process: ${dir}`);
+    if (!modeOk(stat.mode, 0o700, installed)) return fail(unsafe, `directory chain component mode is unsafe: ${dir}`);
+    out.push({ dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o7777, uid: stat.uid });
+  }
+  return { ok: true, value: out };
+}
+
+function sameChain(left: readonly ChainIdentity[], right: readonly ChainIdentity[]): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+
+/**
+ * The one at-use reader: inspect the chain, open no-follow and non-blocking, fstat before any byte, re-check the chain
+ * identity, then read into size + 1 and require an EXACT size. closeSync runs in finally on every path.
+ */
+function readAtUse(root: string, relative: string, spec: ReadSpec, seams: ReviewerClientSeams): ReviewerClientOutcome<Uint8Array> {
+  const dirs = chainFor(root, relative);
+  const before = inspectChain(dirs, spec.unsafe, spec.installed === true);
+  if (!before.ok) return before;
+  const path = join(root, relative);
+  let fd: number | undefined;
+  try {
+    fd = (seams.openAtUse ?? ((p, flags) => openSync(p, flags)))(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const stat = (seams.fstatAtUse ?? ((handle) => fstatSync(handle)))(fd);
+    if (!stat.isFile() || stat.uid !== (process.getuid?.() ?? -1) || !modeOk(stat.mode, 0o600, spec.installed === true) || stat.nlink !== 1 || stat.size < spec.min || stat.size > spec.max) {
+      return fail(spec.unsafe, `file at ${relative} is not a safe regular file of bound size`);
+    }
+    seams.onAfterFstat?.();
+    const after = inspectChain(dirs, spec.unsafe, spec.installed === true);
+    if (!after.ok) return after;
+    if (!sameChain(before.value, after.value)) return fail(spec.unsafe, `directory chain changed while reading ${relative}`);
+    seams.onBeforeRead?.();
+    const buffer = Buffer.alloc(stat.size + 1);
+    let total = 0;
+    const read = seams.readAtUseFd ?? ((handle, buf, offset, length, position) => readSync(handle, buf, offset, length, position));
+    while (total < buffer.length) {
+      const count = read(fd, buffer, total, buffer.length - total, null);
+      if (count <= 0) break;
+      total += count;
+      if (total > stat.size) return fail(spec.unsafe, `${relative} grew after fstat`);
+    }
+    if (total !== stat.size) return fail(spec.unsafe, `${relative} ended before its measured size`);
+    return { ok: true, value: new Uint8Array(buffer.subarray(0, total)) };
+  } catch (error) {
+    if (spec.absent !== undefined && (error as { code?: string }).code === "ENOENT") return fail(spec.absent, `${relative} is absent`);
+    return fail(spec.unsafe, `at-use read of ${relative} failed`);
+  } finally {
+    if (fd !== undefined) (seams.closeAtUse ?? ((handle) => closeSync(handle)))(fd);
+  }
+}
+
+function readSeedAtUse(root: string, seams: ReviewerClientSeams): ReviewerClientOutcome<Uint8Array> {
+  return readAtUse(root, SEED_RELATIVE, { min: SEED_BYTES, max: SEED_BYTES, unsafe: "seed-unsafe" }, seams);
+}
+
+function readRecordAtUse(root: string, seams: ReviewerClientSeams): ReviewerClientOutcome<Uint8Array> {
+  return readAtUse(root, RECORD_RELATIVE, { min: 1, max: READ_MAX_BYTES, unsafe: "record-unsafe", absent: "record-absent" }, seams);
+}
+
+export interface AcceptedReadiness {
+  anchor: AnchorContract;
+  record: ReadinessRecord;
+  recordBytes: Uint8Array;
+  startID: string;
+  password: string;
+  manifestSha256: string;
+  readAtMs: number;
+}
+
+/** One start instant, sampled before any read. Anchor and record validate first; only then is the seed opened. */
+export function readReadinessAtUse(
+  anchorRoot: string,
+  reviewerRoot: string,
+  expectedManifestSha256: string,
+  seams: ReviewerClientSeams,
+): ReviewerClientOutcome<AcceptedReadiness> {
+  const readAtMs = (seams.nowMs ?? Date.now)();
+  const anchorBytes = readAtUse(anchorRoot, ANCHOR_RELATIVE, { min: 1, max: READ_MAX_BYTES, unsafe: "anchor-shape", installed: true }, seams);
+  if (!anchorBytes.ok) return anchorBytes;
+  const anchor = validateAnchorBytes(anchorBytes.value, expectedManifestSha256);
+  if (!anchor.ok) return fail(anchor.cause, anchor.detail);
+  const recordBytes = readRecordAtUse(reviewerRoot, seams);
+  if (!recordBytes.ok) return recordBytes;
+  const record = validateRecordBytes(recordBytes.value, anchor.value);
+  if (!record.ok) return fail(record.cause, record.detail);
+  const seed = readSeedAtUse(reviewerRoot, seams);
+  if (!seed.ok) return seed;
+  const derive = seams.derivePassword ?? deriveBasicPassword;
+  const password = derive(seed.value, record.value.startID, anchor.value.manifestSha256);
+  return {
+    ok: true,
+    value: {
+      anchor: anchor.value,
+      record: record.value,
+      recordBytes: recordBytes.value,
+      startID: record.value.startID,
+      password,
+      manifestSha256: anchor.value.manifestSha256,
+      readAtMs,
+    },
+  };
+}
+
+/** Byte binding: identical bytes pass across an inode replacement; any byte change or absence refuses. No re-derive. */
+export function recheckRecordBinding(
+  accepted: AcceptedReadiness,
+  reviewerRoot: string,
+  seams: ReviewerClientSeams,
+): ReviewerClientOutcome<AcceptedReadiness> {
+  const again = readRecordAtUse(reviewerRoot, seams);
+  if (!again.ok) return again;
+  if (Buffer.compare(Buffer.from(again.value), Buffer.from(accepted.recordBytes)) === 0) return { ok: true, value: accepted };
+  return fail("record-changed", "record bytes changed since acceptance");
 }
