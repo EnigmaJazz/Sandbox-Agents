@@ -1,13 +1,14 @@
 /**
- * reviewer-server-client.ts — Q178 S3a-1 pure core of the main-side reviewer client.
+ * reviewer-server-client.ts — Q178 S3a main-side reviewer client, staged in three slices.
  *
  * NOT INSTALLED and has NO production caller. This is staged source for the owner to
  * review and install by hand; nothing here wires a plugin, a launcher or a service.
  *
- * This module performs bounded at-use filesystem reads only: chain inspection, a
- * no-follow non-blocking open, fstat, a bounded read and close. It opens NO socket
- * and makes NO network request in this slice. The HTTP wire and the two probes are
- * S3a-3; the gated attestation path is absent here.
+ * S3a-1 is the pure core: strict byte validation, KDF and measured comparison.
+ * S3a-2 adds bounded at-use readers, the seed read and one-instant invocation binding.
+ * S3a-3 adds the gated wire path: an anonymous 401 probe, then one authenticated read,
+ * with redirect refused, a streaming body cap and one absolute deadline. No export
+ * accepts a credential or a bare status, so the gate cannot be bypassed by a caller.
  *
  * It must never import the isolation-policy leaf or the server-isolation entry module:
  * install-user-files-v2:1247-1253 refuses those two files in the main inventory (r9 :409-410).
@@ -15,11 +16,22 @@
 import { createHash, createHmac } from "node:crypto";
 import { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } from "node:constants";
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { request } from "node:http";
 import { join } from "node:path";
 
 /** The KDF label and separator are byte-exact with the bootstrap's q178_basic_password_v1. */
 const BASIC_KDF_LABEL = "q178-reviewer-basic/v1";
 const KDF_SEPARATOR = "\x00";
+
+/** Pinned by V2R_WIRE_INFO_VERSION_PATH and the owner's recorded /api/info probe. */
+export const REVIEWER_API_PATH = "/api/info";
+/** Port source: scripts/secure-launcher-v2-reviewer.conf:82 (V2R_PORT="4198") and spec r9 :363. */
+export const REVIEWER_ORIGIN = "http://127.0.0.1:4198";
+const WIRE_MAX_BODY_BYTES = 65536;
+const WIRE_DEFAULT_DEADLINE_MS = 60_000;
+const WIRE_DEADLINE_MAX_MS = 600_000;
+const REVIEWER_USERNAME = "opencode";
+const PROBE_UNAUTHORIZED_TAG = "UnauthorizedError";
 
 const RESERVED_MAP_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 const RECORD_TOP_LEVEL_KEYS: readonly string[] = [
@@ -111,7 +123,7 @@ export type ReviewerClientCause =
   | "anchor-hash" | "anchor-shape"
   | "record-unsafe" | "record-bytes" | "record-shape" | "record-digest" | "record-measured-mismatch"
   | "seed-unsafe" | "record-changed" | "record-absent"
-  | "anonymous-accepted" | "anonymous-other" | "transport"
+  | "anonymous-accepted" | "origin-unpinned" | "anonymous-other" | "transport"
   | "authenticated-401" | "authenticated-403" | "version-mismatch"
   | "redirect-refused" | "deadline" | "stream-overflow";
 
@@ -300,11 +312,6 @@ const SEED_RELATIVE = "secrets/server-password";
 const READ_MAX_BYTES = 65536;
 const SEED_BYTES = 32;
 
-/** This slice has no wire. A fetching default would be a lie, so the default seam refuses. */
-const refuseWire = (): never => {
-  throw new Error("S3a-2 has no HTTP wire");
-};
-
 export interface FileStatsLike {
   isFile(): boolean;
   uid: number;
@@ -317,7 +324,8 @@ export interface FileStatsLike {
 export interface ReviewerClientSeams {
   nowMs?: () => number;
   openAtUse?: (path: string, flags: number) => number;
-  fetchImpl?: () => unknown;
+  fetchImpl?: ReviewerWireFetch;
+  setDeadlineAlarm?: (delayMs: number, onExpire: () => void) => () => void;
   fstatAtUse?: (fd: number) => FileStatsLike;
   readAtUseFd?: (fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) => number;
   closeAtUse?: (fd: number) => void;
@@ -330,7 +338,8 @@ export function makeSeams(overrides: Partial<ReviewerClientSeams> = {}): Reviewe
   return {
     nowMs: overrides.nowMs ?? Date.now,
     openAtUse: overrides.openAtUse ?? ((path, flags) => openSync(path, flags)),
-    fetchImpl: overrides.fetchImpl ?? refuseWire,
+    ...(overrides.fetchImpl === undefined ? {} : { fetchImpl: overrides.fetchImpl }),
+    setDeadlineAlarm: overrides.setDeadlineAlarm ?? defaultDeadlineAlarm,
     fstatAtUse: overrides.fstatAtUse ?? ((fd) => fstatSync(fd)),
     readAtUseFd: overrides.readAtUseFd ?? ((fd, buffer, offset, length, position) => readSync(fd, buffer, offset, length, position)),
     closeAtUse: overrides.closeAtUse ?? ((fd) => closeSync(fd)),
@@ -458,8 +467,9 @@ export function readReadinessAtUse(
   reviewerRoot: string,
   expectedManifestSha256: string,
   seams: ReviewerClientSeams,
+  atMs?: number,
 ): ReviewerClientOutcome<AcceptedReadiness> {
-  const readAtMs = (seams.nowMs ?? Date.now)();
+  const readAtMs = atMs ?? (seams.nowMs ?? Date.now)();
   const anchorBytes = readAtUse(anchorRoot, ANCHOR_RELATIVE, { min: 1, max: READ_MAX_BYTES, unsafe: "anchor-shape", installed: true }, seams);
   if (!anchorBytes.ok) return anchorBytes;
   const anchor = validateAnchorBytes(anchorBytes.value, expectedManifestSha256);
@@ -496,4 +506,288 @@ export function recheckRecordBinding(
   if (!again.ok) return again;
   if (Buffer.compare(Buffer.from(again.value), Buffer.from(accepted.recordBytes)) === 0) return { ok: true, value: accepted };
   return fail("record-changed", "record bytes changed since acceptance");
+}
+
+// ── S3a-3: gated wire path. No export accepts a credential or a bare status. ────────────────────────────────────
+
+export interface ReviewerWireInit {
+  readonly method: "GET";
+  readonly headers: Readonly<Record<string, string>>;
+  /** Pinned by contract: the transport never follows a redirect. */
+  readonly redirect: "manual";
+  readonly signal: AbortSignal;
+}
+
+export interface ReviewerWireResponse {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: AsyncIterable<Uint8Array> | null;
+}
+
+export type ReviewerWireFetch = (url: string, init: ReviewerWireInit) => Promise<ReviewerWireResponse>;
+
+function defaultDeadlineAlarm(delayMs: number, onExpire: () => void): () => void {
+  const timer = setTimeout(onExpire, delayMs);
+  return () => clearTimeout(timer);
+}
+
+/**
+ * A node:http transport has no proxy path and never follows a redirect. The production caller passes only the pinned
+ * origin; this transport additionally asserts the URL host is 127.0.0.1 and the path is REVIEWER_API_PATH, refusing
+ * anything else with a TypeError.
+ */
+function defaultWireFetch(url: string, init: ReviewerWireInit): Promise<ReviewerWireResponse> {
+  if (typeof url !== "string" || url.length === 0) throw new TypeError("url must be a non-empty string");
+  if (!isObject(init)) throw new TypeError("init must be an object");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new TypeError("url is not a valid URL");
+  }
+  if (parsed.protocol !== "http:") throw new TypeError("the wire transport accepts only http: URLs");
+  if (parsed.hostname !== "127.0.0.1" || parsed.pathname !== REVIEWER_API_PATH) {
+    throw new TypeError("the wire transport accepts only the pinned loopback info path");
+  }
+  return new Promise<ReviewerWireResponse>((resolve, reject) => {
+    const req = request(
+      {
+        host: parsed.hostname,
+        port: parsed.port === "" ? 80 : Number(parsed.port),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: init.method,
+        headers: { ...init.headers },
+        agent: false,
+      },
+      (response) => {
+        response.on("error", () => {});
+        const location = response.headers.location;
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: { location: typeof location === "string" ? location : "" },
+          body: response as unknown as AsyncIterable<Uint8Array>,
+        });
+      },
+    );
+    req.on("error", reject);
+    if (init.signal.aborted) req.destroy();
+    else init.signal.addEventListener("abort", () => req.destroy(), { once: true });
+    req.end();
+  });
+}
+
+interface WireAnswer {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly bytes: Uint8Array;
+}
+
+const deadlineAbort = (): Error => {
+  const error = new Error("wire deadline expired");
+  error.name = "DeadlineAbort";
+  return error;
+};
+
+async function wireOnce(
+  url: string,
+  authorization: string | null,
+  deadlineAt: number,
+  seams: ReviewerClientSeams,
+): Promise<ReviewerClientOutcome<WireAnswer>> {
+  const now = seams.nowMs ?? Date.now;
+  const remaining = deadlineAt - now();
+  if (remaining <= 0) return fail("deadline", "absolute deadline expired before the request");
+
+  const controller = new AbortController();
+  let expired = false;
+  const disarm = (seams.setDeadlineAlarm ?? defaultDeadlineAlarm)(remaining, () => {
+    expired = true;
+    controller.abort();
+  });
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener("abort", () => reject(deadlineAbort()), { once: true });
+  });
+  aborted.catch(() => {});
+
+  try {
+    const init: ReviewerWireInit = {
+      method: "GET",
+      headers: authorization === null ? {} : { authorization },
+      redirect: "manual",
+      signal: controller.signal,
+    };
+    let answer = await Promise.race([(seams.fetchImpl ?? defaultWireFetch)(url, init), aborted]);
+    // A 3xx is refused by the classifiers; it is never followed.
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (answer.body !== null) {
+      const iterator = answer.body[Symbol.asyncIterator]();
+      try {
+        while (true) {
+          if (now() >= deadlineAt) {
+            controller.abort();
+            return fail("deadline", "absolute deadline expired while reading the body");
+          }
+          const pending = iterator.next();
+          pending.catch(() => {});
+          const step = await Promise.race([pending, aborted]);
+          if (now() >= deadlineAt) {
+            controller.abort();
+            return fail("deadline", "absolute deadline expired after a body read");
+          }
+          if (step.done === true) break;
+          const chunk = step.value;
+          total += chunk.byteLength;
+          if (total > WIRE_MAX_BODY_BYTES) {
+            controller.abort();
+            return fail("stream-overflow", "response body exceeded the 65536-byte cap");
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try {
+          const closing = iterator.return?.();
+          if (closing !== undefined) closing.catch(() => {});
+        } catch {
+          // A closed stream needs no further cleanup.
+        }
+      }
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, value: { status: answer.status, headers: answer.headers, bytes } };
+  } catch (error) {
+    if (expired || (error as { name?: string } | null)?.name === "DeadlineAbort" || now() >= deadlineAt) {
+      return fail("deadline", "absolute deadline expired during the request");
+    }
+    return fail("transport", "the reviewer wire request failed");
+  } finally {
+    disarm();
+  }
+}
+
+function probeBodyRefusal(bytes: Uint8Array): string | null {
+  const text = decodeStrict(bytes);
+  if (text === null) return "anonymous 401 body is not strict UTF-8";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return "anonymous 401 body is not valid JSON";
+  }
+  if (!isObject(parsed)) return "anonymous 401 body is not a JSON object";
+  if (parsed._tag !== PROBE_UNAUTHORIZED_TAG) return "anonymous 401 body is not the recorded UnauthorizedError";
+  return null;
+}
+
+function classifyProbe(answer: WireAnswer): ReviewerClientOutcome<WireAnswer> {
+  if (answer.status >= 300 && answer.status < 400) return fail("redirect-refused", "the reviewer server answered a redirect");
+  if (answer.status === 401) {
+    const refusal = probeBodyRefusal(answer.bytes);
+    return refusal === null ? { ok: true, value: answer } : fail("anonymous-other", refusal);
+  }
+  if (answer.status >= 200 && answer.status < 300) return fail("anonymous-accepted", "the reviewer server accepted an anonymous request");
+  return fail("anonymous-other", "the anonymous probe was not the recorded 401");
+}
+
+function classifyAuthenticated(answer: WireAnswer, expectedVersion: string): ReviewerClientOutcome<string> {
+  if (answer.status >= 300 && answer.status < 400) return fail("redirect-refused", "the authenticated request answered a redirect");
+  if (answer.status === 401) return fail("authenticated-401", "the authenticated request was refused with 401");
+  if (answer.status === 403) return fail("authenticated-403", "the authenticated request was refused with 403");
+  // S4 maps this transport refusal to reviewer_unavailable.
+  if (answer.status !== 200) return fail("transport", "the authenticated request answered an unexpected status");
+  const text = decodeStrict(answer.bytes);
+  if (text === null) return fail("version-mismatch", "the authenticated body is not strict UTF-8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return fail("version-mismatch", "the authenticated body is not valid JSON");
+  }
+  if (!isObject(parsed)) return fail("version-mismatch", "the authenticated body is not a JSON object");
+  if (typeof parsed.version !== "string") return fail("version-mismatch", "the authenticated body has no string version");
+  if (parsed.version !== expectedVersion) return fail("version-mismatch", "the authenticated version differs from the anchor");
+  return { ok: true, value: parsed.version };
+}
+
+function pinnedApiUrl(origin: string): ReviewerClientOutcome<string> {
+  if (typeof origin !== "string") throw new TypeError("origin must be a string");
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return fail("origin-unpinned", "origin is not a parseable URL");
+  }
+  if (parsed.protocol !== "http:") return fail("origin-unpinned", "origin scheme is not http:");
+  if (parsed.hostname !== "127.0.0.1") return fail("origin-unpinned", "origin host is not exactly 127.0.0.1");
+  if (parsed.port === "" || !/^\d+$/.test(parsed.port)) return fail("origin-unpinned", "origin has no explicit numeric port");
+  const port = Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return fail("origin-unpinned", "origin port is out of range");
+  if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "" || parsed.username !== "" || parsed.password !== "") {
+    return fail("origin-unpinned", "origin is not a bare origin");
+  }
+  if (port !== 4198 || parsed.origin !== REVIEWER_ORIGIN) return fail("origin-unpinned", `origin is not the pinned ${REVIEWER_ORIGIN}`);
+  return { ok: true, value: `${REVIEWER_ORIGIN}${REVIEWER_API_PATH}` };
+}
+
+function basicAuthorization(password: string): string {
+  return `Basic ${Buffer.from(`${REVIEWER_USERNAME}:${password}`, "ascii").toString("base64")}`;
+}
+
+export interface AcceptedAttestation extends AcceptedReadiness {
+  authorization: string;
+  opencodeVersion: string;
+}
+
+export interface ReviewerWireOptions {
+  deadlineMs?: number;
+}
+
+export async function readAttestation(
+  anchorRoot: string,
+  reviewerRoot: string,
+  expectedManifestSha256: string,
+  origin: string,
+  seams: ReviewerClientSeams,
+  options: ReviewerWireOptions = {},
+): Promise<ReviewerClientOutcome<AcceptedAttestation>> {
+  const entryAt = (seams.nowMs ?? Date.now)();
+  const deadlineMs = options.deadlineMs ?? WIRE_DEFAULT_DEADLINE_MS;
+  if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > WIRE_DEADLINE_MAX_MS) {
+    throw new TypeError("deadlineMs must be an integer from 1 to 600000");
+  }
+  const deadlineAt = entryAt + deadlineMs;
+  const resolvedUrl = pinnedApiUrl(origin);
+  if (!resolvedUrl.ok) return resolvedUrl;
+  const url = resolvedUrl.value;
+  const readiness = readReadinessAtUse(anchorRoot, reviewerRoot, expectedManifestSha256, seams, entryAt);
+  if (!readiness.ok) return readiness;
+
+  const probe = await wireOnce(url, null, deadlineAt, seams);
+  if (!probe.ok) return probe;
+  const probed = classifyProbe(probe.value);
+  if (!probed.ok) return probed;
+
+  const authorization = basicAuthorization(readiness.value.password);
+  const authed = await wireOnce(url, authorization, deadlineAt, seams);
+  if (!authed.ok) return authed;
+  const version = classifyAuthenticated(authed.value, readiness.value.anchor.opencodeVersion);
+  if (!version.ok) return version;
+
+  return { ok: true, value: { ...readiness.value, authorization, opencodeVersion: version.value } };
+}
+
+export function recheckAttestation(
+  accepted: AcceptedAttestation,
+  reviewerRoot: string,
+  seams: ReviewerClientSeams,
+): ReviewerClientOutcome<AcceptedAttestation> {
+  const rebound = recheckRecordBinding(accepted, reviewerRoot, seams);
+  if (!rebound.ok) return rebound;
+  return { ok: true, value: accepted };
 }

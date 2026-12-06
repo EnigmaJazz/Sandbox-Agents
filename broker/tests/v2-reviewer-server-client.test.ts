@@ -11,13 +11,19 @@ import { buildReadinessRecord, validateReadinessRecord, type ReadinessContract }
 import {
   deriveBasicPassword,
   makeSeams,
+  readAttestation,
   readReadinessAtUse,
+  recheckAttestation,
   recheckRecordBinding,
   validateAnchorBytes,
   validateRecordBytes,
+  type AcceptedAttestation,
   type AcceptedReadiness,
   type ReviewerClientCause,
+  type ReviewerClientOutcome,
   type ReviewerClientSeams,
+  type ReviewerWireFetch,
+  type ReviewerWireOptions,
 } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 /**
@@ -121,9 +127,9 @@ function counting() {
       opens.push(path);
       return openSync(path, flags);
     },
-    fetchImpl: () => {
+    fetchImpl: (url) => {
       fetches.push(1);
-      return undefined;
+      throw new Error("S3a-2 rows never reach the wire");
     },
     derivePassword: (seed, startID, manifestSha256) => {
       derived.push(1);
@@ -554,7 +560,7 @@ describe("Q178 S3a-2 at-use readers and invocation binding", () => {
     const members = Array.from(match![1].matchAll(/"([a-z0-9-]+)"/g)).map((m) => m[1]!);
     const five = ["record-digest", "authenticated-401", "authenticated-403", "transport", "deadline"];
     for (const cause of five) expect(`${cause}:${members.filter((m) => m === cause).length}`).toBe(`${cause}:1`);
-    expect(() => makeSeams().fetchImpl!()).toThrow();
+    expect(makeSeams().fetchImpl).toBeUndefined();
     const w = makeWorld();
     chmodSync(seedPath(w.root), 0o644);
     const out = readOk(w, counting().seams);
@@ -637,5 +643,271 @@ describe("Q178 S3a-2 at-use readers and invocation binding", () => {
     expect(log[0]).toBe("now");
     expect(log.filter((entry) => entry === "now").length).toBe(1);
     expect(out.value.readAtMs).toBe(1700000000000);
+  });
+});
+
+// ── S3a-3: the gated wire path. The double logs every request, including refused ones. ────────────────────────────
+
+interface WireReply {
+  status: number;
+  body?: Uint8Array;
+  headers?: Record<string, string>;
+}
+
+const WIRE_ORIGIN = "http://127.0.0.1:4198";
+const recorded401 = encoder.encode(JSON.stringify({ _tag: "UnauthorizedError", message: "Authentication required" }));
+const info200 = encoder.encode(JSON.stringify({ version: OPENV, pid: 1 }));
+const causeOf3 = (out: ReviewerClientOutcome<unknown>): string => (out.ok ? "ok" : out.cause);
+const wireBody = (bytes?: Uint8Array): AsyncIterable<Uint8Array> => (async function* () {
+  if (bytes !== undefined) yield bytes;
+})();
+
+function wireDouble(replies: readonly WireReply[]) {
+  const hits: Array<{ method: string; url: string; authorization: string | null; redirect: string }> = [];
+  const log: string[] = [];
+  const fetchImpl: ReviewerWireFetch = async (url, init) => {
+    const authorization = init.headers.authorization ?? null;
+    hits.push({ method: init.method, url, authorization, redirect: init.redirect });
+    const reply = replies[hits.length - 1] ?? { status: 500 };
+    log.push(`${init.method} ${url} ${authorization === null ? "no-auth" : "auth"} ${reply.status}`);
+    return { status: reply.status, headers: reply.headers, body: wireBody(reply.body) };
+  };
+  return { fetchImpl, hits, log };
+}
+
+const wireSeams = (w: World, fetchImpl: ReviewerWireFetch, extra: Partial<ReviewerClientSeams> = {}): ReviewerClientSeams =>
+  makeSeams({ fetchImpl, ...extra });
+
+const wireOut = (
+  w: World,
+  fetchImpl: ReviewerWireFetch,
+  extra: Partial<ReviewerClientSeams> = {},
+  options: ReviewerWireOptions = {},
+): Promise<ReviewerClientOutcome<AcceptedAttestation>> =>
+  readAttestation(w.anchorRoot, w.root, w.f.anchorDigest, WIRE_ORIGIN, wireSeams(w, fetchImpl, extra), options);
+
+describe("Q178 S3a-3 gated wire path", () => {
+  test("P1: golden record, valid seed and a two-reply wire double yield the derived credential and anchor version", async () => {
+    const w = makeWorld();
+    const d = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: info200 }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.value.password).toBe(deriveBasicPassword(SEED32, START, w.f.anchorDigest));
+    expect(out.value.opencodeVersion).toBe(OPENV);
+    expect(d.hits.length).toBe(2);
+    expect(d.hits[0]!.authorization).toBeNull();
+    const expectedAuthorization = `Basic ${Buffer.from(`opencode:${out.value.password}`, "ascii").toString("base64")}`;
+    expect(`${d.hits[1]!.authorization === expectedAuthorization}`).toBe("true");
+    expect(`${out.value.authorization === expectedAuthorization}`).toBe("true");
+  });
+
+  test("B3 Attestation: the byte recheck never derives and refuses changed or absent records", async () => {
+    const w = makeWorld();
+    const c = counting();
+    const d = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: info200 }]);
+    const seams = makeSeams({ ...c.seams, fetchImpl: d.fetchImpl });
+    const out = await readAttestation(w.anchorRoot, w.root, w.f.anchorDigest, WIRE_ORIGIN, seams);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    const accepted: AcceptedAttestation = out.value;
+
+    const control = recheckAttestation(accepted, w.root, seams);
+    expect(`${control.ok}:${c.derived.length}`).toBe("true:1");
+
+    const recordPath = join(w.root, "readiness", "ready.json");
+    unlinkSync(recordPath);
+    writeFileSync(recordPath, w.recordBytes, { mode: 0o600 });
+    const replaced = recheckAttestation(accepted, w.root, seams);
+    expect(`${replaced.ok}`).toBe("true");
+
+    writeFileSync(recordPath, bytesOf({ ...w.f.built, configSha256: "f".repeat(64) }), { mode: 0o600 });
+    const changed = recheckAttestation(accepted, w.root, seams);
+    expect(`${changed.ok}:${causeOf3(changed)}`).toBe("false:record-changed");
+
+    unlinkSync(recordPath);
+    const absent = recheckAttestation(accepted, w.root, seams);
+    expect(`${absent.ok}:${causeOf3(absent)}`).toBe("false:record-absent");
+    expect(c.derived.length).toBe(1);
+  });
+
+  test("G1: an anonymous 200 refuses anonymous-accepted with zero authenticated requests", async () => {
+    const w = makeWorld();
+    const d = wireDouble([{ status: 200, body: info200 }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(`${out.ok}:${causeOf3(out)}:${d.hits.length}:${d.hits.some((hit) => hit.authorization !== null)}`)
+      .toBe("false:anonymous-accepted:1:false");
+  });
+
+  test("G2: an anonymous 302 with a location refuses redirect-refused and never follows it", async () => {
+    const w = makeWorld();
+    const d = wireDouble([{ status: 302, headers: { location: "http://127.0.0.1:9/api/info" }, body: new Uint8Array(0) }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(`${out.ok}:${causeOf3(out)}:${d.hits.length}:${d.hits[0]!.redirect}`).toBe("false:redirect-refused:1:manual");
+  });
+
+  test("G3: an anonymous 404 and an unusable 401 refuse anonymous-other and send no authorization header", async () => {
+    const w1 = makeWorld();
+    const d1 = wireDouble([{ status: 404, body: info200 }]);
+    const o1 = await wireOut(w1, d1.fetchImpl);
+    expect(`${o1.ok}:${causeOf3(o1)}:${d1.hits.length}:${d1.hits.every((hit) => hit.authorization === null)}`)
+      .toBe("false:anonymous-other:1:true");
+
+    const w2 = makeWorld();
+    const d2 = wireDouble([{ status: 401, body: bytesOf({}) }]);
+    const o2 = await wireOut(w2, d2.fetchImpl);
+    expect(`${o2.ok}:${causeOf3(o2)}:${d2.hits.length}:${d2.hits.every((hit) => hit.authorization === null)}`)
+      .toBe("false:anonymous-other:1:true");
+  });
+
+  test("G4: an authenticated 200 with a different version refuses version-mismatch", async () => {
+    const w = makeWorld();
+    const d = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: bytesOf({ version: "9.9.9" }) }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(`${out.ok}:${causeOf3(out)}:${d.hits.length}`).toBe("false:version-mismatch:2");
+  });
+
+  test("G5: the success wire log is exactly the no-auth probe then the authenticated read", async () => {
+    const w = makeWorld();
+    const d = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: info200 }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(out.ok).toBe(true);
+    expect(d.log).toEqual([
+      "GET http://127.0.0.1:4198/api/info no-auth 401",
+      "GET http://127.0.0.1:4198/api/info auth 200",
+    ]);
+  });
+
+  test("G6: an invalid readiness record performs zero HTTP requests", async () => {
+    const w = makeWorld();
+    writeFileSync(join(w.root, "readiness", "ready.json"), bytesOf({ ...w.f.built, configSha256: "f".repeat(64) }), { mode: 0o600 });
+    const d = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: info200 }]);
+    const out = await wireOut(w, d.fetchImpl);
+    expect(`${out.ok}:${causeOf3(out)}:${d.hits.length}`).toBe("false:record-measured-mismatch:0");
+  });
+
+  test("G7: an oversize body overflows while streaming and a lying content-length is ignored", async () => {
+    const w1 = makeWorld();
+    const threeChunks: AsyncIterable<Uint8Array> = (async function* () {
+      yield new Uint8Array(30000);
+      yield new Uint8Array(30000);
+      yield new Uint8Array(30000);
+    })();
+    const fetchImpl1: ReviewerWireFetch = async () => ({ status: 401, body: threeChunks });
+    const out1 = await wireOut(w1, fetchImpl1);
+    expect(`${out1.ok}:${causeOf3(out1)}`).toBe("false:stream-overflow");
+
+    const w2 = makeWorld();
+    const d2 = wireDouble([{ status: 401, body: new Uint8Array(65537), headers: { "content-length": "1" } }]);
+    const out2 = await wireOut(w2, d2.fetchImpl);
+    expect(`${out2.ok}:${causeOf3(out2)}`).toBe("false:stream-overflow");
+  }, 10000);
+
+  test("G8: a stalled body and a fake clock share one absolute deadline across both requests", async () => {
+    const w = makeWorld();
+    const stalled: AsyncIterable<Uint8Array> = (async function* () {
+      await new Promise(() => {});
+    })();
+    const fetchImplStalled: ReviewerWireFetch = async () => ({ status: 401, body: stalled });
+    const out = await wireOut(w, fetchImplStalled, {}, { deadlineMs: 200 });
+    expect(`${out.ok}:${causeOf3(out)}`).toBe("false:deadline");
+
+    const w2 = makeWorld();
+    const delays: number[] = [];
+    const instant = 1700000000000;
+    let dispatched = 0;
+    const d2 = wireDouble([{ status: 401, body: recorded401 }, { status: 200, body: info200 }]);
+    const fetchImpl: ReviewerWireFetch = async (url, init) => {
+      dispatched += 1;
+      return d2.fetchImpl(url, init);
+    };
+    const seams = makeSeams({
+      nowMs: () => (dispatched >= 1 ? instant + 150 : instant),
+      setDeadlineAlarm: (delayMs: number) => {
+        delays.push(delayMs);
+        return () => {};
+      },
+      fetchImpl,
+    });
+    const out2 = await readAttestation(w2.anchorRoot, w2.root, w2.f.anchorDigest, WIRE_ORIGIN, seams, { deadlineMs: 200 });
+    expect(`${out2.ok}:${causeOf3(out2)}`).toBe("true:ok");
+    expect(delays.join(",")).toBe("200,50");
+  }, 4000);
+
+  test("G9: authenticated 401 and 403 keep separate causes", async () => {
+    for (const [status, expected] of [[401, "authenticated-401"], [403, "authenticated-403"]] as const) {
+      const w = makeWorld();
+      const d = wireDouble([{ status: 401, body: recorded401 }, { status, body: recorded401 }]);
+      const out = await wireOut(w, d.fetchImpl);
+      expect(`${status}:${out.ok}:${causeOf3(out)}:${d.hits.length}:${d.hits[1]!.authorization !== null}`)
+        .toBe(`${status}:false:${expected}:2:true`);
+    }
+  });
+
+  test("T1: a refused connection is transport, not an auth cause or a deadline", async () => {
+    const w = makeWorld();
+    const refused = new Error("connect ECONNREFUSED 127.0.0.1:4198");
+    (refused as Error & { code: string }).code = "ECONNREFUSED";
+    const fetchImpl: ReviewerWireFetch = async () => { throw refused; };
+    const out = await wireOut(w, fetchImpl, {}, { deadlineMs: 2000 });
+    expect(`${out.ok}:${causeOf3(out)}`).toBe("false:transport");
+  }, 6000);
+
+  test("G10: a non-pinned origin refuses before any filesystem read, KDF call or HTTP request", async () => {
+    const w = makeWorld();
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => { requests += 1; return new Response("ok"); },
+    });
+    try {
+      const opens: string[] = [];
+      const derived: number[] = [];
+      const seams = makeSeams({
+        nowMs: () => 1700000000000,
+        openAtUse: (path, flags) => { opens.push(path); return openSync(path, flags); },
+        derivePassword: (seed, startID, manifestSha256) => {
+          derived.push(1);
+          return deriveBasicPassword(seed, startID, manifestSha256);
+        },
+      });
+      const origin = `http://127.0.0.1:${server.port}`;
+      const out = await readAttestation(w.anchorRoot, w.root, w.f.anchorDigest, origin, seams, {});
+      const seedOpens = opens.filter((path) => path.endsWith("server-password")).length;
+      expect(`${out.ok}:${causeOf3(out)}:${requests}:${seedOpens}:${derived.length}`)
+        .toBe(`false:origin-unpinned:0:0:0`);
+
+      const trailing = await readAttestation(w.anchorRoot, w.root, w.f.anchorDigest, "http://127.0.0.1:4198/api/info", seams, {});
+      expect(`${trailing.ok}:${causeOf3(trailing)}:${requests}`).toBe("false:origin-unpinned:0");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("G11: the absolute deadline is re-checked after each awaited body read", async () => {
+    const w = makeWorld();
+    let produced = false;
+    let nextCalls = 0;
+    const body: AsyncIterable<Uint8Array> = (async function* () {
+      produced = true;
+      nextCalls += 1;
+      yield info200;
+    })();
+    const hits: string[] = [];
+    const fetchImpl: ReviewerWireFetch = async (_url, init) => {
+      hits.push(init.headers.authorization === undefined ? "probe" : "auth");
+      return { status: 401, headers: {}, body };
+    };
+    const instant = 1700000000000;
+    const seams = makeSeams({
+      fetchImpl,
+      nowMs: () => (produced ? instant + 300 : instant),
+      setDeadlineAlarm: () => () => {},
+    });
+    const out = await readAttestation(w.anchorRoot, w.root, w.f.anchorDigest, WIRE_ORIGIN, seams, { deadlineMs: 200 });
+    const detail = out.ok ? "accepted" : out.detail;
+    expect(`${out.ok}:${causeOf3(out)}:${hits.length}:${nextCalls}:${detail}`)
+      .toBe("false:deadline:1:1:absolute deadline expired after a body read");
   });
 });
