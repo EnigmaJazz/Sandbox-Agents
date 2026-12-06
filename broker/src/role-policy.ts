@@ -150,6 +150,10 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   github_ro_search_issues: "RESEARCH_EXTERNAL",
   github_ro_search_pull_requests: "RESEARCH_EXTERNAL",
   github_ro_search_repositories: "RESEARCH_EXTERNAL",
+  // R3 U1b: the three Engram read tools (read-only MCP surface). Every Engram write tool stays unclassified.
+  engram_mem_search: "RESEARCH_EXTERNAL",
+  engram_mem_get_observation: "RESEARCH_EXTERNAL",
+  engram_mem_context: "RESEARCH_EXTERNAL",
   // MUTATE_PROJECT
   sandbox_write: "MUTATE_PROJECT",
   sandbox_edit: "MUTATE_PROJECT",
