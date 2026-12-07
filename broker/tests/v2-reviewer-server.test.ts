@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -4519,7 +4519,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     });
 
   /** A PATH shim earlier than the host binaries, so one step of the installer transaction can be controlled. */
-  function shimDir(name: string, binary: "cp" | "mv" | "sha256sum" | "stat" | "tail" | "mktemp" | "truncate" | "cmp", body: string): string {
+  function shimDir(name: string, binary: "cp" | "mv" | "sha256sum" | "stat" | "tail" | "mktemp" | "truncate" | "cmp" | "install" | "mkdir", body: string): string {
     const dir = join(scratch, `o-shim-${name}`);
     mkdirSync(dir, { recursive: true });
     chmodSync(dir, 0o755);
@@ -4706,6 +4706,94 @@ describe("O. S2a-1 fix round 2 controls", () => {
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
     expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
     expect(readFileSync(manifestOf(home))).not.toEqual(oldBytes);
+  });
+
+  test("N7: a link planted at a published manifest destination is replaced, never written through", () => {
+    const { home } = installHome("manifest-link");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(anchorOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    const victim = join(home, "not-ours-manifest.txt");
+    writeFileSync(victim, "unmanaged manifest bytes\n");
+    chmodSync(victim, 0o644);
+    // The SECOND publish (the anchor) fails AFTER the manifest copy has been replaced, so the manifest destination is
+    // already recorded as replaced when the rollback runs. The failed step leaves a symbolic link at that recorded
+    // destination, so the rollback restore must replace the link instead of following it into the unmanaged victim.
+    const shim = shimDir("manifest-link", "mv", [
+      'case "$*" in',
+      "  *q178-reviewer-manifest-v1.anchor)",
+      '    rm -f -- "$SHIM_LINK"',
+      '    ln -s -- "$SHIM_VICTIM" "$SHIM_LINK"',
+      "    exit 1 ;;",
+      "esac",
+      'exec /bin/mv "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], {
+      env: { ...env(home), PATH: pathWith(shim), SHIM_VICTIM: victim, SHIM_LINK: manifestOf(home) },
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could not publish/);
+    expect(readFileSync(victim, "utf8")).toBe("unmanaged manifest bytes\n"); // the victim behind the link is never written
+    expect(lstatSync(manifestOf(home)).isSymbolicLink()).toBe(false); // the planted link was replaced...
+    expect(lstatSync(manifestOf(home)).isFile()).toBe(true); // ...by a regular file holding the recorded bytes
+    expect(lstatSync(anchorOf(home)).isSymbolicLink()).toBe(false);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+    expect(readFileSync(anchorOf(home))).toEqual(oldBytes);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    expect(readdirSync(dirname(manifestOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect(readdirSync(dirname(anchorOf(home))).filter((name) => name.includes(".tmp-"))).toEqual([]);
+  });
+
+  test("N8: the manifest restore verifies the recorded digest, not the backup file's altered bytes", () => {
+    const { home } = installHome("manifest-tamper");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(anchorOf(home));
+    const rowsBefore = pairRows(home).length;
+    driftMeasuredInput(home);
+    // Both copies are published; then the anchor's PREPARED BACKUP is overwritten and the post-publish verification of
+    // that copy fails. The anchor is therefore in `replaced` while its backup no longer holds the recorded bytes.
+    // Comparing the restore with the backup FILE (both now "tampered\n") reports a restored pair; only the digest
+    // recorded when the backup was prepared can tell that the restored bytes are not the recorded ones.
+    const mvShim = shimDir("manifest-tamper-mv", "mv", [
+      'case "$*" in',
+      "  *q178-reviewer-manifest-v1.anchor)",
+      '    for b in "$HOME"/.local/share/opencode-v2-reviewer/backups/*q178-reviewer-manifest-v1.anchor.bak-*; do',
+      '      if [ -f "$b" ]; then printf "tampered\\n" > "$b"; break; fi',
+      "    done ;;",
+      "esac",
+      'exec /bin/mv "$@"',
+    ].join("\n"));
+    const cmpShim = shimDir("manifest-tamper-cmp", "cmp", [
+      'prev=""; last=""',
+      'for a in "$@"; do prev="$last"; last="$a"; done',
+      // ONLY the post-publish verification of the anchor (generated file vs published copy) fails. The RESTORE path must
+      // be left alone, or the row would prove the shim rather than the digest rule.
+      'case "$prev" in',
+      "  *.q178-reviewer-manifest-v1.*.json)",
+      '    case "$last" in',
+      "      *q178-reviewer-manifest-v1.anchor) exit 1 ;;",
+      "    esac ;;",
+      "esac",
+      'exec /usr/bin/cmp "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], {
+      env: { ...env(home), PATH: `${mvShim}:${cmpShim}:${stubBin}:${process.env.PATH ?? ""}` },
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could NOT be fully restored/);
+    expect(refused.err).not.toMatch(/the pair was restored/);
+    expect(pairRows(home)).toHaveLength(rowsBefore);
+    const marker = join(home, ".local/state/opencode-sandbox/install-restore-pending");
+    expect(existsSync(marker)).toBe(true);
+    expect(readFileSync(marker, "utf8")).toContain(anchorOf(home));
+    // Positive control: the owner recovers the anchor's bytes and removes the marker, then the same drifted input
+    // publishes both copies again.
+    rmSync(marker);
+    writeFileSync(anchorOf(home), oldBytes);
+    chmodSync(anchorOf(home), 0o644);
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    expect(readFileSync(manifestOf(home))).toEqual(readFileSync(anchorOf(home)));
   });
 
   test("RED r2-7: no PARTIAL pair row — a failure preparing the SECOND row restores both copies and adds none", () => {
@@ -5484,9 +5572,22 @@ describe("O. S2a-1 fix round 2 controls", () => {
     }
   });
 
-  /** A sha256sum that fails only for the one path in SHIM_DEST and delegates everything else (including backups). */
+  /**
+   * A sha256sum that fails only for the one path in SHIM_DEST while it DIFFERS from its backup, and delegates
+   * everything else. The installed bytes differ from the backup, so the post-install hash fails (the row's injection).
+   * The IH-b2 restore verifies the RESTORED destination against the recorded digest; once cp has put the backup bytes
+   * back, dest equals its backup, so that check delegates to the real sha256sum and the restore is reported honestly.
+   */
   const failHashFor = (name: string) => shimDir(name, "sha256sum",
-    'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 1; fi; done\nexec /usr/bin/sha256sum "$@"');
+    [
+      'for a in "$@"; do',
+      '  if [ "$a" = "$SHIM_DEST" ]; then',
+      '    b=""; for c in "$SHIM_DEST".bak-*; do if [ -e "$c" ]; then b="$c"; fi; done',
+      '    if [ -z "$b" ] || ! /usr/bin/cmp -s -- "$b" "$SHIM_DEST"; then exit 1; fi',
+      "  fi",
+      "done",
+      'exec /usr/bin/sha256sum "$@"',
+    ].join("\n"));
   const rowsFor = (home: string, dest: string, journal = join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv")) =>
     (existsSync(journal) ? readFileSync(journal, "utf8").split("\n") : []).filter((row) => row.split("\t")[2] === dest).length;
 
@@ -5534,6 +5635,368 @@ describe("O. S2a-1 fix round 2 controls", () => {
       .split("\n").filter((line) => line.includes("|")).map((line) => line.split("|")[1]!);
   const writeOld = (file: string, text = "old bytes\n") => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); chmodSync(file, 0o644); };
   const bakCount = (dest: string) => readdirSync(dirname(dest)).filter((n) => n.startsWith(`${basename(dest)}.bak-`)).length;
+  test("N1: a restore replaces a link planted at dest and never writes through it", () => {
+    const home = ihMainHome("n1-link");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    const victim = join(home, "not-ours.txt");
+    writeFileSync(victim, "unmanaged bytes\n");
+    chmodSync(victim, 0o644);
+    // The install shim parses `install -T -m 0644 -- SRC DEST`, plants a link at dest and fails.
+    const shim = shimDir("n1-link", "install", [
+      'src=""; dest=""; skip=0',
+      'for a in "$@"; do',
+      '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  case "$a" in',
+      '    -m) skip=1 ;;',
+      '    -*) : ;;',
+      '    *) if [ -z "$src" ]; then src="$a"; else dest="$a"; fi ;;',
+      "  esac",
+      "done",
+      'rm -f -- "$dest"',
+      'ln -s -- "$SHIM_VICTIM" "$dest"',
+      "exit 1",
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), SHIM_VICTIM: victim } });
+    expect(refused.code).not.toBe(0);
+    expect(readFileSync(victim, "utf8")).toBe("unmanaged bytes\n"); // the victim behind the link is never written
+    expect(lstatSync(dest).isSymbolicLink()).toBe(false); // the planted link was replaced...
+    expect(lstatSync(dest).isFile()).toBe(true); // ...by a regular file
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // holding the recorded backup bytes
+    expect(bakCount(dest)).toBe(1);
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+
+  test("N6a: an install that writes a prefix and exits 1 is restored from its backup; one backup, no row", () => {
+    const home = ihMainHome("n6a-partial");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    const shim = shimDir("n6a-partial", "install", [
+      'src=""; dest=""; skip=0',
+      'for a in "$@"; do',
+      '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  case "$a" in',
+      '    -m) skip=1 ;;',
+      '    -*) : ;;',
+      '    *) if [ -z "$src" ]; then src="$a"; else dest="$a"; fi ;;',
+      "  esac",
+      "done",
+      'head -c 16 -- "$src" > "$dest"',
+      "exit 1",
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/restored from/);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(bakCount(dest)).toBe(1);
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+
+  test("N6b: an installed-bytes cmp mismatch is restored from its backup; no row", () => {
+    const home = ihMainHome("n6b-cmp");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    const shim = shimDir("n6b-cmp", "cmp", 'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 1; fi; done\nexec /usr/bin/cmp "$@"');
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), SHIM_DEST: dest } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/installed bytes do not match the source/);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+  test("N2: a restore verifies the recorded digest, not the backup file's altered bytes", () => {
+    const home = ihMainHome("n2-digest");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    const shim = shimDir("n2-digest", "install", [
+      'src=""; dest=""; skip=0',
+      'for a in "$@"; do',
+      '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  case "$a" in',
+      '    -m) skip=1 ;;',
+      '    -*) : ;;',
+      '    *) if [ -z "$src" ]; then src="$a"; else dest="$a"; fi ;;',
+      "  esac",
+      "done",
+      'head -c 16 -- "$src" > "$dest"',
+      'for b in "$dest".bak-*; do if [ -e "$b" ]; then printf "tampered\\n" > "$b"; fi; done',
+      "exit 1",
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    // The backup no longer matches its recorded digest, so the restore must FAIL and say so. Comparing dest with the
+    // ALTERED backup file instead would have reported a successful restore.
+    expect(refused.err).toMatch(/could not restore it from/);
+    expect(refused.err).not.toMatch(/the destination was restored from/);
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+
+  test("N4a: a restore with no backup says nothing had been created when install failed early", () => {
+    const home = ihMainHome("n4a-nothing");
+    const dest = mainPlanDests(home)[0]!;
+    // No writeOld: the destination is absent, and this install shim fails before creating anything.
+    const shim = shimDir("n4a-nothing", "install", "exit 1");
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim) } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/nothing had been created/);
+    expect(refused.err).not.toMatch(/the copy this run created was removed/);
+    expect(existsSync(dest)).toBe(false);
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+
+  test("NPM: a failed restore writes a pending marker and the next install refuses until the owner removes it", () => {
+    const home = ihMainHome("npm-pending");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    // The cmp shim fails the post-install comparison; the cp shim then fails the RESTORE copy (the only cp whose
+    // destination is the planned dest), so the restore itself fails and must leave a pending marker.
+    const cmpShim = shimDir("npm-cmp", "cmp", 'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 1; fi; done\nexec /usr/bin/cmp "$@"');
+    const cpShim = shimDir("npm-cp", "cp", 'last=""; for a in "$@"; do last="$a"; done\nif [ "$last" = "$SHIM_DEST" ]; then exit 1; fi\nexec /usr/bin/cp "$@"');
+    const failed = run(["bash", INSTALL, "--mode", "main", "--apply"], {
+      env: { HOME: home, PATH: `${cpShim}:${cmpShim}:${stubBin}:${process.env.PATH ?? ""}`, SHIM_DEST: dest },
+    });
+    expect(failed.code).not.toBe(0);
+    expect(failed.err).toMatch(/could not restore it from/);
+    expect(failed.err).toMatch(/recover it before the next start/);
+    const marker = join(home, ".local/state/opencode-sandbox/install-restore-pending");
+    expect(existsSync(marker)).toBe(true);
+    expect(statSync(marker).mode & 0o777).toBe(0o600);
+    expect(readFileSync(marker, "utf8")).toContain(dest);
+    // The marker is INSTALL-SCOPED: the next install refuses before it writes, and it is never removed automatically.
+    const retried = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(retried.code).not.toBe(0);
+    expect(retried.err).toMatch(/a previous install failed to restore .*; recover that destination and remove .* before the next start/);
+    expect(existsSync(marker)).toBe(true);
+    // Positive control: after the OWNER removes the marker the same apply succeeds.
+    rmSync(marker);
+    ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
+  });
+
+  test("N9: a DIRECTORY planted at either restore destination is replaced, never populated (both restore sites)", () => {
+    // (a) The plan restore (`restore_failed_install`). The install shim plants a SYMLINK TO A DIRECTORY at the planned
+    // destination and fails. Without `-T` the restore `cp` would copy INTO that directory, leaving the victim populated
+    // and the destination still a link. With `-T` the link is replaced by a regular file holding the recorded bytes.
+    const home = ihMainHome("n9-plan");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    const victimDir = join(home, "victim-dir");
+    mkdirSync(victimDir, { recursive: true });
+    writeFileSync(join(victimDir, "keep.txt"), "unmanaged\n");
+    chmodSync(join(victimDir, "keep.txt"), 0o644);
+    const installShim = shimDir("n9-plan", "install", [
+      'src=""; dest=""; skip=0',
+      'for a in "$@"; do',
+      '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  case "$a" in',
+      '    -m) skip=1 ;;',
+      '    -*) : ;;',
+      '    *) if [ -z "$src" ]; then src="$a"; else dest="$a"; fi ;;',
+      "  esac",
+      "done",
+      'rm -f -- "$dest"',
+      'ln -s -- "$SHIM_VICTIM_DIR" "$dest"',
+      "exit 1",
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], {
+      env: { HOME: home, PATH: pathWith(installShim), SHIM_VICTIM_DIR: victimDir },
+    });
+    expect(refused.code).not.toBe(0);
+    // The restore SUCCEEDED (this is the fixed behaviour): the reason is reported and the destination was put back.
+    expect(refused.err).toMatch(/could not install/);
+    expect(refused.err).toMatch(/the destination was restored from/);
+    expect(readdirSync(victimDir)).toEqual(["keep.txt"]); // nothing was copied into the planted directory
+    expect(readFileSync(join(victimDir, "keep.txt"), "utf8")).toBe("unmanaged\n");
+    expect(lstatSync(dest).isSymbolicLink()).toBe(false); // the planted link was replaced...
+    expect(lstatSync(dest).isFile()).toBe(true);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n"); // ...by a regular file holding the recorded backup bytes
+  });
+
+  test("N9: a DIRECTORY planted at the manifest restore destination is replaced, never populated", () => {
+    // (b) The manifest restore (`restore_replaced`). The first publish succeeds, then the anchor rename fails after
+    // planting a SYMLINK TO A DIRECTORY at the manifest destination already recorded in `replaced`.
+    const { home } = installHome("n9-manifest");
+    ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
+    const oldBytes = readFileSync(manifestOf(home));
+    driftMeasuredInput(home);
+    const victim = join(home, "victim-dir");
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(join(victim, "keep.txt"), "unmanaged\n");
+    chmodSync(join(victim, "keep.txt"), 0o644);
+    const mvShim = shimDir("n9-manifest", "mv", [
+      'case "$*" in',
+      "  *q178-reviewer-manifest-v1.anchor)",
+      '    rm -f -- "$SHIM_LINK"',
+      '    ln -s -- "$SHIM_VICTIM_DIR" "$SHIM_LINK"',
+      "    exit 1 ;;",
+      "esac",
+      'exec /bin/mv "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], {
+      env: { ...env(home), PATH: pathWith(mvShim), SHIM_VICTIM_DIR: victim, SHIM_LINK: manifestOf(home) },
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/could not publish/);
+    expect(refused.err).toMatch(/the pair was restored/);
+    expect(readdirSync(victim)).toEqual(["keep.txt"]); // nothing was copied into the planted directory
+    expect(readFileSync(join(victim, "keep.txt"), "utf8")).toBe("unmanaged\n");
+    expect(lstatSync(manifestOf(home)).isSymbolicLink()).toBe(false);
+    expect(lstatSync(manifestOf(home)).isFile()).toBe(true);
+    expect(readFileSync(manifestOf(home))).toEqual(oldBytes);
+  });
+
+  test("N10: the pending marker ignores BROKER_STATE_DIR, so a default install still refuses", () => {
+    const home = ihMainHome("n10-shared");
+    const altstate = join(home, "altstate");
+    mkdirSync(altstate, { recursive: true, mode: 0o700 });
+    chmodSync(altstate, 0o700);
+    // The marker lives in the CANONICAL state directory, which the override does not move.
+    const canonicalMarker = join(home, ".local/state/opencode-sandbox/install-restore-pending");
+    const overrideMarker = join(altstate, "install-restore-pending");
+    const dest = mainPlanDests(home, { BROKER_STATE_DIR: altstate })[0]!;
+    writeOld(dest);
+    const cmpShim = shimDir("n10-cmp", "cmp", 'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 1; fi; done\nexec /usr/bin/cmp "$@"');
+    const cpShim = shimDir("n10-cp", "cp", 'last=""; for a in "$@"; do last="$a"; done\nif [ "$last" = "$SHIM_DEST" ]; then exit 1; fi\nexec /usr/bin/cp "$@"');
+    const failed = run(["bash", INSTALL, "--mode", "main", "--apply"], {
+      env: { HOME: home, BROKER_STATE_DIR: altstate, PATH: `${cpShim}:${cmpShim}:${stubBin}:${process.env.PATH ?? ""}`, SHIM_DEST: dest },
+    });
+    expect(failed.code).not.toBe(0);
+    expect(failed.err).toMatch(/could not restore it from/);
+    expect(existsSync(canonicalMarker)).toBe(true); // recorded in the canonical directory
+    expect(existsSync(overrideMarker)).toBe(false); // never in the override
+    expect(statSync(canonicalMarker).mode & 0o777).toBe(0o600);
+    // The record must not be hideable: the next DEFAULT install refuses without the override.
+    const defaulted = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(defaulted.code).not.toBe(0);
+    expect(defaulted.err).toMatch(/a previous install failed to restore/);
+    // Control: remove the marker, put the destination's bytes back, and a clean default apply succeeds.
+    rmSync(canonicalMarker);
+    writeOld(dest);
+    const cleaned = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(cleaned.code).toBe(0);
+  });
+
+  test("N11: the pending marker keeps a prior failure (append, never truncate)", () => {
+    // Append-vs-truncate is only OBSERVABLE inside ONE run: a marker that already holds a line makes the next install
+    // refuse before any restore, so a pre-seeded marker could never be appended to by an install. Two restore failures
+    // happen in this single run instead. Destination A installs and is recorded; destination B then fails its
+    // post-install comparison, its restore fails, and the main loop's txn_abort restores A -- whose restore also fails.
+    // With `>>` both destinations are recorded; with `>` the second write erases the first.
+    const home = ihMainHome("n11-append");
+    const stateDir = join(home, ".local/state/opencode-sandbox");
+    const marker = join(stateDir, "install-restore-pending");
+    const destA = mainPlanDests(home)[0]!;
+    const destB = mainPlanDests(home)[1]!;
+    writeOld(destA);
+    writeOld(destB);
+    const cmpShim = shimDir("n11-cmp", "cmp", 'for a in "$@"; do if [ "$a" = "$SHIM_DEST_B" ]; then exit 1; fi; done\nexec /usr/bin/cmp "$@"');
+    const cpShim = shimDir("n11-cp", "cp", 'last=""; for a in "$@"; do last="$a"; done\nif [ "$last" = "$SHIM_DEST_A" ] || [ "$last" = "$SHIM_DEST_B" ]; then exit 1; fi\nexec /usr/bin/cp "$@"');
+    const failed = run(["bash", INSTALL, "--mode", "main", "--apply"], {
+      env: { HOME: home, PATH: `${cpShim}:${cmpShim}:${stubBin}:${process.env.PATH ?? ""}`, SHIM_DEST_A: destA, SHIM_DEST_B: destB },
+    });
+    expect(failed.code).not.toBe(0);
+    expect(failed.err).toMatch(/could not restore it from/);
+    expect(existsSync(marker)).toBe(true);
+    const lines = readFileSync(marker, "utf8").trimEnd().split("\n");
+    expect(lines.length).toBeGreaterThanOrEqual(2); // the first failure was NOT erased by the second
+    expect(lines.some((line) => line.startsWith(destA))).toBe(true);
+    expect(lines.some((line) => line.startsWith(destB))).toBe(true);
+    rmSync(marker);
+  });
+
+  test("N12: the under-lock recheck refuses a marker created after the pre-lock check", () => {
+    // No ~/.local at all, so the lock-directory setup is the first `mkdir`. The shim creates the marker on its FIRST
+    // call, which happens AFTER the pre-lock check has already passed. ONLY the under-lock call can refuse it: the
+    // pre-lock check cannot see a marker that did not exist yet.
+    const home = ihMainHome("n12-underlock");
+    const stateDir = join(home, ".local/state/opencode-sandbox");
+    const marker = join(stateDir, "install-restore-pending");
+    const flag = join(home, "mkdir-flag");
+    const mkdirShim = shimDir("n12", "mkdir", [
+      'if [ ! -e "$SHIM_FLAG" ]; then',
+      '  /bin/mkdir -p -- "$SHIM_MARKER_DIR"',
+      '  printf "%s\\n" "late: a restore failed after the pre-lock check" >"$SHIM_MARKER"',
+      '  : >"$SHIM_FLAG"',
+      "fi",
+      'exec /bin/mkdir "$@"',
+    ].join("\n"));
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], {
+      env: { HOME: home, PATH: pathWith(mkdirShim), SHIM_MARKER_DIR: stateDir, SHIM_MARKER: marker, SHIM_FLAG: flag },
+    });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/a previous install failed to restore/);
+    expect(existsSync(flag)).toBe(true); // the marker really was created mid-run
+    expect(existsSync(mainPlanDests(home)[0]!)).toBe(false); // nothing was written
+    expect(existsSync(join(stateDir, "install-journal-v2.tsv"))).toBe(false); // no journal row
+  });
+
+  test("N15: a canonical marker directory that cannot be written refuses before any replacement", () => {
+    // Codex r2 B1: an existing writable lock file inside a read-only canonical directory let the install proceed, and a
+    // later failed restore then left no marker. The install must refuse under the lock, before it replaces anything.
+    const home = ihMainHome("n15-readonly");
+    const altstate = join(home, "altstate");
+    mkdirSync(altstate, { recursive: true, mode: 0o700 });
+    chmodSync(altstate, 0o700);
+    const canonical = join(home, ".local/state/opencode-sandbox");
+    // A first clean install creates the canonical directory and the lock file.
+    const first = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, BROKER_STATE_DIR: altstate } });
+    expect(first.code).toBe(0);
+    expect(existsSync(canonical)).toBe(true);
+    const dest = mainPlanDests(home, { BROKER_STATE_DIR: altstate })[0]!;
+    writeOld(dest);
+    const before = readFileSync(dest);
+    chmodSync(canonical, 0o500);
+    try {
+      const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, BROKER_STATE_DIR: altstate } });
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/could not be recorded/);
+      expect(readFileSync(dest)).toEqual(before); // nothing was replaced
+    } finally {
+      chmodSync(canonical, 0o700);
+    }
+    // Control: with the directory writable again, the same install succeeds.
+    const control = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, BROKER_STATE_DIR: altstate } });
+    expect(control.code).toBe(0);
+  });
+
+  test("N13: an empty installed-file digest restores the backup and refuses", () => {
+    const home = ihMainHome("n13-digest");
+    const dest = mainPlanDests(home)[0]!;
+    writeOld(dest);
+    // The backup name is `dest.bak-...`, so silencing SHIM_DEST silences ONLY the installed-file hash.
+    const shim = shimDir("n13-digest", "sha256sum", 'for a in "$@"; do if [ "$a" = "$SHIM_DEST" ]; then exit 0; fi; done\nexec /usr/bin/sha256sum "$@"');
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), SHIM_DEST: dest } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/hashing produced no digest/);
+    expect(readFileSync(dest, "utf8")).toBe("old bytes\n");
+    expect(rowsFor(home, dest)).toBe(0);
+  });
+
+  test("N14: a non-regular pending marker refuses (control row - no mutation of the module)", () => {
+    const home = ihMainHome("n14-marker-kind");
+    const stateDir = join(home, ".local/state/opencode-sandbox");
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    for (const dir of [join(home, ".local"), join(home, ".local/state")]) chmodSync(dir, 0o755);
+    chmodSync(stateDir, 0o700);
+    const marker = join(stateDir, "install-restore-pending");
+    const dest = mainPlanDests(home)[0]!;
+    // A DIRECTORY at the marker path is refused, never followed or read as a file.
+    mkdirSync(marker);
+    const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toMatch(/is not a regular file/);
+    expect(existsSync(dest)).toBe(false);
+    // A SYMLINK at the marker path is refused too, and its target is untouched.
+    rmdirSync(marker);
+    const victim = join(home, "marker-victim.txt");
+    writeFileSync(victim, "unmanaged marker target\n");
+    chmodSync(victim, 0o644);
+    symlinkSync(victim, marker);
+    const refusedLink = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } });
+    expect(refusedLink.code).not.toBe(0);
+    expect(refusedLink.err).toMatch(/is a symbolic link/);
+    expect(readFileSync(victim, "utf8")).toBe("unmanaged marker target\n");
+    expect(existsSync(dest)).toBe(false);
+  });
+
   /** Runs `cmd` while holding the shared lock (the launcher's own protocol). The lock file is pre-created 0600 in 0755/0755/0700 dirs. */
   const underLock = (home: string, cmd: string[], extra: Record<string, string> = {}) => {
     for (const [dir, mode] of [[".local", 0o755], [".local/state", 0o755], [".local/state/opencode-sandbox", 0o700]] as const) {
@@ -6497,6 +6960,33 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(rowsFor(home, dest)).toBe(1);
   });
 
+  test("fix8-3: a state-directory refusal leaves the canonical lock directory absent", () => {
+    // fix8-1 pre-creates the canonical state dir, which also holds the lock, so it cannot tell a premature lock-directory
+    // creation from the state-dir refusal. Here the 0300 override lives OUTSIDE the lock tree and this home starts with
+    // NO ~/.local at all: the only way ~/.local/state can appear is the lock setup running first.
+    const home = ihMainHome("fix8-3");
+    const altstate = join(home, "altstate");
+    mkdirSync(altstate);
+    chmodSync(altstate, 0o300);
+    try {
+      const refused = run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, BROKER_STATE_DIR: altstate } });
+      expect(refused.code).not.toBe(0);
+      expect(refused.err).toMatch(/not readable by its owner/);
+      expect(existsSync(join(home, ".local/state"))).toBe(false); // the canonical lock directory was never created
+      expect(statSync(altstate).mode & 0o777).toBe(0o300); // the owner's directory is never repaired
+    } finally {
+      chmodSync(altstate, 0o700);
+    }
+    // Control: the same home with the canonical state dir present and altstate at 0700 installs and takes the lock.
+    const canonical = join(home, ".local/state/opencode-sandbox");
+    mkdirSync(canonical, { recursive: true });
+    chmodSync(join(home, ".local"), 0o755);
+    chmodSync(join(home, ".local/state"), 0o755);
+    chmodSync(canonical, 0o700);
+    ok(applyMain(home, { BROKER_STATE_DIR: altstate }));
+    expect(existsSync(lockOf(home))).toBe(true);
+  });
+
   test("fix8-2: reviewer mode keeps the strict canonical state spelling, so canonical + / is REFUSED (as on base)", () => {
     const { home } = installHome("fix8-reviewer-slash");
     ok(run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) }));
@@ -7049,41 +7539,43 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
   });
 
   test("IH8: inputs placed inside a readiness grant refuse with exit 3, naming the row, touching nothing", () => {
-    const cases: Array<[string, RegExp, (f: Fixture) => Record<string, string>]> = [
+    const cases: Array<[string, RegExp, (f: Fixture) => { env: Record<string, string>; planted: string }]> = [
       ["nono", /the nono binary overlaps a readiness coordination namespace/, (f) => {
         const copy = join(f.root, "readiness-staging/nono");
         copyFileSync(f.fakeNono, copy);
         chmodSync(copy, 0o755);
-        return { NONO_BIN: copy };
+        return { env: { NONO_BIN: copy }, planted: copy };
       }],
       ["credkey", /the POOL_PROXY_KEY credential source overlaps a readiness coordination namespace/, (f) => {
         const dir = join(f.root, "readiness-staging/creds");
         mkdirSync(dir, { mode: 0o700 });
         chmodSync(dir, 0o700);
-        writeFileSync(join(dir, "pool-proxy-key"), `${POOL}\n`);
-        chmodSync(join(dir, "pool-proxy-key"), 0o400);
-        return { CREDENTIALS_DIRECTORY: dir };
+        const key = join(dir, "pool-proxy-key");
+        writeFileSync(key, `${POOL}\n`);
+        chmodSync(key, 0o400);
+        return { env: { CREDENTIALS_DIRECTORY: dir }, planted: key };
       }],
       ["creddir", /the systemd credentials directory overlaps a readiness coordination namespace/, (f) => {
         const dir = join(f.root, "readiness-staging/creds");
         mkdirSync(dir, { mode: 0o700 });
         chmodSync(dir, 0o700);
-        return { CREDENTIALS_DIRECTORY: dir };
+        return { env: { CREDENTIALS_DIRECTORY: dir }, planted: dir };
       }],
       ["v2bin", /the pinned V2 binary overlaps a readiness coordination namespace/, (f) => {
         const link = join(f.root, "readiness-staging/opencode2");
         symlinkSync(join(f.home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2"), link);
-        return { OPENCODE_V2_BIN: link };
+        return { env: { OPENCODE_V2_BIN: link }, planted: link };
       }],
     ];
     for (const [id, message, place] of cases) {
       const f = fixture(`ih8-${id}`, { readinessEntries: {}, stagingEntries: {} });
-      const planted = place(f);
-      const r = launch(f, planted);
+      const { env: plantedEnv, planted: plantedPath } = place(f);
+      const r = launch(f, plantedEnv);
       expect(`${id}:${r.code}`).toBe(`${id}:3`);
       expect(r.err).toMatch(message);
       expect(existsSync(nonoTouched(f))).toBe(false);
       expect(readdirSync(join(f.root, "readiness-staging")).length).toBeGreaterThan(0);
+      expect(existsSync(plantedPath)).toBe(true); // the SPECIFIC planted entry survived, not just a non-empty directory
       expect(r.err + r.out).not.toContain(POOL);
     }
   });
@@ -7222,10 +7714,13 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
     const first = at((l) => l.trim() === "validate_plan");
     const listPlan = at((l) => l === 'if [[ "$LIST_PLAN" == "1" ]]; then');
     const lock = at((l) => l.trim() === "acquire_reviewer_operation_lock || exit 1");
+    const stateDir = at((l) => l.includes('ensure_owner_controlled_dir "$STATE_DIR" "reviewer state directory" 0700'));
     const second = at((l) => l.trim() === "validate_plan", lock);
     const mkdirProvision = at((l) => l.includes('mkdir -m 0700 -- "$_dest"'));
     const installLoop = at((l) => l.includes('install_file "$_root" "$_src" "$_dest" 0644'));
     for (const i of [first, listPlan, lock, second, mkdirProvision, installLoop]) expect(i).toBeGreaterThan(-1);
+    expect(stateDir).toBeGreaterThan(-1);
+    expect(stateDir).toBeLessThan(lock);
     expect(first).toBeLessThan(listPlan);
     expect(listPlan).toBeLessThan(lock);
     expect(lock).toBeLessThan(second);

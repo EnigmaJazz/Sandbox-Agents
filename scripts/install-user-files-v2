@@ -139,6 +139,11 @@ if [[ -z "$STATE_DIR" ]]; then
 fi
 JOURNAL_NAME="install-journal-v2.tsv"
 JOURNAL="$STATE_DIR/$JOURNAL_NAME"
+# IH-b2 item 4 / fix-2: a restore that FAILED leaves this marker; every later install refuses until the owner recovers
+# the destination and removes the marker by hand. The installer never removes it. The path is keyed to the owner's
+# CANONICAL state directory and is deliberately NOT derived from STATE_DIR: a BROKER_STATE_DIR override must never be
+# able to hide a recorded failure from the next default install.
+PENDING_MARKER="$HOME/.local/state/opencode-sandbox/install-restore-pending"
 # Reviewer backups live OUTSIDE the discovered plugin tree, in an owner-private root-level store (R3-1).
 REVIEWER_BACKUP_DIR=""
 if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
@@ -247,11 +252,12 @@ pin_state_dir() {
 }
 
 # IH-b1: the run's journal rows are collected here (same 6-column schema as before) and appended ONCE by txn_commit.
-TXN_DEST=() TXN_BACKUP=() TXN_ROWS=""
+TXN_DEST=() TXN_BACKUP=() TXN_BACKUP_SHA=() TXN_ROWS=""
 txn_record() { # root dest sha256 backup backup-sha256
   TXN_ROWS+="$(printf '%s\t%s\t%s\t%s\t%s\t%s\n' "install" "$1" "$2" "$3" "${4:--}" "${5:--}")"$'\n'
   TXN_DEST+=("$2")
   TXN_BACKUP+=("${4:--}")
+  TXN_BACKUP_SHA+=("${5:--}")
 }
 
 # S2a-1 fix r1-2: every EXISTING ancestor from $HOME (the trusted base) down to this path must be a real directory the
@@ -594,21 +600,94 @@ inside_root() { # dest root
   esac
 }
 
-# IH-a item 1a: every post-replacement failure puts the destination back the way it was found (restored from its backup,
-# or the copy this run created removed) and CHECKS that outcome. Never a recursive delete; the backup and the journal are untouched.
-restore_failed_install() { # dest backup reason
-  local dest="$1" backup="$2" reason="$3"
+# IH-a item 1a / IH-b2 items 1-4: every post-replacement failure puts the destination back the way it was found (restored
+# from bytes that still match its recorded digest, or the copy this run created removed) and CHECKS that outcome. A
+# restore is written with -T and --remove-destination, so a link planted at dest is replaced, never followed, and a
+# DIRECTORY planted there is replaced rather than copied into; the restored file must be a regular non-linked file. A
+# FAILED restore leaves a pending marker that refuses the next install until the owner acts. Never a recursive delete;
+# the backup and the journal are untouched.
+record_pending_restore() { # dest reason
+  local dest="$1" reason="$2" marker_dir
+  # fix-2: the MARKER'S OWN directory decides whether the failure can be recorded, never $STATE_DIR - the marker lives in
+  # the canonical state directory, which a BROKER_STATE_DIR override does not move.
+  marker_dir="$(dirname -- "$PENDING_MARKER")"
+  if [[ -L "$PENDING_MARKER" ]] || [[ ! -d "$marker_dir" || -L "$marker_dir" ]] \
+    || [[ "$(stat -c '%u' -- "$marker_dir" 2>/dev/null)" != "$EUID" ]]; then
+    log "error: the restore failure could not be recorded in $PENDING_MARKER" >&2
+    return 0
+  fi
+  # fix-3: APPEND, never truncate - a later failure must never erase a failure the owner has not recovered yet. The first
+  # write of an absent marker still lands 0600 through umask 077.
+  if ! ( umask 077; printf '%s: %s\n' "$dest" "$reason" >>"$PENDING_MARKER" ); then
+    log "error: the restore failure could not be recorded in $PENDING_MARKER" >&2
+  fi
+}
+# IH-b2 fix-r2 (Codex r2 B1): under the lock and before any replacement, PROVE that a failed restore could be recorded.
+# The marker needs a real, owner-owned, writable and searchable canonical directory (an existing lock file only proves
+# write access to the lock file, not to its parent); an existing marker path must be absent (refuse_pending_restore has
+# already refused any other state). Absent canonical components are created 0700; anything else refuses the install.
+require_pending_marker_recordable() {
+  local marker_dir
+  marker_dir="$(dirname -- "$PENDING_MARKER")"
+  if [[ ! -e "$marker_dir" && ! -L "$marker_dir" ]]; then
+    ensure_owner_controlled_dir "$marker_dir" "pending restore marker directory" 0700 || return 1
+  fi
+  if [[ ! -d "$marker_dir" || -L "$marker_dir" ]] \
+    || [[ "$(stat -c '%u' -- "$marker_dir" 2>/dev/null)" != "$EUID" ]] \
+    || [[ ! -w "$marker_dir" || ! -x "$marker_dir" ]]; then
+    log "error: a failed restore could not be recorded in $PENDING_MARKER (its directory must be a real, owner-owned, writable directory); refusing before any replacement" >&2
+    return 1
+  fi
+}
+refuse_pending_restore() {
+  local recorded="" total=0 line
+  if [[ -L "$PENDING_MARKER" ]]; then
+    log "error: $PENDING_MARKER is a symbolic link; a pending restore marker must be a regular file - inspect it and remove it before the next start" >&2
+    return 1
+  fi
+  if [[ -e "$PENDING_MARKER" && ! -f "$PENDING_MARKER" ]]; then
+    log "error: $PENDING_MARKER is not a regular file; remove it deliberately before the next start" >&2
+    return 1
+  fi
+  [[ -f "$PENDING_MARKER" ]] || return 0
+  if ! IFS= read -r recorded <"$PENDING_MARKER"; then
+    recorded="the destination recorded in $PENDING_MARKER (the marker could not be read)"
+  fi
+  # fix-3: the marker keeps EVERY recorded failure, so report how many are recorded; reporting only the first line would
+  # read as if that were the whole story.
+  if [[ -r "$PENDING_MARKER" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do total=$((total + 1)); done <"$PENDING_MARKER"
+  fi
+  if (( total > 1 )); then
+    log "error: a previous install failed to restore $recorded (and $((total - 1)) more); recover every destination listed in $PENDING_MARKER, then remove it before the next start" >&2
+  else
+    log "error: a previous install failed to restore $recorded; recover that destination and remove $PENDING_MARKER before the next start" >&2
+  fi
+  return 1
+}
+restore_failed_install() { # dest backup backup_digest reason
+  local dest="$1" backup="$2" backup_digest="$3" reason="$4" digest existed=0
   if [[ "$backup" != "-" ]]; then
-    if cp -p -- "$backup" "$dest" && cmp -s -- "$backup" "$dest"; then
+    if cp -p -T --remove-destination -- "$backup" "$dest" \
+      && [[ -f "$dest" && ! -L "$dest" ]] \
+      && digest="$(sha256sum -- "$dest" | { read -r digest_first _; printf '%s' "$digest_first"; })" \
+      && [[ -n "$digest" ]] && [[ "$digest" == "$backup_digest" ]]; then
       log "error: $reason; the destination was restored from $backup" >&2
     else
-      log "error: $reason AND could not restore it from $backup; recover it before starting the reviewer" >&2
+      log "error: $reason AND could not restore it from $backup; recover it before the next start" >&2
+      record_pending_restore "$dest" "$reason"
     fi
   else
+    if [[ -e "$dest" || -L "$dest" ]]; then existed=1; fi
     if rm -f -- "$dest" && [[ ! -e "$dest" && ! -L "$dest" ]]; then
-      log "error: $reason; the copy this run created was removed" >&2
+      if (( existed )); then
+        log "error: $reason; the copy this run created was removed" >&2
+      else
+        log "error: $reason; nothing had been created" >&2
+      fi
     else
-      log "error: $reason AND could not remove it; recover it before starting the reviewer" >&2
+      log "error: $reason AND could not remove it; recover it before the next start" >&2
+      record_pending_restore "$dest" "$reason"
     fi
   fi
 }
@@ -677,11 +756,11 @@ install_file() { # root src-abs dest mode
     log "backed up $dest -> $backup"
   fi
   # IH-b1 fix-4 (r4 item 4): the copy, the install and the hashes address destinations, never the pinned directory.
-  state_closed install -T -m "$mode" -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "could not install $dest"; return 1; }
-  state_closed cmp -s -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "the installed bytes do not match the source: $dest"; return 1; }
-  digest="$(state_closed sha256sum -- "$dest")" || { restore_failed_install "$dest" "$backup" "could not hash the installed file $dest"; return 1; }
+  state_closed install -T -m "$mode" -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "$backup_digest" "could not install $dest"; return 1; }
+  state_closed cmp -s -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "$backup_digest" "the installed bytes do not match the source: $dest"; return 1; }
+  digest="$(state_closed sha256sum -- "$dest")" || { restore_failed_install "$dest" "$backup" "$backup_digest" "could not hash the installed file $dest"; return 1; }
   digest="${digest%% *}"
-  [[ -n "$digest" ]] || { restore_failed_install "$dest" "$backup" "hashing produced no digest for $dest"; return 1; }
+  [[ -n "$digest" ]] || { restore_failed_install "$dest" "$backup" "$backup_digest" "hashing produced no digest for $dest"; return 1; }
   # S2a-1 fix r2-7 / IH-b1: a replacement without its provenance row is not a completed install. The row is only RECORDED
   # here; txn_commit appends every row of the run at once, after all destinations are in place, and a failure there (or on
   # a later plan entry) puts every recorded destination back (txn_abort).
@@ -692,7 +771,7 @@ install_file() { # root src-abs dest mode
 txn_abort() { # reason
   local i
   for (( i=${#TXN_DEST[@]}-1; i>=0; i-- )); do
-    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "$1"
+    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "${TXN_BACKUP_SHA[$i]}" "$1"
   done
 }
 
@@ -1050,16 +1129,25 @@ install_manifest() {
     log "error: $1 (nothing was replaced)" >&2
     return 1
   }
+  # IH-b2: ONE restore rule for the whole module. A restore is written with --remove-destination, so a link planted at
+  # the destination is replaced and never followed, the restored file must be a regular non-linked file, and its digest
+  # must match the record taken when the backup was prepared - never `cmp` against the backup file, whose bytes may
+  # have changed since. Any failed restore leaves the pending marker, exactly like a failed plan restore.
   restore_replaced() {
-    local idx target source failed=0
+    local idx target source expected digest failed=0
     for (( idx=${#replaced[@]}-1; idx>=0; idx-- )); do
       target="${replaced[$idx]}"
       source="${replaced_backup[$idx]}"
+      expected="${replaced_digest[$idx]}"
       if [[ "$source" != "-" ]]; then
-        if cp -p -- "$source" "$target" && cmp -s -- "$source" "$target"; then
+        if cp -p -T --remove-destination -- "$source" "$target" \
+          && [[ -f "$target" && ! -L "$target" ]] \
+          && digest="$(sha256sum -- "$target" | { read -r digest_first _; printf '%s' "$digest_first"; })" \
+          && [[ -n "$digest" ]] && [[ "$expected" != "-" ]] && [[ "$digest" == "$expected" ]]; then
           log "restored $target from its prepared backup"
         else
           log "error: could not restore $target from $source" >&2
+          record_pending_restore "$target" "a published reviewer manifest copy could not be restored"
           failed=1
         fi
       else
@@ -1067,6 +1155,7 @@ install_manifest() {
           log "removed $target (this run created it)"
         else
           log "error: could not remove $target (this run created it)" >&2
+          record_pending_restore "$target" "a published reviewer manifest copy could not be restored"
           failed=1
         fi
       fi
@@ -1477,12 +1566,19 @@ fi
 # exit. Order: state directory -> the ONE operation lock (shared with the launcher; held to exit) -> the whole plan is
 # revalidated under the lock -> the operational-stop probes. An invalid plan therefore writes zero bytes.
 if [[ "$MODE" == "reviewer" && "$APPLY" == "1" ]]; then
+  # IH-b2 item 4: a pending marker from an earlier failed restore refuses HERE, before the state directory, the lock or
+  # any write. The owner must recover the destination and remove the marker; this installer never clears it.
+  refuse_pending_restore || exit 1
   # S2a-1 fix r7-A: create/verify the canonical state directory component by component (new components 0700, each
   # verified before the next is created) BEFORE the first reviewer state-directory write, the lock and the scratch mktemp.
   ensure_owner_controlled_dir "$STATE_DIR" "reviewer state directory" 0700 || exit 1
   # S2a-1 fix r2-6: the SAME lock the launcher holds for a start and the whole serving lifetime. A held lock refuses
   # the replacement (the probes below stay as ADDITIONAL evidence; nothing is ever stopped or waited for).
   acquire_reviewer_operation_lock || exit 1
+  # IH-b2 fix-2: recheck the pending marker UNDER the lock. A restore that failed between the pre-lock check above and
+  # this acquisition is only visible here; the pre-lock call cannot see a marker that did not exist yet.
+  refuse_pending_restore || exit 1
+  require_pending_marker_recordable || exit 1
   # r1-B2: revalidate everything under the lock; state may have changed since the read-only pass above.
   validate_plan
   # S2a-1 fix r1-6: stop before replacing measured inputs. Operational exclusion is VERIFIED read-only (the pinned
@@ -1491,12 +1587,18 @@ if [[ "$MODE" == "reviewer" && "$APPLY" == "1" ]]; then
   require_reviewer_operationally_stopped || exit 1
 fi
 if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then
+  # IH-b2 item 4: the pending marker refuses before the state-directory gate, the lock or any write, in main mode too.
+  refuse_pending_restore || exit 1
   # IH-b1 fix-4 (r4 item 3b) / fix-6 (r6 item 1): an INVALID pre-existing state directory is refused HERE, before the lock
   # setup creates the lock directory or the lock file. Only a leaf whose lookup returned exactly ENOENT is created below.
   require_preexisting_state_dir || exit 1
   # IH-b1: the same lock, taken before any destination write (this also creates ~/.local/state first, N3), then the same
   # second validation pass as the reviewer.
   acquire_main_operation_lock || exit 1
+  # IH-b2 fix-2: recheck the pending marker UNDER the lock. A restore that failed between the pre-lock check above and
+  # this acquisition is only visible here; the pre-lock call cannot see a marker that did not exist yet.
+  refuse_pending_restore || exit 1
+  require_pending_marker_recordable || exit 1
   # IH-b1 fix-3 (r3) / fix-6 (r6 items 1/2): a leaf whose absence the pre-lock gate PROVED (exactly ENOENT) is created
   # 0700 explicitly; any other leaf is not created over. Then ONE snapshot of the result validates type/owner/mode and
   # records the identity, and the directory is pinned by one descriptor bound to that identity.
