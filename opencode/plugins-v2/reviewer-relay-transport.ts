@@ -67,6 +67,11 @@ export default {
     });
     const handlers = createRelayV2Handlers(core);
 
+    // Q178 S3b-1: the reviewer dispatch is CLOSED at the hook layer. Both registered hooks call the
+    // handlers, which throw the typed `local_reviewer_refused` for any `asi-review-*` name before any
+    // relay work; `handlers.context` returns `Promise<void>` and is forwarded unchanged, so the throw
+    // propagates here and stops the call. The transform wiring that replaces the built-in executor
+    // arrives in S3b-2 behind PP-1.
     await ctx.tool.hook("execute.before", (event) => handlers.before(event));
     await ctx.tool.hook("execute.after", (event) => handlers.after(event));
     await ctx.session.hook("context", (event) => handlers.context(event));

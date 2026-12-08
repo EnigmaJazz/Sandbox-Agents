@@ -19,7 +19,7 @@
  *
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
-import { RELAY_AGENTS, type ReviewerRelayHooks } from "../../plugins/lib/reviewer-relay-core.ts";
+import { RELAY_AGENTS, localReviewerRefused, type ReviewerRelayHooks } from "../../plugins/lib/reviewer-relay-core.ts";
 
 export type RelayCore = Pick<
   ReviewerRelayHooks,
@@ -33,6 +33,14 @@ export type RelayCore = Pick<
 
 const RELAY_AGENT_SET = new Set<string>(RELAY_AGENTS);
 const isRelayAgent = (value: unknown): value is string => typeof value === "string" && RELAY_AGENT_SET.has(value);
+
+/**
+ * Q178 S3b-1: the dedicated reviewer dispatch is CLOSED. There is no ownership gate yet, so a
+ * reviewer Task must never reach the relay, the built-in executor or the child session. The reason
+ * is fixed and content-free: it names no caller, path, prompt or provider value.
+ */
+const CLOSED_GATE_REASON = "the dedicated reviewer dispatch is closed until the ownership gate exists";
+const closedRefusal = () => localReviewerRefused(CLOSED_GATE_REASON);
 
 export interface RelayV2Options {
   /** How long a child's context hook waits for its session.created event before binding without the parent id. */
@@ -71,11 +79,13 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
     async before(event: { tool: string; id: string; sessionID: string; input?: any }): Promise<void> {
       if (event.tool !== "subagent") return;
       const input = event.input;
-      if (input === null || typeof input !== "object" || !isRelayAgent(input.agent)) return;
-      const args: Record<string, unknown> = { subagent_type: input.agent, prompt: input.prompt };
-      const refusal = await core["tool.execute.before"]({ tool: "task", sessionID: event.sessionID, callID: event.id }, { args });
-      if (typeof args.prompt === "string") input.prompt = args.prompt;
-      if (refusal && typeof refusal === "object" && "error" in refusal) throw new Error(String((refusal as { error: unknown }).error));
+      if (input === null || typeof input !== "object") return;
+      // Closed gate (Q178 S3b-1): a dedicated reviewer name throws here, after the tool and
+      // input-object guards and before any core call, so a reviewer Task performs no session lookup,
+      // broker request, permission assert, spawn, fetch or file open. Only the throw stops the call:
+      // the host forwards a returned `Promise<void>` unchanged. The materialize path this replaced
+      // returns with the S3b-2 owned definition.
+      if (isRelayAgent(input.agent)) throw closedRefusal();
     },
 
     async after(event: { tool: string; id: string; sessionID: string; input?: any; status: string; result?: any; error?: unknown }): Promise<void> {
@@ -98,6 +108,15 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
 
     async context(event: { sessionID: string; agent?: string; system: any[]; messages: any[] }): Promise<void> {
       const { sessionID } = event;
+      // Closed gate (Q178 S3b-1): selected by the host event's TOP-LEVEL `agent`, never by tool input,
+      // because a direct reviewer context can arrive with no before call. This runs before the bind
+      // loop and both transform calls below, so a reviewer child never receives a rewritten system or
+      // provider payload.
+      if (isRelayAgent(event.agent)) throw closedRefusal();
+      // Retained for the S3b-2 transform path: the bind loop is reviewer-only, so it is unreachable
+      // while the gate above throws. It stays so S3b-2 replaces the gate with the owned-dispatch check
+      // instead of re-deriving the bind/materialize bookkeeping; the transform calls below still run
+      // for ordinary sessions (D11).
       if (isRelayAgent(event.agent) && !known.has(sessionID)) {
         for (let waited = 0; waited < waitMs && !known.has(sessionID); waited += 25) await sleep(25);
         if (!known.has(sessionID)) await created(sessionID, event.agent, undefined, undefined);
