@@ -391,8 +391,9 @@ describe("closed reviewer gate: the before hook refuses every dedicated reviewer
     const mapper = readFileSync(new URL("../../opencode/plugins-v2/lib/relay-v2.ts", import.meta.url), "utf8");
     expect(mapper).toContain("export function createOwnedSubagent");
     expect(mapper).toContain("export function installOwnedSubagent");
-    // The only call site passes `dispatch: undefined`; nothing in the module builds a gate instance.
-    expect(mapper).toContain("createOwnedSubagent({ original, dispatch: undefined })");
+    // The only call site passes the never-admitting gate plus the two latch inputs; nothing in the
+    // module builds a gate instance of its own.
+    expect(mapper).toContain("createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute })");
     expect(mapper).not.toContain("new ReviewerDispatch");
     expect(mapper).not.toMatch(/dispatch:\s*\{/);
     const owned = createOwnedSubagent({ original: { execute: async () => "should-not-run" } });
@@ -586,7 +587,7 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
       ["get throws", { get: () => { throw new Error("no registry"); }, add: (tool) => added.push(tool) }],
     ];
     for (const [label, editor] of cases) {
-      const outcome = installOwnedSubagent(editor);
+      const outcome = installOwnedSubagent({ editor });
       expect({ label, installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ label, installed: false, foundBy: null });
       expect({ label, reason: typeof outcome.reason }).toEqual({ label, reason: "string" });
       expect({ label, added: added.length }).toEqual({ label, added: 0 });
@@ -609,8 +610,9 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
       get: (name: string) => (name === "subagent" ? current : undefined),
       add: (tool: any) => { current = tool; },
     };
-    const outcome = installOwnedSubagent(editor);
-    expect(outcome).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
+    const outcome = installOwnedSubagent({ editor });
+    expect({ installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
+    expect(typeof outcome.installedExecute).toBe("function");
     // The replacement is visible and its executor differs from the built-in one.
     expect(current).not.toBe(builtin);
     expect(current.execute).not.toBe(builtin.execute);
@@ -669,7 +671,7 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
   test("the entry wires the transform and passes only the outcome fields to the log", () => {
     const entry = readFileSync(new URL("../../opencode/plugins-v2/reviewer-relay-transport.ts", import.meta.url), "utf8");
     expect(entry).toContain("ctx.tool.transform");
-    expect(entry).toContain("installOwnedSubagent(editor)");
+    expect(entry).toContain("installOwnedSubagent({ editor, dispatch: gate })");
     // The transform is guarded, so an absent surface cannot throw during setup.
     expect(entry).toContain("typeof ctx.tool.transform");
     // Positive control: the mapper does NOT call the transform; only the entry does.

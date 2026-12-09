@@ -93,8 +93,13 @@ describe("V2 permission fragment", () => {
     const read = v2.read as Record<string, string>;
     expect(typeof read).toBe("object");
     expect(Object.values(read).every((effect) => effect === "deny")).toBe(true);
-    const v1Denies = ((v1.read as any).deny as string[]).slice().sort();
-    expect(Object.keys(read).sort()).toEqual(v1Denies);
+    // Q178 S4-1a-1: V2 adds exactly the relay-owner state denies (lease and fence), which V1 has no use for.
+    const v2OnlyDenies = [
+      "**/.local/share/opencode-v2/state/q178-relay-owner",
+      "**/.local/share/opencode-v2/state/q178-relay-owner/**",
+    ];
+    const v1Denies = ((v1.read as any).deny as string[]).slice();
+    expect(Object.keys(read).sort()).toEqual([...v1Denies, ...v2OnlyDenies].sort());
   });
 
   test("it does not carry V1-only keys that V2 would have to translate", () => {

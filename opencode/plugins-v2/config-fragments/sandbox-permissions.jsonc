@@ -36,7 +36,9 @@
       "**/.netrc": "deny",
       "**/.env*": "deny",
       "**/*.key": "deny",
-      "**/*.pem": "deny"
+      "**/*.pem": "deny",
+      "**/.local/share/opencode-v2/state/q178-relay-owner": "deny",
+      "**/.local/share/opencode-v2/state/q178-relay-owner/**": "deny"
     },
     "sandbox_read": "allow",
     "sandbox_list": "allow",
