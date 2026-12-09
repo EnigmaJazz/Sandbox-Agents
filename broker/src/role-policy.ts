@@ -154,6 +154,8 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   engram_mem_search: "RESEARCH_EXTERNAL",
   engram_mem_get_observation: "RESEARCH_EXTERNAL",
   engram_mem_context: "RESEARCH_EXTERNAL",
+  // R3 follow-up: names the Engram project from the git remote; reads ~/.engram only (already granted by R3 U1).
+  engram_mem_current_project: "RESEARCH_EXTERNAL",
   // MUTATE_PROJECT
   sandbox_write: "MUTATE_PROJECT",
   sandbox_edit: "MUTATE_PROJECT",

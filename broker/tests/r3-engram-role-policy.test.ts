@@ -8,7 +8,7 @@ import { bindSessionAgent, buildToolAdmissionOp } from "../src/service.ts";
  *
  * `odd/tasks/r3-engram-read/u1-brief.md` U1b.
  */
-const READ_TOOLS = ["engram_mem_search", "engram_mem_get_observation", "engram_mem_context"];
+const READ_TOOLS = ["engram_mem_search", "engram_mem_get_observation", "engram_mem_context", "engram_mem_current_project"];
 const WRITE_TOOLS = ["engram_mem_save", "engram_mem_update", "engram_mem_delete", "engram_mem_session_start", "engram_mem_session_end", "engram_mem_session_summary", "mem_save"];
 
 type Admission = { classification: string; decision: string; reason: string };
