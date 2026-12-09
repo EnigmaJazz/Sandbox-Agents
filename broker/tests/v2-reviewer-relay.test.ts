@@ -36,7 +36,7 @@ import {
 } from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import * as relayCore from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import { V2_RELAY_CONTRACT } from "../../opencode/plugins-v2/reviewer-relay-transport.ts";
-import { createRelayV2Handlers } from "../../opencode/plugins-v2/lib/relay-v2.ts";
+import { createOwnedSubagent, createRelayV2Handlers, installOwnedSubagent } from "../../opencode/plugins-v2/lib/relay-v2.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-v2-test-")));
 const repo = join(root, "repo");
@@ -385,12 +385,19 @@ describe("closed reviewer gate: the before hook refuses every dedicated reviewer
     );
     expectClosedRefusal(stale, "D4 stale binding");
 
-    // (c) There is no owned definition to select in the staged bytes, so no original-executor path
-    // exists that a missing transform proof could select instead.
+    // (c) The owned definition exists in the staged bytes but receives NO dispatch, so the closed
+    // gate is unchanged: the install path is present, and the only dispatch it can ever be given is
+    // absent. `createOwnedSubagent` with no dispatch refuses every reviewer name.
     const mapper = readFileSync(new URL("../../opencode/plugins-v2/lib/relay-v2.ts", import.meta.url), "utf8");
-    expect(mapper).not.toContain("tool.transform");
-    expect(mapper).not.toContain("installOwnedSubagent");
-    expect(mapper).not.toContain("createOwnedSubagent");
+    expect(mapper).toContain("export function createOwnedSubagent");
+    expect(mapper).toContain("export function installOwnedSubagent");
+    // The only call site passes `dispatch: undefined`; nothing in the module builds a gate instance.
+    expect(mapper).toContain("createOwnedSubagent({ original, dispatch: undefined })");
+    expect(mapper).not.toContain("new ReviewerDispatch");
+    expect(mapper).not.toMatch(/dispatch:\s*\{/);
+    const owned = createOwnedSubagent({ original: { execute: async () => "should-not-run" } });
+    const ownedRefusal = await closedRefusalOf(owned.execute({ agent: "asi-review-risk" }), "D4 owned definition without dispatch");
+    expectClosedRefusal(ownedRefusal, "D4 owned definition without dispatch");
 
     // (d) A second, independent handler instance refuses on its own and leaves ordinary agents alone.
     const second = harness();
@@ -490,6 +497,190 @@ describe("closed reviewer gate: the context hook refuses a direct reviewer conte
     expect(event.system).toEqual([{ type: "text", text: "keep" }]);
     expect(event.messages[0]!.content[0]!.text).toBe("hi");
     expectNoSeamWork(h.counts);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Owned subagent definition (S3b-2): the transform wiring rows
+// ---------------------------------------------------------------------------
+
+describe("owned subagent definition refuses reviewers and preserves ordinary agents", () => {
+  /** A fake built-in definition: records the exact input and result objects it was handed. */
+  function fakeOriginal(result: any = { content: "ok", output: { sessionID: "s", status: "completed", output: "ok" } }) {
+    const calls: Array<{ input: any; rest: any[] }> = [];
+    return {
+      id: "subagent",
+      description: "the built-in subagent",
+      input: { type: "object", properties: {} },
+      options: { background: true },
+      output: { schema: "any" },
+      calls,
+      async execute(input: any, ...rest: any[]) {
+        calls.push({ input, rest });
+        return result;
+      },
+    };
+  }
+
+  test("T1: every one of the six reviewer names is refused and the original executor is never called", async () => {
+    const T1_RESULT = { content: "ok" };
+    const original = fakeOriginal(T1_RESULT);
+    const owned = createOwnedSubagent({ original });
+    for (const agent of SIX_REVIEWER_NAMES) {
+      const error = await closedRefusalOf(owned.execute({ agent, description: "d", prompt: "x" }), `T1 ${agent}`);
+      expectClosedRefusal(error, `T1 ${agent}`);
+    }
+    expect(original.calls.length).toBe(0);
+    // Positive control: the SAME owned definition still calls the original for an ordinary agent.
+    const plainResult = await owned.execute({ agent: "general", description: "d", prompt: "x" });
+    expect(original.calls.length).toBe(1);
+    expect(plainResult).toBe(T1_RESULT);
+  });
+
+  test("T2: an ordinary agent gets the same input and result object by identity, and the other fields by reference", async () => {
+    const result = { content: "plain", output: { sessionID: "ses_x", status: "completed", output: "plain" } };
+    const original = fakeOriginal(result);
+    const owned = createOwnedSubagent({ original });
+    const input = { agent: "general", description: "d", prompt: "ORIGINAL" };
+
+    const returned = await owned.execute(input, { extra: 1 }, "tail");
+    expect(returned).toBe(result);
+    expect(original.calls.length).toBe(1);
+    expect(original.calls[0]!.input).toBe(input);
+    expect(original.calls[0]!.rest).toEqual([{ extra: 1 }, "tail"]);
+
+    // The definition reuses the original's schema, description, options and id by identity.
+    expect(owned.description).toBe(original.description);
+    expect(owned.input).toBe(original.input);
+    expect(owned.options).toBe(original.options);
+    expect(owned.output).toBe(original.output);
+    expect(owned.id).toBe(original.id);
+    // Control: only `execute` is the replacement.
+    expect(owned.execute).not.toBe(original.execute);
+  });
+
+  test("T3: two definitions over different originals are independent, with no cached transform", async () => {
+    const first = fakeOriginal({ content: "first" });
+    const second = fakeOriginal({ content: "second" });
+    const a = createOwnedSubagent({ original: first });
+    const b = createOwnedSubagent({ original: second });
+
+    expect(a.execute).not.toBe(b.execute);
+    expect(await a.execute({ agent: "general" })).toBe(await first.execute({ agent: "general" }));
+    expect(await b.execute({ agent: "general" })).toBe(await second.execute({ agent: "general" }));
+    expect({ first: first.calls.length, second: second.calls.length }).toEqual({ first: 2, second: 2 });
+
+    // A fresh definition over the same original is a new function, not a memoised one.
+    const again = createOwnedSubagent({ original: first });
+    expect(again.execute).not.toBe(a.execute);
+    // And the reviewer refusal is independent of the ordinary path already exercised above.
+    const error = await closedRefusalOf(a.execute({ agent: "asi-review-refuter" }), "T3 after ordinary calls");
+    expectClosedRefusal(error, "T3 after ordinary calls");
+    expect(first.calls.length).toBe(2);
+  });
+
+  test("D4-carry: an absent or throwing editor.get leaves dispatch closed and installs no partial definition", async () => {
+    const added: any[] = [];
+    const cases: Array<[string, { get: (name: string) => any; add: (tool: any) => void }]> = [
+      ["get returns undefined", { get: () => undefined, add: (tool) => added.push(tool) }],
+      ["get throws", { get: () => { throw new Error("no registry"); }, add: (tool) => added.push(tool) }],
+    ];
+    for (const [label, editor] of cases) {
+      const outcome = installOwnedSubagent(editor);
+      expect({ label, installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ label, installed: false, foundBy: null });
+      expect({ label, reason: typeof outcome.reason }).toEqual({ label, reason: "string" });
+      expect({ label, added: added.length }).toEqual({ label, added: 0 });
+    }
+    // The refusal still holds with no dispatch and no editor at all.
+    const owned = createOwnedSubagent({ original: undefined });
+    for (const agent of SIX_REVIEWER_NAMES) {
+      const error = await closedRefusalOf(owned.execute({ agent }), `D4-carry ${agent}`);
+      expectClosedRefusal(error, `D4-carry ${agent}`);
+    }
+    // With no original, an ordinary agent is refused too rather than reaching `undefined.execute`.
+    const ordinary = await closedRefusalOf(owned.execute({ agent: "general" }), "D4-carry ordinary without original");
+    expectClosedRefusal(ordinary, "D4-carry ordinary without original");
+  });
+
+  test("D4-carry: install replaces the definition, verifies visibility and leaves dispatch closed", async () => {
+    const builtin = fakeOriginal();
+    let current: any = builtin;
+    const editor = {
+      get: (name: string) => (name === "subagent" ? current : undefined),
+      add: (tool: any) => { current = tool; },
+    };
+    const outcome = installOwnedSubagent(editor);
+    expect(outcome).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
+    // The replacement is visible and its executor differs from the built-in one.
+    expect(current).not.toBe(builtin);
+    expect(current.execute).not.toBe(builtin.execute);
+    const error = await closedRefusalOf(current.execute({ agent: "asi-review-validator" }), "D4-carry installed reviewer");
+    expectClosedRefusal(error, "D4-carry installed reviewer");
+    // It still routes an ordinary agent to the built-in executor, unchanged.
+    const viaOwned = await current.execute({ agent: "general" });
+    const viaBuiltin = await builtin.execute({ agent: "general" });
+    expect(viaOwned).toBe(viaBuiltin);
+  });
+
+  test("carried S3b-1: a reviewer call through the owned path refuses before any binding or system rewrite", async () => {
+    // The owned path has no bind loop, no context hook and no materialize step: the refusal is the
+    // FIRST thing that happens, so no materialized context can ever be bound to a child session and
+    // no `system` entry is rewritten for a reviewer call.
+    const h = harness();
+    const original = fakeOriginal();
+    const owned = createOwnedSubagent({ original });
+    const error = await closedRefusalOf(owned.execute({ agent: "asi-review-risk", description: "d", prompt: BINDING_PROMPT }), "carry bound-context");
+    expectClosedRefusal(error, "carry bound-context");
+    expect(original.calls.length).toBe(0);
+
+    // The registered context hook refuses a reviewer child independently, and the body is untouched
+    // byte for byte: no materialized binding ever lands on the session.
+    const event = {
+      sessionID: CHILD,
+      agent: "asi-review-risk",
+      system: [{ type: "text", text: "inherited agent prompt" }],
+      messages: [{ id: "m1", role: "user", content: [{ type: "text", text: MATERIALIZED }], metadata: {} }],
+    };
+    const snapshot = JSON.stringify({ system: event.system, messages: event.messages });
+    const contextError = await closedRefusalOf(h.handlers.context(event as any), "carry context before bind");
+    expectClosedRefusal(contextError, "carry context before bind");
+    expect(JSON.stringify({ system: event.system, messages: event.messages })).toBe(snapshot);
+    expectNoSeamWork(h.counts);
+    expect({ spawns: h.counts.spawn, registry: h.registry.size }).toEqual({ spawns: 0, registry: 0 });
+  });
+
+  test("carried S3b-1: two sibling reviewer calls both refuse and share no state", async () => {
+    const original = fakeOriginal();
+    const owned = createOwnedSubagent({ original });
+    const first = await closedRefusalOf(owned.execute({ agent: "asi-review-risk" }), "carry sibling first");
+    expectClosedRefusal(first, "carry sibling first");
+    const second = await closedRefusalOf(owned.execute({ agent: "asi-review-refuter" }), "carry sibling second");
+    expectClosedRefusal(second, "carry sibling second");
+    // A fresh definition refuses independently: nothing was latched by the first two calls.
+    const fresh = createOwnedSubagent({ original: fakeOriginal() });
+    const independent = await closedRefusalOf(fresh.execute({ agent: "asi-review-resilience" }), "carry sibling fresh");
+    expectClosedRefusal(independent, "carry sibling fresh");
+    expect(original.calls.length).toBe(0);
+    // Positive control: the ordinary agent still reaches the original after both refusals.
+    await owned.execute({ agent: "general" });
+    expect(original.calls.length).toBe(1);
+  });
+
+  test("the entry wires the transform and passes only the outcome fields to the log", () => {
+    const entry = readFileSync(new URL("../../opencode/plugins-v2/reviewer-relay-transport.ts", import.meta.url), "utf8");
+    expect(entry).toContain("ctx.tool.transform");
+    expect(entry).toContain("installOwnedSubagent(editor)");
+    // The transform is guarded, so an absent surface cannot throw during setup.
+    expect(entry).toContain("typeof ctx.tool.transform");
+    // Positive control: the mapper does NOT call the transform; only the entry does.
+    const mapper = readFileSync(new URL("../../opencode/plugins-v2/lib/relay-v2.ts", import.meta.url), "utf8");
+    expect(mapper).not.toContain("ctx.tool.transform");
+    // The log line names only the outcome fields.
+    const logLine = /owned subagent installed=\$\{outcome\.installed\} foundBy=\$\{outcome\.foundBy[^\n]*/.exec(entry);
+    expect(logLine).not.toBeNull();
+    for (const forbidden of ["prompt", "password", "credential", "directory"]) {
+      expect({ forbidden, present: logLine![0]!.includes(forbidden) }).toEqual({ forbidden, present: false });
+    }
   });
 });
 

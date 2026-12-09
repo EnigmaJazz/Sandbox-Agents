@@ -14,7 +14,7 @@
  */
 import { brokerSocketPath, createBrokerClient, type BrokerClient } from "../plugins/lib/broker-client.ts";
 import { createReviewerRelayHooks, type SessionLookupClient } from "../plugins/lib/reviewer-relay-core.ts";
-import { createRelayV2Handlers } from "./lib/relay-v2.ts";
+import { createRelayV2Handlers, installOwnedSubagent } from "./lib/relay-v2.ts";
 
 /** The provider admits a 2.x OpenCode runtime only under this declaration (gentle-ai 4 managed V2 relay). */
 export const V2_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
@@ -38,7 +38,10 @@ interface V2Context {
     get(input: { sessionID: string }): Promise<{ location?: { directory?: string } } | undefined>;
     hook(name: "context", fn: (event: any) => Promise<void>): Promise<unknown>;
   };
-  tool: { hook(name: "execute.before" | "execute.after", fn: (event: any) => Promise<void>): Promise<unknown> };
+  tool: {
+    hook(name: "execute.before" | "execute.after", fn: (event: any) => Promise<void>): Promise<unknown>;
+    transform(fn: (editor: any) => void | Promise<void>): Promise<unknown>;
+  };
   event: { subscribe(): AsyncIterable<{ type: string; data?: unknown }> };
 }
 
@@ -70,11 +73,32 @@ export default {
     // Q178 S3b-1: the reviewer dispatch is CLOSED at the hook layer. Both registered hooks call the
     // handlers, which throw the typed `local_reviewer_refused` for any `asi-review-*` name before any
     // relay work; `handlers.context` returns `Promise<void>` and is forwarded unchanged, so the throw
-    // propagates here and stops the call. The transform wiring that replaces the built-in executor
-    // arrives in S3b-2 behind PP-1.
+    // propagates here and stops the call.
     await ctx.tool.hook("execute.before", (event) => handlers.before(event));
     await ctx.tool.hook("execute.after", (event) => handlers.after(event));
     await ctx.session.hook("context", (event) => handlers.context(event));
+
+    // Q178 S3b-2: replace the built-in `subagent` executor with the owned definition, so a reviewer
+    // name is refused before the built-in executor can run it locally. PP-1 is PROVEN: `editor.get`
+    // is the reader (`sandbox-tools.ts:64-66` is the same transform shape). The owned definition
+    // receives no dispatch, so dispatch stays closed; the hooks above refuse independently of it. A
+    // missing transform or a failed install throws nothing and registers nothing: the hooks still
+    // close the gate. The log names only the outcome fields — never a path, prompt or credential.
+    if (typeof ctx.tool.transform === "function") {
+      try {
+        await ctx.tool.transform((editor) => {
+          const outcome = installOwnedSubagent(editor);
+          console.log(
+            `[reviewer-relay] owned subagent installed=${outcome.installed} foundBy=${outcome.foundBy ?? "none"} reason=${outcome.reason ?? "none"}`,
+          );
+        });
+      } catch {
+        // Content-free on purpose: an error message could carry a path, so only the fact is logged.
+        console.warn("[reviewer-relay] owned subagent transform failed; dispatch stays closed through the hooks");
+      }
+    } else {
+      console.log("[reviewer-relay] owned subagent transform unavailable; dispatch stays closed through the hooks");
+    }
 
     let stopped = false;
     void (async () => {

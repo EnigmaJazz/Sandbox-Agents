@@ -15,6 +15,7 @@ import {
   readReadinessAtUse,
   recheckAttestation,
   recheckRecordBinding,
+  reviewerTree,
   validateAnchorBytes,
   validateRecordBytes,
   type AcceptedAttestation,
@@ -32,6 +33,7 @@ import {
  * producer invented here. The anchor is a hand-written object byte-consistent with that record's measured body.
  */
 const CLIENT = join(import.meta.dir, "../../opencode/plugins-v2/lib/reviewer-server-client.ts");
+const V2_PROFILE = join(import.meta.dir, "../../nono/profile/opencode-v2-secure.json");
 const VECTOR = join(import.meta.dir, "fixtures/q178-reviewer-basic-v1.json");
 
 const START = "a".repeat(32);
@@ -909,5 +911,36 @@ describe("Q178 S3a-3 gated wire path", () => {
     const detail = out.ok ? "accepted" : out.detail;
     expect(`${out.ok}:${causeOf3(out)}:${hits.length}:${nextCalls}:${detail}`)
       .toBe("false:deadline:1:1:absolute deadline expired after a body read");
+  });
+});
+
+// ── S3b-2: the one seam that derives both reviewer roots ──────────────────────────────────────────────────────
+
+describe("Q178 S3b-2 reviewerTree", () => {
+  const resolveHome = (grant: string, home: string): string =>
+    grant.startsWith("$HOME/") ? join(home, grant.slice("$HOME/".length)) : grant;
+
+  test("T7: reviewerTree returns both roots, and its root equals the profile's readiness grant parent", () => {
+    const home = "/home/reviewer";
+    const tree = reviewerTree(home);
+    expect(tree).toEqual({
+      root: "/home/reviewer/.local/share/opencode-v2-reviewer",
+      anchorRoot: "/home/reviewer/.local/share/opencode-v2/config/opencode",
+    });
+    // The profile's read grant names the readiness directory under that same root.
+    const profile = JSON.parse(readFileSync(V2_PROFILE, "utf8"));
+    const readinessGrants = (profile.filesystem.read as string[]).filter((grant) => grant.endsWith("/readiness"));
+    expect(readinessGrants).toHaveLength(1);
+    expect(resolveHome(readinessGrants[0]!, home)).toBe(join(tree.root, "readiness"));
+    // Positive control: a different home yields a different root, so the assertion is not a constant.
+    expect(reviewerTree("/tmp/other-home").root).not.toBe(tree.root);
+    // The two roots are distinct and neither is a prefix of the other's trailing name.
+    expect(tree.root).not.toBe(tree.anchorRoot);
+    expect(tree.anchorRoot.startsWith(`${tree.root}/`)).toBe(false);
+  });
+
+  test("T7 control: a non-string or empty home is refused rather than silently defaulted", () => {
+    expect(() => reviewerTree("")).toThrow(TypeError);
+    expect(() => reviewerTree(undefined as unknown as string)).toThrow(TypeError);
   });
 });

@@ -1,8 +1,8 @@
 {
   "meta": {
     "name": "opencode-v2-secure",
-    "version": "0.1.3",
-    "description": "Secured host OpenCode V2 process for the parallel V2 stack (docs/upgrades/opencode-v2.md, workstream V6). Own binary, XDG roots and port; ~/.claude and ~/.agents denied because V2 also reads them as config sources; the V1 tree is not granted. The V2 config root (which holds the security plugins) is read-only. Project .git directories are writable, as on V1: the gentle-ai review transport (an in-process plugin child) writes a frozen-git temp dir there, and without it refuses every lens with binding_mismatch (found 2026-10-30). This reopens hook/config planting by the sandboxed server; the proper fix is to run the transport on the host through the broker. A read grant for the broker's shared review clones lets a staged candidate be read without granting the sandbox write access there (Q102 OPEN-1; review authority stays in the clone's own git directory). Owner ruling 2026-11-14: the network allowlist keeps platform.claude.com (added on purpose for the claude-agent provider, which needs its console host when required; api.anthropic.com remains the API host) and the filesystem allowlist keeps $HOME/ai-workspace/worktrees/*/*/.git (some directories under ~/ai-workspace/worktrees are real clones with real .git directories, e.g. workflow_optimisation/pm-only-clone, while linked worktrees resolve through their own project grant); both are deliberate divergences from V1 and are pinned by broker/tests/v2-launch.test.ts, so any OTHER addition still fails parity. NOT INSTALLED - delivery is manual (S17).",
+    "version": "0.2.0",
+    "description": "Secured host OpenCode V2 process for the parallel V2 stack (docs/upgrades/opencode-v2.md, workstream V6). Own binary, XDG roots and port; ~/.claude and ~/.agents denied because V2 also reads them as config sources; the V1 tree is not granted. The V2 config root (which holds the security plugins) is read-only. Project .git directories are writable, as on V1: the gentle-ai review transport (an in-process plugin child) writes a frozen-git temp dir there, and without it refuses every lens with binding_mismatch (found 2026-10-30). This reopens hook/config planting by the sandboxed server; the proper fix is to run the transport on the host through the broker. A read grant for the broker's shared review clones lets a staged candidate be read without granting the sandbox write access there (Q102 OPEN-1; review authority stays in the clone's own git directory). Owner ruling 2026-11-14: the network allowlist keeps platform.claude.com (added on purpose for the claude-agent provider, which needs its console host when required; api.anthropic.com remains the API host) and the filesystem allowlist keeps $HOME/ai-workspace/worktrees/*/*/.git (some directories under ~/ai-workspace/worktrees are real clones with real .git directories, e.g. workflow_optimisation/pm-only-clone, while linked worktrees resolve through their own project grant); both are deliberate divergences from V1 and are pinned by broker/tests/v2-launch.test.ts, so any OTHER addition still fails parity. NOT INSTALLED - delivery is manual (S17). Q178 S3b adds only the reviewer's read-only readiness directory, the one reviewer seed file by exact-file grant (never its directory), and outbound loopback port 4198; the reviewer root, staging and commit namespaces, control, the secrets directory and the credential source stay ungranted.",
     "author": "agentic-sandbox-integration"
   },
   "extends": "default",
@@ -111,7 +111,11 @@
       "$HOME/.local/share/opencode-v2/prefix",
       "$HOME/.local/share/opencode-v2/config",
       "$HOME/.local/share/claude",
-      "/home/james/ai-workspace/worktrees"
+      "/home/james/ai-workspace/worktrees",
+      "$HOME/.local/share/opencode-v2-reviewer/readiness"
+    ],
+    "read_file": [
+      "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password"
     ],
     "deny": [
       "$HOME/.ssh",
@@ -146,6 +150,7 @@
     ],
     "open_port": [
       4097,
+      4198,
       13000,
       8788
     ],

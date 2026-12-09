@@ -42,6 +42,76 @@ const isRelayAgent = (value: unknown): value is string => typeof value === "stri
 const CLOSED_GATE_REASON = "the dedicated reviewer dispatch is closed until the ownership gate exists";
 const closedRefusal = () => localReviewerRefused(CLOSED_GATE_REASON);
 
+/**
+ * Q178 S3b-2: the shape of S4's ownership gate, and only its shape. It reports whether the
+ * dedicated reviewer dispatch owns one reviewer agent call. NO INSTANCE EXISTS in this slice:
+ * nothing here builds one, and no caller field, environment variable or config key can supply one.
+ */
+export interface ReviewerDispatch {
+  /** True when the dedicated reviewer dispatch owns this reviewer agent call. */
+  owns(agent: string): boolean;
+}
+
+/**
+ * Q178 S3b-2: the owned `subagent` definition. Pure: it reads nothing, logs nothing and keeps no
+ * state. A reviewer name is refused here exactly as the two hooks refuse it, so the owned path never
+ * hands a reviewer call to `original.execute`. `absent dispatch = refused, never pass-through`.
+ */
+export function createOwnedSubagent({ original, dispatch }: { original: any; dispatch?: ReviewerDispatch }): any {
+  // `dispatch` is accepted for S4 and intentionally unused: this slice builds no owned executor.
+  void dispatch;
+  const execute = async (input: any, ...rest: any[]): Promise<any> => {
+    if (isRelayAgent(input?.agent)) {
+      // `absent dispatch = refused, never pass-through`. S4's ownership gate is the only thing that
+      // may ever run a reviewer, and it has no owned executor in this slice, so a call with no
+      // dispatch and a call the gate would claim are both refused here. S4 replaces this throw with
+      // its owned execution path; nothing here reaches `original.execute`.
+      throw closedRefusal();
+    }
+    if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
+      // A missing or failed `editor.get` must never select the built-in executor: with no original
+      // there is nothing to call, so an ordinary agent is refused rather than reaching undefined.
+      throw closedRefusal();
+    }
+    return original.execute(input, ...rest);
+  };
+  // Keep every other field of the original definition by identity; only `execute` is replaced.
+  return { ...(original ?? {}), execute };
+}
+
+/**
+ * Q178 S3b-2: replace the built-in `subagent` definition with the owned one. The reader is the
+ * proven `editor.get("subagent")` path (PP-1); there is no `editor.add` fallback that builds a
+ * partial definition. Dispatch stays closed, because the installed definition receives none.
+ */
+export function installOwnedSubagent(editor: any): { installed: boolean; foundBy: string | null; reason?: string } {
+  let original: any;
+  try {
+    original = editor?.get?.("subagent");
+  } catch {
+    return { installed: false, foundBy: null, reason: 'editor.get("subagent") threw' };
+  }
+  if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
+    return { installed: false, foundBy: null, reason: 'editor.get("subagent") returned no owned definition' };
+  }
+  const owned = createOwnedSubagent({ original, dispatch: undefined });
+  try {
+    editor.add(owned);
+  } catch {
+    return { installed: false, foundBy: null, reason: "editor.add threw" };
+  }
+  let replacement: any;
+  try {
+    replacement = editor.get("subagent");
+  } catch {
+    return { installed: false, foundBy: null, reason: 'the re-read of "subagent" threw' };
+  }
+  if (replacement === null || typeof replacement !== "object" || replacement.execute === original.execute) {
+    return { installed: false, foundBy: null, reason: "the replacement is not visible on re-read" };
+  }
+  return { installed: true, foundBy: 'editor.get("subagent")' };
+}
+
 export interface RelayV2Options {
   /** How long a child's context hook waits for its session.created event before binding without the parent id. */
   childBindWaitMs?: number;
@@ -113,10 +183,11 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       // loop and both transform calls below, so a reviewer child never receives a rewritten system or
       // provider payload.
       if (isRelayAgent(event.agent)) throw closedRefusal();
-      // Retained for the S3b-2 transform path: the bind loop is reviewer-only, so it is unreachable
-      // while the gate above throws. It stays so S3b-2 replaces the gate with the owned-dispatch check
-      // instead of re-deriving the bind/materialize bookkeeping; the transform calls below still run
-      // for ordinary sessions (D11).
+      // Retained for the S3b-2 owned path: the bind loop is reviewer-only, so it is unreachable
+      // while the gate above throws. It stays because the owned definition (installOwnedSubagent)
+      // now supplies the reviewer definition, so the check below is the still-closed dispatch's
+      // bookkeeping rather than a re-derivation; the transform calls below still run for ordinary
+      // sessions (D11).
       if (isRelayAgent(event.agent) && !known.has(sessionID)) {
         for (let waited = 0; waited < waitMs && !known.has(sessionID); waited += 25) await sleep(25);
         if (!known.has(sessionID)) await created(sessionID, event.agent, undefined, undefined);

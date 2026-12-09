@@ -4,6 +4,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { REVIEWER_ORIGIN } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 /**
  * V6 (docs/upgrades/opencode-v2.md): confinement and launch for the parallel V2 stack. Everything V1 uses stays
@@ -26,7 +27,47 @@ const grants = (profile: any): string[] => [
   ...(profile.filesystem?.allow ?? []),
   ...(profile.filesystem?.allow_file ?? []),
   ...(profile.filesystem?.read ?? []),
+  ...(profile.filesystem?.read_file ?? []),
 ];
+
+/**
+ * Q178 S3b-2: the four documented additions, named once. Every row below derives from these, so a
+ * changed value fails here instead of silently passing both the profile and the test.
+ */
+const ADDED_READINESS_READ = "$HOME/.local/share/opencode-v2-reviewer/readiness";
+const ADDED_SEED_READ_FILE = "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password";
+const ADDED_OPEN_PORT = 4198;
+const BASE_VERSION = "0.1.3";
+const PROFILE_VERSION = "0.2.0";
+const REVIEWER_ROOT = "$HOME/.local/share/opencode-v2-reviewer";
+
+/** The documented V2-only read roots (plus the S3b readiness addition), named once for every parity row. */
+const V2_ONLY_READS = [
+  "$HOME/.local/share/opencode-v2/prefix",
+  "$HOME/.local/share/opencode-v2/config",
+  "$HOME/.local/share/claude",
+  "$HOME/.local/state/opencode-sandbox/review-clones",
+  ADDED_READINESS_READ,
+];
+
+/**
+ * The base bytes: the committed profile minus the four additions, built here. Each addition is
+ * removed exactly once (asserted by the occurrence counts in P4), so the resulting base is the real
+ * pre-slice profile and the delta computed against it is meaningful.
+ */
+function subtractAdditions(profile: any): any {
+  const base = JSON.parse(JSON.stringify(profile));
+  base.filesystem.read = base.filesystem.read.filter((path: string) => path !== ADDED_READINESS_READ);
+  if (base.filesystem.read_file !== undefined) {
+    base.filesystem.read_file = base.filesystem.read_file.filter((path: string) => path !== ADDED_SEED_READ_FILE);
+    if (base.filesystem.read_file.length === 0) delete base.filesystem.read_file;
+  }
+  base.network.open_port = base.network.open_port.filter((port: number) => port !== ADDED_OPEN_PORT);
+  base.meta.version = BASE_VERSION;
+  return base;
+}
+
+const asList = (value: unknown): string[] => (Array.isArray(value) ? [...value] : []);
 
 describe("V2 nono profile", () => {
   const v2 = JSON.parse(readFileSync(V2_PROFILE_PATH, "utf8"));
@@ -101,7 +142,7 @@ describe("V2 nono profile", () => {
     // Owner ruling 2026-11-14: platform.claude.com is a deliberate V2 host (the claude-agent provider needs its console host when required; api.anthropic.com remains the API host). Subtracting exactly these two documented hosts must still equal V1, so any OTHER addition fails.
     expect(v2.network.allow_domain.filter((d: string) => !V2_ONLY_HOSTS.includes(d))).toEqual(V1_PROFILE.network.allow_domain);
     for (const host of V2_ONLY_HOSTS) expect(v2.network.allow_domain).toContain(host);
-    const v2Only = ["$HOME/.local/share/opencode-v2/prefix", "$HOME/.local/share/opencode-v2/config", "$HOME/.local/share/claude", "$HOME/.local/state/opencode-sandbox/review-clones"];
+    const v2Only = V2_ONLY_READS;
     expect(v2.filesystem.read.filter((p: string) => !v2Only.includes(p)).sort()).toEqual(
       V1_PROFILE.filesystem.read.filter((p: string) => p !== "$HOME/.agents/skills").sort(),
     );
@@ -111,7 +152,7 @@ describe("V2 nono profile", () => {
 
   test("grants read access to the broker's shared review clones and nothing wider", () => {
     const reviewClones = "$HOME/.local/state/opencode-sandbox/review-clones";
-    expect(v2.meta.version).toBe("0.1.3");
+    expect(v2.meta.version).toBe(PROFILE_VERSION);
     expect(v2.filesystem.read).toContain(reviewClones);
     const writable = [...v2.filesystem.allow, ...(v2.filesystem.allow_file ?? [])];
     expect(writable).not.toContain(reviewClones);
@@ -124,12 +165,152 @@ describe("V2 nono profile", () => {
   });
 
   const maybeNono = Bun.which("nono") ? test : test.skip; // skipped visibly when nono is not installed
-  maybeNono("is accepted by `nono profile validate` (positive control: a broken profile is rejected)", () => {
+  maybeNono("P10 CONTROL: is accepted by `nono profile validate` (positive control: a broken profile is rejected)", () => {
     const good = run(["nono", "profile", "validate", V2_PROFILE_PATH]);
     expect(good.code).toBe(0);
     const bad = join(scratch, "bad.json");
     writeFileSync(bad, '{"filesystem": {"allow": "not-a-list"}}');
     expect(run(["nono", "profile", "validate", bad]).code).not.toBe(0);
+  });
+
+  // ── Q178 S3b-2: the reviewer read set and its launch parity ──────────────────────────────────
+  // The four additions map one-to-one onto the reader's three opens plus its one outbound port.
+
+  test("P1: main read contains the reviewer's published readiness directory, and it is a directory grant", () => {
+    expect(v2.filesystem.read).toContain(ADDED_READINESS_READ);
+    // Positive control: the same predicate is not trivially true for an unrelated path.
+    expect(v2.filesystem.read).not.toContain(`${REVIEWER_ROOT}/readiness-staging`);
+    // It names the directory, never a file inside it.
+    expect(v2.filesystem.read).not.toContain(`${ADDED_READINESS_READ}/ready.json`);
+  });
+
+  test("P2: main read_file is exactly the one reviewer seed path", () => {
+    expect(v2.filesystem.read_file).toEqual([ADDED_SEED_READ_FILE]);
+    // The secrets DIRECTORY is never granted in any form, so nothing else under it is reachable.
+    const secretsDir = "$HOME/.local/share/opencode-v2-reviewer/secrets";
+    for (const granted of grants(v2)) expect({ granted, isSecretsDir: granted === secretsDir }).toEqual({ granted, isSecretsDir: false });
+    // Positive control: the directory form WOULD be matched by the predicate above.
+    expect(grants({ filesystem: { read: [secretsDir] } })).toContain(secretsDir);
+  });
+
+  test("P3: main reaches the reviewer port outbound and still listens only on 4097", () => {
+    expect(v2.network.open_port).toContain(ADDED_OPEN_PORT);
+    expect(v2.network.listen_port).toEqual([4097]);
+    // Positive control: the main stack never adopts the reviewer's listen port.
+    expect(v2.network.listen_port).not.toContain(ADDED_OPEN_PORT);
+  });
+
+  test("P4: the whole-profile delta against the base bytes equals exactly the four additions", () => {
+    const base = subtractAdditions(v2);
+    // Each addition occurs exactly once in the committed profile, so removing it once is exact, and
+    // the base carries NONE of them afterwards.
+    expect({ key: "read", count: v2.filesystem.read.filter((path: string) => path === ADDED_READINESS_READ).length }).toEqual({ key: "read", count: 1 });
+    expect({ key: "read-base", count: base.filesystem.read.filter((path: string) => path === ADDED_READINESS_READ).length })
+      .toEqual({ key: "read-base", count: 0 });
+    expect({
+      key: "read_file",
+      count: asList(v2.filesystem.read_file).filter((path: string) => path === ADDED_SEED_READ_FILE).length,
+    }).toEqual({ key: "read_file", count: 1 });
+    // The pre-slice profile had no read_file key at all, so subtracting its one entry removes the key.
+    expect({ key: "read_file-base", present: Object.hasOwn(base.filesystem, "read_file") })
+      .toEqual({ key: "read_file-base", present: false });
+    expect({
+      key: "open_port",
+      count: asList(v2.network.open_port).filter((port: number) => port === ADDED_OPEN_PORT).length,
+    }).toEqual({ key: "open_port", count: 1 });
+    expect({ key: "open_port-base", count: asList(base.network.open_port).filter((port: number) => port === ADDED_OPEN_PORT).length })
+      .toEqual({ key: "open_port-base", count: 0 });
+
+    const added = (after: readonly string[], before: readonly string[]) => after.filter((value) => !before.includes(value)).sort();
+    const removed = (after: readonly string[], before: readonly string[]) => before.filter((value) => !after.includes(value)).sort();
+    const pairs: Array<[string, string[], string[]]> = [
+      ["allow", asList(v2.filesystem.allow), asList(base.filesystem.allow)],
+      ["allow_file", asList(v2.filesystem.allow_file), asList(base.filesystem.allow_file)],
+      ["read", asList(v2.filesystem.read), asList(base.filesystem.read)],
+      ["read_file", asList(v2.filesystem.read_file), asList(base.filesystem.read_file)],
+      ["open_port", asList(v2.network.open_port).map(String), asList(base.network.open_port).map(String)],
+      ["listen_port", asList(v2.network.listen_port).map(String), asList(base.network.listen_port).map(String)],
+    ];
+    for (const [key, after, before] of pairs) {
+      expect(`${key}:added:${JSON.stringify(added(after, before))}`).toBe(`${key}:added:${JSON.stringify(
+        key === "read" ? [ADDED_READINESS_READ]
+          : key === "read_file" ? [ADDED_SEED_READ_FILE]
+          : key === "open_port" ? [String(ADDED_OPEN_PORT)]
+          : [],
+      )}`);
+      expect(`${key}:removed:${JSON.stringify(removed(after, before))}`).toBe(`${key}:removed:[]`);
+    }
+    // Version is the fourth addition, and the base carries the pre-slice version.
+    expect({ base: base.meta.version, current: v2.meta.version }).toEqual({ base: BASE_VERSION, current: PROFILE_VERSION });
+    // Control: an extra addition anywhere is visible to this delta, not only under the reviewer root.
+    const widened = JSON.parse(JSON.stringify(v2));
+    widened.filesystem.allow.push("$HOME/.local/share/opencode-v2-reviewer/data");
+    expect(added(asList(widened.filesystem.allow), asList(base.filesystem.allow))).toEqual(["$HOME/.local/share/opencode-v2-reviewer/data"]);
+  });
+
+  test("P5: the profile version is 0.2.0", () => {
+    expect(v2.meta.version).toBe(PROFILE_VERSION);
+    // Positive control: the pre-slice version is a different value.
+    expect(BASE_VERSION).not.toBe(PROFILE_VERSION);
+  });
+
+  test("P6: the client origin port equals the profile open_port equals V2R_PORT from the launcher conf", () => {
+    // Three independent sources must name ONE endpoint; none of the three is re-hardcoded here.
+    const conf = readFileSync(join(ROOT, "scripts/secure-launcher-v2-reviewer.conf"), "utf8");
+    const portLine = /^V2R_PORT="(\d+)"$/m.exec(conf);
+    expect(portLine).not.toBeNull();
+    const confPort = Number(portLine![1]!);
+    const clientPort = Number(new URL(REVIEWER_ORIGIN).port);
+    // The profile grants exactly that port outbound and never listens on it.
+    expect({ client: clientPort, conf: confPort, granted: v2.network.open_port.includes(confPort) })
+      .toEqual({ client: confPort, conf: confPort, granted: true });
+    expect(v2.network.listen_port).not.toContain(confPort);
+    // Control: the pin is not trivially satisfied by an unrelated port from the same conf.
+    expect(confPort).not.toBe(4097);
+    expect(v2.network.open_port).not.toContain(4096);
+  });
+
+  test("P8: the main profile carries the reviewer-root grants and no wider reviewer-root path", () => {
+    // The positive half of the absence proof: false at base, true now.
+    expect(grants(v2)).toContain(ADDED_READINESS_READ);
+    expect(grants(v2)).toContain(ADDED_SEED_READ_FILE);
+    // Control: the predicate would match a wider grant if one existed.
+    const noGrant = [
+      REVIEWER_ROOT,
+      `${REVIEWER_ROOT}/readiness-staging`,
+      `${REVIEWER_ROOT}/readiness-commit`,
+      `${REVIEWER_ROOT}/control`,
+      `${REVIEWER_ROOT}/control/warmup`,
+      `${REVIEWER_ROOT}/secrets`,
+      `${REVIEWER_ROOT}/credential`,
+      `${REVIEWER_ROOT}/credential/pool-proxy-key`,
+      `${REVIEWER_ROOT}/config`,
+      `${REVIEWER_ROOT}/data`,
+      `${REVIEWER_ROOT}/state`,
+      `${REVIEWER_ROOT}/cache`,
+      `${REVIEWER_ROOT}/location`,
+      "$HOME/.local/state/opencode-sandbox",
+      "$HOME/.config/nono",
+    ];
+    for (const path of noGrant) expect({ path, granted: grants(v2).includes(path) }).toEqual({ path, granted: false });
+  });
+
+  test("P9 CONTROL: the V1 profile carries no reviewer-root grant and parity holds after the documented delta", () => {
+    const v1Granted = grants(V1_PROFILE);
+    for (const path of [REVIEWER_ROOT, ADDED_READINESS_READ, ADDED_SEED_READ_FILE]) {
+      expect({ path, granted: v1Granted.includes(path) }).toEqual({ path, granted: false });
+    }
+    // V1 has no read_file key at all, so the delta leaves an empty list.
+    expect(asList(V1_PROFILE.filesystem.read_file)).toEqual([]);
+    // Documented delta on reads: the four v2-only roots plus the readiness addition.
+    expect(asList(v2.filesystem.read).filter((path: string) => !V2_ONLY_READS.includes(path) && path !== ADDED_READINESS_READ).sort())
+      .toEqual(asList(V1_PROFILE.filesystem.read).filter((path: string) => path !== "$HOME/.agents/skills").sort());
+    expect(asList(v2.filesystem.read_file).filter((path: string) => path !== ADDED_SEED_READ_FILE)).toEqual([]);
+    // Ports: V1's documented 4096 becomes 4097 on V2, and 4198 is the only further addition.
+    const v1PortsMapped = asList(V1_PROFILE.network.open_port).map((port: number) => (port === 4096 ? 4097 : port));
+    expect(asList(v2.network.open_port).filter((port: number) => port !== ADDED_OPEN_PORT)).toEqual(v1PortsMapped);
+    const v1Listen = asList(V1_PROFILE.network.listen_port).map((port: number) => (port === 4096 ? 4097 : port));
+    expect(asList(v2.network.listen_port)).toEqual(v1Listen);
   });
 });
 

@@ -40,6 +40,19 @@ const RECORD_TOP_LEVEL_KEYS: readonly string[] = [
 const AGENT_BINDING_KEYS: readonly string[] = ["id", "promptSha256", "providerID", "variant"];
 const RECORD_MAX_BYTES = 65536;
 
+/**
+ * Q178 S3b-2: the two reviewer roots, derived once. The main profile grants read only the
+ * `readiness` directory and read_file only the one seed, and the anchor sits in the main config root.
+ * S4's call site derives both roots from here instead of re-spelling them.
+ */
+export function reviewerTree(home: string): { root: string; anchorRoot: string } {
+  if (typeof home !== "string" || home.length === 0) throw new TypeError("home must be a non-empty string");
+  return {
+    root: join(home, ".local/share/opencode-v2-reviewer"),
+    anchorRoot: join(home, ".local/share/opencode-v2/config/opencode"),
+  };
+}
+
 const isLowerHex = (value: unknown, width: number): value is string =>
   typeof value === "string" && value.length === width && /^[0-9a-f]+$/.test(value);
 const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
