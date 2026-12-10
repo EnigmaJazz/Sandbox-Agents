@@ -102,6 +102,7 @@ fi
 # IH-b1 (D1/D3): a main --apply takes the same canonical lock as the reviewer entry points. One source of truth: the
 # reviewer conf, read in a SUBSHELL so no reviewer variable leaks into main mode. Derived ONLY for a real apply: a main
 # dry-run and EVERY --list-plan invocation (including `--apply --list-plan`) never read the reviewer conf (NB1).
+# Q178 S4-1a-2: that one lock is `q178-reviewer-apply.lock`, pinned in the reviewer conf, never hardcoded here.
 OPERATION_LOCK=""
 if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
   OPERATION_LOCK="$(source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf" >/dev/null 2>&1 && printf '%s' "$V2R_APPLY_LOCK")" || OPERATION_LOCK=""
@@ -1551,6 +1552,14 @@ validate_plan() {
 }
 validate_plan
 
+# Q178 S4-1a-2: --list-plan stays side-effect-free. Its would-create report goes to STDERR only,
+# so rollback-v2's stdout plan stream stays exactly "src|dest" and no lease state is created.
+if [[ "$MODE" == "main" && "$LIST_PLAN" == "1" ]]; then
+  _relay_dir="$V2_XDG_STATE_HOME/q178-relay-owner"
+  [[ -e "$_relay_dir" || -L "$_relay_dir" ]] || log "would create $_relay_dir (0700)" >&2
+  [[ -e "$_relay_dir/lease" || -L "$_relay_dir/lease" ]] || log "would create $_relay_dir/lease (0600)" >&2
+fi
+
 if [[ "$LIST_PLAN" == "1" ]]; then
   for entry in "${PLAN[@]}"; do
     IFS='|' read -r _root _src _dest <<<"$entry"
@@ -1639,6 +1648,69 @@ if [[ "$MODE" == "reviewer" ]]; then
   done
   if [[ "$APPLY" == "1" ]]; then
     validate_readiness_dirs || exit 1
+  fi
+fi
+
+# Q178 S4-1a-2 Part A: the relay-owner lease state. Provisioned ONCE in main mode, under the main
+# operation lock acquired above and before the plan write loop. This is runtime state, NOT a plan
+# destination: no journal row, no backup and no rollback entry. An existing object must already be
+# exactly right; this installer never repairs, recreates or chmod-s over one.
+RELAY_OWNER_DIR="$V2_XDG_STATE_HOME/q178-relay-owner"
+RELAY_OWNER_LEASE="$RELAY_OWNER_DIR/lease"
+
+require_relay_owner_dir() { # dir
+  local dir="$1" mode
+  reject_symlink_path "$dir" || return 1
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the relay-owner state directory is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' -- "$dir")" == "$EUID" ]] || { log "error: the relay-owner state directory must be owned by you: $dir" >&2; return 1; }
+  mode="$(stat -c '%a' -- "$dir")"
+  [[ "$mode" == "700" ]] || { log "error: the relay-owner state directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself - this installer never changes it" >&2; return 1; }
+  [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$(realpath -m -- "$V2_XDG_STATE_HOME")" ]] \
+    || { log "error: the relay-owner state directory must live directly under $V2_XDG_STATE_HOME: $dir" >&2; return 1; }
+  # No ancestor-mode walk: the existing V2 state home can be 0775 on a real install, and a group-writable ancestor
+  # matters only to other local users (out of scope, D41). The directory itself is symlink-free, owned and 0700.
+}
+
+require_relay_owner_lease() { # file
+  local file="$1" mode links
+  reject_symlink_path "$file" || return 1
+  [[ -f "$file" && ! -L "$file" ]] || { log "error: the relay-owner lease is not a regular file: $file" >&2; return 1; }
+  [[ "$(stat -c '%u' -- "$file")" == "$EUID" ]] || { log "error: the relay-owner lease must be owned by you: $file" >&2; return 1; }
+  mode="$(stat -c '%a' -- "$file")"
+  [[ "$mode" == "600" ]] || { log "error: the relay-owner lease must be mode 0600 (found 0${mode}): $file; run chmod 600 on it yourself - this installer never changes it" >&2; return 1; }
+  links="$(stat -c '%h' -- "$file")"
+  [[ "$links" == "1" ]] || { log "error: the relay-owner lease must have exactly one link (found ${links}): $file; remove the extra links yourself - this installer never changes it" >&2; return 1; }
+}
+
+if [[ "$MODE" == "main" ]]; then
+  if [[ -e "$RELAY_OWNER_DIR" || -L "$RELAY_OWNER_DIR" ]]; then
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1
+    log "relay-owner state directory present and valid: $RELAY_OWNER_DIR"
+  elif [[ "$APPLY" == "1" ]]; then
+    # The state home may already exist at 0775 on a real install; missing parents are created private. Only the
+    # leaf is the relay-owner directory, created with an explicit mode; a planted object makes mkdir fail.
+    ( umask 077; mkdir -p -- "$V2_XDG_STATE_HOME" ) || { log "error: could not create $V2_XDG_STATE_HOME" >&2; exit 1; }
+    mkdir -m 0700 -- "$RELAY_OWNER_DIR" || { log "error: could not create $RELAY_OWNER_DIR (0700)" >&2; exit 1; }
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1 # validate the object that actually exists
+    log "created $RELAY_OWNER_DIR (0700)"
+  else
+    log "would create $RELAY_OWNER_DIR (0700)"
+  fi
+  if [[ -e "$RELAY_OWNER_LEASE" || -L "$RELAY_OWNER_LEASE" ]]; then
+    require_relay_owner_lease "$RELAY_OWNER_LEASE" || exit 1
+    log "relay-owner lease present and valid: $RELAY_OWNER_LEASE"
+  elif [[ "$APPLY" == "1" ]]; then
+    # Bind the create to the validated directory object: cd -P holds that inode as the cwd, so a parent path
+    # replaced after validation cannot redirect the write. The directory is checked again through its physical
+    # path before the create. noclobber: a file or link planted after the check is refused, never followed.
+    ( cd -P -- "$RELAY_OWNER_DIR" && [[ "$(pwd -P)" == "$(realpath -m -- "$RELAY_OWNER_DIR")" ]] \
+        && require_relay_owner_dir "$(pwd -P)" && set -C && umask 077 && : >lease ) \
+      || { log "error: could not create the relay-owner lease $RELAY_OWNER_LEASE exclusively (0600)" >&2; exit 1; }
+    require_relay_owner_lease "$RELAY_OWNER_LEASE" || exit 1
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1 # refuse a directory swapped during lease creation
+    log "created $RELAY_OWNER_LEASE (0600)"
+  else
+    log "would create $RELAY_OWNER_LEASE (0600)"
   fi
 fi
 

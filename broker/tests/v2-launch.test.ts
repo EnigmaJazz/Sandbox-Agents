@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -311,6 +311,33 @@ describe("V2 nono profile", () => {
     expect(asList(v2.network.open_port).filter((port: number) => port !== ADDED_OPEN_PORT)).toEqual(v1PortsMapped);
     const v1Listen = asList(V1_PROFILE.network.listen_port).map((port: number) => (port === 4096 ? 4097 : port));
     expect(asList(v2.network.listen_port)).toEqual(v1Listen);
+  });
+
+  test("S4a no grant reaches the relay-owner directory (positive control matches one)", () => {
+    const dir = "$HOME/.local/share/opencode-v2/state/q178-relay-owner";
+    const matches = (grant: string) => grant === dir || grant.startsWith(`${dir}/`);
+    for (const grant of grants(v2)) expect({ grant, matches: matches(grant) }).toEqual({ grant, matches: false });
+    // Positive control: the predicate would match a grant that exposes the lease.
+    expect(matches(`${dir}/lease`)).toBe(true);
+  });
+
+  test("S4a listen_port stays [4097] and the four-addition profile delta still holds", () => {
+    expect(v2.network.listen_port).toEqual([4097]);
+    const base = subtractAdditions(v2);
+    const restored = JSON.parse(JSON.stringify(base));
+    restored.filesystem.read.push(ADDED_READINESS_READ);
+    restored.filesystem.read_file = [ADDED_SEED_READ_FILE];
+    restored.network.open_port.push(ADDED_OPEN_PORT);
+    restored.meta.version = PROFILE_VERSION;
+    const norm = (p: any) => ({
+      ...p,
+      filesystem: { ...p.filesystem, read: [...p.filesystem.read].sort(), read_file: [...(p.filesystem.read_file ?? [])].sort() },
+      network: { ...p.network, open_port: [...p.network.open_port].sort() },
+    });
+    expect(norm(restored)).toEqual(norm(v2));
+    // Positive control: a fifth addition breaks the delta.
+    restored.network.listen_port.push(4198);
+    expect(norm(restored)).not.toEqual(norm(v2));
   });
 });
 
@@ -679,5 +706,118 @@ describe("install-user-files-v2 and rollback-v2", () => {
     expect(applied.code).toBe(0);
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(false);
     expect(readFileSync(join(plugins, "sandbox-tools.ts"), "utf8")).toBe("// user edit\n");
+  });
+
+  test("S4a the relay-owner lease is provisioned once in main mode and is idempotent", () => {
+    const home = join(scratch, "inst-relay-owner");
+    mkdirSync(home);
+    const dir = join(home, ".local/share/opencode-v2/state/q178-relay-owner");
+    const lease = join(dir, "lease");
+    const dry = run(["bash", INSTALL], { env: env(home) });
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain(`would create ${dir} (0700)`);
+    expect(dry.out).toContain(`would create ${lease} (0600)`);
+    expect(existsSync(dir)).toBe(false);
+    const listed = run(["bash", INSTALL, "--list-plan"], { env: env(home) });
+    expect(listed.code).toBe(0);
+    expect(listed.err).toContain(`would create ${dir} (0700)`);
+    expect(listed.out).not.toContain("q178-relay-owner"); // rollback's stdout plan stream is unchanged
+    const applied = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(applied.code).toBe(0);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(lease).mode & 0o777).toBe(0o600);
+    expect(statSync(lease).size).toBe(0);
+    expect(readdirSync(dir)).toEqual(["lease"]); // nothing else is provisioned here
+    const journal = () => readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8");
+    expect(journal()).not.toContain("q178-relay-owner"); // no journal row, backup or rollback entry
+    const again = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(again.code).toBe(0);
+    expect(statSync(lease).mode & 0o777).toBe(0o600);
+    expect(journal().split("\n").filter((line) => line.includes("q178-relay-owner"))).toEqual([]);
+  });
+
+  test("S4a an existing relay-owner dir at 0755 or lease at 0644 is refused, never repaired", () => {
+    const dirHome = join(scratch, "inst-relay-dir-0755");
+    mkdirSync(dirHome);
+    const dir = join(dirHome, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    chmodSync(dir, 0o755);
+    const badDir = run(["bash", INSTALL, "--apply"], { env: env(dirHome) });
+    expect(badDir.code).not.toBe(0);
+    expect(badDir.err).toContain("q178-relay-owner");
+    expect(statSync(dir).mode & 0o777).toBe(0o755);
+
+    const leaseHome = join(scratch, "inst-relay-lease-0644");
+    mkdirSync(leaseHome);
+    const leaseDir = join(leaseHome, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(leaseDir, { recursive: true, mode: 0o700 });
+    chmodSync(leaseDir, 0o700);
+    const lease = join(leaseDir, "lease");
+    writeFileSync(lease, "keep-me\n", { mode: 0o644 });
+    chmodSync(lease, 0o644);
+    const badLease = run(["bash", INSTALL, "--apply"], { env: env(leaseHome) });
+    expect(badLease.code).not.toBe(0);
+    expect(badLease.err).toContain("mode 0600");
+    expect(statSync(lease).mode & 0o777).toBe(0o644);
+    expect(readFileSync(lease, "utf8")).toBe("keep-me\n");
+  });
+
+  test("R13 RED (fix 3): a hardlinked 0600 lease is refused; its link count and bytes survive", () => {
+    // Base failure reason: require_relay_owner_lease checks only regular-file, owner and mode 600,
+    // so it accepts a lease with two links that the runtime then refuses at nlink === 1.
+    const home = join(scratch, "inst-relay-hardlink");
+    mkdirSync(home);
+    const dir = join(home, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const lease = join(dir, "lease");
+    const bytes = "keep-me\n";
+    writeFileSync(lease, bytes, { mode: 0o600 });
+    chmodSync(lease, 0o600);
+    const twin = join(home, "lease-hardlink");
+    linkSync(lease, twin);
+    expect(statSync(lease).nlink).toBe(2); // positive control: the fixture really has two links
+    const r = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain(lease); // stderr names the file
+    expect(r.err).toContain("found 2"); // stderr names the found link count
+    expect(r.err).toContain("never changes it");
+    expect(statSync(lease).nlink).toBe(2);
+    expect(statSync(twin).nlink).toBe(2);
+    expect(readFileSync(lease, "utf8")).toBe(bytes);
+  });
+
+  test("R14 RED (fix 4, source pin): the create branch revalidates the dir after ensure and before the log", () => {
+    // A functional row is not deterministic here: the branch is entered only when the path is
+    // absent, and there is no injection point between the absence check and
+    // the leaf mkdir. The existing 0755 refusal row proves the validator itself refuses;
+    // this source pin proves the post-create call and its ordering.
+    const source = readFileSync(INSTALL, "utf8");
+    const ensure = 'mkdir -m 0700 -- "$RELAY_OWNER_DIR"';
+    const require = 'require_relay_owner_dir "$RELAY_OWNER_DIR"';
+    const created = 'log "created $RELAY_OWNER_DIR';
+    const start = source.indexOf(ensure);
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf(created, start);
+    expect(end).toBeGreaterThan(start);
+    const region = source.slice(start, end);
+    expect(region.length).toBeGreaterThan(0); // positive control: the extracted region is non-empty
+    expect(region).toContain(ensure);
+    expect(region).toContain(require);
+  });
+
+  test("R15 RED (Codex r2, source pin): the lease is created relative to the validated directory cwd", () => {
+    // Same reason as R14: no injection point between validation and create. The pin proves the create
+    // runs after cd -P into the directory, after a physical-path recheck, and never through the full path.
+    const source = readFileSync(INSTALL, "utf8");
+    const start = source.indexOf('cd -P -- "$RELAY_OWNER_DIR"');
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf('log "created $RELAY_OWNER_LEASE', start);
+    expect(end).toBeGreaterThan(start);
+    const region = source.slice(start, end);
+    expect(region).toContain('require_relay_owner_dir "$(pwd -P)"');
+    expect(region.indexOf('require_relay_owner_dir "$(pwd -P)"')).toBeLessThan(region.indexOf(": >lease"));
+    expect(region).toContain("set -C");
+    expect(source).not.toContain(': >"$RELAY_OWNER_LEASE"');
   });
 });

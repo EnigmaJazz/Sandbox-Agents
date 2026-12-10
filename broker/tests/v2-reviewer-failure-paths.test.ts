@@ -11,7 +11,8 @@
  * G4/G5 rows are RED at the S4-1a-1 result and green after the fix.
  */
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -163,9 +164,14 @@ test("G2 RED: UNAVAILABLE_SWEEP is frozen and a production-built gate refuses cl
 test("G3 RED: no acceptance artefact is read at runtime; production passes only UNAVAILABLE_SWEEP", () => {
   const source = readFileSync(join(ROOT, "opencode/plugins-v2/lib/reviewer-ownership.ts"), "utf8");
   const transport = readFileSync(join(ROOT, "opencode/plugins-v2/reviewer-relay-transport.ts"), "utf8");
-  const forbiddenRead = /node:fs|readFileSync|readFile|openSync|readSync|owner-acceptance/;
+  // S4-1a-2 part B reads the fence (one O_NOFOLLOW descriptor, fs/promises). The pin stays on what matters:
+  // no synchronous read and no acceptance artefact anywhere, and the only file paths are the four §4.1 names.
+  const forbiddenRead = /node:fs|readFileSync|openSync|readSync|acceptance/i;
   expect(forbiddenRead.test(source)).toBe(false);
   expect(forbiddenRead.test('import { readFileSync } from "node:fs";')).toBe(true);
+  expect(forbiddenRead.test('join(dir, "owner-acceptance")')).toBe(true);
+  const joined = [...source.matchAll(/join\(dir, "([^"]+)"\)/g)].map((m) => m[1]).sort();
+  expect(joined).toEqual(["fence", "lease", "owner-confirmed-termination"]);
   expect(transport).toContain("createOwnershipGate({ sweep: UNAVAILABLE_SWEEP })");
 });
 
@@ -322,4 +328,180 @@ test("G1i-before: the before hook refuses once a foreign executor replaces the o
   const mark = spy.count;
   expect({ phase: "after", code: await codeOf(handlers.before({ ...event, id: "c2" } as any)), admitted: spy.count - mark })
     .toEqual({ phase: "after", code: "local_reviewer_refused", admitted: 0 });
+});
+
+// ---------------------------------------------------------------------------
+// Q178 S4-1a-2 Part A: the lease and the four-step gate. Every row below is RED
+// at the S4-1a-1 base because the named exports do not exist yet; each row still
+// states its own assertion, so it stays meaningful once the exports land.
+// ---------------------------------------------------------------------------
+
+test("O5a RED: relayOwnerPaths returns the exact fixed paths with the lease inside the directory", async () => {
+  // Base failure reason: relayOwnerPaths is not exported.
+  const { relayOwnerPaths } = (await loadOwnership()) as Record<string, any>;
+  expect(relayOwnerPaths("/home/u")).toEqual({
+    dir: "/home/u/.local/share/opencode-v2/state/q178-relay-owner",
+    lease: "/home/u/.local/share/opencode-v2/state/q178-relay-owner/lease",
+    fence: "/home/u/.local/share/opencode-v2/state/q178-relay-owner/fence",
+    termination: "/home/u/.local/share/opencode-v2/state/q178-relay-owner/owner-confirmed-termination",
+  });
+});
+
+test("B1f RED (supporting evidence only): relay-owner paths are disjoint from configured Magic Context roots", async () => {
+  // Base failure reason: relayOwnerPaths is not exported. The installed positive-control
+  // proof owns this claim, NOT this string test; this is supporting evidence only.
+  const { relayOwnerPaths } = (await loadOwnership()) as Record<string, any>;
+  const profile = JSON.parse(readFileSync(join(ROOT, "nono/profile/opencode-v2-secure.json"), "utf8"));
+  const mcRoots: string[] = [...profile.filesystem.allow, ...profile.filesystem.read].filter((p: string) => p.includes("cortexkit"));
+  const inside = (path: string, root: string) => path === root || path.startsWith(`${root}/`);
+  for (const path of Object.values(relayOwnerPaths("/home/u")) as string[]) {
+    for (const root of mcRoots) expect({ path, root, inside: inside(path, root) }).toEqual({ path, root, inside: false });
+  }
+  // Positive control: the same predicate matches a cortexkit/magic-context path.
+  expect(mcRoots.some((root) => inside(`${root}/magic-context/state`, root))).toBe(true);
+});
+
+test("O4 RED: the default lease open uses O_RDWR | O_CLOEXEC | O_NOFOLLOW (mutation: drop O_CLOEXEC -> red)", async () => {
+  // Base failure reason: LEASE_OPEN_FLAGS and createDefaultOpenLease are not exported.
+  // The real /proc/<pid>/fd observation is Gate 14 item 3, not this seam row.
+  const ownership = (await loadOwnership()) as Record<string, any>;
+  const expected = fsConstants.O_RDWR | (fsConstants.O_CLOEXEC ?? 0o2000000) | fsConstants.O_NOFOLLOW;
+  expect(ownership.LEASE_OPEN_FLAGS).toBe(expected);
+  const seen: number[] = [];
+  const probe = ownership.createDefaultOpenLease(async (_path: string, flags: number) => {
+    seen.push(flags);
+    return { fd: 11, stat: async () => ({}), close: async () => {} };
+  });
+  await probe("/home/u/.local/share/opencode-v2/state/q178-relay-owner/lease");
+  expect(seen).toEqual([ownership.LEASE_OPEN_FLAGS]);
+});
+
+test("O3 RED: a real lease keeps its leased inode; release closes without unlinking or replacing", async () => {
+  // Base failure reason: acquireLease is not exported.
+  const { acquireLease, relayOwnerPaths } = (await loadOwnership()) as Record<string, any>;
+  const root = mkdtempSync(join(tmpdir(), "q178-lease-"));
+  try {
+    const paths = relayOwnerPaths(root);
+    mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+    writeFileSync(paths.lease, "", { mode: 0o600 });
+    const before = statSync(paths.lease);
+    const lease = await acquireLease(paths.lease);
+    expect(lease).not.toBeUndefined();
+    const id = lease.identity();
+    expect(id).toEqual({ dev: before.dev, ino: before.ino });
+    await lease.release();
+    const after = statSync(paths.lease);
+    expect({ dev: after.dev, ino: after.ino }).toEqual(id);
+    expect(after.isFile()).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("B1d RED: a descriptor/path inode mismatch refuses verify and the gate; matching values admit", async () => {
+  // Base failure reason: acquireLease and the sequential gate are absent.
+  const ownership = (await loadOwnership()) as Record<string, any>;
+  const base = { dev: 7, ino: 1, mode: 0o100600, uid: 1000, nlink: 1 };
+  const seams = (atPath: any) => ({
+    openLease: async () => ({ fd: 3, stat: async () => base, close: async () => {} }),
+    fstat: async (handle: any) => handle.stat(),
+    statPath: async () => atPath,
+    close: async (handle: any) => handle.close(),
+    lockExclusive: async () => true,
+    expectedUid: 1000,
+  });
+  const mismatch = await ownership.acquireLease("/x/lease", seams({ ...base, ino: 2 }));
+  expect(await mismatch.verify()).toBe(false);
+  const deps = (lease: any) => ({
+    sweep: { proved: true }, lease,
+    opening: { permitted: async () => true }, fence: { check: async () => true },
+  });
+  expect(await ownership.createOwnershipGate(deps(mismatch)).admit({ agent: "asi-review-risk" }))
+    .toEqual({ ok: false, code: "cleanup_blocked" });
+  const matching = await ownership.acquireLease("/x/lease", seams(base));
+  expect(await matching.verify()).toBe(true);
+  expect(await ownership.createOwnershipGate(deps(matching)).admit({ agent: "asi-review-risk" })).toEqual({ ok: true });
+});
+
+test("O2 RED: a granted gate admits exactly once and the owned executor never calls the original", async () => {
+  // Base failure reason: every decision is cleanup_blocked, so no decision is ok.
+  const { createOwnershipGate, UNAVAILABLE_SWEEP } = await loadOwnership();
+  const { createOwnedSubagent } = await loadRelay();
+  const gate = createOwnershipGate({
+    sweep: { proved: true },
+    lease: { verify: async () => true },
+    opening: { permitted: async () => true },
+    fence: { check: async () => true },
+  });
+  const decisions: any[] = [];
+  const dispatch = { admit: async (request: any) => { const d = await gate.admit(request); decisions.push(d); return d; } };
+  const original = fakeOriginal();
+  const owned = createOwnedSubagent({ original, dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME });
+  expect(await codeOf(owned.execute({ agent: "asi-review-risk" }, { sessionID: "ses_host" }))).toBe("local_reviewer_refused");
+  expect(decisions).toEqual([{ ok: true }]);
+  expect(original.calls.length).toBe(0);
+  // Control: production wiring passes only UNAVAILABLE_SWEEP and still refuses.
+  expect(await createOwnershipGate({ sweep: UNAVAILABLE_SWEEP }).admit({ agent: "asi-review-risk" }))
+    .toEqual({ ok: false, code: "cleanup_blocked" });
+});
+
+test("O5b CONTROL: the install lock is q178-reviewer-apply.lock and no main inventory module names it", () => {
+  const installer = readFileSync(join(ROOT, "scripts/install-user-files-v2"), "utf8");
+  const conf = readFileSync(join(ROOT, "scripts/secure-launcher-v2-reviewer.conf"), "utf8");
+  expect(installer).toContain("q178-reviewer-apply.lock");
+  expect(conf).toContain("q178-reviewer-apply.lock");
+  const main = readFileSync(join(ROOT, "scripts/secure-launcher-v2.conf"), "utf8");
+  const block = /\bV2_PLUGIN_FILES=\(([\s\S]*?)\)/.exec(main);
+  expect(block).not.toBeNull();
+  const modules = [...block![1]!.matchAll(/"([^"|]+)\|/g)].map((m) => m[1]!);
+  expect(modules.length).toBeGreaterThan(0); // positive control: the inventory was parsed
+  for (const module of modules) {
+    expect({ module, namesLock: readFileSync(join(ROOT, module), "utf8").includes("q178-reviewer-apply.lock") })
+      .toEqual({ module, namesLock: false });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Q178 S4-1a-2 Part A, fix cycle r2: the termination basename and a release
+// racing a statPath await. Both rows are RED at the r2 base.
+// ---------------------------------------------------------------------------
+
+test("R11 RED: the termination path uses the owner-confirmed-termination basename", async () => {
+  // Base failure reason: relayOwnerPaths returns .../termination, so this fixed
+  // basename is absent. The other three paths stay pinned by O5a above.
+  const { relayOwnerPaths } = (await loadOwnership()) as Record<string, any>;
+  expect(relayOwnerPaths("/home/u").termination)
+    .toBe("/home/u/.local/share/opencode-v2/state/q178-relay-owner/owner-confirmed-termination");
+});
+
+test("R12 RED: a release during the statPath await makes verify return false", async () => {
+  // Base failure reason: verify() returns true because it never re-checks held after the await.
+  const { acquireLease } = (await loadOwnership()) as Record<string, any>;
+  const base = { dev: 7, ino: 9, mode: 0o100600, uid: 1000, nlink: 1 };
+  const fixture = () => {
+    let settle!: (stats: typeof base) => void;
+    const seams = {
+      openLease: async () => ({ fd: 5, stat: async () => base, close: async () => {} }),
+      fstat: async (handle: any) => handle.stat(),
+      statPath: async () => new Promise<typeof base>((resolve) => { settle = resolve; }),
+      close: async (handle: any) => handle.close(),
+      lockExclusive: async () => true,
+      expectedUid: 1000,
+    };
+    return { seams, settle: (stats: typeof base) => settle(stats) };
+  };
+
+  const raced = fixture();
+  const lease = await acquireLease("/x/lease", raced.seams);
+  const pending = lease.verify(); // statPath is awaited; settle is assigned synchronously
+  await lease.release(); // closes the descriptor while the stat is outstanding
+  raced.settle(base); // a qualifying stat with the descriptor's (dev, ino)
+  expect(await pending).toBe(false);
+
+  // Control: the same flow without a release resolves true, so this row is about the release.
+  const control = fixture();
+  const kept = await acquireLease("/x/lease", control.seams);
+  const pendingControl = kept.verify();
+  control.settle(base);
+  expect(await pendingControl).toBe(true);
 });
