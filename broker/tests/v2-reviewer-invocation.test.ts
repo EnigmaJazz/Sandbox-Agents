@@ -504,3 +504,15 @@ test("integrated review A, B4: an old COMPLETE verdict grants no new send; the s
   refused.claim("deadline", true);
   expect(refused.claimSend()).toBe(false);
 });
+
+test("integrated review r2: the readiness check before prompt follows the last awaited fence write", async () => {
+  const h = await harness();
+  const i = h.calls.indexOf("readiness:1");
+  expect(h.calls.indexOf("mark:prompting")).toBeLessThan(i);
+  expect(h.calls[i + 1]).toBe(`prompt:${SID}`); // nothing between the check and the send
+  // a failed check after the `prompting` record sends no prompt; the session is closed, so the fence retires
+  const r = await harness({ readiness: (n) => (n === 1 ? "mismatch" : "ok") });
+  expect(r.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  expect(r.result.settled).toEqual({ kind: "refused", code: "capability" });
+  expect(r.marks.at(-1)).toBe(`retired:${SID}`);
+});

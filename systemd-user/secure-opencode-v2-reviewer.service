@@ -47,6 +47,8 @@ Environment=OPENCODE_LOG_LEVEL=INFO
 # reads it from $CREDENTIALS_DIRECTORY when systemd provides it (systemd owns that directory's modes, so the
 # launcher's owner/mode gate applies only to the owner-provisioned file fallback).
 LoadCredential=pool-proxy-key:/home/james/.q178-reviewer-credentials/pool-proxy-key
+# The same path as the LoadCredential source: the launcher refuses it when any sandbox grant covers it.
+Environment=Q178_REVIEWER_CREDENTIAL_FILE=/home/james/.q178-reviewer-credentials/pool-proxy-key
 # No inline secrets and no EnvironmentFile: the server password is read from its 0600 file INSIDE the sandbox by the
 # launcher's wrapper, and the pool key is read from the credential above. Neither is ever placed on a command line,
 # in a parent environment or in the journal.

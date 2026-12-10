@@ -2098,6 +2098,19 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(inMain.log)).toBe(false);
   });
 
+  test("round 2: under LoadCredential, an original source inside a sandbox grant still refuses", () => {
+    const f = fixture("cred-original-in-grant");
+    const credDir = join(f.home, "run-credentials");
+    mkdirSync(credDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(credDir, "pool-proxy-key"), `${POOL}\n`);
+    chmodSync(join(credDir, "pool-proxy-key"), 0o400);
+    const original = join(f.home, ".local/share/opencode-v2/state/keys/pool-proxy-key"); // a main state grant
+    const r = launch(f, { CREDENTIALS_DIRECTORY: credDir, Q178_REVIEWER_CREDENTIAL_FILE: original });
+    expect(r.code).toBe(6);
+    expect(r.err).toMatch(/original POOL_PROXY_KEY credential source .*inside a sandbox grant of opencode-v2-secure\.json/);
+    expect(existsSync(f.log)).toBe(false);
+  });
+
   test("accepts a systemd LoadCredential directory without applying the owner-file mode gate to it", () => {
     const f = fixture("credential-dir");
     const credDir = join(f.home, "run-credentials");
@@ -2669,6 +2682,13 @@ describe("G. reviewer unit pins", () => {
   }
   const section = (name: string): string => (sections.get(name) ?? []).join("\n");
 
+  test("round 2: the launcher is told the original LoadCredential source, by the same path", () => {
+    const load = /^LoadCredential=pool-proxy-key:(\/[^\s]+)$/m.exec(section("Service"));
+    const env = /^Environment=Q178_REVIEWER_CREDENTIAL_FILE=(\/[^\s]+)$/m.exec(section("Service"));
+    expect(load).not.toBeNull();
+    expect(env?.[1]).toBe(load?.[1]);
+  });
+
   test("declares itself not installed and gate-gated", () => {
     expect(unit).toMatch(/NOT installed/i);
     expect(unit).toMatch(/S17|gate/i);
@@ -2715,7 +2735,8 @@ describe("G. reviewer unit pins", () => {
   test("pins the non-debug log level and claims no OS isolation beyond the same-user boundary", () => {
     expect(unit).toContain("Environment=OPENCODE_LOG_LEVEL=INFO");
     expect(unit).not.toMatch(/OPENCODE_LOG_LEVEL=(DEBUG|TRACE|VERBOSE)/);
-    expect(unit).not.toMatch(/^Environment=(?!OPENCODE_LOG_LEVEL=INFO)/m);
+    // Round 2: the only other Environment line names the credential PATH (never a value), checked in its own row.
+    expect(unit).not.toMatch(/^Environment=(?!OPENCODE_LOG_LEVEL=INFO$|Q178_REVIEWER_CREDENTIAL_FILE=\/)/m);
     expect(unit).toMatch(/^After=.*network-online\.target/m);
     expect(unit).not.toMatch(/OS isolation|guest isolation|sandbox against the owner/i);
   });

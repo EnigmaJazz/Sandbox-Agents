@@ -3183,6 +3183,11 @@ for key in ("allow", "allow_file", "read", "read_file"):
   done
 }
 refuse_credential_in_profile_grant "the POOL_PROXY_KEY credential source" "$POOL_KEY_SOURCE"
+# Round 2: under systemd the runtime copy lives in $CREDENTIALS_DIRECTORY, but the ORIGINAL LoadCredential source is a
+# file on disk. The unit names that same path in Q178_REVIEWER_CREDENTIAL_FILE, so the original is checked too.
+if [[ "$POOL_KEY_SOURCE" != "$V2R_CREDENTIAL_FILE" ]]; then
+  refuse_credential_in_profile_grant "the original POOL_PROXY_KEY credential source (Q178_REVIEWER_CREDENTIAL_FILE)" "$V2R_CREDENTIAL_FILE"
+fi
 
 # The installer provisions the four coordination directories (readiness/, readiness-staging/, readiness-commit/ and
 # control/warmup/) at exactly 0700; the same-filesystem device check covers ONLY the three readiness directories, not

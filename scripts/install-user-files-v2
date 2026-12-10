@@ -1725,13 +1725,13 @@ fi
 
 for entry in "${PLAN[@]}"; do
   IFS='|' read -r _root _src _dest <<<"$entry"
-  install_file "$_root" "$_src" "$_dest" 0644 || { txn_abort "a later plan entry failed; this apply was undone"; exit 1; }
+  install_file "$_root" "$_src" "$_dest" 0644 || { if txn_abort "a later plan entry failed"; then log "error: a later plan entry failed; this apply was undone" >&2; fi; exit 1; }
 done
 if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then txn_commit || exit 1; fi
 
 if [[ "$MODE" == "reviewer" ]]; then
   if [[ "$APPLY" == "1" ]]; then
-    install_manifest || { txn_abort "the reviewer manifest could not be published; this apply was undone"; exit 1; }
+    install_manifest || { if txn_abort "the reviewer manifest could not be published"; then log "error: the reviewer manifest could not be published; this apply was undone" >&2; fi; exit 1; }
     txn_commit || exit 1
   else
     log "would install the reviewer manifest v1 at $V2R_MANIFEST_PATH and its trusted anchor $V2R_MANIFEST_ANCHOR (measured from the installed inputs at --apply)"

@@ -1034,8 +1034,8 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     const bound = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
     if (!ours(bound, sessionID) || bound.outcome !== undefined) throw new Stop("readback_invalid");
     owned = true; // positive proof on the create answer AND the persisted readback
-    await ready(); // before prompt
     await mark("prompting", sessionID);
+    await ready(); // before prompt, after the last awaited fence write: no await between this check and the send (r2)
     promptAmbiguous = true; // from the send until a valid acknowledgement
     const ack = await call((sig) => ctx.api.prompt(sessionID as string, ctx.text, sig), "reviewer_unavailable");
     if (ack.sessionID !== sessionID || ack.text !== ctx.text) throw new Stop("readback_invalid");
