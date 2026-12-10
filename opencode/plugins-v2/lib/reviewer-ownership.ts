@@ -19,7 +19,9 @@ import { dlopen, FFIType } from "bun:ffi";
 import { constants as fsConstants } from "fs";
 import { open as fsOpen, lstat as fsLstat, rename as fsRename, unlink as fsUnlink } from "fs/promises";
 import { join } from "path";
-import type { ReviewerSessionItem, ReviewerSessionPage } from "./reviewer-server-client.ts";
+import { createHash } from "node:crypto";
+import type { CreateSessionBody, ReviewerMessage, ReviewerMessagePage, ReviewerSessionItem, ReviewerSessionPage } from "./reviewer-server-client.ts";
+import { messageCursorAnchor } from "./reviewer-server-client.ts";
 
 /** The closed set of refusal codes this slice can emit. No free strings. */
 export type ClosedCode = "cleanup_blocked" | "local_reviewer_refused";
@@ -628,7 +630,11 @@ export function recoverWithTermination(paths: { dir: string; fence: string; term
  * accepts for the same id; every other refusal, timeout or bad shape is `failed`. A binding must stop its
  * request when `signal` aborts (the sweep budget expired).
  */
-export type ApiAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "failed" };
+/**
+ * `invalid`: the expected status with a body over its cap or outside the pinned shape (S4-1b-2: readback_invalid).
+ * `auth`: an authenticated 401 or 403 (S4-1b-2: the `auth` cause, spec r9 :511).
+ */
+export type ApiAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid" } | { kind: "auth" } | { kind: "failed" };
 export interface SessionApi {
   listPage(cursor: string | null, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionPage>>;
   get(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionItem>>;
@@ -793,5 +799,302 @@ export async function runSweep(ctx: SweepContext, anchorOf: (cursor: string) => 
   } finally {
     disarm();
     controller.abort(); // no read of this sweep outlives it
+  }
+}
+
+// ---- S4-1b-2: create, prompt, wait, terminal readback and closure before COMPLETE (spec r9 :439-481; plan §4.8,
+// rows C1-C4). Wire shapes pinned by the Tier 2 readback probe (opencode v2.5.1, stub provider, 10/12/26). ----
+export interface InvocationApi extends SessionApi {
+  create(body: CreateSessionBody, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionItem>>;
+  prompt(sessionID: string, text: string, signal: AbortSignal): Promise<ApiAnswer<{ messageID: string; sessionID: string; text: string }>>;
+  wait(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<null>>;
+  /** `maxBytes` is the remaining aggregate readback budget: a larger body is refused before it is buffered or decoded. */
+  messages(sessionID: string, limit: number, cursor: string | null, signal: AbortSignal, maxBytes: number): Promise<ApiAnswer<ReviewerMessagePage & { bytes: number }>>;
+}
+/** Page and byte budgets cover every message request of one readback, the boundary re-read included. */
+export const READBACK_MAX_PAGES = 32;
+export const READBACK_PAGE_LIMIT = 64;
+export const READBACK_MAX_BYTES = 32 * 1024 * 1024;
+/** The Go transport's stdout frame bound (reviewer-relay-core STDOUT_FRAME_LIMIT_BYTES); the relay checks the frame too. */
+export const RESULT_MAX_BYTES = 4 * 1024 * 1024;
+export const REVIEWER_SESSION_TITLE = "q178-reviewer-relay";
+/** The deny-only session policy: sent at create and required, exactly, in every persisted readback. */
+export const DENY_ONLY_PERMISSIONS: ReadonlyArray<{ action: string; resource: string; effect: string }> = Object.freeze([Object.freeze({ action: "*", resource: "*", effect: "deny" })]);
+type MarkState = "creating" | "created" | "prompting" | "prompted" | "reading" | "closed" | "retired";
+
+export interface InvocationContext {
+  api: InvocationApi;
+  agent: string;
+  /** The fixed reviewer location directory. */
+  location: string;
+  /** The exact configured model; `variant` is omitted only when the configuration has none. */
+  model: { providerID: string; id: string; variant?: string };
+  /** The provider-materialized prompt text, sent byte for byte. */
+  text: string;
+  generation: string;
+  invocationID: string;
+  /** Durably appends this invocation's next fence record; false means it was not recorded. */
+  mark(state: MarkState, sessionID?: string): Promise<boolean>;
+  settlement: Settlement;
+  /** Sends one COMPLETE frame with the exact bytes. Called at most once, and only after proved closure. */
+  sendComplete(output: string): unknown;
+  /** The monotonic end-to-end deadline, fixed at reservation; no stage resets it. */
+  deadlineAt: number;
+  signal?: AbortSignal;
+  nowMs?: () => number;
+  setTimer?: (ms: number, fire: () => void) => () => void;
+}
+export interface InvocationResult { settled: SettledAs; completeSent: boolean; }
+
+class Stop extends Error { constructor(readonly code: SettlementCode) { super(code); } }
+const sha256Hex = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const keysExactly = (v: Record<string, unknown>, keys: readonly string[]): boolean =>
+  Object.keys(v).length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
+const sameModel = (value: unknown, want: InvocationContext["model"]): boolean =>
+  plain(value) && keysExactly(value, want.variant === undefined ? ["id", "providerID"] : ["id", "providerID", "variant"])
+  && value.providerID === want.providerID && value.id === want.id && value.variant === want.variant;
+const sameMetadata = (value: unknown, want: Record<string, string>): boolean =>
+  plain(value) && keysExactly(value, METADATA_KEYS) && METADATA_KEYS.every((k) => value[k] === want[k]);
+const denyOnly = (value: unknown): boolean =>
+  Array.isArray(value) && value.length === 1 && plain(value[0]) && keysExactly(value[0], ["action", "resource", "effect"])
+  && value[0].action === "*" && value[0].resource === "*" && value[0].effect === "deny";
+const nums = (v: unknown, required: readonly string[], allowed: readonly string[]): boolean =>
+  plain(v) && required.every((k) => typeof v[k] === "number") && Object.keys(v).every((k) => allowed.includes(k) && typeof v[k] === "number");
+const ASSISTANT_KEYS = ["id", "time", "type", "agent", "model", "content", "finish", "rawFinish", "cost", "tokens"] as const;
+
+/**
+ * Chronological run check: exactly the acknowledged user record with the submitted text, one completed assistant
+ * for this agent and model, then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
+ * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
+ * assistant's text parts joined with no separator; reasoning is never included.
+ */
+export function classifyRun(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string): { ok: true; output: string } | { ok: false; code: SettlementCode } {
+  const run = [...newestFirst].reverse();
+  const idle = run[run.length - 1];
+  if (idle?.kind === "idle") {
+    if (!nums(idle.raw.time, ["created"], ["created"])) return { ok: false, code: "readback_invalid" }; // malformed before any cause
+    const terminal = classifyTerminal(Object.fromEntries(Object.entries(idle.raw).filter(([k]) => k !== "id" && k !== "time")));
+    if (terminal !== "succeeded") return { ok: false, code: terminal };
+  }
+  const bad = { ok: false as const, code: "readback_invalid" as SettlementCode };
+  const [user, assistant] = run;
+  if (run.length !== 3 || user.kind !== "user" || assistant.kind !== "assistant" || idle?.kind !== "idle") return bad;
+  if (user.id !== userID || user.text !== ctx.text) return bad;
+  const a = assistant.raw;
+  if (!keysExactly(a, ASSISTANT_KEYS) || a.agent !== ctx.agent || !sameModel(a.model, ctx.model) || a.finish !== "stop" || a.rawFinish !== "stop"
+    || typeof a.cost !== "number" || !plain(a.tokens) || !nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])
+    || !Array.isArray(a.content)) return bad;
+  const texts: string[] = [];
+  for (const p of a.content as unknown[]) {
+    if (!plain(p)) return bad;
+    if (p.type === "text" && keysExactly(p, ["type", "text"]) && typeof p.text === "string") texts.push(p.text);
+    else if (p.type === "reasoning" && keysExactly(p, ["type", "text", "native", "time"]) && typeof p.text === "string" && plain(p.native)
+      && nums(p.time, ["created", "completed"], ["created", "completed"])) continue; // complete reasoning; never output
+    else return bad;
+  }
+  const output = texts.join("");
+  if (output.length === 0 || Buffer.byteLength(output, "utf8") > RESULT_MAX_BYTES) return bad;
+  return { ok: true, output };
+}
+
+/** Two parsed message records are the same: kind, id and every field (records are parsed JSON, so key order is the server's). */
+function sameRecord(a: ReviewerMessage, b: ReviewerMessage): boolean {
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "user" && b.kind === "user") return a.text === b.text;
+  if ((a.kind === "assistant" || a.kind === "idle") && (b.kind === "assistant" || b.kind === "idle")) return JSON.stringify(a.raw) === JSON.stringify(b.raw);
+  return false;
+}
+
+/**
+ * One reviewer invocation. Every server call happens at most once (no retry): create, persisted readback, prompt,
+ * wait, a complete readback of the message chain (newest to oldest by `.cursor.next` only, then a boundary re-read),
+ * then a terminal session readback. The fence records each step before it happens, so a crash leaves a record the
+ * sweep explains. Closure (interrupt if running, DELETE, authenticated absence, fence `closed` then `retired`) runs
+ * under its own 5 s budget, and only for a session positively proved ours. COMPLETE is sent once, only with no cause,
+ * proved closure, no abort and an unexpired deadline.
+ */
+export async function runInvocation(ctx: InvocationContext): Promise<InvocationResult> {
+  const now = ctx.nowMs ?? monotonic;
+  const timer = ctx.setTimer ?? defaultTimer;
+  const controller = new AbortController();
+  // The first of deadline and abort is the cause, also when it happens during closure (plan §2, §4.7).
+  let first: "deadline" | "aborted" | undefined;
+  const observe = (): "deadline" | "aborted" | undefined => {
+    if (first === undefined && now() >= ctx.deadlineAt) first = "deadline";
+    if (first === undefined && ctx.signal?.aborted === true) first = "aborted";
+    return first;
+  };
+  observe();
+  let wake = (): void => {};
+  const stopped = new Promise<"stop">((resolve) => { wake = () => resolve("stop"); });
+  const disarm = timer(Math.max(0, ctx.deadlineAt - now()), () => { if (first === undefined) first = "deadline"; controller.abort(); wake(); });
+  const onAbort = (): void => { observe(); controller.abort(); wake(); };
+  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  const check = (): void => {
+    const cause = observe();
+    if (cause !== undefined) throw new Stop(cause);
+  };
+  const call = async <T>(op: (signal: AbortSignal) => Promise<ApiAnswer<T>>, failCode: SettlementCode): Promise<T> => {
+    check();
+    const answer = await Promise.race([op(controller.signal).catch((): ApiAnswer<T> => ({ kind: "failed" })), stopped]);
+    check();
+    if (answer === "stop") throw new Stop(failCode);
+    if (answer.kind === "invalid") throw new Stop("readback_invalid");
+    if (answer.kind === "auth") throw new Stop("auth");
+    if (answer.kind !== "ok") throw new Stop(failCode);
+    return answer.value;
+  };
+  /** A fence write is never abandoned: it starts only before the deadline, and the deadline is checked again after it. */
+  const mark = async (state: MarkState, sessionID?: string): Promise<void> => {
+    check();
+    let ok = false;
+    try { ok = await ctx.mark(state, sessionID); } catch { ok = false; }
+    if (!ok) throw new Stop("cleanup_blocked");
+    check();
+  };
+  const metadata = { expectedSha256: sha256Hex(ctx.text), relayOwner: RELAY_OWNER_LITERAL, relayGeneration: ctx.generation, invocationID: ctx.invocationID };
+  /** Positive ownership: every persisted field the relay set, the deny-only policy and the no-parent state. */
+  const ours = (item: ReviewerSessionItem, id: string): boolean =>
+    item.id === id && item.agent === ctx.agent && item.directory === ctx.location && item.noParent
+    && item.title === REVIEWER_SESSION_TITLE && sameModel(item.model, ctx.model) && sameMetadata(item.metadata, metadata) && denyOnly(item.permissions);
+
+  let createSent = false;
+  let sessionID: string | undefined;
+  let owned = false;
+  let output: string | undefined;
+  try {
+    await mark("creating");
+    createSent = true;
+    const body: CreateSessionBody = {
+      agent: ctx.agent, title: REVIEWER_SESSION_TITLE, location: { directory: ctx.location }, model: { ...ctx.model },
+      parentID: null, permissions: DENY_ONLY_PERMISSIONS, metadata,
+    };
+    const made = await call((sig) => ctx.api.create(body, sig), "reviewer_unavailable"); // lost ack: orphan, no retry
+    sessionID = made.id;
+    await mark("created", sessionID); // bound BEFORE prompt
+    if (!ours(made, sessionID) || made.outcome !== undefined) throw new Stop("readback_invalid");
+    const bound = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
+    if (!ours(bound, sessionID) || bound.outcome !== undefined) throw new Stop("readback_invalid");
+    owned = true; // positive proof on the create answer AND the persisted readback
+    await mark("prompting", sessionID);
+    const ack = await call((sig) => ctx.api.prompt(sessionID as string, ctx.text, sig), "reviewer_unavailable");
+    if (ack.sessionID !== sessionID || ack.text !== ctx.text) throw new Stop("readback_invalid");
+    await mark("prompted", sessionID);
+    await call((sig) => ctx.api.wait(sessionID as string, sig), "reviewer_unavailable"); // a wake-up hint only
+    if ((await call((sig) => ctx.api.active(sig), "reviewer_unavailable")).has(sessionID)) throw new Stop("readback_invalid");
+    await mark("reading", sessionID);
+    const records: ReviewerMessage[] = [];
+    const seenCursors = new Set<string>();
+    const seenIds = new Set<string>();
+    let pages = 0;
+    let bytes = 0;
+    const page = async (limit: number, cursor: string | null): Promise<ReviewerMessagePage> => {
+      if (pages >= READBACK_MAX_PAGES) throw new Stop("readback_invalid");
+      pages += 1;
+      const left = READBACK_MAX_BYTES - bytes;
+      const p = await call((sig) => ctx.api.messages(sessionID as string, limit, cursor, sig, left), "reviewer_unavailable");
+      bytes += p.bytes;
+      if (bytes > READBACK_MAX_BYTES) throw new Stop("readback_invalid");
+      return p;
+    };
+    for (let cursor: string | null = null; ;) {
+      const p = await page(READBACK_PAGE_LIMIT, cursor);
+      if (p.records.length === 0) {
+        if (p.next !== null || p.previous !== null) throw new Stop("readback_invalid");
+        break; // the pinned end: an empty page with both cursors null
+      }
+      const last = p.records[p.records.length - 1];
+      if (p.next === null || seenCursors.has(p.next) || messageCursorAnchor(p.next) !== last.id) throw new Stop("readback_invalid");
+      for (const r of p.records) {
+        if (seenIds.has(r.id)) throw new Stop("readback_invalid");
+        seenIds.add(r.id);
+        records.push(r);
+      }
+      seenCursors.add(p.next);
+      cursor = p.next;
+    }
+    const head = await page(1, null);
+    // Moving boundary: the re-read newest record must be the same record, byte for byte in its parsed form.
+    if (records.length === 0 || head.records.length !== 1 || !sameRecord(head.records[0], records[0])) throw new Stop("readback_invalid");
+    const run = classifyRun(records, ctx, ack.messageID);
+    if (!run.ok) throw new Stop(run.code);
+    const terminal = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
+    if (!ours(terminal, sessionID) || terminal.outcome !== "succeeded") throw new Stop("readback_invalid");
+    check(); // local work after the last answer counts against the deadline too
+    output = run.output;
+  } catch (e) {
+    ctx.settlement.latch(e instanceof Stop ? e.code : "readback_invalid");
+  } finally {
+    controller.abort();
+  }
+  const closed = await closeInvocation(ctx, createSent, owned ? sessionID : undefined, ours);
+  const late = observe(); // the deadline timer and the abort listener stay armed through closure
+  disarm();
+  ctx.signal?.removeEventListener("abort", onAbort);
+  if (late !== undefined) ctx.settlement.latch(late);
+  const settled = ctx.settlement.settle(closed);
+  let completeSent = false;
+  if (settled.kind === "complete" && output !== undefined) {
+    completeSent = true; // claimed before the send: never repeated, even on an uncertain send
+    try { await ctx.sendComplete(output); } catch { /* the frame was claimed; the relay reports its own failure */ }
+  }
+  return { settled, completeSent };
+}
+
+/**
+ * Closure proof under its own CLEANUP_BUDGET_MS, which covers every request and fence write. No create sent: nothing
+ * to close. No positively owned session (a lost create answer, or a session that failed the ownership proof): no
+ * mutation, the fence stays, closure is not proved. Ownership is re-read before interrupt and again before DELETE.
+ */
+async function closeInvocation(ctx: InvocationContext, createSent: boolean, ownedID: string | undefined, ours: (item: ReviewerSessionItem, id: string) => boolean): Promise<boolean> {
+  if (!createSent) return true;
+  if (ownedID === undefined) return false;
+  const id = ownedID;
+  const timer = ctx.setTimer ?? defaultTimer;
+  const now = ctx.nowMs ?? monotonic;
+  const cleanupAt = now() + CLEANUP_BUDGET_MS; // absolute and monotonic: checked before and after every operation
+  const controller = new AbortController();
+  let wake = (): void => {};
+  const expiry = new Promise<"expired">((resolve) => { wake = () => resolve("expired"); });
+  let expired = false;
+  const disarm = timer(CLEANUP_BUDGET_MS, () => { expired = true; controller.abort(); wake(); });
+  const over = (): boolean => expired || now() >= cleanupAt;
+  const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (over()) throw new Blocked();
+    const a = await Promise.race([work(), expiry]);
+    if (a === "expired" || over()) throw new Blocked();
+    return a;
+  };
+  const okv = async <T>(op: (signal: AbortSignal) => Promise<ApiAnswer<T>>): Promise<T> => {
+    const a = await bounded(() => op(controller.signal).catch((): ApiAnswer<T> => ({ kind: "failed" })));
+    if (a.kind !== "ok") throw new Blocked();
+    return a.value;
+  };
+  const recheck = async (): Promise<void> => { if (!ours(await okv((sig) => ctx.api.get(id, sig)), id)) throw new Blocked(); };
+  /** A fence write is never abandoned (no race): it starts only inside the budget, and the budget is checked after it. */
+  const record = async (state: MarkState): Promise<void> => {
+    if (over()) throw new Blocked();
+    const ok = await ctx.mark(state, id).catch(() => false);
+    if (!ok || over()) throw new Blocked();
+  };
+  try {
+    await recheck();
+    if ((await okv((sig) => ctx.api.active(sig))).has(id)) {
+      await okv((sig) => ctx.api.interrupt(id, sig));
+      if ((await okv((sig) => ctx.api.active(sig))).has(id)) return false; // acknowledgement is not proof
+      await recheck();
+    }
+    await okv((sig) => ctx.api.remove(id, sig));
+    const after = await bounded(() => ctx.api.get(id, controller.signal).catch((): ApiAnswer<ReviewerSessionItem> => ({ kind: "failed" })));
+    if (after.kind !== "absent") return false;
+    await record("closed");
+    await record("retired");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    disarm();
+    controller.abort();
   }
 }

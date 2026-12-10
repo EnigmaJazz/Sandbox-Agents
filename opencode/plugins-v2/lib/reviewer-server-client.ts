@@ -524,8 +524,10 @@ export function recheckRecordBinding(
 // ── S3a-3: gated wire path. No export accepts a credential or a bare status. ────────────────────────────────────
 
 export interface ReviewerWireInit {
-  readonly method: "GET";
+  readonly method: "GET" | "POST" | "DELETE";
   readonly headers: Readonly<Record<string, string>>;
+  /** JSON request bytes (S4-1b-2 session routes only); absent for GET and DELETE. */
+  readonly body?: Uint8Array;
   /** Pinned by contract: the transport never follows a redirect. */
   readonly redirect: "manual";
   readonly signal: AbortSignal;
@@ -559,8 +561,8 @@ function defaultWireFetch(url: string, init: ReviewerWireInit): Promise<Reviewer
     throw new TypeError("url is not a valid URL");
   }
   if (parsed.protocol !== "http:") throw new TypeError("the wire transport accepts only http: URLs");
-  if (parsed.hostname !== "127.0.0.1" || parsed.pathname !== REVIEWER_API_PATH) {
-    throw new TypeError("the wire transport accepts only the pinned loopback info path");
+  if (parsed.hostname !== "127.0.0.1" || !pinnedWireRoute(init.method, parsed.pathname, parsed.search)) {
+    throw new TypeError("the wire transport accepts only the pinned loopback routes");
   }
   return new Promise<ReviewerWireResponse>((resolve, reject) => {
     const req = request(
@@ -569,7 +571,8 @@ function defaultWireFetch(url: string, init: ReviewerWireInit): Promise<Reviewer
         port: parsed.port === "" ? 80 : Number(parsed.port),
         path: `${parsed.pathname}${parsed.search}`,
         method: init.method,
-        headers: { ...init.headers },
+        headers: init.body === undefined ? { ...init.headers }
+          : { ...init.headers, "content-type": "application/json", "content-length": String(init.body.byteLength) },
         agent: false,
       },
       (response) => {
@@ -585,7 +588,7 @@ function defaultWireFetch(url: string, init: ReviewerWireInit): Promise<Reviewer
     req.on("error", reject);
     if (init.signal.aborted) req.destroy();
     else init.signal.addEventListener("abort", () => req.destroy(), { once: true });
-    req.end();
+    req.end(init.body === undefined ? undefined : Buffer.from(init.body));
   });
 }
 
@@ -601,17 +604,33 @@ const deadlineAbort = (): Error => {
   return error;
 };
 
-async function wireOnce(
+function wireOnce(
   url: string,
   authorization: string | null,
   deadlineAt: number,
   seams: ReviewerClientSeams,
 ): Promise<ReviewerClientOutcome<WireAnswer>> {
+  return wireRequest(url, "GET", undefined, authorization, deadlineAt, WIRE_MAX_BODY_BYTES, seams);
+}
+
+async function wireRequest(
+  url: string,
+  method: ReviewerWireInit["method"],
+  body: Uint8Array | undefined,
+  authorization: string | null,
+  deadlineAt: number,
+  maxBytes: number,
+  seams: ReviewerClientSeams,
+  outer?: AbortSignal,
+  readBodyFor?: (status: number) => boolean,
+): Promise<ReviewerClientOutcome<WireAnswer>> {
   const now = seams.nowMs ?? Date.now;
   const remaining = deadlineAt - now();
   if (remaining <= 0) return fail("deadline", "absolute deadline expired before the request");
+  if (outer?.aborted === true) return fail("transport", "the request was stopped before it started");
 
   const controller = new AbortController();
+  outer?.addEventListener("abort", () => controller.abort(), { once: true });
   let expired = false;
   const disarm = (seams.setDeadlineAlarm ?? defaultDeadlineAlarm)(remaining, () => {
     expired = true;
@@ -624,8 +643,9 @@ async function wireOnce(
 
   try {
     const init: ReviewerWireInit = {
-      method: "GET",
+      method,
       headers: authorization === null ? {} : { authorization },
+      ...(body === undefined ? {} : { body }),
       redirect: "manual",
       signal: controller.signal,
     };
@@ -634,6 +654,11 @@ async function wireOnce(
 
     const chunks: Uint8Array[] = [];
     let total = 0;
+    // S4-1b-2: a status the caller does not read is answered with no body, so its size cannot turn it into a readback fault.
+    if (readBodyFor !== undefined && !readBodyFor(answer.status)) {
+      controller.abort();
+      return { ok: true, value: { status: answer.status, headers: answer.headers, bytes: new Uint8Array(0) } };
+    }
     if (answer.body !== null) {
       const iterator = answer.body[Symbol.asyncIterator]();
       try {
@@ -652,9 +677,9 @@ async function wireOnce(
           if (step.done === true) break;
           const chunk = step.value;
           total += chunk.byteLength;
-          if (total > WIRE_MAX_BODY_BYTES) {
+          if (total > maxBytes) {
             controller.abort();
-            return fail("stream-overflow", "response body exceeded the 65536-byte cap");
+            return fail("stream-overflow", "response body exceeded its byte cap");
           }
           chunks.push(chunk);
         }
@@ -855,12 +880,20 @@ export function refusalFor(outcome: { cause: ReviewerClientCause; detail?: strin
 // ---- Q178 S4-1b-1: pinned session wire shapes (Tier 2 probe on opencode v2.4.5, 10/12/26; fixture
 // broker/tests/fixtures/q178-s4-session-wire-v1.json). Anything outside these shapes is refused, never guessed. ----
 export const SESSION_ID_PATTERN = /^ses_[0-9A-Za-z]{26}$/;
-const SESSION_ITEM_KEYS = new Set(["id", "parentID", "projectID", "agent", "model", "cost", "tokens", "time", "title", "metadata", "location"]);
+// `outcome` appears once a session has run (pinned readback probe 10/12/26: "succeeded", "interrupted").
+// `permissions` is the persisted deny-only policy the relay sends at create (2.5.1 readback probe, and S0e-w).
+const SESSION_ITEM_KEYS = new Set(["id", "parentID", "projectID", "agent", "model", "cost", "tokens", "time", "title", "metadata", "location", "outcome", "permissions"]);
 const MAX_CURSOR_CHARS = 2048;
 const MAX_PAGE_ITEMS = 1000;
 export interface ReviewerSessionItem {
   readonly id: string;
   readonly agent: unknown;
+  /** The persisted `model` value, unvalidated; the invocation compares it exactly. */
+  readonly model?: unknown;
+  readonly title?: unknown;
+  /** The persisted policy and run outcome, unvalidated; the invocation compares them exactly. */
+  readonly permissions?: unknown;
+  readonly outcome?: unknown;
   /** True only when the `parentID` key is absent: the pinned list form of a root session. */
   readonly noParent: boolean;
   readonly directory: unknown;
@@ -881,6 +914,10 @@ export function parseSessionItem(value: unknown): ReviewerSessionItem | undefine
   return {
     id: value.id,
     agent: value.agent,
+    model: value.model,
+    title: value.title,
+    permissions: value.permissions,
+    outcome: value.outcome,
     noParent: !Object.prototype.hasOwnProperty.call(value, "parentID"),
     directory: isObject(location) && exactKeys(location, ["directory"]) ? location.directory : undefined,
     metadata: value.metadata,
@@ -941,4 +978,172 @@ export function sessionCursorAnchor(cursor: string): { id: string; time: number 
   if (!exactKeys(a, ["id", "time", "direction"]) || typeof a.id !== "string" || !SESSION_ID_PATTERN.test(a.id)
     || typeof a.time !== "number" || a.direction !== "next") return undefined;
   return { id: a.id, time: a.time };
+}
+
+// ---- Q178 S4-1b-2: pinned routes, message readback shapes and the session HTTP binding. Wire shapes from the
+// Tier 2 readback probe on opencode v2.5.1 (the installed pin since 10/12/26 06:46 UTC), stub provider, zero real model
+// calls; fixture q178-s4-readback-wire-v1.json. The 1b-1 session shapes were re-run on v2.5.1 and are unchanged. ----
+const SID_RE = "ses_[0-9A-Za-z]{26}";
+const CURSOR_RE = "[A-Za-z0-9_-]{1,2048}";
+const ROUTES: ReadonlyArray<readonly [ReviewerWireInit["method"], RegExp, RegExp]> = [
+  ["GET", /^\/api\/info$/, /^$/],
+  ["GET", /^\/api\/session$/, new RegExp(`^(\\?cursor=${CURSOR_RE})?$`)],
+  ["POST", /^\/api\/session$/, /^$/],
+  ["GET", /^\/api\/session\/active$/, /^$/],
+  ["GET", new RegExp(`^/api/session/${SID_RE}$`), /^$/],
+  ["DELETE", new RegExp(`^/api/session/${SID_RE}$`), /^$/],
+  ["POST", new RegExp(`^/api/session/${SID_RE}/interrupt$`), /^\?resume=false$/],
+  ["POST", new RegExp(`^/api/session/${SID_RE}/prompt$`), /^$/],
+  ["POST", new RegExp(`^/api/experimental/session/${SID_RE}/wait$`), /^$/],
+  ["GET", new RegExp(`^/api/session/${SID_RE}/message$`), new RegExp(`^\\?limit=([1-9]|[1-5][0-9]|6[0-4])(&cursor=${CURSOR_RE})?$`)],
+];
+/** The transport sends only these method, path and query forms; anything else is a TypeError before any socket. */
+export function pinnedWireRoute(method: string, pathname: string, search: string): boolean {
+  return ROUTES.some(([m, p, q]) => m === method && p.test(pathname) && q.test(search));
+}
+
+export const MESSAGE_ID_PATTERN = /^msg_[0-9A-Za-z]{26}$/;
+export const MESSAGE_PAGE_LIMIT = 64;
+export type ReviewerMessage =
+  | { readonly kind: "user"; readonly id: string; readonly text: string }
+  | { readonly kind: "assistant" | "idle"; readonly id: string; readonly raw: Readonly<Record<string, unknown>> }
+  | { readonly kind: "other"; readonly id: string };
+export interface ReviewerMessagePage { readonly records: readonly ReviewerMessage[]; readonly next: string | null; readonly previous: string | null; }
+
+/** One message record. A bad id or time refuses the page; an unknown `type` is kept as `other` and refused later. */
+export function parseMessage(value: unknown): ReviewerMessage | undefined {
+  if (!isObject(value) || typeof value.id !== "string" || !MESSAGE_ID_PATTERN.test(value.id)) return undefined;
+  if (!isObject(value.time) || typeof value.time.created !== "number") return undefined;
+  if (value.type === "user") {
+    return exactKeys(value, ["id", "time", "text", "type"]) && exactKeys(value.time, ["created"]) && typeof value.text === "string"
+      ? { kind: "user", id: value.id, text: value.text } : undefined;
+  }
+  if (value.type === "assistant" || value.type === "idle") return { kind: value.type, id: value.id, raw: value };
+  return { kind: "other", id: value.id };
+}
+
+/** `GET /api/session/:id/message`: exactly `{data, cursor:{previous, next}}`, newest first, at most 64 records. */
+export function parseMessagePage(value: unknown): ReviewerMessagePage | undefined {
+  if (!isObject(value) || !exactKeys(value, ["data", "cursor"]) || !Array.isArray(value.data) || value.data.length > MESSAGE_PAGE_LIMIT) return undefined;
+  const cursor = value.cursor;
+  if (!isObject(cursor) || !exactKeys(cursor, ["previous", "next"]) || !cursorOk(cursor.previous) || !cursorOk(cursor.next)) return undefined;
+  const records: ReviewerMessage[] = [];
+  for (const raw of value.data) {
+    const record = parseMessage(raw);
+    if (record === undefined) return undefined;
+    records.push(record);
+  }
+  return { records, next: cursor.next, previous: cursor.previous };
+}
+
+/** A message `next` cursor: base64url JSON exactly `{id, order:"desc", direction:"next"}`; returns the anchor id. */
+export function messageCursorAnchor(cursor: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]{1,2048}$/.test(cursor)) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")); } catch { return undefined; }
+  if (!isObject(value) || !exactKeys(value, ["id", "order", "direction"]) || typeof value.id !== "string"
+    || !MESSAGE_ID_PATTERN.test(value.id) || value.order !== "desc" || value.direction !== "next") return undefined;
+  return value.id;
+}
+
+/** The pinned prompt acknowledgement: `{data:{id, sessionID, time:{created}, type:"user", payload:{text}, delivery:"steer"}}`. */
+export function parsePromptAck(value: unknown): { messageID: string; sessionID: string; text: string } | undefined {
+  if (!isObject(value) || !exactKeys(value, ["data"]) || !isObject(value.data)) return undefined;
+  const d = value.data;
+  if (!exactKeys(d, ["id", "sessionID", "time", "type", "payload", "delivery"]) || typeof d.id !== "string" || !MESSAGE_ID_PATTERN.test(d.id)
+    || typeof d.sessionID !== "string" || !isObject(d.time) || !exactKeys(d.time, ["created"]) || typeof d.time.created !== "number"
+    || d.type !== "user" || d.delivery !== "steer" || !isObject(d.payload) || !exactKeys(d.payload, ["text"])
+    || typeof d.payload.text !== "string") return undefined;
+  return { messageID: d.id, sessionID: d.sessionID, text: d.payload.text };
+}
+
+/**
+ * Structurally the same as reviewer-ownership's ApiAnswer. `absent` is only an authenticated SessionNotFoundError
+ * for the same id; `invalid` is the expected status with a body that is over its cap or outside the pinned shape
+ * (readback_invalid); `auth` is an authenticated 401 or 403 (spec r9 :511); `failed` is everything else (transport,
+ * deadline, another status). Only the expected status, and a 404 for an id-bound route, have their body read.
+ */
+export type SessionAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid" } | { kind: "auth" } | { kind: "failed" };
+export interface CreateSessionBody {
+  agent: string; title: string; location: { directory: string };
+  model: { providerID: string; id: string; variant?: string };
+  /** The owner-proved no-parent encoding: an explicit null, persisted as an absent key. */
+  parentID: null;
+  permissions: ReadonlyArray<{ action: string; resource: string; effect: string }>;
+  metadata: { expectedSha256: string; relayOwner: string; relayGeneration: string; invocationID: string };
+}
+export interface ReviewerSessionHttp {
+  listPage(cursor: string | null, signal: AbortSignal): Promise<SessionAnswer<ReviewerSessionPage>>;
+  get(sessionID: string, signal: AbortSignal): Promise<SessionAnswer<ReviewerSessionItem>>;
+  active(signal: AbortSignal): Promise<SessionAnswer<ReadonlySet<string>>>;
+  interrupt(sessionID: string, signal: AbortSignal): Promise<SessionAnswer<{ interrupted: boolean }>>;
+  remove(sessionID: string, signal: AbortSignal): Promise<SessionAnswer<null>>;
+  create(body: CreateSessionBody, signal: AbortSignal): Promise<SessionAnswer<ReviewerSessionItem>>;
+  prompt(sessionID: string, text: string, signal: AbortSignal): Promise<SessionAnswer<{ messageID: string; sessionID: string; text: string }>>;
+  wait(sessionID: string, signal: AbortSignal): Promise<SessionAnswer<null>>;
+  /** `maxBytes` caps this body below the default, so a readback cannot buffer past its remaining aggregate budget. */
+  messages(sessionID: string, limit: number, cursor: string | null, signal: AbortSignal, maxBytes?: number): Promise<SessionAnswer<ReviewerMessagePage & { bytes: number }>>;
+}
+export const PROMPT_BODY_MAX_BYTES = 16 * 1024 * 1024;
+const MESSAGE_BODY_MAX_BYTES = 16 * 1024 * 1024;
+const SESSION_BODY_MAX_BYTES = 1024 * 1024;
+/** The prompt acknowledgement echoes the whole text: the prompt cap plus a fixed envelope allowance. */
+const PROMPT_ACK_MAX_BYTES = PROMPT_BODY_MAX_BYTES + 64 * 1024;
+/** A per-request ceiling only. The caller's AbortSignal carries the real budget (invocation deadline or 5 s cleanup). */
+export const SESSION_CALL_CEILING_MS = 2_700_000;
+
+/**
+ * The session HTTP binding over the pinned transport: authenticated, no redirect, a byte cap on every body. It holds
+ * no deadline of its own beyond a per-request ceiling, so cleanup after the invocation deadline can still run under its
+ * own signal. No status, body or upstream text is kept in an answer.
+ */
+export function createReviewerSessionHttp(authorization: string, seams: ReviewerClientSeams): ReviewerSessionHttp {
+  const now = seams.nowMs ?? Date.now;
+  const send = async <T>(
+    method: ReviewerWireInit["method"], path: string, body: unknown, cap: number, signal: AbortSignal,
+    expected: number, accept: (json: unknown, bytes: number) => T | undefined, sessionID?: string,
+  ): Promise<SessionAnswer<T>> => {
+    let bytes: Uint8Array | undefined;
+    if (body !== undefined) {
+      bytes = new TextEncoder().encode(JSON.stringify(body));
+      if (bytes.byteLength > PROMPT_BODY_MAX_BYTES) return { kind: "invalid" }; // UTF-8 bytes after escaping; never sent
+    }
+    const readBody = (st: number): boolean => st === expected || (st === 404 && sessionID !== undefined);
+    const answer = await wireRequest(`${REVIEWER_ORIGIN}${path}`, method, bytes, authorization, now() + SESSION_CALL_CEILING_MS, cap, seams, signal, readBody);
+    if (!answer.ok) return { kind: answer.cause === "stream-overflow" ? "invalid" : "failed" }; // overflow only on a read status
+    const { status } = answer.value;
+    if (status === 401 || status === 403) return { kind: "auth" };
+    let json: unknown = null;
+    let parsed = true;
+    if (answer.value.bytes.byteLength > 0) {
+      const text = decodeStrict(answer.value.bytes);
+      if (text === null) parsed = false;
+      else { try { json = JSON.parse(text); } catch { parsed = false; } }
+    }
+    if (parsed && sessionID !== undefined && isSessionNotFound(status, json, sessionID, true)) return { kind: "absent" };
+    if (status !== expected) return { kind: "failed" };
+    const value = parsed ? accept(json, answer.value.bytes.byteLength) : undefined;
+    return value === undefined ? { kind: "invalid" } : { kind: "ok", value };
+  };
+  const dataItem = (json: unknown): ReviewerSessionItem | undefined => (isObject(json) && exactKeys(json, ["data"]) ? parseSessionItem(json.data) : undefined);
+  const empty = (json: unknown, n: number): null | undefined => (n === 0 && json === null ? null : undefined);
+  const sid = (id: string): string => { if (!SESSION_ID_PATTERN.test(id)) throw new TypeError("bad session id"); return id; };
+  return {
+    listPage: (cursor, signal) => send("GET", `/api/session${cursor === null ? "" : `?cursor=${cursor}`}`, undefined, MESSAGE_BODY_MAX_BYTES, signal, 200, (j) => parseSessionPage(j)),
+    get: (id, signal) => send("GET", `/api/session/${sid(id)}`, undefined, SESSION_BODY_MAX_BYTES, signal, 200, dataItem, id),
+    active: (signal) => send("GET", "/api/session/active", undefined, SESSION_BODY_MAX_BYTES, signal, 200, (j) => parseActiveSessions(j)),
+    interrupt: (id, signal) => send("POST", `/api/session/${sid(id)}/interrupt?resume=false`, undefined, SESSION_BODY_MAX_BYTES, signal, 200, (j) => parseInterrupt(j), id),
+    remove: (id, signal) => send("DELETE", `/api/session/${sid(id)}`, undefined, SESSION_BODY_MAX_BYTES, signal, 204, empty, id),
+    create: (body, signal) => send("POST", "/api/session", body, SESSION_BODY_MAX_BYTES, signal, 200, dataItem),
+    // 200 means queued; a 204 or any other status is not success (spec r9 :453).
+    prompt: (id, text, signal) => send("POST", `/api/session/${sid(id)}/prompt`, { text }, PROMPT_ACK_MAX_BYTES, signal, 200, (j) => parsePromptAck(j), id),
+    // The pinned wait blocks while the session runs and answers 204 when it is idle: a wake-up hint only.
+    wait: (id, signal) => send("POST", `/api/experimental/session/${sid(id)}/wait`, undefined, SESSION_BODY_MAX_BYTES, signal, 204, empty, id),
+    messages: (id, limit, cursor, signal, maxBytes = MESSAGE_BODY_MAX_BYTES) => {
+      if (!Number.isInteger(limit) || limit < 1 || limit > MESSAGE_PAGE_LIMIT) throw new TypeError("bad message limit");
+      if (!Number.isInteger(maxBytes) || maxBytes < 0) throw new TypeError("bad byte cap");
+      return send("GET", `/api/session/${sid(id)}/message?limit=${limit}${cursor === null ? "" : `&cursor=${cursor}`}`, undefined, Math.min(MESSAGE_BODY_MAX_BYTES, maxBytes), signal, 200,
+        (j, n) => { const p = parseMessagePage(j); return p === undefined ? undefined : { ...p, bytes: n }; }, id);
+    },
+  };
 }

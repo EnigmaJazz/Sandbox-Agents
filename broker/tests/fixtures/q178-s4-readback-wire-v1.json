@@ -1,0 +1,495 @@
+{
+ "provenance": {
+  "source": "readback-20261210T075235Z",
+  "cli_version": "opencode v2.5.1",
+  "sha256": "68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b",
+  "note": "Tier 2 readback probe, throwaway server, loopback stub provider, zero real model calls. Location sanitized. The 1b-1 session-wire checks were re-run on the same v2.5.1 binary (results-20261210T075226Z): every shape equal to the v2.4.5 fixture q178-s4-session-wire-v1.json."
+ },
+ "create": {
+  "request": {
+   "agent": "asi-review-risk",
+   "title": "q178-reviewer-warm-up",
+   "location": {
+    "directory": "/fixture/location"
+   },
+   "model": {
+    "providerID": "q178stub",
+    "id": "stub-model",
+    "variant": "medium"
+   },
+   "parentID": null,
+   "permissions": [
+    {
+     "action": "*",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ],
+   "metadata": {
+    "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "relayOwner": "q178-reviewer-relay/v1",
+    "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "invocationID": "0000000000000000000000000000012e"
+   }
+  },
+  "status": 200,
+  "body": {
+   "data": {
+    "id": "ses_da10f62daffehxJ6F2R7I53Bhl",
+    "projectID": "8ea34c0b6f9d4050a6846bf50d41856a227ca118",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "cost": 0,
+    "tokens": {
+     "input": 0,
+     "output": 0,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    },
+    "time": {
+     "created": 1796889156903,
+     "updated": 1796889156903
+    },
+    "title": "q178-reviewer-warm-up",
+    "metadata": {
+     "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "relayOwner": "q178-reviewer-relay/v1",
+     "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "invocationID": "0000000000000000000000000000012e"
+    },
+    "permissions": [
+     {
+      "action": "*",
+      "resource": "*",
+      "effect": "deny"
+     }
+    ],
+    "location": {
+     "directory": "/fixture/location"
+    }
+   }
+  }
+ },
+ "promptAck": {
+  "status": 200,
+  "body": {
+   "data": {
+    "id": "msg_25ef09d57001K9ATMLuADc2amR",
+    "sessionID": "ses_da10f62daffehxJ6F2R7I53Bhl",
+    "time": {
+     "created": 1796889157202
+    },
+    "type": "user",
+    "payload": {
+     "text": "q178 readback probe: plain reply"
+    },
+    "delivery": "steer"
+   }
+  }
+ },
+ "waitIdle": {
+  "method": "POST",
+  "status": 204
+ },
+ "waitGet": {
+  "method": "GET",
+  "status": 404
+ },
+ "waitRunning": {
+  "note": "POST wait blocks while the session runs",
+  "error": "TimeoutError: timed out"
+ },
+ "messagesOk": {
+  "data": [
+   {
+    "id": "msg_25ef09e6e001onplccsSoMmkan",
+    "time": {
+     "created": 1796889157230
+    },
+    "type": "idle",
+    "outcome": "succeeded"
+   },
+   {
+    "id": "msg_25ef09e5f001McVO6kkHLl4mJv",
+    "time": {
+     "created": 1796889157219,
+     "firstToken": 1796889157224,
+     "streamed": 1796889157227,
+     "completed": 1796889157228
+    },
+    "type": "assistant",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "q178 readback part-B"
+     }
+    ],
+    "finish": "stop",
+    "rawFinish": "stop",
+    "cost": 0,
+    "tokens": {
+     "input": 3,
+     "output": 2,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    }
+   },
+   {
+    "id": "msg_25ef09d57001K9ATMLuADc2amR",
+    "time": {
+     "created": 1796889157210
+    },
+    "text": "q178 readback probe: plain reply",
+    "type": "user"
+   }
+  ],
+  "cursor": {
+   "previous": "eyJpZCI6Im1zZ18yNWVmMDllNmUwMDFvbnBsY2NzU29NbWthbiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+   "next": "eyJpZCI6Im1zZ18yNWVmMDlkNTcwMDFLOUFUTUx1QURjMmFtUiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+  }
+ },
+ "messagesReason": {
+  "data": [
+   {
+    "id": "msg_25ef09e93001htSZ8vmrVqPgSD",
+    "time": {
+     "created": 1796889157267
+    },
+    "type": "idle",
+    "outcome": "succeeded"
+   },
+   {
+    "id": "msg_25ef09e87001jmHfeLJbU9ruzX",
+    "time": {
+     "created": 1796889157258,
+     "firstToken": 1796889157261,
+     "streamed": 1796889157265,
+     "completed": 1796889157265
+    },
+    "type": "assistant",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "content": [
+     {
+      "type": "reasoning",
+      "text": "q178 hidden reasoning",
+      "native": {
+       "reasoningField": "reasoning_content"
+      },
+      "time": {
+       "created": 1796889157261,
+       "completed": 1796889157263
+      }
+     },
+     {
+      "type": "text",
+      "text": "q178 readback part-B"
+     }
+    ],
+    "finish": "stop",
+    "rawFinish": "stop",
+    "cost": 0,
+    "tokens": {
+     "input": 3,
+     "output": 2,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    }
+   },
+   {
+    "id": "msg_25ef09e7e001wThXNNezNdgVpb",
+    "time": {
+     "created": 1796889157252
+    },
+    "text": "q178 readback probe: STUB-REASON",
+    "type": "user"
+   }
+  ],
+  "cursor": {
+   "previous": "eyJpZCI6Im1zZ18yNWVmMDllOTMwMDFodFNaOHZtclZxUGdTRCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+   "next": "eyJpZCI6Im1zZ18yNWVmMDllN2UwMDF3VGhYTk5lek5kZ1ZwYiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+  }
+ },
+ "messagesRetry": {
+  "data": [
+   {
+    "id": "msg_25ef09eaa001T2ChvxD2gyRLO4",
+    "time": {
+     "created": 1796889190081
+    },
+    "type": "assistant",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "content": [],
+    "retry": {
+     "attempt": 7,
+     "at": 1796889202059,
+     "error": {
+      "type": "provider.internal",
+      "message": "q178 stub: forced error",
+      "status": 500,
+      "response": {
+       "body": "{\"error\": {\"message\": \"q178 stub: forced error\", \"type\": \"stub_error\"}}"
+      }
+     }
+    }
+   },
+   {
+    "id": "msg_25ef09ea20010s1HbQ2VbRC8Im",
+    "time": {
+     "created": 1796889157287
+    },
+    "text": "q178 readback probe: STUB-ERROR",
+    "type": "user"
+   }
+  ],
+  "cursor": {
+   "previous": "eyJpZCI6Im1zZ18yNWVmMDllYWEwMDFUMkNodnhEMmd5UkxPNCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+   "next": "eyJpZCI6Im1zZ18yNWVmMDllYTIwMDEwczFIYlEyVmJSQzhJbSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+  }
+ },
+ "pagesOkLimit1": [
+  {
+   "data": [
+    {
+     "id": "msg_25ef09e6e001onplccsSoMmkan",
+     "time": {
+      "created": 1796889157230
+     },
+     "type": "idle",
+     "outcome": "succeeded"
+    }
+   ],
+   "cursor": {
+    "previous": "eyJpZCI6Im1zZ18yNWVmMDllNmUwMDFvbnBsY2NzU29NbWthbiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+    "next": "eyJpZCI6Im1zZ18yNWVmMDllNmUwMDFvbnBsY2NzU29NbWthbiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+   }
+  },
+  {
+   "data": [
+    {
+     "id": "msg_25ef09e5f001McVO6kkHLl4mJv",
+     "time": {
+      "created": 1796889157219,
+      "firstToken": 1796889157224,
+      "streamed": 1796889157227,
+      "completed": 1796889157228
+     },
+     "type": "assistant",
+     "agent": "asi-review-risk",
+     "model": {
+      "id": "stub-model",
+      "providerID": "q178stub",
+      "variant": "medium"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "q178 readback part-B"
+      }
+     ],
+     "finish": "stop",
+     "rawFinish": "stop",
+     "cost": 0,
+     "tokens": {
+      "input": 3,
+      "output": 2,
+      "reasoning": 0,
+      "cache": {
+       "read": 0,
+       "write": 0
+      }
+     }
+    }
+   ],
+   "cursor": {
+    "previous": "eyJpZCI6Im1zZ18yNWVmMDllNWYwMDFNY1ZPNmtrSExsNG1KdiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+    "next": "eyJpZCI6Im1zZ18yNWVmMDllNWYwMDFNY1ZPNmtrSExsNG1KdiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+   }
+  },
+  {
+   "data": [
+    {
+     "id": "msg_25ef09d57001K9ATMLuADc2amR",
+     "time": {
+      "created": 1796889157210
+     },
+     "text": "q178 readback probe: plain reply",
+     "type": "user"
+    }
+   ],
+   "cursor": {
+    "previous": "eyJpZCI6Im1zZ18yNWVmMDlkNTcwMDFLOUFUTUx1QURjMmFtUiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+    "next": "eyJpZCI6Im1zZ18yNWVmMDlkNTcwMDFLOUFUTUx1QURjMmFtUiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+   }
+  },
+  {
+   "data": [],
+   "cursor": {
+    "previous": null,
+    "next": null
+   }
+  }
+ ],
+ "getBoundOk": {
+  "data": {
+   "id": "ses_da10f62daffehxJ6F2R7I53Bhl",
+   "projectID": "8ea34c0b6f9d4050a6846bf50d41856a227ca118",
+   "agent": "asi-review-risk",
+   "model": {
+    "id": "stub-model",
+    "providerID": "q178stub",
+    "variant": "medium"
+   },
+   "cost": 0,
+   "tokens": {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   },
+   "time": {
+    "created": 1796889156903,
+    "updated": 1796889156903
+   },
+   "title": "q178-reviewer-warm-up",
+   "metadata": {
+    "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "relayOwner": "q178-reviewer-relay/v1",
+    "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "invocationID": "0000000000000000000000000000012e"
+   },
+   "permissions": [
+    {
+     "action": "*",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ],
+   "location": {
+    "directory": "/fixture/location"
+   }
+  }
+ },
+ "getFinalOk": {
+  "data": {
+   "id": "ses_da10f62daffehxJ6F2R7I53Bhl",
+   "projectID": "8ea34c0b6f9d4050a6846bf50d41856a227ca118",
+   "agent": "asi-review-risk",
+   "model": {
+    "id": "stub-model",
+    "providerID": "q178stub",
+    "variant": "medium"
+   },
+   "cost": 0,
+   "tokens": {
+    "input": 3,
+    "output": 2,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   },
+   "outcome": "succeeded",
+   "time": {
+    "created": 1796889156903,
+    "updated": 1796889157228,
+    "busy": 1796889157204,
+    "idle": 1796889157230
+   },
+   "title": "q178-reviewer-warm-up",
+   "metadata": {
+    "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "relayOwner": "q178-reviewer-relay/v1",
+    "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "invocationID": "0000000000000000000000000000012e"
+   },
+   "permissions": [
+    {
+     "action": "*",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ],
+   "location": {
+    "directory": "/fixture/location"
+   }
+  }
+ },
+ "getRunningRetry": {
+  "data": {
+   "id": "ses_da10f6161ffeJ4EKJlWhtZUAa4",
+   "projectID": "8ea34c0b6f9d4050a6846bf50d41856a227ca118",
+   "agent": "asi-review-risk",
+   "model": {
+    "id": "stub-model",
+    "providerID": "q178stub",
+    "variant": "medium"
+   },
+   "cost": 0,
+   "tokens": {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   },
+   "time": {
+    "created": 1796889157279,
+    "updated": 1796889190083,
+    "busy": 1796889157284
+   },
+   "title": "q178-reviewer-warm-up",
+   "metadata": {
+    "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "relayOwner": "q178-reviewer-relay/v1",
+    "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "invocationID": "00000000000000000000000000000131"
+   },
+   "permissions": [
+    {
+     "action": "*",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ],
+   "location": {
+    "directory": "/fixture/location"
+   }
+  }
+ },
+ "createdLocation": "/fixture/location"
+}
