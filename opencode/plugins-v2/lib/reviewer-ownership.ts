@@ -17,7 +17,7 @@
  */
 import { dlopen, FFIType } from "bun:ffi";
 import { constants as fsConstants } from "fs";
-import { open as fsOpen, lstat as fsLstat } from "fs/promises";
+import { open as fsOpen, lstat as fsLstat, rename as fsRename, unlink as fsUnlink } from "fs/promises";
 import { join } from "path";
 
 /** The closed set of refusal codes this slice can emit. No free strings. */
@@ -285,7 +285,7 @@ export function terminationMatches(record: FenceRecord, termination: unknown): b
 
 // ---- Fence file I/O. Seams make the durable order observable; defaults are the real primitives ----
 export interface FenceFile {
-  write(data: Uint8Array, offset: number, length: number): Promise<{ bytesWritten: number }>;
+  write(data: Uint8Array, offset: number, length: number, position?: number | null): Promise<{ bytesWritten: number }>;
   sync(): Promise<void>;
   close(): Promise<void>;
   stat(): Promise<LeaseStats>;
@@ -320,18 +320,21 @@ async function syncDir(dir: string, io: FenceIO): Promise<void> {
   const d = await io.open(dir, fsConstants.O_RDONLY | O_DIRECTORY);
   try { await d.sync(); } finally { await d.close(); }
 }
-/** Writes every byte (a short write loops; zero progress fails), then fsyncs. The descriptor is always closed. */
+/** Writes every byte: a short write loops, zero progress fails. `at` writes from that file offset (a rewrite). */
+async function writeAll(file: FenceFile, data: string, at?: number): Promise<void> {
+  const bytes = new TextEncoder().encode(data);
+  let done = 0;
+  while (done < bytes.length) {
+    const { bytesWritten } = at === undefined
+      ? await file.write(bytes, done, bytes.length - done)
+      : await file.write(bytes, done, bytes.length - done, at + done);
+    if (!(bytesWritten > 0)) throw new Error("cleanup_blocked: short fence write");
+    done += bytesWritten;
+  }
+}
+/** Writes every byte, then fsyncs. The descriptor is always closed. */
 async function writeAllSynced(file: FenceFile, data: string): Promise<void> {
-  try {
-    const bytes = new TextEncoder().encode(data);
-    let done = 0;
-    while (done < bytes.length) {
-      const { bytesWritten } = await file.write(bytes, done, bytes.length - done);
-      if (!(bytesWritten > 0)) throw new Error("cleanup_blocked: short fence write");
-      done += bytesWritten;
-    }
-    await file.sync();
-  } finally { await file.close(); }
+  try { await writeAll(file, data); await file.sync(); } finally { await file.close(); }
 }
 
 /** F1: exclusive create at 0600, first record, file fsync, DIRECTORY fsync. Only `true` may precede create. */
@@ -413,4 +416,207 @@ async function compactFenceNow(paths: { dir: string; fence: string }, opts: { le
 /** The FenceProof the gate consults: a malformed or uncleared fence (a crashed run's included, F2) refuses. */
 export function createFenceProof(path: string, io: FenceIO = defaultFenceIO): FenceProof {
   return { check: async () => { const read = await readFence(path, io); return read.ok && fenceClear(read.records); } };
+}
+
+// ---- S4-1a-3: settlement (plan §2), terminal classification (§3), owner-confirmed termination (§4.5) ----
+export type SettlementCode =
+  | "local_reviewer_refused" | "permission_denied" | "capability" | "auth" | "reviewer_unavailable"
+  | "model_failed" | "readback_invalid" | "deadline" | "aborted" | "cleanup_blocked";
+export type SettledAs = { kind: "complete" } | { kind: "refused"; code: SettlementCode; diagnostic?: SettlementCode };
+
+/**
+ * One immutable record per invocation (plan §2). `latch` keeps the FIRST observed cause at once and never
+ * settles, so cleanup can run after it without losing that cause. `settle` finalizes once, after cleanup:
+ * a latched cause with proved closure settles that cause; unproved closure settles `cleanup_blocked` with the
+ * latched cause as a content-free diagnostic; no cause settles COMPLETE only with proved closure. A later call
+ * returns the existing result and performs no I/O (`onSettle` runs once). `claim` is latch then settle.
+ */
+export interface Settlement {
+  latch(code: SettlementCode): SettlementCode;
+  settle(closureProved: boolean): SettledAs;
+  claim(code: SettlementCode, closureProved: boolean): SettledAs;
+  complete(closureProved: boolean): SettledAs;
+  current(): SettledAs | undefined;
+}
+export function createSettlement(onSettle: (settled: SettledAs) => void = () => {}): Settlement {
+  let cause: SettlementCode | undefined;
+  let settled: SettledAs | undefined;
+  const latch = (code: SettlementCode): SettlementCode => {
+    if (cause === undefined && settled === undefined) cause = code;
+    return cause ?? code;
+  };
+  const settle = (closureProved: boolean): SettledAs => {
+    if (settled !== undefined) return settled;
+    const next: SettledAs = cause === undefined
+      ? (closureProved ? { kind: "complete" } : { kind: "refused", code: "cleanup_blocked" })
+      : (closureProved || cause === "cleanup_blocked" ? { kind: "refused", code: cause } : { kind: "refused", code: "cleanup_blocked", diagnostic: cause });
+    settled = Object.freeze(next);
+    onSettle(settled);
+    return settled;
+  };
+  return {
+    latch,
+    settle,
+    claim: (code, closureProved) => { latch(code); return settle(closureProved); },
+    complete: (closureProved) => settle(closureProved),
+    current: () => settled,
+  };
+}
+
+/**
+ * Concurrency slots per reviewer agent (spec: four already reserved ⇒ reviewer_unavailable). `reserve` returns a
+ * one-shot release, or undefined when the cap is reached; the caller then refuses before any create.
+ */
+export function createSlots(limit = 4): { reserve(agent: string): (() => void) | undefined } {
+  const used = new Map<string, number>();
+  return {
+    reserve(agent) {
+      const n = used.get(agent) ?? 0;
+      if (n >= limit) return undefined;
+      used.set(agent, n + 1);
+      let released = false;
+      return () => { if (released) return; released = true; used.set(agent, (used.get(agent) ?? 1) - 1); };
+    },
+  };
+}
+
+/**
+ * Provider error names recognized as `model_failed`. Empty until the owner evidence pins them (spec :466):
+ * an unrecognized error shape is `readback_invalid`, never guessed.
+ */
+export const RECOGNIZED_PROVIDER_ERRORS: readonly string[] = Object.freeze([]);
+const TERMINAL_KEYS = new Set(["type", "outcome", "error"]);
+/**
+ * Classifies the persisted terminal record only (spec :470-481). A record both malformed and failed is
+ * `readback_invalid`; only a valid explicit failure or a recognized provider error is `model_failed`.
+ */
+export function classifyTerminal(value: unknown, recognized: readonly string[] = RECOGNIZED_PROVIDER_ERRORS): "succeeded" | "model_failed" | "readback_invalid" {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "readback_invalid";
+  const r = value as Record<string, unknown>;
+  if (!Object.keys(r).every((k) => TERMINAL_KEYS.has(k)) || r.type !== "idle") return "readback_invalid";
+  // A present `error` key is an error, whatever its value: an explicit null is not "absent" (unpinned shape).
+  const hasError = Object.prototype.hasOwnProperty.call(r, "error");
+  if (r.outcome === "succeeded") return hasError ? "readback_invalid" : "succeeded";
+  if (r.outcome !== "failed") return "readback_invalid";
+  if (!hasError) return "model_failed";
+  const e = r.error as Record<string, unknown> | null;
+  const shaped = e !== null && typeof e === "object" && !Array.isArray(e) && Object.keys(e).length === 1 && typeof e.name === "string";
+  return shaped && recognized.includes(e.name as string) ? "model_failed" : "readback_invalid";
+}
+
+/** Evidence for conditions 4-5 of §4.5. Condition 6 is the lease itself, re-checked at the mutation boundary. */
+export interface TerminationEvidence { attestedStartID?: string; sweepComplete: boolean; lease: LeaseProof; }
+const TERMINATION_READ_FLAGS = fsConstants.O_RDONLY | O_NOFOLLOW | fsConstants.O_NONBLOCK;
+const RECOVER_TMP_FLAGS = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | O_NOFOLLOW;
+
+/**
+ * Parses an owner termination record with no duplicate member. With no backslash, every `"` delimits a
+ * string; three members with string values need exactly six strings (12 quotes). A duplicate or extra member
+ * adds a key string, so JSON.parse cannot silently drop it.
+ */
+export function parseOwnerTermination(text: string): unknown {
+  if (text.includes("\\") || (text.match(/"/g) ?? []).length !== 12) return undefined;
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+export interface RecoverySeams {
+  io?: FenceIO;
+  expectedUid?: number;
+  remove?: (path: string) => Promise<void>;
+  rename?: (from: string, to: string) => Promise<void>;
+  statPath?: (path: string) => Promise<LeaseStats>;
+}
+const randomHex = (): string => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/**
+ * `recovered`: the pair is superseded, durably, and the validated record is consumed. `partial`: the fence
+ * changed, but the record or a directory fsync did not complete; the caller refuses `cleanup_blocked` and the
+ * owner checks the record. `unchanged`: a condition failed and nothing changed.
+ */
+export type RecoveryOutcome = "recovered" | "partial" | "unchanged";
+
+/**
+ * Owner-confirmed termination (§4.5). All six must hold, or nothing changes and the fence stays:
+ * (1) the record has exactly the three keys, (2) its mainGeneration and (3) startID equal those RECORDED in an
+ * unretired fenced invocation, (4) the listener attests a different startID, (5) the sweep is complete, (6) the
+ * lease verifies, at the start AND as the last await before the rename: verify() re-reads `held` after its own
+ * stat, and the rename is issued in the same continuation, so an in-process release cannot fall between them.
+ * The records of the confirmed pair are superseded by an atomic replace: the kept records go to a new 0600
+ * file, which is fsynced and renamed over the fence only when the fence path is still the inode that was
+ * read. A crash leaves the old fence or the new one, never a truncated file.
+ * The termination descriptor stays open until consumption, so its inode cannot be reused. The record is
+ * removed only when the path is still that inode AND a fresh read gives the validated bytes; an owner edit
+ * in place or a replaced file stays for the next recovery (`partial`).
+ */
+export function recoverWithTermination(paths: { dir: string; fence: string; termination: string }, evidence: TerminationEvidence, seams: RecoverySeams = {}): Promise<RecoveryOutcome> {
+  const io = seams.io ?? defaultFenceIO;
+  const expectedUid = seams.expectedUid ?? currentUid();
+  const remove = seams.remove ?? fsUnlink;
+  const rename = seams.rename ?? fsRename;
+  const statPath = seams.statPath ?? defaultStatPath;
+  const leaseHolds = async (): Promise<boolean> => { try { return (await evidence.lease.verify()) === true; } catch { return false; } };
+  const sameInode = (x: { dev: number; ino: number }, y: { dev: number; ino: number }): boolean => x.dev === y.dev && x.ino === y.ino;
+  return serializeFence(paths.fence, async (): Promise<RecoveryOutcome> => {
+    if (!evidence.sweepComplete || typeof evidence.attestedStartID !== "string" || !HEX32.test(evidence.attestedStartID)) return "unchanged";
+    if (!(await leaseHolds())) return "unchanged";
+    let t: FenceFile | undefined;
+    try {
+      let termination: unknown;
+      let termText: string;
+      let termID: { dev: number; ino: number };
+      try {
+        t = await io.open(paths.termination, TERMINATION_READ_FLAGS);
+        const ts = await t.stat();
+        if (!qualifying(ts, expectedUid)) return "unchanged";
+        termID = { dev: ts.dev, ino: ts.ino };
+        termText = await t.readFile("utf8");
+        termination = parseOwnerTermination(termText);
+        if (termination === undefined) return "unchanged";
+      } catch { return "unchanged"; }
+      let kept: FenceRecord[];
+      let fenceID: { dev: number; ino: number };
+      let file: FenceFile | undefined;
+      try {
+        file = await io.open(paths.fence, FENCE_READ_FLAGS);
+        const fs0 = await file.stat();
+        fenceID = { dev: fs0.dev, ino: fs0.ino };
+        const read = await readThrough(file, expectedUid);
+        if (!read.ok) return "unchanged";
+        const live = [...latestByInvocation(read.records).values()].filter((r) => r.state !== "retired");
+        const target = live.find((r) => terminationMatches(r, termination));
+        if (target === undefined || evidence.attestedStartID === target.startID) return "unchanged";
+        const drop = new Set(live.filter((r) => r.mainGeneration === target.mainGeneration && r.startID === target.startID).map((r) => r.invocationID));
+        kept = read.records.filter((r) => !drop.has(r.invocationID));
+      } catch { return "unchanged"; } finally { await file?.close().catch(() => {}); }
+      const tmp = `${paths.fence}.recover-${randomHex()}`;
+      let created = false;
+      try {
+        const out = await io.open(tmp, RECOVER_TMP_FLAGS, 0o600);
+        created = true;
+        await writeAllSynced(out, kept.map(encodeFenceRecord).join(""));
+        if (!sameInode(await statPath(paths.fence), fenceID)) throw new Error("cleanup_blocked: fence replaced");
+        if (!(await leaseHolds())) throw new Error("cleanup_blocked: lease lost");
+        const renamed = rename(tmp, paths.fence); // issued in the lease check's continuation: no await between
+        await renamed;
+        created = false;
+      } catch {
+        if (created) await remove(tmp).catch(() => {});
+        return "unchanged";
+      }
+      try {
+        await syncDir(paths.dir, io);
+        const again = await io.open(paths.termination, TERMINATION_READ_FLAGS);
+        let unchangedRecord = false;
+        try { unchangedRecord = sameInode(await again.stat(), termID) && (await again.readFile("utf8")) === termText; } finally { await again.close().catch(() => {}); }
+        if (!unchangedRecord || !sameInode(await statPath(paths.termination), termID)) return "partial";
+        await remove(paths.termination);
+        await syncDir(paths.dir, io);
+        return "recovered";
+      } catch {
+        return "partial";
+      }
+    } finally {
+      await t?.close().catch(() => {});
+    }
+  });
 }

@@ -804,3 +804,50 @@ export function recheckAttestation(
   if (!rebound.ok) return rebound;
   return { ok: true, value: accepted };
 }
+
+// ---- Q178 S4-1a-3: the closed refusal codes and the total cause → code mapping (spec r9 :500-518, plan §3) ----
+export const Q178_REFUSAL_CODES = Object.freeze([
+  "local_reviewer_refused", "permission_denied", "capability", "auth", "reviewer_unavailable",
+  "model_failed", "readback_invalid", "deadline", "aborted", "cleanup_blocked",
+] as const);
+export type Q178RefusalCode = (typeof Q178_REFUSAL_CODES)[number];
+
+/** Total over every client cause except the stage-dependent redirect; a new cause fails the type check. */
+const CAUSE_CODE: Readonly<Record<Exclude<ReviewerClientCause, "redirect-refused">, Q178RefusalCode>> = Object.freeze({
+  "anchor-hash": "capability", "record-digest": "capability", "record-measured-mismatch": "capability",
+  "record-changed": "capability", "version-mismatch": "capability", "origin-unpinned": "capability",
+  "anchor-shape": "readback_invalid", "record-bytes": "readback_invalid", "record-shape": "readback_invalid",
+  "record-absent": "readback_invalid", "record-unsafe": "readback_invalid", "stream-overflow": "readback_invalid",
+  "seed-unsafe": "auth", "anonymous-accepted": "auth", "anonymous-other": "auth",
+  "authenticated-401": "auth", "authenticated-403": "auth",
+  "transport": "reviewer_unavailable", "deadline": "deadline",
+});
+
+/** Authenticated-stage redirect ⇒ capability; probe-stage redirect ⇒ auth (plan §3 judgement call). */
+export function refusalCodeFor(cause: ReviewerClientCause, stage: "probe" | "authenticated"): Q178RefusalCode {
+  if (cause === "redirect-refused") return stage === "authenticated" ? "capability" : "auth";
+  const code = (CAUSE_CODE as Record<string, Q178RefusalCode | undefined>)[cause];
+  return code ?? "capability";
+}
+
+/** Fixed, content-free messages: no path, session id, cursor, secret, prompt, result or upstream byte. */
+const REFUSAL_MESSAGES: Readonly<Record<Q178RefusalCode, string>> = Object.freeze({
+  local_reviewer_refused: "Q178 reviewer: local reviewer execution refused.",
+  permission_denied: "Q178 reviewer: permission denied.",
+  capability: "Q178 reviewer: capability or attestation check failed.",
+  auth: "Q178 reviewer: reviewer authentication failed.",
+  reviewer_unavailable: "Q178 reviewer: reviewer server unavailable.",
+  model_failed: "Q178 reviewer: the model run failed.",
+  readback_invalid: "Q178 reviewer: reviewer readback invalid.",
+  deadline: "Q178 reviewer: deadline expired.",
+  aborted: "Q178 reviewer: aborted.",
+  cleanup_blocked: "Q178 reviewer: cleanup not proved; dispatch blocked.",
+});
+export function refusalMessage(code: Q178RefusalCode): string {
+  return REFUSAL_MESSAGES[code];
+}
+/** A client outcome becomes a code and a fixed message; the outcome's free-text detail is dropped. */
+export function refusalFor(outcome: { cause: ReviewerClientCause; detail?: string }, stage: "probe" | "authenticated"): { code: Q178RefusalCode; message: string } {
+  const code = refusalCodeFor(outcome.cause, stage);
+  return { code, message: refusalMessage(code) };
+}
