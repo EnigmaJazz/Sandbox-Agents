@@ -383,14 +383,26 @@ Behaviour the USER should observe before enabling anything:
       and the server password is read inside from its single-file grant
 - [ ] the isolation hook arms only inside the canonical reviewer roots and throws for EVERY
       `tool.execute.before`, including built-ins and future tools
-- [ ] `scripts/start-secure-opencode-v2-reviewer --dispatch` refuses (exit 8) with the fixed
-      "no S2a readiness record is published" reason while the same fixture starts normally
-      without the flag — this is the ONLY dispatch admission decision in S2, and the binary's
-      own `--version` pin is never accepted in its place
+- [ ] the launcher refuses (exit 6) a pool-key source inside any grant of the reviewer
+      profile or of the main `opencode-v2-secure.json` profile
+- [ ] after a normal relay event is accepted, a change to the reviewer config bytes makes the
+      next event refuse, although the published readiness record is unchanged
+- [ ] `scripts/start-secure-opencode-v2-reviewer --dispatch` refuses (exit 8) with its fixed
+      readiness refusal while the same fixture starts normally without the flag. The binary's
+      own `--version` pin is never accepted in place of readiness.
+- [ ] **Pin 2.5.1 (owner decision 10/12/26).** The installed binary prints `opencode v2.5.1`,
+      and the launcher and installer accept it as `2.5.1`. Before the pin is trusted, observe
+      again on 2.5.1 what was observed on 2.3.2:
+      - S0b/S0c: the confined reviewer server reaches nothing outside its roots and allowlist;
+      - S0d: plugin init is lazy (none at `serve` start, on `/api/info` or on session create),
+        and the first prompt in the fixed location starts it once for each generation;
+      - the warm-up wire shape (the launcher's PINNED V2 WIRE SHAPE block and fixture
+        `q178-warmup-wire-v1.json`) is unchanged.
 
-Not claimed here: **attestation.** Manifest generation, per-start credential derivation and
-the readiness record are S2a's artifacts. Until S2a lands, S2 dispatches nothing; a version
-string is not readiness, and no HTTP endpoint (`/api-version`, `/api/info`) is consulted.
+Not claimed here: **attestation in production.** S2a publishes the measured readiness record
+at warm-up, but the main relay still passes `UNAVAILABLE_SWEEP`, so nothing is dispatched
+(Gate 14). A version string is not readiness, and no HTTP endpoint (`/api-version`,
+`/api/info`) is consulted for the pin.
 
 Rollback: stop the reviewer unit if the USER enabled it, then
 `scripts/rollback-v2 --mode reviewer --apply`. Reviewer data, the secrets directory and the
@@ -401,8 +413,8 @@ credential source are never touched by rollback.
 Status: **prepared, not observed; every item below is pending.** Each item is owner-observed
 and unchecked here. No agent certifies this gate, and no agent removes `UNAVAILABLE_SWEEP`.
 Unit gates only (not installed proof): `cd broker && bun test`, which includes
-`tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 ran it on
-10/12/26 at umask 0002 and 0022: 3384 pass, 16 skip, 0 fail, tree `3bda7a41`).
+`tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 runs it at umask
+0002 and 0022 before each owner commit).
 
 - [ ] 1. The read-tool deny on `~/.local/share/opencode-v2/state/q178-relay-owner/` is observed
       live, with a sibling-file control that is still readable.
@@ -424,5 +436,11 @@ Unit gates only (not installed proof): `cd broker && bun test`, which includes
 - [ ] 10. An orderly stop returns launcher status 0.
 - [ ] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
       executor (row G1i) cannot open the context hook.
+- [ ] 11a. **Pin 2.5.1.** The Gate 13 pin item passed on the installed 2.5.1 binary: S0b/S0c
+      isolation and S0d lazy plugin init are observed again, and the session wire matches the
+      fixtures `q178-s4-session-wire-v1.json` and `q178-s4-readback-wire-v1.json`.
+- [ ] 11b. An unanswered prompt (a stopped listener after the prompt POST) leaves the fence
+      unretired and settles `cleanup_blocked`; only owner-confirmed termination, a new attested
+      generation and a full sweep clear it.
 - [ ] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
       dispatch is authorized. This is the precondition for `openingPermitted()`.

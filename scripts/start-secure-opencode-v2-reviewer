@@ -52,7 +52,7 @@
 # The credential is NEVER an argv element, a file or a log line: the handoff reader writes it into a shell variable the
 # caller drops, and the transport receives it on stdin (a here-string is an in-process redirection).
 
-# ── PINNED V2 2.3.2 WIRE SHAPE (the ONLY block that names a status code or a JSON path) ──────────────────────────────
+# ── PINNED V2 WIRE SHAPE (captured on 2.3.2; re-proved on the 2.5.1 pin at Gate 13) (the ONLY block that names a status code or a JSON path) ──────────────────────────────
 # The driver accepts exactly these and nothing else: no non-2xx catch-all, no guessed fallback path, no plain-text body,
 # and no second observation route. Each field is compared as a PARSED JSON string by exact byte equality in the pinned
 # interpreter, never as shell-substituted text (command substitution would strip a trailing newline and make a different
@@ -2891,7 +2891,7 @@ const pinnedDependencies = {
 // and is not a general closure proof: a later change to either reviewed file must update this pin in the same commit.
 const pinnedSourceSha256 = {
   "lib/reviewer-isolation-policy.ts": "7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b",
-  "reviewer-server-isolation.ts": "6276299837ef57bef4fece5cb34e5c0b2e06f4b1801dcd7aa6ca296256d78bef",
+  "reviewer-server-isolation.ts": "a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf",
 };
 for (const relative of pinnedPlugins) {
   if (!Object.prototype.hasOwnProperty.call(pinnedDependencies, relative)) fail("the pinned file has no reviewed dependency inventory: " + relative);
@@ -3011,6 +3011,7 @@ measure_reviewer_inputs() {
 # receives `$V2R_BIN_REAL`, so the probed, hashed and served executable are one and the same file.
 probe_pinned_binary_version() {
   BIN_VERSION="$("$V2R_BIN_REAL" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+  BIN_VERSION="${BIN_VERSION#opencodev}" # 2.5.1 prints `opencode v2.5.1`; the installer drops the same prefix
   [[ -n "$BIN_VERSION" ]] || refuse 4 "the pinned V2 binary reported no version: $V2R_BIN_REAL"
   [[ "$BIN_VERSION" == "$V2R_EXPECTED_VERSION" ]] || refuse 4 "unsupported V2 binary version '$BIN_VERSION' (pinned $V2R_EXPECTED_VERSION)"
   # S2a-1 producer map: `opencodeVersion` for the readiness record is this ONE measured value. It is exported so the
@@ -3148,6 +3149,41 @@ refuse_input_in_readiness_grant "the nono profile" "$PROFILE_FILE"
 refuse_input_in_readiness_grant "the server seed" "$V2R_PASSWORD_FILE"
 refuse_input_in_readiness_grant "the plugin closure" "$V2R_PLUGINS_DIR"
 
+# Integrated review B (spec r9 threat model: a confined agent must not read credentials): the POOL_PROXY_KEY source, in
+# lexical and resolved form, must not sit inside any read or write grant of the reviewer profile or, when present beside
+# it, the main V2 profile. The default source (<root>/credential/) is denied by the reviewer profile and granted by
+# neither; an override that lands inside a grant (for example the reviewer config or location) refuses with exit 6.
+refuse_credential_in_profile_grant() { # label path
+  local label="$1" path="$2" prof grant raw candidate
+  local -a profiles=("$PROFILE_FILE") candidates=("$path" "$(realpath -m -- "$path")")
+  # The main server's grants: the checkout copy and the installed copy nono loads (either may be the live one).
+  [[ -f "$SCRIPT_DIR/../nono/profile/opencode-v2-secure.json" ]] && profiles+=("$SCRIPT_DIR/../nono/profile/opencode-v2-secure.json")
+  [[ -f "$HOME/.config/nono/profiles/opencode-v2-secure.json" ]] && profiles+=("$HOME/.config/nono/profiles/opencode-v2-secure.json")
+  for prof in "${profiles[@]}"; do
+    raw="$("$V2R_BOOTSTRAP_PYTHON_REAL" -I -S -B -c 'import json, sys
+fs = json.load(open(sys.argv[1], encoding="utf-8")).get("filesystem", {})
+for key in ("allow", "allow_file", "read", "read_file"):
+    for item in fs.get(key, []):
+        if isinstance(item, str) and "\n" not in item:
+            print(item)' "$prof")" || refuse 6 "could not read the grants of $prof to check the credential source"
+    while IFS= read -r grant; do
+      [[ -n "$grant" ]] || continue
+      grant="${grant//\$HOME/$HOME}"
+      grant="${grant/#\~/$HOME}"
+      grant="${grant//\$TMPDIR/${TMPDIR:-/tmp}}"
+      grant="${grant%%\**}"          # a glob grant covers everything below its literal prefix
+      grant="${grant%/}"
+      [[ "$grant" == /* ]] || continue
+      for candidate in "${candidates[@]}"; do
+        if [[ "$candidate" == "$grant" || "$candidate" == "$grant"/* ]]; then
+          refuse 6 "$label is inside a sandbox grant of ${prof##*/} ($candidate under $grant); a confined agent could read it"
+        fi
+      done
+    done <<<"$raw"
+  done
+}
+refuse_credential_in_profile_grant "the POOL_PROXY_KEY credential source" "$POOL_KEY_SOURCE"
+
 # The installer provisions the four coordination directories (readiness/, readiness-staging/, readiness-commit/ and
 # control/warmup/) at exactly 0700; the same-filesystem device check covers ONLY the three readiness directories, not
 # warmup. This launcher NEVER creates, chmods or removes them. These READ-ONLY
@@ -3206,18 +3242,25 @@ inspect_readiness_slot() { # read-only: fills V2R_STALE with every entry to clea
   for entry in "$V2R_READINESS_DIR"/*; do
     name="${entry##*/}"
     [[ "$name" == "ready.json" ]] || { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness directory holds an unexpected entry (refused, never deleted): $name"; }
-    [[ -d "$entry" && ! -L "$entry" ]] && { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness record is a directory (refused, never deleted): $entry"; }
+    [[ -f "$entry" && ! -L "$entry" ]] || { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness record is not a regular file (refused, never deleted): $entry"; }
     V2R_STALE+=("$entry")
   done
   for entry in "$V2R_READINESS_STAGING_DIR"/*; do
-    [[ -d "$entry" && ! -L "$entry" ]] && { shopt -u nullglob dotglob; refuse 3 "the reviewer readiness staging directory holds a directory (refused, never deleted): ${entry##*/}"; }
-    V2R_STALE+=("$entry")
+    name="${entry##*/}"
+    # Integrated review C: only the plugin's own shape, `<32 hex>.json` as a REGULAR file, may be cleared (spec r9 :222-225).
+    if [[ "$name" =~ ^[0-9a-f]{32}\.json$ ]] && [[ -f "$entry" && ! -L "$entry" ]]; then
+      V2R_STALE+=("$entry")
+      continue
+    fi
+    shopt -u nullglob dotglob
+    refuse 3 "the reviewer readiness staging directory holds a foreign entry (refused, never deleted): $name"
   done
   shopt -u nullglob dotglob
 }
 clear_readiness_slot() {
   local entry
   inspect_readiness_slot   # re-inspected under the lock, immediately before the first unlink
+  inspect_launcher_residue # integrated review C: all four directories are inspected before ANY unlink
   for entry in "${V2R_STALE[@]}"; do
     rm -f -- "$entry" || refuse 3 "could not clear a stale readiness entry: ${entry##*/}"
   done
@@ -3250,7 +3293,8 @@ inspect_launcher_residue() { # read-only: fills V2R_RESIDUE (own leftovers) or r
   for entry in "$V2R_WARMUP_DIR"/*; do
     name="${entry##*/}"
     # Own binding shape: a stale, launcher-written generation binding. Again a REGULAR file only.
-    if [[ "$name" =~ ^[0-9a-f]{32}\.binding\.json$ ]] && [[ -f "$entry" && ! -L "$entry" ]]; then
+    # Integrated review C: the publisher's own temp `.<32 hex>.binding.tmp.<pid>` left by an interrupted publication is residue too.
+    if [[ "$name" =~ ^[0-9a-f]{32}\.binding\.json$ || "$name" =~ ^\.[0-9a-f]{32}\.binding\.tmp\.[1-9][0-9]*$ ]] && [[ -f "$entry" && ! -L "$entry" ]]; then
       V2R_RESIDUE+=("$entry")
       continue
     fi
@@ -3274,6 +3318,7 @@ clear_launcher_residue() {
 }
 # r1-N1: the full read-only inspection (layout, devices, entries) runs here, before the first nono command.
 inspect_readiness_slot
+inspect_launcher_residue
 
 # Explicit modes on every created parent (S2a-1 r1-2): `mkdir -p` alone would inherit the caller's umask, so a parent
 # created under umask 0002 could be group-writable and become a replacement point for the tree below it.

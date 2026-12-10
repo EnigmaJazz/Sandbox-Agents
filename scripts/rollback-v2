@@ -212,7 +212,19 @@ declare -A ENTRY_BACKUP=()
 declare -A ENTRY_BACKUP_DIGEST=()
 declare -A SEEN=()
 DESTINATIONS=()
-if [[ -r "$JOURNAL" ]]; then
+# Integrated review C: a journal that exists must be a readable regular file. A FIFO, device, directory or symlink would
+# block or mislead the read, and an unreadable journal must not look like "nothing to reverse".
+if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
+  if [[ -L "$JOURNAL" || ! -f "$JOURNAL" ]]; then
+    log "error: the install journal is not a regular file: $JOURNAL; nothing was changed" >&2
+    exit 1
+  fi
+  if [[ ! -r "$JOURNAL" ]]; then
+    log "error: the install journal cannot be read: $JOURNAL; nothing was changed" >&2
+    exit 1
+  fi
+fi
+if [[ -f "$JOURNAL" ]]; then
   while IFS= read -r _line; do
     [[ -n "$_line" ]] || continue
     IFS=$'\t' read -r -a _fields <<<"$_line"
@@ -431,6 +443,11 @@ reverse_entry() { # dest
   fi
   if [[ -L "$dest" || ! -f "$dest" ]]; then
     log "DRIFT $dest: not a regular managed file; leaving it alone"
+    return 0
+  fi
+  # Integrated review C: a restore writes through the destination inode, so an unmanaged hard-link alias would change too.
+  if [[ "$(stat -c %h -- "$dest" 2>/dev/null || echo 0)" != "1" ]]; then
+    log "REFUSE $dest: the managed file has another hard link (or its link count is unknown); leaving it alone"
     return 0
   fi
   if ! live="$(sha256sum -- "$dest")"; then

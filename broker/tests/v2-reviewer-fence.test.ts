@@ -242,3 +242,22 @@ test("FB8 RED (Codex B r2): a FIFO or a non-private file at the fence path is re
     expect(await m.appendFenceRecord(p, rec("reserved"))).toBe(true); // control
   } finally { p.done(); }
 }, 5000);
+
+test("integrated review A, B3: a live reservation accounts for its own unretired record; nothing else is accounted", async () => {
+  const m = await load();
+  const p = scratch();
+  try {
+    expect(await m.createFenceDurably(p, rec("reserved"))).toBe(true);
+    expect(await m.appendFenceRecord(p, rec("prompting", { sessionID: "ses_" + "1".repeat(26) }))).toBe(true);
+    const slots = m.createSlots();
+    const proof = m.createFenceProof(p.fence, m.defaultFenceIO, () => slots.live());
+    expect(await proof.check()).toBe(false); // no live reservation: an orphan of a crashed or settled run
+    const release = slots.reserve({ callerSessionID: "ses_c", callID: "call_1", agent: "asi-review-risk", invocationID: I1 })!;
+    expect(await proof.check()).toBe(true); // accounted while this process holds the exact live reservation
+    expect(await m.appendFenceRecord(p, rec("creating", { invocationID: I2 }))).toBe(true);
+    expect(await proof.check()).toBe(false); // another invocation's unretired record is not accounted
+    release();
+    expect(await m.createFenceProof(p.fence, m.defaultFenceIO, () => new Set([I1, I2])).check()).toBe(true); // control
+    expect(await m.createFenceProof(p.fence).check()).toBe(false); // default: nothing is accounted
+  } finally { p.done(); }
+});

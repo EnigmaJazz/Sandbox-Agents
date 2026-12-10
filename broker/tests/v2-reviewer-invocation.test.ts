@@ -28,7 +28,7 @@ function okRecords(source = WIRE.messagesOk) {
 }
 
 type Faults = Partial<Record<"create" | "get" | "prompt" | "wait" | "active" | "interrupt" | "remove" | "messages", (n: number) => unknown>>;
-async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number } = {}) {
+async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown } = {}) {
   const c = await client();
   const m = await own();
   const calls: string[] = [];
@@ -91,11 +91,13 @@ async function harness(opts: { records?: Record<string, unknown>[]; faults?: Fau
       return page === undefined ? { kind: "failed" } : { kind: "ok", value: { ...page, bytes: JSON.stringify(raw).length } };
     },
   };
-  const settlement = m.createSettlement();
+  const settlement = (opts.settlement as ReturnType<typeof m.createSettlement> | undefined) ?? m.createSettlement();
+  let readinessChecks = 0;
   const result = await m.runInvocation({
     api: api as never, agent: AGENT, location: LOC, model, text: TEXT, generation: GEN, invocationID: INV,
     mark: async (state: string, id?: string) => { await opts.markHook?.(state); marks.push(id === undefined ? state : `${state}:${id}`); calls.push(`mark:${state}`); return state !== opts.markFail; },
     settlement, sendComplete: (out: string) => { sent.push(out); },
+    readiness: async () => { readinessChecks += 1; calls.push(`readiness:${readinessChecks}`); return opts.readiness?.(readinessChecks) ?? "ok"; },
     deadlineAt: (opts.now ?? (() => performance.now()))() + (opts.deadlineMs ?? 60_000), signal: opts.signal,
     ...(opts.now === undefined ? {} : { nowMs: opts.now }),
   });
@@ -151,10 +153,14 @@ test("C2 RED: exactly one prompt; a refused prompt (204 included, see H1) is nev
   expect(ok.calls.filter((x) => x.startsWith("prompt:")).length).toBe(1);
   const h = await harness({ faults: { prompt: () => ({ kind: "failed" }) } });
   expect(h.calls.filter((x) => x.startsWith("prompt:")).length).toBe(1);
-  expect(h.result.settled).toEqual({ kind: "refused", code: "reviewer_unavailable" });
+  // integrated review A, B1: a missing acknowledgement is ambiguous: no mutation, the fence is never retired
+  expect(h.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "reviewer_unavailable" });
+  expect(h.calls.some((x) => x.startsWith("remove:") || x.startsWith("interrupt:"))).toBe(false);
+  expect(h.marks).toEqual(["creating", `created:${SID}`, `prompting:${SID}`]);
   expect(h.sent).toEqual([]);
   const echo = await harness({ faults: { prompt: () => ({ kind: "ok", value: { messageID: "msg_" + "2".repeat(26), sessionID: SID, text: "other" } }) } });
-  expect(echo.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(echo.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "readback_invalid" });
+  expect(echo.marks.some((x) => x.startsWith("retired"))).toBe(false);
   // r1 B3: a persisted user record that is not the acknowledged one refuses, even with the same text
   const other = await harness({ faults: { prompt: () => ({ kind: "ok", value: { messageID: "msg_" + "2".repeat(26), sessionID: SID, text: TEXT } }) } });
   expect(other.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
@@ -454,4 +460,47 @@ test("C9 (r2 B6, B7, new): aggregate byte cap per request, auth cause, status ke
   const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
   const bad = okRecords(); bad[0] = { ...bad[0], outcome: "failed", time: { ...(bad[0].time as object), extra: 1 } };
   expect(m.classifyRun(parse(bad), { agent: AGENT, model: MODEL, text: TEXT }, okRecords()[2].id as string)).toEqual({ ok: false, code: "readback_invalid" });
+});
+
+test("integrated review A, B2: readiness bound to the invocation is checked before prompt, after readback and before COMPLETE", async () => {
+  const ok = await harness();
+  const at = (h: { calls: string[] }, x: string) => h.calls.indexOf(x);
+  expect(at(ok, "readiness:1")).toBeLessThan(at(ok, `prompt:${SID}`));
+  expect(at(ok, "readiness:2")).toBeGreaterThan(ok.calls.lastIndexOf("messages:1:-") + 1); // after the terminal readback
+  expect(at(ok, "readiness:2")).toBeLessThan(at(ok, `remove:${SID}`));
+  expect(at(ok, "readiness:3")).toBeGreaterThan(at(ok, "mark:retired"));
+  expect(ok.result.settled).toEqual({ kind: "complete" });
+  // before prompt: no prompt is sent; closure is proved, so the cause settles as itself
+  const before = await harness({ readiness: (n) => (n === 1 ? "mismatch" : "ok") });
+  expect(before.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  expect(before.result.settled).toEqual({ kind: "refused", code: "capability" });
+  // after readback and before COMPLETE: no COMPLETE is sent
+  for (const n of [2, 3]) {
+    const h = await harness({ readiness: (k) => (k === n ? "mismatch" : "ok") });
+    expect(h.result.settled).toEqual({ kind: "refused", code: "capability" });
+    expect(h.sent).toEqual([]);
+  }
+  const malformed = await harness({ readiness: (k) => (k === 3 ? "invalid" : "ok") });
+  expect(malformed.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(malformed.sent).toEqual([]);
+});
+
+test("integrated review A, B4: an old COMPLETE verdict grants no new send; the send claim is exclusive", async () => {
+  const m = await own();
+  const first = await harness();
+  expect(first.sent).toHaveLength(1);
+  const reused = m.createSettlement();
+  reused.settle(true); // an old COMPLETE verdict
+  const again = await harness({ settlement: reused });
+  expect(again.calls).toEqual([]); // no I/O
+  expect(again.sent).toEqual([]);
+  expect(again.result.completeSent).toBe(false);
+  const s = m.createSettlement();
+  expect(s.claimSend()).toBe(false); // not settled
+  s.settle(true);
+  expect(s.claimSend()).toBe(true);
+  expect(s.claimSend()).toBe(false);
+  const refused = m.createSettlement();
+  refused.claim("deadline", true);
+  expect(refused.claimSend()).toBe(false);
 });

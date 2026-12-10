@@ -144,7 +144,9 @@ Isolation model, in order of enforcement:
    (`session.model` is `null` for a create with no model).
 4. **nono profile** — reviewer storage/state/cache/location/control writable; the projected
    config and pinned binary read-only; `$TMPDIR` and the credential directory NOT granted (the
-   launcher scopes `TMPDIR`/`SQLITE_TMPDIR` and delivers the pool key out of band).
+   launcher scopes `TMPDIR`/`SQLITE_TMPDIR` and delivers the pool key out of band). The launcher
+   refuses (exit 6) a pool-key source that is inside any grant of the reviewer profile or of the
+   main `opencode-v2-secure.json` profile (checkout copy and installed copy).
 
 ### Reviewer rollback
 
@@ -195,26 +197,35 @@ outside the sandbox and handed to the sandboxed wrapper on a here-string (no cre
 directory is granted, and systemd's `LoadCredential` directory is outside every reviewer
 grant).
 
-### Readiness: S2 dispatches nothing
+### Readiness and dispatch
 
-`scripts/start-secure-opencode-v2-reviewer --dispatch` is the ONE dispatch-admission decision,
-and it refuses closed with `reviewer unavailable: no S2a readiness record is published`. S2
-publishes no readiness record — manifest generation, per-start credential derivation and the
-readiness record are S2a's artifacts — so S2 dispatches nothing and claims no attestation.
+The launcher warm-up (S2a) publishes the measured readiness record
+`<reviewer root>/readiness/ready.json` for each listener generation. The record binds the
+`startID`, the manifest digest, the pinned version and the measured config digest. The
+isolation entry checks the record at each use, and it measures the live config bytes again,
+so a config changed after arming is refused although the old record still matches.
+
+A readiness record is necessary for dispatch, but it is not sufficient. The main relay still
+passes `UNAVAILABLE_SWEEP`, so nothing is dispatched until Gate 14 and a separate owner
+authorization. `scripts/start-secure-opencode-v2-reviewer --dispatch` still refuses closed.
 
 Two different questions, kept apart on purpose:
 
 | Question | Answered by | Role |
 |---|---|---|
-| Is this binary the build we tested? | `<binary> --version` equals the pinned `V2R_EXPECTED_VERSION` | compatibility pin; a mismatch refuses with exit 4 |
-| May anything be dispatched? | an S2a readiness record | admission |
+| Is this binary the build we tested? | `<binary> --version` (prefix `opencode v` removed) equals the pinned `V2R_EXPECTED_VERSION` (2.5.1) | compatibility pin; a mismatch refuses with exit 4 |
+| May anything be dispatched? | the readiness record, the ownership gate and the owner authorization | admission |
 
-The pin never answers the admission question, and no HTTP endpoint — `/api-version`,
-`/api/info` or otherwise — is consulted for either: the launcher reads the binary's own
-`--version` string and nothing else. A matching version is therefore not readiness, and a
-newer one still refuses at the pin. Starting the server is not a dispatch.
+The pin never answers the admission question. The launcher reads the binary's own
+`--version` string for the pin, and no HTTP endpoint is consulted for it. A matching
+version is not readiness, and a different version refuses at the pin. Starting the server
+is not a dispatch.
 
 ### Ownership, dirty fence and recovery (Q178 S4)
+
+This section describes the S4 design and its recovery steps. The production entry is not
+wired: it passes `UNAVAILABLE_SWEEP`, so the runtime does not take the lease or write the
+fence today. The owner steps below apply after Gate 14 and the dispatch authorization.
 
 One main OpenCode V2 process owns the reviewer store at a time. It holds an OS `flock` on a
 fixed lease for its whole lifetime. The files are in

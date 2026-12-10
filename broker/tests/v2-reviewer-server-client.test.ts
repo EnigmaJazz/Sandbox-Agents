@@ -39,7 +39,7 @@ const VECTOR = join(import.meta.dir, "fixtures/q178-reviewer-basic-v1.json");
 const START = "a".repeat(32);
 const CONFIG = "c".repeat(64);
 const PROMPT = "d".repeat(64);
-const OPENV = "2.3.2";
+const OPENV = "2.5.1";
 const PLUGIN_PATHS = ["reviewer-server-isolation.ts", "lib/reviewer-isolation-policy.ts"];
 const AGENT_NAMES = [
   "asi-review-readability", "asi-review-refuter", "asi-review-reliability",
@@ -256,7 +256,7 @@ describe("Q178 S3a-1 reviewer-server-client pure core", () => {
   test("A1: a one-byte anchor change with the same shape refuses anchor-hash", () => {
     const f = fixture();
     const original = new TextDecoder().decode(f.anchorBytes);
-    const changed = original.replace('"version":"2.3.2"', '"version":"2.3.3"');
+    const changed = original.replace('"version":"2.5.1"', '"version":"2.5.2"');
     expect(changed).not.toBe(original);
     const changedBytes = encoder.encode(changed);
     expect(changedBytes.length).toBe(f.anchorBytes.length);

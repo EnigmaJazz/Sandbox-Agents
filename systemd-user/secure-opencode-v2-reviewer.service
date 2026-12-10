@@ -9,7 +9,7 @@
 #   systemctl --user enable --now secure-opencode-v2-reviewer.service   # OWNER action, after the gates
 #
 # Prerequisites the owner provisions privately (never in this repository):
-#   ~/.local/share/opencode-v2-reviewer/secrets/server-password   mode 0600, non-empty
+#   ~/.local/share/opencode-v2-reviewer/secrets/server-password   mode 0600, exactly 32 raw bytes (the server seed)
 #   <LoadCredential source below>                                 the POOL_PROXY_KEY, mode 0600
 #   ~/.local/share/opencode-v2-reviewer/config/opencode/opencode.json  derived projection, plus its anchor
 #
@@ -23,7 +23,7 @@
 
 [Unit]
 Description=Dedicated OpenCode V2 reviewer server (Q178 isolated reviewer)
-Documentation=file:///home/james/ai-workspace/worktrees/agent-sandbox-integration/sandboxctl-exit/docs/operations.md
+Documentation=file:///home/james/agent-sandbox-integration/docs/operations.md
 # Start-limit directives belong in the Unit section: declared in the Service section, systemd warns and ignores them.
 StartLimitBurst=3
 StartLimitIntervalSec=300
@@ -33,7 +33,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/james/.local/share/opencode-v2-reviewer/control
-ExecStart=/home/james/ai-workspace/worktrees/agent-sandbox-integration/sandboxctl-exit/scripts/start-secure-opencode-v2-reviewer
+ExecStart=/home/james/agent-sandbox-integration/scripts/start-secure-opencode-v2-reviewer
 # A bounded restart: a reviewer that cannot arm must not loop forever against a broken projection.
 Restart=on-failure
 RestartSec=5

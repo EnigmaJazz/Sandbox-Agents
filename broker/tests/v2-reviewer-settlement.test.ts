@@ -226,16 +226,20 @@ test("T3 RED: duplicate completion and late callbacks give one COMPLETE and neve
   expect(unproved.complete(false)).toEqual({ kind: "refused", code: "cleanup_blocked" }); // no COMPLETE without closure
 });
 
-test("T4 RED: the fifth concurrent same-agent reservation refuses; a release frees one slot; other agents are separate", async () => {
+test("T4 RED (integrated review A, B3): one process-wide four-relay cap; a caller/call/agent reserves once", async () => {
   const m = await own();
   const slots = m.createSlots();
-  const held = [1, 2, 3, 4].map(() => slots.reserve("asi-review-risk"));
+  const key = (i: number, agent = "asi-review-risk") => ({ callerSessionID: `ses_${i}`, callID: `call_${i}`, agent, invocationID: `inv_${i}_${agent}` });
+  const held = [1, 2, 3, 4].map((i) => slots.reserve(key(i, i % 2 === 0 ? "asi-review-refuter" : "asi-review-risk")));
   expect(held.every((r) => typeof r === "function")).toBe(true);
-  expect(slots.reserve("asi-review-risk")).toBeUndefined();
-  expect(typeof slots.reserve("asi-review-refuter")).toBe("function");
+  expect(slots.reserve(key(5, "asi-review-readability"))).toBeUndefined(); // the cap is per process, not per agent
+  expect([...slots.live()].sort()).toEqual(["inv_1_asi-review-risk", "inv_2_asi-review-refuter", "inv_3_asi-review-risk", "inv_4_asi-review-refuter"]);
   held[0]!(); held[0]!(); // one-shot release
-  expect(typeof slots.reserve("asi-review-risk")).toBe("function");
-  expect(slots.reserve("asi-review-risk")).toBeUndefined();
+  expect(slots.live().has("inv_1_asi-review-risk")).toBe(false);
+  expect(slots.reserve(key(2, "asi-review-refuter"))).toBeUndefined(); // the same caller/call/agent is reserved once
+  expect(typeof slots.reserve(key(5))).toBe("function");
+  expect(slots.reserve(key(6))).toBeUndefined();
+  expect(typeof m.PROCESS_SLOTS.reserve).toBe("function");
 });
 
 test("T5 RED: no canary reaches a refusal message; every code has a fixed message; detail is dropped", async () => {

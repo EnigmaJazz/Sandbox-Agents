@@ -677,6 +677,7 @@ restore_failed_install() { # dest backup backup_digest reason
     else
       log "error: $reason AND could not restore it from $backup; recover it before the next start" >&2
       record_pending_restore "$dest" "$reason"
+      return 1
     fi
   else
     if [[ -e "$dest" || -L "$dest" ]]; then existed=1; fi
@@ -689,8 +690,10 @@ restore_failed_install() { # dest backup backup_digest reason
     else
       log "error: $reason AND could not remove it; recover it before the next start" >&2
       record_pending_restore "$dest" "$reason"
+      return 1
     fi
   fi
+  return 0
 }
 
 install_file() { # root src-abs dest mode
@@ -770,10 +773,15 @@ install_file() { # root src-abs dest mode
 
 # IH-b1: put back every destination this run replaced (reverse order). Never touches backups or the journal.
 txn_abort() { # reason
-  local i
+  local i failed=0
   for (( i=${#TXN_DEST[@]}-1; i>=0; i-- )); do
-    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "${TXN_BACKUP_SHA[$i]}" "$1"
+    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "${TXN_BACKUP_SHA[$i]}" "$1" || failed=1
   done
+  # Integrated review C: the final word reflects the actual outcome of every put-back above.
+  if (( failed )); then
+    log "error: at least one destination this apply replaced was NOT put back; recover every destination listed in $PENDING_MARKER before the next start" >&2
+  fi
+  return "$failed"
 }
 
 # IH-b1 (B2): the journal, when it exists (or is a link), must be a regular, non-symlinked file you own. Its mode is not
@@ -929,7 +937,7 @@ txn_commit() {
         commit_fail "$JOURNAL_PATH_CHANGED"
         return 1
       fi
-      commit_fail "the journal rows of this apply could not be read back and verified; the journal was restored to its previous length and every destination this apply replaced was put back"
+      commit_fail "the journal rows of this apply could not be read back and verified; the journal was restored to its previous length; each destination this apply replaced is put back below, and any that could not be is reported"
     else
       commit_fail "the journal rows of this apply could not be read back and verified AND the journal could not be returned to its previous length ($journal_size bytes); rows of this failed apply may remain - recover before using rollback-v2"
     fi
@@ -1038,7 +1046,7 @@ for (const relative of pinnedPlugins) {
 // in the same commit.
 const pinnedSourceSha256 = {
   "lib/reviewer-isolation-policy.ts": "7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b",
-  "reviewer-server-isolation.ts": "6276299837ef57bef4fece5cb34e5c0b2e06f4b1801dcd7aa6ca296256d78bef",
+  "reviewer-server-isolation.ts": "a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf",
 };
 for (const relative of pinnedPlugins) {
   if (digest(path.join(pluginsDir, relative)) !== pinnedSourceSha256[relative]) fail("the installed source of " + relative + " is not the independently pinned reviewed bytes");
@@ -1077,6 +1085,7 @@ install_manifest() {
   require_owner_controlled_file "$bin_real" 1 "V2 binary"
   require_owner_controlled_chain "$(dirname -- "$bin_real")" "V2 binary resolution path" || return 1
   bin_version="$("$bin_real" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+  bin_version="${bin_version#opencodev}" # 2.5.1 prints `opencode v2.5.1`; the launcher drops the same prefix
   [[ "$bin_version" == "$V2R_EXPECTED_VERSION" ]] || { log "error: the pinned V2 binary reports '${bin_version:-unknown}', not $V2R_EXPECTED_VERSION; refusing to bind reviewer manifest v1" >&2; return 1; }
   # Owner gate (H): the digest below covers the ACTUAL serving executable because this resolved path is what the manifest
   # binds and what the launcher hands to `serve`. If the owner's pin is a wrapper, confirming the digest covers the
@@ -1501,7 +1510,7 @@ validate_plan() {
     for entry in "${PLAN[@]}"; do
       IFS='|' read -r _root _src _dest <<<"$entry"
       case "${_dest##*/}" in
-        reviewer-server-isolation.ts) _pinned="6276299837ef57bef4fece5cb34e5c0b2e06f4b1801dcd7aa6ca296256d78bef" ;;
+        reviewer-server-isolation.ts) _pinned="a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf" ;;
         reviewer-isolation-policy.ts) _pinned="7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b" ;;
         *) continue ;;
       esac

@@ -206,7 +206,7 @@ class H(BaseHTTPRequestHandler):
             if mode == "late-info":
                 import time as _time
                 _time.sleep(2)  # the 200 arrives AFTER the shortened warm-up deadline
-            status, payload = 200, b'{"version":"2.3.2"}'
+            status, payload = 200, b'{"version":"2.5.1"}'  # the conf pin (owner 10/12/26)
         elif self.command == "POST" and self.path == "/api/session":
             # S0e-w: the recorded create carries the ID at data.id and NOWHERE else.
             status, payload = 200, ('{"data":{"id":"' + SESSION + '"}}').encode()
@@ -1861,6 +1861,13 @@ function repoCopyWith(name: string, launcher: string, conf: string, profile: str
   chmodSync(join(root, "scripts/secure-launcher.conf"), 0o644);
   writeFileSync(join(root, "nono/profile/opencode-v2-reviewer-secure.json"), profile);
   chmodSync(join(root, "nono/profile/opencode-v2-reviewer-secure.json"), 0o644);
+  // Integrated review B: the launcher also reads the main profile's grants to refuse an exposed credential source.
+  // The copy drops only the `$TMPDIR` grant: every fixture lives under the test tmpdir, so with it every launch would
+  // refuse (correctly) at exit 6. The credential-overlap row covers the main profile's state grant.
+  const mainProfile = JSON.parse(readFileSync(join(ROOT, "nono/profile/opencode-v2-secure.json"), "utf8"));
+  mainProfile.filesystem.allow = (mainProfile.filesystem.allow as string[]).filter((g) => g !== "$TMPDIR");
+  writeFileSync(join(root, "nono/profile/opencode-v2-secure.json"), JSON.stringify(mainProfile, null, 2) + "\n");
+  chmodSync(join(root, "nono/profile/opencode-v2-secure.json"), 0o644);
   return { launcher: target };
 }
 
@@ -2071,6 +2078,26 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     expect(existsSync(f.log)).toBe(false);
   });
 
+  test("integrated review B: refuses a credential source inside a reviewer or main sandbox grant", () => {
+    const place = (f: Fixture, dir: string) => {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, "pool-proxy-key");
+      writeFileSync(file, `${POOL}\n`);
+      chmodSync(file, 0o600);
+      return file;
+    };
+    const inReviewer = fixture("cred-in-reviewer-grant");
+    const r1 = launch(inReviewer, { Q178_REVIEWER_CREDENTIAL_FILE: place(inReviewer, join(inReviewer.root, "cache/keys")) });
+    expect(r1.code).toBe(6);
+    expect(r1.err).toMatch(/inside a sandbox grant of opencode-v2-reviewer-secure\.json/);
+    expect(existsSync(inReviewer.log)).toBe(false);
+    const inMain = fixture("cred-in-main-grant");
+    const r2 = launch(inMain, { Q178_REVIEWER_CREDENTIAL_FILE: place(inMain, join(inMain.home, ".local/share/opencode-v2/state/keys")) });
+    expect(r2.code).toBe(6);
+    expect(r2.err).toMatch(/inside a sandbox grant of opencode-v2-secure\.json/);
+    expect(existsSync(inMain.log)).toBe(false);
+  });
+
   test("accepts a systemd LoadCredential directory without applying the owner-file mode gate to it", () => {
     const f = fixture("credential-dir");
     const credDir = join(f.home, "run-credentials");
@@ -2117,8 +2144,11 @@ describe("E. reviewer launcher refusals spawn nothing", () => {
     // The pinned version is present and matches; the dispatch still refuses. A NEWER version refuses at the pin.
     const f = fixture("dispatch-version");
     expect(launch(f, {}, ["--dispatch"]).code).toBe(8);
-    expect(launch(fixture("dispatch-newer", { version: "2.4.0" }), {}, ["--dispatch"]).code).toBe(4);
-    expect(pinnedVersion()).toBe("2.3.2");
+    expect(launch(fixture("dispatch-newer", { version: "2.6.0" }), {}, ["--dispatch"]).code).toBe(4);
+    expect(pinnedVersion()).toBe("2.5.1");
+    // the installed 2.5.1 form `opencode v2.5.1` is accepted; any other prefix is not stripped and refuses at the pin
+    expect(launch(fixture("dispatch-prefixed", { version: "opencode v2.5.1" }), {}, ["--dispatch"]).code).toBe(8);
+    expect(launch(fixture("dispatch-otherprefix", { version: "opencode2 v2.5.1" }), {}, ["--dispatch"]).code).toBe(4);
   });
 
   test("accepts only --dispatch as an argument (no smuggling a server start past the gate)", () => {
@@ -2176,7 +2206,7 @@ describe("F. reviewer launcher positive control", () => {
       ["npm_config_cache", join(f.root, "cache/npm-cache")],
       ["OPENCODE_LOG_LEVEL", "INFO"],
       // S2A-4b-2a-2: the measured version joins the rebuilt allowlist; the plugin validates it at init.
-      ["OPENCODE_V2_REVIEWER_VERSION", "2.3.2"],
+      ["OPENCODE_V2_REVIEWER_VERSION", pinnedVersion()],
     ]) {
       expect(args).toContain(`${key}=${value}`);
     }
@@ -2993,6 +3023,46 @@ describe("I. installer and rollback for the reviewer root", () => {
     // Rollback restores exactly that recorded backup.
     expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
     expect(readFileSync(guard, "utf8")).toBe("// hand edit one\n");
+  });
+
+  test("integrated review C: rollback refuses a FIFO or unreadable journal, and never restores through a hard-link alias", () => {
+    const journalOf = (home: string) => join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv");
+    // a FIFO journal is refused at once (no blocking read)
+    const fifoHome = join(scratch, "rb-fifo");
+    mkdirSync(join(fifoHome, ".local/state/opencode-sandbox"), { recursive: true });
+    chmodSync(fifoHome, 0o700);
+    expect(run(["mkfifo", journalOf(fifoHome)]).code).toBe(0);
+    const fifo = run(["bash", ROLLBACK, "--apply"], { env: env(fifoHome) });
+    expect(fifo.code).not.toBe(0);
+    expect(fifo.err).toMatch(/not a regular file/);
+    // an unreadable journal is an error, never "nothing to reverse"
+    const lockedHome = join(scratch, "rb-unreadable");
+    mkdirSync(lockedHome);
+    chmodSync(lockedHome, 0o700);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(lockedHome) }).code).toBe(0);
+    const guardL = join(mainPlugins(lockedHome), "00-routing-guard.ts");
+    chmodSync(journalOf(lockedHome), 0o000);
+    const locked = run(["bash", ROLLBACK, "--apply"], { env: env(lockedHome) });
+    chmodSync(journalOf(lockedHome), 0o600);
+    expect(locked.code).not.toBe(0);
+    expect(locked.err).toMatch(/cannot be read/);
+    expect(existsSync(guardL)).toBe(true);
+    // a managed file with an unmanaged hard-link alias is left alone, and the alias keeps its bytes
+    const home = join(scratch, "rb-hardlink");
+    mkdirSync(home);
+    chmodSync(home, 0o700);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    const guard = join(mainPlugins(home), "00-routing-guard.ts");
+    writeFileSync(guard, "// hand edit one\n");
+    chmodSync(guard, 0o644);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    const installed = readFileSync(guard, "utf8");
+    const alias = join(home, "guard-alias.ts");
+    linkSync(guard, alias);
+    const applied = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(applied.out).toMatch(/another hard link/);
+    expect(readFileSync(guard, "utf8")).toBe(installed);
+    expect(readFileSync(alias, "utf8")).toBe(installed);
   });
 
   test("rollback reports drift instead of deleting an edited file, and removes an untouched one", () => {
@@ -7376,8 +7446,9 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
   const listing = (dir: string) => readdirSync(dir).sort().map((n) => [n, lstatSync(join(dir, n)).isFile() ? readFileSync(join(dir, n), "utf8") : "non-file"]);
   const slot = (f: Fixture) => [listing(join(f.root, "readiness")), listing(join(f.root, "readiness-staging"))];
 
-  test("Q3: the launcher clears a stale record and every staging entry, keeping both inodes", () => {
-    const f = fixture("q3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file", ".tmp-2": "file", dangling: "symlink" } });
+  test("Q3: the launcher clears a stale record and the plugin's own staged records, keeping both inodes", () => {
+    // Integrated review C (spec r9 :222-225): only `<32 hex>.json` regular files are allowed staging entries.
+    const f = fixture("q3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { [`${"a".repeat(32)}.json`]: "file", [`${"b".repeat(32)}.json`]: "file" } });
     const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
     const r = launch(f);
     // 3b-1: the stale slot is cleared first, then the wired commit publishes THIS generation's record.
@@ -7399,6 +7470,10 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
       ["a", { readinessEntries: { "ready.json": "file", other: "file" } }],
       ["b", { readinessEntries: { "ready.json": "dir" } }],
       ["c", { readinessEntries: { "ready.json": "file" }, stagingEntries: { sub: "dir" } }],
+      // integrated review C: a foreign staging name, a symlink or a non-regular file of the own shape refuses, nothing deleted
+      ["c2", { readinessEntries: { "ready.json": "file" }, stagingEntries: { "tmp-1": "file" } }],
+      ["c3", { readinessEntries: { "ready.json": "file" }, stagingEntries: { [`${"a".repeat(32)}.json`]: "symlink" } }],
+      ["c4", { readinessEntries: { "ready.json": "symlink" } }],
       ["d", { noReadiness: "readiness" }],
       ["e", { noReadiness: "staging", readinessEntries: { "ready.json": "file" } }],
       ["f", { readinessMode: 0o750 }],
@@ -7420,7 +7495,7 @@ describe("Q. S2A-3 reviewer write grants and readiness slot", () => {
       expect(["readiness", "readiness-staging"].map((d) => dirSnapshot(join(f.root, d)))).toEqual(before);
       if (id === "a" || id === "c") expect(existsSync(join(f.root, "readiness/ready.json"))).toBe(true);
     }
-  });
+  }, 30_000);
 
   // r1-B3 / r1-B1 harness: a `stat` shim that reports an impossible device (SHIM_MODE=bad) or fails with no output
   // (SHIM_MODE=fail) for `stat -c %d` on any path containing SHIM_MATCH, and defers to the real stat otherwise.
@@ -7952,31 +8027,28 @@ exec /usr/bin/stat "$@"
     expect([...profile.filesystem.read].filter((p: string) => p.includes("readiness"))).toEqual([`${base}/readiness`]);
   });
 
-  test("Q17j: the warm-up sweep carries ONE pattern, regular-file-only, with no temp arm", () => {
-    // The sweep may match ONE shape: a stale generation binding, a REGULAR file. It must not grow a second alternative
-    // for the launcher's own pre-publish temp (that shape is refused as foreign; recorded follow-up work), so no Q17i
-    // row covers such an arm because no such arm exists.
+  test("Q17j: the warm-up sweep matches the binding and the publisher's own temp, regular files only", () => {
+    // Integrated review C: an interrupted publication leaves `.<32hex>.binding.tmp.<pid>` (launcher v2r_publish_warmup_binding);
+    // it is the launcher's own residue and is cleared, not refused as foreign. Any other shape stays foreign.
     const text = readFileSync(LAUNCHER, "utf8");
     const sweep = text.slice(text.indexOf('for entry in "$V2R_WARMUP_DIR"/*'), text.indexOf("clear_launcher_residue()"));
-    expect(sweep.length).toBeGreaterThan(0);
-    // Exactly ONE match expression, and it is the binding shape verbatim.
-    expect([...sweep.matchAll(/=~/g)].length).toBe(1);
-    expect(sweep).toContain('"$name" =~ ^[0-9a-f]{32}\\.binding\\.json$ ]]');
-    expect(sweep).not.toContain("binding.tmp");
+    expect(sweep).toContain('"$name" =~ ^[0-9a-f]{32}\\.binding\\.json$');
+    expect(sweep).toContain('"$name" =~ ^\\.[0-9a-f]{32}\\.binding\\.tmp\\.[1-9][0-9]*$');
     expect(sweep).toContain('[[ -f "$entry" && ! -L "$entry" ]]');
-    // Negative control: the same scan DOES find a launcher temp shape where one legitimately lives (the commit sweep).
-    const commitSweep = text.slice(text.indexOf('for entry in "$V2R_READINESS_COMMIT_DIR"/*'), text.indexOf('for entry in "$V2R_WARMUP_DIR"/*'));
-    expect([...commitSweep.matchAll(/=~/g)].length).toBe(1);
-    expect(commitSweep).toContain('"$name" =~ ^"$V2R_COMMIT_TEMP_PREFIX"[0-9a-f]{32}\\.[1-9][0-9]*$ ]]');
-    // A binding-temp-shaped name is therefore FOREIGN: refused and never deleted.
-    // The REAL writer's name carries a leading dot (launcher line 132): `.<32hex>.binding.tmp.<pid>`.
-    const f = fixture("q17j-temp-name", { warmupEntries: { [`.${GENERATION}.binding.tmp.4242`]: "file" } });
-    const before = names(dirOf(f.home).warmup);
+    const tmp = `.${GENERATION}.binding.tmp.4242`;
+    const f = fixture("q17j-temp-name", { warmupEntries: { [tmp]: "file" } });
     const r = launch(f);
-    expect(r.code).toBe(8);
-    expect(r.err).toMatch(/foreign entry/);
-    expect(names(dirOf(f.home).warmup)).toEqual(before);
-    expect(existsSync(join(dirOf(f.home).warmup, `.${GENERATION}.binding.tmp.4242`))).toBe(true);
+    expectPublished(r);
+    expect(existsSync(join(dirOf(f.home).warmup, tmp))).toBe(false);
+    // the same name as a symlink, or a near shape, is still foreign: refused and never deleted
+    for (const [id, entries] of [["q17j-link", { [tmp]: "symlink" }], ["q17j-near", { [`.${GENERATION}.binding.tmp.0`]: "file" }]] as const) {
+      const g = fixture(id, { warmupEntries: entries as never });
+      const before = names(dirOf(g.home).warmup);
+      const rr = launch(g);
+      expect(rr.code).toBe(8);
+      expect(rr.err).toMatch(/foreign entry/);
+      expect(names(dirOf(g.home).warmup)).toEqual(before);
+    }
   });
 
   // R2-1: an exported BASHOPTS=nocasematch must not make the case-sensitive residue matchers match UPPERCASE hex.
@@ -8088,7 +8160,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
   const MANIFEST = "b".repeat(64);
   const CONFIG = "c".repeat(64);
   const REVIEWER_AGENT = "asi-review-risk";
-  const GENERATION = { startID: START, manifestSha256: MANIFEST, opencodeVersion: "2.3.2" };
+  const GENERATION = { startID: START, manifestSha256: MANIFEST, opencodeVersion: "2.5.1" };
 
   const binding = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
     schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: "ses_warmup-1", ...over,
@@ -8233,7 +8305,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
       ["truncated bytes", JSON.stringify(readiness()).slice(0, 40), /not valid JSON/],
       [
         "a duplicate top-level key in the bytes",
-        `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.3.2","opencodeVersion":"9.9.9","configSha256":"${CONFIG}","plugins":{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}"},"agents":{},"deniedBuiltins":${JSON.stringify(CONTRACT.deniedBuiltins)}}`,
+        `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.5.1","opencodeVersion":"9.9.9","configSha256":"${CONFIG}","plugins":{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}"},"agents":{},"deniedBuiltins":${JSON.stringify(CONTRACT.deniedBuiltins)}}`,
         /carries a duplicate key/,
       ],
     ];
@@ -8319,7 +8391,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     const BUILTINS = JSON.stringify(CONTRACT.deniedBuiltins);
     /** Complete raw v1 bytes with one inventory replaced, so an inventory is the only thing a row changes. */
     const raw = (fragments: { plugins?: string; agents?: string; builtins?: string }) =>
-      `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.3.2","configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
+      `{"schemaVersion":1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":"2.5.1","configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
     const rows: Array<[string, unknown, RegExp, unknown?]> = [
       ["a missing measured plugin", readiness({ plugins: { "reviewer-server-isolation.ts": MANIFEST } }), /plugin set is not the measured exact set/],
       ["an extra unmeasured plugin", raw({ plugins: `{"reviewer-server-isolation.ts":"${MANIFEST}","lib/reviewer-isolation-policy.ts":"${CONFIG}","extra.ts":"${MANIFEST}"}` }), /plugin set is not the measured exact set/],
@@ -8374,7 +8446,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     const ENTRY = JSON.stringify(entry(REVIEWER_AGENT));
     /** Complete raw v1 bytes with one fragment replaced, so every row differs from the accepted bytes in one place only. */
     const raw = (fragments: { schema?: string; plugins?: string; agents?: string; builtins?: string; version?: string } = {}) =>
-      `{${fragments.schema ?? '"schemaVersion"'}:1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":${fragments.version ?? '"2.3.2"'},"configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
+      `{${fragments.schema ?? '"schemaVersion"'}:1,"startID":"${START}","manifestSha256":"${MANIFEST}","opencodeVersion":${fragments.version ?? '"2.5.1"'},"configSha256":"${CONFIG}","plugins":${fragments.plugins ?? PLUGINS},"agents":${fragments.agents ?? AGENTS},"deniedBuiltins":${fragments.builtins ?? BUILTINS}}`;
     const rows: Array<[string, string, RegExp]> = [
       // ESCAPED KEYS at each depth: top level, plugin map, agent map, inside an agent entry.
       ["an escaped TOP-LEVEL key", raw({ schema: '"schema\\u0056ersion"' }), /key with a backslash escape/],
@@ -8400,7 +8472,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     expect(typeof leaf.validateReadinessRecord(raw(), CONTRACT)).not.toBe("string");
     // Positive control 2: a legal escape inside a string VALUE (newline and quote in the version) still passes, because
     // the canonical-spelling rule is about KEYS only and never refuses an ordinary value.
-    const valueEscapes = raw({ version: JSON.stringify('v2.3.2\n"release"') });
+    const valueEscapes = raw({ version: JSON.stringify('v2.5.1\n"release"') });
     expect(valueEscapes).toContain("\\n");
     expect(valueEscapes).toContain('\\"');
     expect(typeof leaf.validateReadinessRecord(valueEscapes, CONTRACT)).not.toBe("string");
@@ -8463,7 +8535,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
 // evidence of where V2 loaded the plugin from. The launcher itself is never invoked here (S2A-4b-2 owns the driver).
 
   const START = "d".repeat(32);
-  const VERSION = "2.3.2";
+  const VERSION = "2.5.1";
   const WARMUP_SESSION = "ses_warmup-1";
   let fixtureSequence = 0;
 
@@ -9621,6 +9693,23 @@ describe("Z3. S2A-5 readiness gate on the normal relay path", () => {
     chmodSync(f.readinessDir, 0o700);
   });
 
+  test("N7b (integrated review B): a config changed after arming refuses although the old readiness record still matches", async () => {
+    const f = warmupRoot("n7b");
+    const armed = await arm(f, { session: zSession(f) });
+    await runCallback(armed.callback, markerEvent());
+    publish(f);
+    const first = await runEvent(armed.callback, relayEvent());
+    expect(first.message).toBeNull(); // control: the measured config accepts
+    expect(first.decision).not.toBeNull();
+    const configPath = join(f.root, "config/opencode/opencode.json");
+    const original = readFileSync(configPath);
+    writeFileSync(configPath, Buffer.concat([original, Buffer.from("\n")])); // same meaning, other bytes
+    await expectRefusal(armed, relayEvent(), /config bytes changed after the measured init validation/);
+    writeFileSync(configPath, original);
+    const back = await runEvent(armed.callback, relayEvent());
+    expect(back.message).toBeNull(); // the measured bytes again: accepted
+  });
+
   test("N8: wrong bytes, an extra key, truncation, growth past the bound and a FIFO each refuse separately", async () => {
     const f = warmupRoot("n8");
     const armed = await arm(f, { session: zSession(f) });
@@ -9798,7 +9887,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   const START = "e".repeat(32);
   const MANIFEST = "f".repeat(64);
   const PASSWORD = "ab".repeat(32);
-  const VERSION = "2.3.2";
+  const VERSION = "2.5.1";
   const STOP = "reviewer isolation stopped: launcher warm-up";
   const MARKER = "q178-reviewer-warm-up/v1";
   const ORIGIN = "http://127.0.0.1:4198";
@@ -11832,7 +11921,7 @@ server.serve_forever()
     // S2A-4c-2b (r5): the pin follows the block this unit SHIPS. The old 500 stop constant is REMOVED (it would refuse
     // the measured admission); the blanket "the driver never contains `data.`" scan stays, because all admission paths
     // live in the wire block and the pinned program, never as literals in the driver.
-    const wire = source.slice(source.indexOf("PINNED V2 2.3.2 WIRE SHAPE"), source.indexOf("v2r_json_literal()"));
+    const wire = source.slice(source.indexOf("PINNED V2 WIRE SHAPE"), source.indexOf("v2r_json_literal()"));
     expect(wire).not.toContain('V2R_WIRE_STOP_STATUS="500"');
     expect(wire).toContain('V2R_WIRE_ADMISSION_STATUS="200"');
     expect(wire).toContain('V2R_WIRE_ADMISSION_ID_PATH="data.id"');
@@ -12817,7 +12906,7 @@ describe("Y. S2A-4b-2b-2 readiness commit from validated bytes", () => {
     const agents = Object.fromEntries((over.agents ?? AGENTS).map((name) => [name, entryOf(name)]));
     // fix cycle 1 (4): the anchor carries the MEASURED version and config digest the record is bound to, not only its
     // three contract sets — a record that merely agrees with itself must not pass.
-    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: over.builtins ?? PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.5.1" }, configSha256: HEX, plugins, agents, deniedBuiltins: over.builtins ?? PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
     writeFileSync(dirs.anchor, anchorText);
     writeFileSync(dirs.lock, "");
     for (const path of [dirs.anchor, dirs.lock]) chmodSync(path, 0o600);
@@ -12826,7 +12915,7 @@ describe("Y. S2A-4b-2b-2 readiness commit from validated bytes", () => {
   type Store = ReturnType<typeof store>;
   /** A COMPLETE v1 record. Every negative below changes exactly one thing away from here. */
   const record = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
-    schemaVersion: 1, startID: START, manifestSha256: "", opencodeVersion: "2.3.2", configSha256: HEX,
+    schemaVersion: 1, startID: START, manifestSha256: "", opencodeVersion: "2.5.1", configSha256: HEX,
     plugins: { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX },
     agents: Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)])),
     deniedBuiltins: PINNED_BUILTINS.slice().sort(), ...over,
@@ -13056,7 +13145,7 @@ describe("Y. S2A-4b-2b-2 readiness commit from validated bytes", () => {
     const agentsNull = Object.fromEntries(AGENTS.map((name) => [name, entryOf(name)]));
     agentsNull[AGENTS[0]!] = { ...entryOf(AGENTS[0]!), variant: null };
     // The anchor must bind the same null variant, or (4) correctly refuses the disagreement.
-    const nullAnchor = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins: { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX }, agents: agentsNull, deniedBuiltins: PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
+    const nullAnchor = JSON.stringify({ schemaVersion: 1, binary: { version: "2.5.1" }, configSha256: HEX, plugins: { "reviewer-server-isolation.ts": HEX, "lib/reviewer-isolation-policy.ts": HEX }, agents: agentsNull, deniedBuiltins: PINNED_BUILTINS.slice().sort() }, null, 2) + "\n";
     writeFileSync(nullVariant.anchor, nullAnchor);
     planted(nullVariant, bytesFor(nullVariant, { agents: agentsNull, manifestSha256: sha256(nullAnchor) }));
     const rn0 = commit(nullVariant, { digest: sha256(nullAnchor) });
@@ -13293,7 +13382,7 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     const lock = join(home, "lock");
     const paths = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
     for (const dir of [root, join(root, "control"), ...Object.values(paths)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
-    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.5.1" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
     writeFileSync(anchor, anchorText);
     writeFileSync(lock, "");
     for (const path of [anchor, lock]) chmodSync(path, 0o600);
@@ -13302,7 +13391,7 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
   type Store = ReturnType<typeof store>;
   /** A COMPLETE v1 record: the exact contract PREPARE compares against the re-hashed anchor. */
   const bytesFor = (s: Store) => JSON.stringify({
-    schemaVersion: 1, startID: START, manifestSha256: s.digest, opencodeVersion: "2.3.2", configSha256: HEX,
+    schemaVersion: 1, startID: START, manifestSha256: s.digest, opencodeVersion: "2.5.1", configSha256: HEX,
     plugins, agents, deniedBuiltins: builtins,
   });
   const planted = (s: Store) => { writeFileSync(s.staged, bytesFor(s)); chmodSync(s.staged, 0o600); };
@@ -13978,9 +14067,9 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     const lock = join(home, "lock");
     writeFileSync(lock, "");
     const anchor = join(home, "anchor.json");
-    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
+    const anchorText = JSON.stringify({ schemaVersion: 1, binary: { version: "2.5.1" }, configSha256: HEX, plugins, agents, deniedBuiltins: builtins }, null, 2) + "\n";
     writeFileSync(anchor, anchorText);
-    return { home, root, anchor, lock, ...paths, staged: join(paths.staging, `${START}.json`), record: JSON.stringify({ schemaVersion: 1, startID: START, manifestSha256: sha256(anchorText), opencodeVersion: "2.3.2", configSha256: HEX, plugins, agents, deniedBuiltins: builtins }), digest: sha256(anchorText) };
+    return { home, root, anchor, lock, ...paths, staged: join(paths.staging, `${START}.json`), record: JSON.stringify({ schemaVersion: 1, startID: START, manifestSha256: sha256(anchorText), opencodeVersion: "2.5.1", configSha256: HEX, plugins, agents, deniedBuiltins: builtins }), digest: sha256(anchorText) };
   }
   type Store = ReturnType<typeof mk>;
   const planted = (s: Store) => { writeFileSync(s.staged, s.record); chmodSync(s.staged, 0o600); };
@@ -14235,7 +14324,7 @@ describe("Z0. S2A-4b-2b-3b-0 definitions, absence proof and test seams", () => {
     const [renderer, anchor, staging, commit, readiness] = raw as [string, string, string, string, string];
     for (const dir of [readiness, staging, commit, dirname(anchor)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
     // B3: a REAL anchor shape, so the ONE renderer derives every bound field from it (a `{}` fixture cannot).
-    writeFileSync(anchor, JSON.stringify({ binary: { version: "2.3.2" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
+    writeFileSync(anchor, JSON.stringify({ binary: { version: "2.5.1" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
     const expected = renderedRecord(home, anchor, START);
     const aside = join(home, "commit-aside");
     const child = Bun.spawn([PYTHON, stub.script, stub.log, "stay-published", gate, ...raw], { cwd: home, stdout: "ignore", stderr: "pipe" });
@@ -14952,7 +15041,7 @@ describe("Z1. S2A-4b-2b-3b-1 wired publication (publication flip)", () => {
       const d = { ready: join(root, "readiness"), staging: join(root, "readiness-staging"), commit: join(root, "readiness-commit"), warmup: join(root, "control/warmup") };
       for (const dir of [root, join(root, "control"), ...Object.values(d)]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
       const anchor = join(home, "anchor.json");
-      writeFileSync(anchor, JSON.stringify({ schemaVersion: 1, binary: { version: "2.3.2" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
+      writeFileSync(anchor, JSON.stringify({ schemaVersion: 1, binary: { version: "2.5.1" }, configSha256: "1".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }) + "\n");
       const lock = join(home, "lock");
       writeFileSync(lock, "");
       if (foreign) writeFileSync(join(d.ready, "ready.json"), "foreign\n");
@@ -15049,7 +15138,7 @@ describe("Z1. S2A-4b-2b-3b-1 wired publication (publication flip)", () => {
     writeFileSync(gate, "open\n");
     const f = fixture(nm("h2"), {
       serveStubMode: "stay-published", serveStubGate: gate,
-      stagingEntries: { "stale.json": "file" },
+      stagingEntries: { [`${"c".repeat(32)}.json`]: "file" },
     });
     const inodes = ["readiness", "readiness-staging"].map((d) => statSync(join(f.root, d)).ino);
     const normalGate = join(scratch, `${gate}-normal`);

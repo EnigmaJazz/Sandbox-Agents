@@ -677,6 +677,11 @@ export default {
         if (typeof rebuilt === "string") return { ok: false, refusal: rebuilt };
         const expected = Buffer.from(JSON.stringify(rebuilt), "utf8");
         if (Buffer.compare(expected, bytes) !== 0) return { ok: false, refusal: "the readiness record differs from the exact staged bytes for this generation" };
+        // Integrated review B: the readiness digest is evidence for the config measured at init only. The live config
+        // bytes are measured again at use, so a changed config is refused even while the old record still matches.
+        let liveConfig: Buffer;
+        try { liveConfig = readConfigRaw(); } catch { return { ok: false, refusal: "the reviewer config could not be read at use" }; }
+        if (sha256Hex(liveConfig) !== state.body.configSha256) return { ok: false, refusal: "the reviewer config bytes changed after the measured init validation" };
         // S2A-5 (D4): the bound warm-up session is refused on the normal path, and an absent or invalid binding refuses
         // outright rather than degrading into "no bound session, therefore allow".
         let bindingText: string;

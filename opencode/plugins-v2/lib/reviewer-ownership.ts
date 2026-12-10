@@ -416,9 +416,20 @@ async function compactFenceNow(paths: { dir: string; fence: string }, opts: { le
   try { await syncDir(paths.dir, io); return true; } catch { return false; }
 }
 
-/** The FenceProof the gate consults: a malformed or uncleared fence (a crashed run's included, F2) refuses. */
-export function createFenceProof(path: string, io: FenceIO = defaultFenceIO): FenceProof {
-  return { check: async () => { const read = await readFence(path, io); return read.ok && fenceClear(read.records); } };
+/**
+ * The FenceProof the gate consults: a malformed or uncleared fence (a crashed run's included, F2) refuses. An
+ * unretired record is accounted, not an orphan, only while this process holds the live reservation of its exact
+ * invocation (spec r9 :538-540; integrated review A, B3). A settled or crashed invocation has no live reservation.
+ */
+export function createFenceProof(path: string, io: FenceIO = defaultFenceIO, live: () => ReadonlySet<string> = () => new Set()): FenceProof {
+  return {
+    check: async () => {
+      const read = await readFence(path, io);
+      if (!read.ok || !fenceConsistent(read.records)) return false;
+      const accounted = live();
+      return [...latestByInvocation(read.records).values()].every((r) => r.state === "retired" || accounted.has(r.invocationID));
+    },
+  };
 }
 
 // ---- S4-1a-3: settlement (plan §2), terminal classification (§3), owner-confirmed termination (§4.5) ----
@@ -440,10 +451,16 @@ export interface Settlement {
   claim(code: SettlementCode, closureProved: boolean): SettledAs;
   complete(closureProved: boolean): SettledAs;
   current(): SettledAs | undefined;
+  /**
+   * The exclusive COMPLETE send claim (integrated review A, B4): true exactly once, and only for a COMPLETE
+   * settlement. A later caller holding the same settlement gets false, so an old verdict never sends again.
+   */
+  claimSend(): boolean;
 }
 export function createSettlement(onSettle: (settled: SettledAs) => void = () => {}): Settlement {
   let cause: SettlementCode | undefined;
   let settled: SettledAs | undefined;
+  let sendClaimed = false;
   const latch = (code: SettlementCode): SettlementCode => {
     if (cause === undefined && settled === undefined) cause = code;
     return cause ?? code;
@@ -463,25 +480,44 @@ export function createSettlement(onSettle: (settled: SettledAs) => void = () => 
     claim: (code, closureProved) => { latch(code); return settle(closureProved); },
     complete: (closureProved) => settle(closureProved),
     current: () => settled,
-  };
-}
-
-/**
- * Concurrency slots per reviewer agent (spec: four already reserved ⇒ reviewer_unavailable). `reserve` returns a
- * one-shot release, or undefined when the cap is reached; the caller then refuses before any create.
- */
-export function createSlots(limit = 4): { reserve(agent: string): (() => void) | undefined } {
-  const used = new Map<string, number>();
-  return {
-    reserve(agent) {
-      const n = used.get(agent) ?? 0;
-      if (n >= limit) return undefined;
-      used.set(agent, n + 1);
-      let released = false;
-      return () => { if (released) return; released = true; used.set(agent, (used.get(agent) ?? 1) - 1); };
+    claimSend: () => {
+      if (sendClaimed || settled?.kind !== "complete") return false;
+      sendClaimed = true;
+      return true;
     },
   };
 }
+
+/** One reservation: the caller session, its tool call and the reviewer agent, plus the invocation it starts. */
+export interface ReservationKey { callerSessionID: string; callID: string; agent: string; invocationID: string; }
+export interface Slots {
+  /** A one-shot release, or undefined when four relays are live or this caller/call/agent is already reserved. */
+  reserve(key: ReservationKey): (() => void) | undefined;
+  /** The invocation IDs of the live reservations: the fence proof accounts for their unretired records. */
+  live(): ReadonlySet<string>;
+}
+/**
+ * The process-global four-relay cap (spec r9 :426; integrated review A, B3): one registry for every caller, call
+ * and agent. A caller/call/agent is reserved once; an invocation ID is reserved once. The caller refuses with
+ * `reviewer_unavailable` before any create when `reserve` returns undefined. Release only after settlement.
+ */
+export function createSlots(limit = 4): Slots {
+  const byKey = new Map<string, string>(); // caller/call/agent -> invocation ID
+  const invocations = new Set<string>();
+  return {
+    reserve(key) {
+      const k = JSON.stringify([key.callerSessionID, key.callID, key.agent]);
+      if (byKey.size >= limit || byKey.has(k) || invocations.has(key.invocationID)) return undefined;
+      byKey.set(k, key.invocationID);
+      invocations.add(key.invocationID);
+      let released = false;
+      return () => { if (released) return; released = true; byKey.delete(k); invocations.delete(key.invocationID); };
+    },
+    live: () => new Set(invocations),
+  };
+}
+/** The one registry of this process (spec r9 :426). */
+export const PROCESS_SLOTS: Slots = createSlots();
 
 /**
  * Provider error names recognized as `model_failed`. Empty until the owner evidence pins them (spec :466):
@@ -838,6 +874,12 @@ export interface InvocationContext {
   settlement: Settlement;
   /** Sends one COMPLETE frame with the exact bytes. Called at most once, and only after proved closure. */
   sendComplete(output: string): unknown;
+  /**
+   * Re-checks the readiness evidence bound to this invocation (its attested startID and credential) against the
+   * live record (spec r9 :365-367; integrated review A, B2). `mismatch`: missing, stale, replaced or another
+   * generation (`capability`). `invalid`: malformed bytes (`readback_invalid`). Never refreshed mid-invocation.
+   */
+  readiness(signal: AbortSignal): Promise<"ok" | "mismatch" | "invalid">;
   /** The monotonic end-to-end deadline, fixed at reservation; no stage resets it. */
   deadlineAt: number;
   signal?: AbortSignal;
@@ -915,6 +957,9 @@ function sameRecord(a: ReviewerMessage, b: ReviewerMessage): boolean {
  * proved closure, no abort and an unexpired deadline.
  */
 export async function runInvocation(ctx: InvocationContext): Promise<InvocationResult> {
+  // A settlement is used by one invocation only: an earlier verdict grants no new send authority (B4).
+  const prior = ctx.settlement.current();
+  if (prior !== undefined) return { settled: prior, completeSent: false };
   const now = ctx.nowMs ?? monotonic;
   const timer = ctx.setTimer ?? defaultTimer;
   const controller = new AbortController();
@@ -959,7 +1004,19 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     item.id === id && item.agent === ctx.agent && item.directory === ctx.location && item.noParent
     && item.title === REVIEWER_SESSION_TITLE && sameModel(item.model, ctx.model) && sameMetadata(item.metadata, metadata) && denyOnly(item.permissions);
 
+  /** The readiness bound to this invocation, unchanged (B2): a failed check is a cause, never a refresh. */
+  const ready = async (): Promise<void> => {
+    check();
+    const r = await Promise.race([ctx.readiness(controller.signal).catch(() => "mismatch" as const), stopped]);
+    check();
+    if (r === "stop") throw new Stop("capability");
+    if (r === "invalid") throw new Stop("readback_invalid");
+    if (r !== "ok") throw new Stop("capability");
+  };
+
   let createSent = false;
+  // A prompt POST without a valid acknowledgement may still wake the session (spec r9 :541-544, review A B1).
+  let promptAmbiguous = false;
   let sessionID: string | undefined;
   let owned = false;
   let output: string | undefined;
@@ -977,9 +1034,12 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     const bound = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
     if (!ours(bound, sessionID) || bound.outcome !== undefined) throw new Stop("readback_invalid");
     owned = true; // positive proof on the create answer AND the persisted readback
+    await ready(); // before prompt
     await mark("prompting", sessionID);
+    promptAmbiguous = true; // from the send until a valid acknowledgement
     const ack = await call((sig) => ctx.api.prompt(sessionID as string, ctx.text, sig), "reviewer_unavailable");
     if (ack.sessionID !== sessionID || ack.text !== ctx.text) throw new Stop("readback_invalid");
+    promptAmbiguous = false;
     await mark("prompted", sessionID);
     await call((sig) => ctx.api.wait(sessionID as string, sig), "reviewer_unavailable"); // a wake-up hint only
     if ((await call((sig) => ctx.api.active(sig), "reviewer_unavailable")).has(sessionID)) throw new Stop("readback_invalid");
@@ -1021,6 +1081,7 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     if (!run.ok) throw new Stop(run.code);
     const terminal = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
     if (!ours(terminal, sessionID) || terminal.outcome !== "succeeded") throw new Stop("readback_invalid");
+    await ready(); // after readback
     check(); // local work after the last answer counts against the deadline too
     output = run.output;
   } catch (e) {
@@ -1028,14 +1089,28 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
   } finally {
     controller.abort();
   }
-  const closed = await closeInvocation(ctx, createSent, owned ? sessionID : undefined, ours);
+  // An ambiguous prompt is never closed in this generation: no mutation, the fence stays, cleanup_blocked (B1).
+  // Recovery is owner-confirmed termination, a new attested generation and a full sweep.
+  const closed = promptAmbiguous ? false : await closeInvocation(ctx, createSent, owned ? sessionID : undefined, ours);
+  if (closed && output !== undefined && observe() === undefined) {
+    // before COMPLETE: the same generation's readiness, still unchanged after closure (B2), inside the deadline
+    const final = new AbortController();
+    let expire = (): void => {};
+    const expired = new Promise<"stop">((resolve) => { expire = () => resolve("stop"); });
+    const off = timer(Math.max(0, ctx.deadlineAt - now()), () => { final.abort(); expire(); });
+    const r = await Promise.race([ctx.readiness(final.signal).catch(() => "mismatch" as const), expired]);
+    off();
+    final.abort();
+    if (r === "stop") first ??= "deadline"; // latched below as the first cause
+    else if (r !== "ok") ctx.settlement.latch(r === "invalid" ? "readback_invalid" : "capability");
+  }
   const late = observe(); // the deadline timer and the abort listener stay armed through closure
   disarm();
   ctx.signal?.removeEventListener("abort", onAbort);
   if (late !== undefined) ctx.settlement.latch(late);
   const settled = ctx.settlement.settle(closed);
   let completeSent = false;
-  if (settled.kind === "complete" && output !== undefined) {
+  if (settled.kind === "complete" && output !== undefined && ctx.settlement.claimSend()) {
     completeSent = true; // claimed before the send: never repeated, even on an uncertain send
     try { await ctx.sendComplete(output); } catch { /* the frame was claimed; the relay reports its own failure */ }
   }
