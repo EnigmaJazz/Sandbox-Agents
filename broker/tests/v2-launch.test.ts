@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { REVIEWER_ORIGIN } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 /**
  * V6 (docs/upgrades/opencode-v2.md): confinement and launch for the parallel V2 stack. Everything V1 uses stays
@@ -26,7 +27,47 @@ const grants = (profile: any): string[] => [
   ...(profile.filesystem?.allow ?? []),
   ...(profile.filesystem?.allow_file ?? []),
   ...(profile.filesystem?.read ?? []),
+  ...(profile.filesystem?.read_file ?? []),
 ];
+
+/**
+ * Q178 S3b-2: the four documented additions, named once. Every row below derives from these, so a
+ * changed value fails here instead of silently passing both the profile and the test.
+ */
+const ADDED_READINESS_READ = "$HOME/.local/share/opencode-v2-reviewer/readiness";
+const ADDED_SEED_READ_FILE = "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password";
+const ADDED_OPEN_PORT = 4198;
+const BASE_VERSION = "0.1.3";
+const PROFILE_VERSION = "0.2.0";
+const REVIEWER_ROOT = "$HOME/.local/share/opencode-v2-reviewer";
+
+/** The documented V2-only read roots (plus the S3b readiness addition), named once for every parity row. */
+const V2_ONLY_READS = [
+  "$HOME/.local/share/opencode-v2/prefix",
+  "$HOME/.local/share/opencode-v2/config",
+  "$HOME/.local/share/claude",
+  "$HOME/.local/state/opencode-sandbox/review-clones",
+  ADDED_READINESS_READ,
+];
+
+/**
+ * The base bytes: the committed profile minus the four additions, built here. Each addition is
+ * removed exactly once (asserted by the occurrence counts in P4), so the resulting base is the real
+ * pre-slice profile and the delta computed against it is meaningful.
+ */
+function subtractAdditions(profile: any): any {
+  const base = JSON.parse(JSON.stringify(profile));
+  base.filesystem.read = base.filesystem.read.filter((path: string) => path !== ADDED_READINESS_READ);
+  if (base.filesystem.read_file !== undefined) {
+    base.filesystem.read_file = base.filesystem.read_file.filter((path: string) => path !== ADDED_SEED_READ_FILE);
+    if (base.filesystem.read_file.length === 0) delete base.filesystem.read_file;
+  }
+  base.network.open_port = base.network.open_port.filter((port: number) => port !== ADDED_OPEN_PORT);
+  base.meta.version = BASE_VERSION;
+  return base;
+}
+
+const asList = (value: unknown): string[] => (Array.isArray(value) ? [...value] : []);
 
 describe("V2 nono profile", () => {
   const v2 = JSON.parse(readFileSync(V2_PROFILE_PATH, "utf8"));
@@ -101,7 +142,7 @@ describe("V2 nono profile", () => {
     // Owner ruling 2026-11-14: platform.claude.com is a deliberate V2 host (the claude-agent provider needs its console host when required; api.anthropic.com remains the API host). Subtracting exactly these two documented hosts must still equal V1, so any OTHER addition fails.
     expect(v2.network.allow_domain.filter((d: string) => !V2_ONLY_HOSTS.includes(d))).toEqual(V1_PROFILE.network.allow_domain);
     for (const host of V2_ONLY_HOSTS) expect(v2.network.allow_domain).toContain(host);
-    const v2Only = ["$HOME/.local/share/opencode-v2/prefix", "$HOME/.local/share/opencode-v2/config", "$HOME/.local/share/claude", "$HOME/.local/state/opencode-sandbox/review-clones"];
+    const v2Only = V2_ONLY_READS;
     expect(v2.filesystem.read.filter((p: string) => !v2Only.includes(p)).sort()).toEqual(
       V1_PROFILE.filesystem.read.filter((p: string) => p !== "$HOME/.agents/skills").sort(),
     );
@@ -111,7 +152,7 @@ describe("V2 nono profile", () => {
 
   test("grants read access to the broker's shared review clones and nothing wider", () => {
     const reviewClones = "$HOME/.local/state/opencode-sandbox/review-clones";
-    expect(v2.meta.version).toBe("0.1.3");
+    expect(v2.meta.version).toBe(PROFILE_VERSION);
     expect(v2.filesystem.read).toContain(reviewClones);
     const writable = [...v2.filesystem.allow, ...(v2.filesystem.allow_file ?? [])];
     expect(writable).not.toContain(reviewClones);
@@ -124,12 +165,179 @@ describe("V2 nono profile", () => {
   });
 
   const maybeNono = Bun.which("nono") ? test : test.skip; // skipped visibly when nono is not installed
-  maybeNono("is accepted by `nono profile validate` (positive control: a broken profile is rejected)", () => {
+  maybeNono("P10 CONTROL: is accepted by `nono profile validate` (positive control: a broken profile is rejected)", () => {
     const good = run(["nono", "profile", "validate", V2_PROFILE_PATH]);
     expect(good.code).toBe(0);
     const bad = join(scratch, "bad.json");
     writeFileSync(bad, '{"filesystem": {"allow": "not-a-list"}}');
     expect(run(["nono", "profile", "validate", bad]).code).not.toBe(0);
+  });
+
+  // ── Q178 S3b-2: the reviewer read set and its launch parity ──────────────────────────────────
+  // The four additions map one-to-one onto the reader's three opens plus its one outbound port.
+
+  test("P1: main read contains the reviewer's published readiness directory, and it is a directory grant", () => {
+    expect(v2.filesystem.read).toContain(ADDED_READINESS_READ);
+    // Positive control: the same predicate is not trivially true for an unrelated path.
+    expect(v2.filesystem.read).not.toContain(`${REVIEWER_ROOT}/readiness-staging`);
+    // It names the directory, never a file inside it.
+    expect(v2.filesystem.read).not.toContain(`${ADDED_READINESS_READ}/ready.json`);
+  });
+
+  test("P2: main read_file is exactly the one reviewer seed path", () => {
+    expect(v2.filesystem.read_file).toEqual([ADDED_SEED_READ_FILE]);
+    // The secrets DIRECTORY is never granted in any form, so nothing else under it is reachable.
+    const secretsDir = "$HOME/.local/share/opencode-v2-reviewer/secrets";
+    for (const granted of grants(v2)) expect({ granted, isSecretsDir: granted === secretsDir }).toEqual({ granted, isSecretsDir: false });
+    // Positive control: the directory form WOULD be matched by the predicate above.
+    expect(grants({ filesystem: { read: [secretsDir] } })).toContain(secretsDir);
+  });
+
+  test("P3: main reaches the reviewer port outbound and still listens only on 4097", () => {
+    expect(v2.network.open_port).toContain(ADDED_OPEN_PORT);
+    expect(v2.network.listen_port).toEqual([4097]);
+    // Positive control: the main stack never adopts the reviewer's listen port.
+    expect(v2.network.listen_port).not.toContain(ADDED_OPEN_PORT);
+  });
+
+  test("P4: the whole-profile delta against the base bytes equals exactly the four additions", () => {
+    const base = subtractAdditions(v2);
+    // Each addition occurs exactly once in the committed profile, so removing it once is exact, and
+    // the base carries NONE of them afterwards.
+    expect({ key: "read", count: v2.filesystem.read.filter((path: string) => path === ADDED_READINESS_READ).length }).toEqual({ key: "read", count: 1 });
+    expect({ key: "read-base", count: base.filesystem.read.filter((path: string) => path === ADDED_READINESS_READ).length })
+      .toEqual({ key: "read-base", count: 0 });
+    expect({
+      key: "read_file",
+      count: asList(v2.filesystem.read_file).filter((path: string) => path === ADDED_SEED_READ_FILE).length,
+    }).toEqual({ key: "read_file", count: 1 });
+    // The pre-slice profile had no read_file key at all, so subtracting its one entry removes the key.
+    expect({ key: "read_file-base", present: Object.hasOwn(base.filesystem, "read_file") })
+      .toEqual({ key: "read_file-base", present: false });
+    expect({
+      key: "open_port",
+      count: asList(v2.network.open_port).filter((port: number) => port === ADDED_OPEN_PORT).length,
+    }).toEqual({ key: "open_port", count: 1 });
+    expect({ key: "open_port-base", count: asList(base.network.open_port).filter((port: number) => port === ADDED_OPEN_PORT).length })
+      .toEqual({ key: "open_port-base", count: 0 });
+
+    const added = (after: readonly string[], before: readonly string[]) => after.filter((value) => !before.includes(value)).sort();
+    const removed = (after: readonly string[], before: readonly string[]) => before.filter((value) => !after.includes(value)).sort();
+    const pairs: Array<[string, string[], string[]]> = [
+      ["allow", asList(v2.filesystem.allow), asList(base.filesystem.allow)],
+      ["allow_file", asList(v2.filesystem.allow_file), asList(base.filesystem.allow_file)],
+      ["read", asList(v2.filesystem.read), asList(base.filesystem.read)],
+      ["read_file", asList(v2.filesystem.read_file), asList(base.filesystem.read_file)],
+      ["open_port", asList(v2.network.open_port).map(String), asList(base.network.open_port).map(String)],
+      ["listen_port", asList(v2.network.listen_port).map(String), asList(base.network.listen_port).map(String)],
+    ];
+    for (const [key, after, before] of pairs) {
+      expect(`${key}:added:${JSON.stringify(added(after, before))}`).toBe(`${key}:added:${JSON.stringify(
+        key === "read" ? [ADDED_READINESS_READ]
+          : key === "read_file" ? [ADDED_SEED_READ_FILE]
+          : key === "open_port" ? [String(ADDED_OPEN_PORT)]
+          : [],
+      )}`);
+      expect(`${key}:removed:${JSON.stringify(removed(after, before))}`).toBe(`${key}:removed:[]`);
+    }
+    // Version is the fourth addition, and the base carries the pre-slice version.
+    expect({ base: base.meta.version, current: v2.meta.version }).toEqual({ base: BASE_VERSION, current: PROFILE_VERSION });
+    // Control: an extra addition anywhere is visible to this delta, not only under the reviewer root.
+    const widened = JSON.parse(JSON.stringify(v2));
+    widened.filesystem.allow.push("$HOME/.local/share/opencode-v2-reviewer/data");
+    expect(added(asList(widened.filesystem.allow), asList(base.filesystem.allow))).toEqual(["$HOME/.local/share/opencode-v2-reviewer/data"]);
+  });
+
+  test("P5: the profile version is 0.2.0", () => {
+    expect(v2.meta.version).toBe(PROFILE_VERSION);
+    // Positive control: the pre-slice version is a different value.
+    expect(BASE_VERSION).not.toBe(PROFILE_VERSION);
+  });
+
+  test("P6: the client origin port equals the profile open_port equals V2R_PORT from the launcher conf", () => {
+    // Three independent sources must name ONE endpoint; none of the three is re-hardcoded here.
+    const conf = readFileSync(join(ROOT, "scripts/secure-launcher-v2-reviewer.conf"), "utf8");
+    const portLine = /^V2R_PORT="(\d+)"$/m.exec(conf);
+    expect(portLine).not.toBeNull();
+    const confPort = Number(portLine![1]!);
+    const clientPort = Number(new URL(REVIEWER_ORIGIN).port);
+    // The profile grants exactly that port outbound and never listens on it.
+    expect({ client: clientPort, conf: confPort, granted: v2.network.open_port.includes(confPort) })
+      .toEqual({ client: confPort, conf: confPort, granted: true });
+    expect(v2.network.listen_port).not.toContain(confPort);
+    // Control: the pin is not trivially satisfied by an unrelated port from the same conf.
+    expect(confPort).not.toBe(4097);
+    expect(v2.network.open_port).not.toContain(4096);
+  });
+
+  test("P8: the main profile carries the reviewer-root grants and no wider reviewer-root path", () => {
+    // The positive half of the absence proof: false at base, true now.
+    expect(grants(v2)).toContain(ADDED_READINESS_READ);
+    expect(grants(v2)).toContain(ADDED_SEED_READ_FILE);
+    // Control: the predicate would match a wider grant if one existed.
+    const noGrant = [
+      REVIEWER_ROOT,
+      `${REVIEWER_ROOT}/readiness-staging`,
+      `${REVIEWER_ROOT}/readiness-commit`,
+      `${REVIEWER_ROOT}/control`,
+      `${REVIEWER_ROOT}/control/warmup`,
+      `${REVIEWER_ROOT}/secrets`,
+      `${REVIEWER_ROOT}/credential`,
+      `${REVIEWER_ROOT}/credential/pool-proxy-key`,
+      `${REVIEWER_ROOT}/config`,
+      `${REVIEWER_ROOT}/data`,
+      `${REVIEWER_ROOT}/state`,
+      `${REVIEWER_ROOT}/cache`,
+      `${REVIEWER_ROOT}/location`,
+      "$HOME/.local/state/opencode-sandbox",
+      "$HOME/.config/nono",
+    ];
+    for (const path of noGrant) expect({ path, granted: grants(v2).includes(path) }).toEqual({ path, granted: false });
+  });
+
+  test("P9 CONTROL: the V1 profile carries no reviewer-root grant and parity holds after the documented delta", () => {
+    const v1Granted = grants(V1_PROFILE);
+    for (const path of [REVIEWER_ROOT, ADDED_READINESS_READ, ADDED_SEED_READ_FILE]) {
+      expect({ path, granted: v1Granted.includes(path) }).toEqual({ path, granted: false });
+    }
+    // V1 has no read_file key at all, so the delta leaves an empty list.
+    expect(asList(V1_PROFILE.filesystem.read_file)).toEqual([]);
+    // Documented delta on reads: the four v2-only roots plus the readiness addition.
+    expect(asList(v2.filesystem.read).filter((path: string) => !V2_ONLY_READS.includes(path) && path !== ADDED_READINESS_READ).sort())
+      .toEqual(asList(V1_PROFILE.filesystem.read).filter((path: string) => path !== "$HOME/.agents/skills").sort());
+    expect(asList(v2.filesystem.read_file).filter((path: string) => path !== ADDED_SEED_READ_FILE)).toEqual([]);
+    // Ports: V1's documented 4096 becomes 4097 on V2, and 4198 is the only further addition.
+    const v1PortsMapped = asList(V1_PROFILE.network.open_port).map((port: number) => (port === 4096 ? 4097 : port));
+    expect(asList(v2.network.open_port).filter((port: number) => port !== ADDED_OPEN_PORT)).toEqual(v1PortsMapped);
+    const v1Listen = asList(V1_PROFILE.network.listen_port).map((port: number) => (port === 4096 ? 4097 : port));
+    expect(asList(v2.network.listen_port)).toEqual(v1Listen);
+  });
+
+  test("S4a no grant reaches the relay-owner directory (positive control matches one)", () => {
+    const dir = "$HOME/.local/share/opencode-v2/state/q178-relay-owner";
+    const matches = (grant: string) => grant === dir || grant.startsWith(`${dir}/`);
+    for (const grant of grants(v2)) expect({ grant, matches: matches(grant) }).toEqual({ grant, matches: false });
+    // Positive control: the predicate would match a grant that exposes the lease.
+    expect(matches(`${dir}/lease`)).toBe(true);
+  });
+
+  test("S4a listen_port stays [4097] and the four-addition profile delta still holds", () => {
+    expect(v2.network.listen_port).toEqual([4097]);
+    const base = subtractAdditions(v2);
+    const restored = JSON.parse(JSON.stringify(base));
+    restored.filesystem.read.push(ADDED_READINESS_READ);
+    restored.filesystem.read_file = [ADDED_SEED_READ_FILE];
+    restored.network.open_port.push(ADDED_OPEN_PORT);
+    restored.meta.version = PROFILE_VERSION;
+    const norm = (p: any) => ({
+      ...p,
+      filesystem: { ...p.filesystem, read: [...p.filesystem.read].sort(), read_file: [...(p.filesystem.read_file ?? [])].sort() },
+      network: { ...p.network, open_port: [...p.network.open_port].sort() },
+    });
+    expect(norm(restored)).toEqual(norm(v2));
+    // Positive control: a fifth addition breaks the delta.
+    restored.network.listen_port.push(4198);
+    expect(norm(restored)).not.toEqual(norm(v2));
   });
 });
 
@@ -147,6 +355,73 @@ describe("V2 launcher config", () => {
     expect(profile).toBe("opencode-v2-secure");
     expect(v2root).toBe(join(home, ".local/share/opencode-v2"));
     expect(control).toBe(join(home, ".local/share/opencode-sandbox-control"));
+  });
+});
+
+/**
+ * Q178 Opus change 7: the main stack must never load the reviewer's isolation entry or its policy leaf. The main plugin
+ * inventory is pinned as an EXACT list (not merely "does not contain"), so any addition — including a hand merge of the
+ * isolation module — fails here. The reviewer inventory is a separate list in its own conf.
+ *
+ * Provenance: this describe block was introduced by the S2 baseline commit (`b5eed9b`), not by S1 (`e437401`), so
+ * `broker/tests/v2-launch.test.ts` is an S2-introduced surface and belongs in the S2 owner path list.
+ */
+describe("Q178 main/reviewer plugin inventory separation", () => {
+  const showFiles = (conf: string) =>
+    run(["bash", "-c", `source "${ROOT}/scripts/${conf}"; printf '%s\\n' "\${${conf.includes("reviewer") ? "V2R_PLUGIN_FILES" : "V2_PLUGIN_FILES"}[@]}"`], { env: { HOME: join(scratch, "home-files") } });
+
+  /** The pinned main inventory as of Q178; a change to it must be a reviewed decision, not a side effect. */
+  const MAIN_PLUGIN_FILES = [
+    "opencode/plugins-v2/00-routing-guard.ts|00-routing-guard.ts",
+    "opencode/plugins-v2/reviewer-relay-transport.ts|reviewer-relay-transport.ts",
+    "opencode/plugins-v2/sandbox-tools.ts|sandbox-tools.ts",
+    "opencode/plugins-v2/lib/guard-core.ts|lib/guard-core.ts",
+    "opencode/plugins-v2/lib/relay-v2.ts|lib/relay-v2.ts",
+    "opencode/plugins-v2/lib/reviewer-ownership.ts|lib/reviewer-ownership.ts",
+    "opencode/plugins-v2/lib/reviewer-server-client.ts|lib/reviewer-server-client.ts",
+    "opencode/plugins-v2/lib/v2-adapter.ts|lib/v2-adapter.ts",
+    "opencode/plugins/lib/apply-preview-guard.ts|lib/apply-preview-guard.ts",
+    "opencode/plugins/lib/broker-client.ts|lib/broker-client.ts",
+    "opencode/plugins/lib/host-tool-approval.ts|lib/host-tool-approval.ts",
+    "opencode/plugins/lib/reviewer-relay-core.ts|lib/reviewer-relay-core.ts",
+    "opencode/plugins/lib/sandbox-edit-core.ts|lib/sandbox-edit-core.ts",
+    "opencode/plugins/lib/session-agent-binding.ts|lib/session-agent-binding.ts",
+    "opencode/plugins/lib/tool-runtime.ts|lib/tool-runtime.ts",
+    "opencode/plugins/lib/tool-specs-host-ops.ts|lib/tool-specs-host-ops.ts",
+    "opencode/plugins/lib/tool-specs-host-register.ts|lib/tool-specs-host-register.ts",
+    "opencode/plugins/lib/tool-specs-host-result.ts|lib/tool-specs-host-result.ts",
+    "opencode/plugins/lib/tool-specs-review-capture.ts|lib/tool-specs-review-capture.ts",
+    "opencode/plugins/lib/tool-specs-review-read.ts|lib/tool-specs-review-read.ts",
+    "opencode/plugins/lib/tool-specs-sandbox.ts|lib/tool-specs-sandbox.ts",
+  ];
+
+  test("the main V2 inventory matches its pinned list exactly and carries no reviewer isolation module", () => {
+    const files = showFiles("secure-launcher-v2.conf").out.trim().split("\n");
+    expect(files).toEqual(MAIN_PLUGIN_FILES);
+    // Absence-on-purpose: neither the entry nor the leaf may ever enter the main stack.
+    expect(files.filter((line) => line.includes("reviewer-server-isolation"))).toEqual([]);
+    expect(files.filter((line) => line.includes("reviewer-isolation-policy"))).toEqual([]);
+    // Positive control for that absence check: the same predicate DOES match the reviewer inventory.
+    const reviewer = showFiles("secure-launcher-v2-reviewer.conf").out.trim().split("\n");
+    expect(reviewer.filter((line) => line.includes("reviewer-server-isolation"))).toHaveLength(1);
+    expect(reviewer.filter((line) => line.includes("reviewer-isolation-policy"))).toHaveLength(1);
+    // The reviewer inventory is exactly those two entries: no main plugin array is mirrored into the reviewer root.
+    expect(reviewer).toEqual([
+      "opencode/plugins-v2/reviewer-server-isolation.ts|reviewer-server-isolation.ts",
+      "opencode/plugins-v2/lib/reviewer-isolation-policy.ts|lib/reviewer-isolation-policy.ts",
+    ]);
+    // The two inventories are disjoint.
+    expect(files.filter((line) => reviewer.includes(line))).toEqual([]);
+  });
+
+  test("pins reviewer 4198 apart from the main 4097 and the V1 4096", () => {
+    const reviewer = run(["bash", "-c", `source "${ROOT}/scripts/secure-launcher-v2-reviewer.conf"; printf '%s\\n' "$V2R_PORT" "$V2R_HOSTNAME"`], { env: { HOME: join(scratch, "home-port") } }).out.trim().split("\n");
+    const main = run(["bash", "-c", `source "${ROOT}/scripts/secure-launcher-v2.conf"; printf '%s\\n' "$V2_PORT"`], { env: { HOME: join(scratch, "home-port") } }).out.trim();
+    expect(reviewer[0]).toBe("4198");
+    expect(reviewer[1]).toBe("127.0.0.1");
+    expect(main).toBe("4097");
+    expect(reviewer[0]).not.toBe(main);
+    expect([main, reviewer[0]]).not.toContain("4096");
   });
 });
 
@@ -431,5 +706,118 @@ describe("install-user-files-v2 and rollback-v2", () => {
     expect(applied.code).toBe(0);
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(false);
     expect(readFileSync(join(plugins, "sandbox-tools.ts"), "utf8")).toBe("// user edit\n");
+  });
+
+  test("S4a the relay-owner lease is provisioned once in main mode and is idempotent", () => {
+    const home = join(scratch, "inst-relay-owner");
+    mkdirSync(home);
+    const dir = join(home, ".local/share/opencode-v2/state/q178-relay-owner");
+    const lease = join(dir, "lease");
+    const dry = run(["bash", INSTALL], { env: env(home) });
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain(`would create ${dir} (0700)`);
+    expect(dry.out).toContain(`would create ${lease} (0600)`);
+    expect(existsSync(dir)).toBe(false);
+    const listed = run(["bash", INSTALL, "--list-plan"], { env: env(home) });
+    expect(listed.code).toBe(0);
+    expect(listed.err).toContain(`would create ${dir} (0700)`);
+    expect(listed.out).not.toContain("q178-relay-owner"); // rollback's stdout plan stream is unchanged
+    const applied = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(applied.code).toBe(0);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(lease).mode & 0o777).toBe(0o600);
+    expect(statSync(lease).size).toBe(0);
+    expect(readdirSync(dir)).toEqual(["lease"]); // nothing else is provisioned here
+    const journal = () => readFileSync(join(home, "state/install-journal-v2.tsv"), "utf8");
+    expect(journal()).not.toContain("q178-relay-owner"); // no journal row, backup or rollback entry
+    const again = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(again.code).toBe(0);
+    expect(statSync(lease).mode & 0o777).toBe(0o600);
+    expect(journal().split("\n").filter((line) => line.includes("q178-relay-owner"))).toEqual([]);
+  });
+
+  test("S4a an existing relay-owner dir at 0755 or lease at 0644 is refused, never repaired", () => {
+    const dirHome = join(scratch, "inst-relay-dir-0755");
+    mkdirSync(dirHome);
+    const dir = join(dirHome, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    chmodSync(dir, 0o755);
+    const badDir = run(["bash", INSTALL, "--apply"], { env: env(dirHome) });
+    expect(badDir.code).not.toBe(0);
+    expect(badDir.err).toContain("q178-relay-owner");
+    expect(statSync(dir).mode & 0o777).toBe(0o755);
+
+    const leaseHome = join(scratch, "inst-relay-lease-0644");
+    mkdirSync(leaseHome);
+    const leaseDir = join(leaseHome, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(leaseDir, { recursive: true, mode: 0o700 });
+    chmodSync(leaseDir, 0o700);
+    const lease = join(leaseDir, "lease");
+    writeFileSync(lease, "keep-me\n", { mode: 0o644 });
+    chmodSync(lease, 0o644);
+    const badLease = run(["bash", INSTALL, "--apply"], { env: env(leaseHome) });
+    expect(badLease.code).not.toBe(0);
+    expect(badLease.err).toContain("mode 0600");
+    expect(statSync(lease).mode & 0o777).toBe(0o644);
+    expect(readFileSync(lease, "utf8")).toBe("keep-me\n");
+  });
+
+  test("R13 RED (fix 3): a hardlinked 0600 lease is refused; its link count and bytes survive", () => {
+    // Base failure reason: require_relay_owner_lease checks only regular-file, owner and mode 600,
+    // so it accepts a lease with two links that the runtime then refuses at nlink === 1.
+    const home = join(scratch, "inst-relay-hardlink");
+    mkdirSync(home);
+    const dir = join(home, ".local/share/opencode-v2/state/q178-relay-owner");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const lease = join(dir, "lease");
+    const bytes = "keep-me\n";
+    writeFileSync(lease, bytes, { mode: 0o600 });
+    chmodSync(lease, 0o600);
+    const twin = join(home, "lease-hardlink");
+    linkSync(lease, twin);
+    expect(statSync(lease).nlink).toBe(2); // positive control: the fixture really has two links
+    const r = run(["bash", INSTALL, "--apply"], { env: env(home) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain(lease); // stderr names the file
+    expect(r.err).toContain("found 2"); // stderr names the found link count
+    expect(r.err).toContain("never changes it");
+    expect(statSync(lease).nlink).toBe(2);
+    expect(statSync(twin).nlink).toBe(2);
+    expect(readFileSync(lease, "utf8")).toBe(bytes);
+  });
+
+  test("R14 RED (fix 4, source pin): the create branch revalidates the dir after ensure and before the log", () => {
+    // A functional row is not deterministic here: the branch is entered only when the path is
+    // absent, and there is no injection point between the absence check and
+    // the leaf mkdir. The existing 0755 refusal row proves the validator itself refuses;
+    // this source pin proves the post-create call and its ordering.
+    const source = readFileSync(INSTALL, "utf8");
+    const ensure = 'mkdir -m 0700 -- "$RELAY_OWNER_DIR"';
+    const require = 'require_relay_owner_dir "$RELAY_OWNER_DIR"';
+    const created = 'log "created $RELAY_OWNER_DIR';
+    const start = source.indexOf(ensure);
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf(created, start);
+    expect(end).toBeGreaterThan(start);
+    const region = source.slice(start, end);
+    expect(region.length).toBeGreaterThan(0); // positive control: the extracted region is non-empty
+    expect(region).toContain(ensure);
+    expect(region).toContain(require);
+  });
+
+  test("R15 RED (Codex r2, source pin): the lease is created relative to the validated directory cwd", () => {
+    // Same reason as R14: no injection point between validation and create. The pin proves the create
+    // runs after cd -P into the directory, after a physical-path recheck, and never through the full path.
+    const source = readFileSync(INSTALL, "utf8");
+    const start = source.indexOf('cd -P -- "$RELAY_OWNER_DIR"');
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf('log "created $RELAY_OWNER_LEASE', start);
+    expect(end).toBeGreaterThan(start);
+    const region = source.slice(start, end);
+    expect(region).toContain('require_relay_owner_dir "$(pwd -P)"');
+    expect(region.indexOf('require_relay_owner_dir "$(pwd -P)"')).toBeLessThan(region.indexOf(": >lease"));
+    expect(region).toContain("set -C");
+    expect(source).not.toContain(': >"$RELAY_OWNER_LEASE"');
   });
 });

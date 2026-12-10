@@ -1,0 +1,57 @@
+# secure-opencode-v2-reviewer.service — user unit for the dedicated OpenCode V2 reviewer server (Q178 S2).
+#
+# NOT installed; the S17 owner-review gate (and the S2w projection gate) unlocks installation. This file grants no
+# authority by itself: the OWNER reviews it, installs it by hand and starts it. No repo script installs, enables,
+# reloads or restarts it.
+#
+#   install -m 0644 systemd-user/secure-opencode-v2-reviewer.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now secure-opencode-v2-reviewer.service   # OWNER action, after the gates
+#
+# Prerequisites the owner provisions privately (never in this repository):
+#   ~/.local/share/opencode-v2-reviewer/secrets/server-password   mode 0600, exactly 32 raw bytes (the server seed)
+#   <LoadCredential source below>                                 the POOL_PROXY_KEY, mode 0600
+#   ~/.local/share/opencode-v2-reviewer/config/opencode/opencode.json  derived projection, plus its anchor
+#
+# Coexistence: this unit runs ALONGSIDE secure-opencode.service and secure-opencode-v2.service, on its own port 4198.
+# It therefore declares no Conflicts= and no Before=/After= that would order it against them; the only mutual
+# exclusion is the launcher's own pre-bind port probe.
+#
+# Trust boundary: this is process confinement and credential separation under a SAME-USER owner. It is not OS
+# isolation against that owner, another same-user process, or a compromised trusted plugin. Enforcement is the
+# launcher's refusals, the in-process isolation hook and the nono grants.
+
+[Unit]
+Description=Dedicated OpenCode V2 reviewer server (Q178 isolated reviewer)
+Documentation=file:///home/james/agent-sandbox-integration/docs/operations.md
+# Start-limit directives belong in the Unit section: declared in the Service section, systemd warns and ignores them.
+StartLimitBurst=3
+StartLimitIntervalSec=300
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/james/.local/share/opencode-v2-reviewer/control
+ExecStart=/home/james/agent-sandbox-integration/scripts/start-secure-opencode-v2-reviewer
+# A bounded restart: a reviewer that cannot arm must not loop forever against a broken projection.
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Pinned non-debug log level (Opus 8): INFO, never a verbose level, so no prompt, answer, tool body or secret
+# reaches a log line.
+Environment=OPENCODE_LOG_LEVEL=INFO
+# The POOL_PROXY_KEY comes from the owner-private credential source. It sits outside EVERY main nono/OpenCode read
+# grant (Opus 9): not under ~/.config/opencode, not under ~/.local/share/opencode-v2 and not under the reviewer root
+# that main-side grants name. Its exact location is an owner proof (H); this path is the proposed one. The launcher
+# reads it from $CREDENTIALS_DIRECTORY when systemd provides it (systemd owns that directory's modes, so the
+# launcher's owner/mode gate applies only to the owner-provisioned file fallback).
+LoadCredential=pool-proxy-key:/home/james/.q178-reviewer-credentials/pool-proxy-key
+# The same path as the LoadCredential source: the launcher refuses it when any sandbox grant covers it.
+Environment=Q178_REVIEWER_CREDENTIAL_FILE=/home/james/.q178-reviewer-credentials/pool-proxy-key
+# No inline secrets and no EnvironmentFile: the server password is read from its 0600 file INSIDE the sandbox by the
+# launcher's wrapper, and the pool key is read from the credential above. Neither is ever placed on a command line,
+# in a parent environment or in the journal.
+
+[Install]
+WantedBy=default.target

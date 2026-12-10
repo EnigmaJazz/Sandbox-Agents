@@ -1,37 +1,499 @@
 #!/usr/bin/env bash
 #
-# rollback-v2 - reverse scripts/install-user-files-v2 (docs/recovery.md). Default is --dry-run; --apply removes.
-# Only files that still match the repo copy are removed, so a hand-edited file is never deleted. V2 data, config and
-# the password file are left alone; the V1 tree is never touched. Backups (*.bak-*) are left in place.
+# rollback-v2 - reverse scripts/install-user-files-v2 (docs/recovery.md; Q178 S2). Default is --dry-run; --apply acts.
+#
+# S2a-1 fix r3-6b: a reviewer --apply takes the SAME canonical, non-blocking operation lock the installer and the launcher
+# share, BEFORE the journal is read, and refuses while a start/install/serving generation holds it. `--list-plan` and the
+# default dry-run stay lock-free and read-only; this script never stops or waits for anything.
+#
+# ONE code path for both roots: the journal's first column selects the root, so `--mode reviewer` reverses exactly the
+# reviewer-managed bytes and `--mode main` the main ones. For EVERY journal entry:
+#   * the destination is first intersected with the INSTALLER'S OWN side-effect-free per-mode plan
+#     (`install-user-files-v2 --mode <mode> --list-plan`). A journal path that is not exactly one of those destinations
+#     is refused, even when it sits under a declared tree and even when its digest matches: a matching hash never makes
+#     a path managed, and a shared directory (the nono profiles root) contains destinations of BOTH modes.
+#   * the destination and every component of it must be canonical real entries (no symlinked ancestor, no alias).
+#   * a live file whose bytes still equal the JOURNAL digest is restored from the EXACT recorded backup of that entry,
+#     and only when that backup is the recorded, canonical, owner-controlled location for this mode:
+#       - main: the install-created SIBLING of the same destination (install-shaped name);
+#       - reviewer: the dedicated owner-private NON-discovery store `<reviewer root>/backups/` (never `plugins/`),
+#         with the destination-digest prefix that binds that file to this one destination.
+#     In reviewer mode an EXISTING `<reviewer root>/backups/` store is revalidated (canonical, symlink-free, real,
+#     owner-owned, no group/other permission bits) BEFORE any recovery; an unsafe store refuses recovery entirely.
+#     The backup's bytes must ALSO still match the separate creation digest journaled beside it. When the entry
+#     recorded no backup the managed file is removed.
+#   * a live file that differs from the journal digest is reported as drift and left alone; an invalid, symlinked,
+#     foreign, group/other-writable, altered or missing backup leaves the managed file unchanged. A row that records a
+#     backup path but no backup digest has no restore provenance, so it never restores either.
+#   * legacy 3-column main rows (written before the root/backup columns existed) are removal-only: the destination must
+#     still be in the plan and match the journaled digest, and no backup is ever guessed for them.
+# Only destinations named by a journal entry for the selected root are ever touched. There is no repo-copy fallback -
+# a file with no journal entry is simply not ours. V2/reviewer data, auth, DBs, private secrets, backups and the V1 tree
+# are never touched, and this script never invokes systemctl.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$SCRIPT_DIR/secure-launcher-v2.conf"
 
+MODE="main"
 APPLY=0
-case "${1:-}" in
-  --apply) APPLY=1 ;;
-  --dry-run|"") ;;
-  *) echo "usage: $0 [--dry-run|--apply]" >&2; exit 2 ;;
+LIST_PLAN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode=*) MODE="${1#*=}"; shift ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --apply) APPLY=1; shift ;;
+    --list-plan) LIST_PLAN=1; shift ;;
+    --dry-run) shift ;;
+    *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply]" >&2; exit 2 ;;
+  esac
+done
+case "$MODE" in
+  main|reviewer) ;;
+  *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply]" >&2; exit 2 ;;
 esac
+
+if [[ "$MODE" == "main" ]]; then
+  # shellcheck source=scripts/secure-launcher-v2.conf
+  source "$SCRIPT_DIR/secure-launcher-v2.conf"
+else
+  # shellcheck source=scripts/secure-launcher-v2-reviewer.conf
+  source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf"
+fi
+
+STATE_DIR="${BROKER_STATE_DIR:-$HOME/.local/state/opencode-sandbox}"
+JOURNAL="$STATE_DIR/install-journal-v2.tsv"
+REVIEWER_BACKUP_DIR=""
+if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
 
 log() { echo "[rollback-v2] $*"; }
 
-remove_if_ours() { # <repo-relative src> <dest>
-  local src="$REPO_ROOT/$1" dest="$2"
-  if [[ -f "$dest" && ! -L "$dest" ]] && cmp -s "$src" "$dest"; then
-    if [[ "$APPLY" == "1" ]]; then rm -f "$dest"; log "removed $dest"; else log "would remove $dest (matches repo copy)"; fi
+# S2a-1 fix r3-6b: reviewer recovery REPLACES/REMOVES the same measured inputs a running generation serves, so `--apply`
+# takes the SAME canonical, non-blocking operation lock the installer and the launcher share, BEFORE the journal is even
+# read. A held lock refuses the whole run and nothing is reversed; this script never stops or waits for anything.
+# `--list-plan` and the default dry-run are read-only planning and stay LOCK-FREE.
+# The lock's identity is verified: path, symlink freedom, every ancestor owner-owned and not group/other writable (r4-2),
+# and a regular owner-owned owner-private lock file. Repairing an unsafe tree is the INSTALLER's job; recovery refuses it.
+acquire_reviewer_operation_lock() {
+  local lock="$V2R_APPLY_LOCK" dir cursor="$HOME" relative part mode owner
+  local -a parts
+  command -v flock >/dev/null 2>&1 || { log "REFUSE: flock is unavailable; the reviewer operation lock cannot be established (fail closed)"; return 1; }
+  [[ "$lock" == /* ]] || { log "REFUSE: the reviewer operation lock must be an absolute path: $lock"; return 1; }
+  dir="$(dirname -- "$lock")"
+  symlink_component "$lock" && { log "REFUSE: the reviewer operation lock is reached through a symlinked path component ($SYMLINK_COMPONENT)"; return 1; }
+  [[ "$dir" == "$HOME"/* ]] || { log "REFUSE: the reviewer operation lock is outside the owner-controlled base $HOME: $dir"; return 1; }
+  relative="${dir#"$HOME"}"
+  IFS=/ read -r -a parts <<<"$relative"
+  # S2a-1 fix r5-2: HOME and then every component are verified BEFORE descending: an EXISTING component is validated, and a
+  # MISSING one is created (explicit 0700) and verified only after its parent passed. The existing prefix always precedes the
+  # missing suffix, so a refused run never creates anything beneath an unvalidated parent.
+  check_lock_ancestor() { # path -> 0 when a real, owner-owned, non-group/other-writable directory
+    local node="$1" node_owner node_mode
+    [[ -d "$node" && ! -L "$node" ]] || { log "REFUSE: the reviewer lock directory is not a real directory: $node"; return 1; }
+    node_owner="$(stat -c '%u' -- "$node" 2>/dev/null)" && node_mode="$(stat -c '%a' -- "$node" 2>/dev/null)" \
+      || { log "REFUSE: could not verify the reviewer lock ancestor $node (fail closed)"; return 1; }
+    [[ "$node_owner" == "$EUID" ]] || { log "REFUSE: the reviewer lock ancestor must be owned by you: $node"; return 1; }
+    [[ "$node_mode" =~ ^[0-7]+$ ]] || { log "REFUSE: the reviewer lock ancestor $node reported an invalid mode '$node_mode' (fail closed)"; return 1; }
+    (( (8#${node_mode} & 8#022) == 0 )) || { log "REFUSE: the reviewer lock ancestor is group/other writable (mode 0${node_mode}): $node; make it owner-controlled first - this script never changes it"; return 1; }
+  }
+  check_lock_ancestor "$HOME" || return 1
+  cursor="$HOME"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      mkdir -m 0700 -- "$cursor" || { log "REFUSE: could not create the reviewer lock directory $cursor with an explicit mode"; return 1; }
+    fi
+    check_lock_ancestor "$cursor" || return 1
+  done
+  # S2a-1 fix r4-2: the lock's pathname must keep naming the held inode, so every ancestor (HOME down to the lock directory)
+  # must be owner-owned and not group/other writable (checked above, before and after creation); an unsafe one refuses BEFORE the lock opens.
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || { log "REFUSE: the reviewer operation lock is not a regular file: $lock"; return 1; }
+    [[ "$(stat -c '%u' "$lock")" == "$EUID" ]] || { log "REFUSE: the reviewer operation lock must be owned by you: $lock"; return 1; }
+    mode="$(stat -c '%a' "$lock")"
+    (( (8#${mode} & 8#077) == 0 )) || { log "REFUSE: the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this script never changes it"; return 1; }
   else
-    log "skip $dest (not ours, edited or already gone)"
+    ( umask 077; : >"$lock" ) || { log "REFUSE: could not create the reviewer operation lock $lock with an explicit private mode"; return 1; }
+  fi
+  exec {ROLLBACK_LOCK_FD}>>"$lock" || { log "REFUSE: could not open the reviewer operation lock $lock"; return 1; }
+  if ! flock -n "$ROLLBACK_LOCK_FD"; then
+    log "REFUSE: another reviewer operation (an install or a running reviewer generation) holds $lock; refusing to reverse measured inputs (this script never stops anything)"
+    return 1
   fi
 }
 
-for pair in "${V2_PLUGIN_FILES[@]}"; do
-  remove_if_ours "${pair%%|*}" "$V2_PLUGINS_DIR/${pair##*|}"
+# ── Path evidence: a destination is reachable only through real directory entries ─────────────────────────────────────
+SYMLINK_COMPONENT=""
+symlink_component() { # path -> 0 when a component is a symlink (SYMLINK_COMPONENT names it)
+  local target="$1" cursor="" part
+  local -a parts
+  IFS=/ read -r -a parts <<<"$target"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ -L "$cursor" ]]; then
+      SYMLINK_COMPONENT="$cursor"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# R3-1: the SAME store invariant the installer preflights. `mkdir -p -m 0700` protects a newly created store only, so
+# rollback revalidates an EXISTING store before it recovers anything: canonical, symlink-free, a real directory,
+# owner-owned and owner-private (no group/other permission bits). An unsafe store refuses recovery; it is never
+# chmod'ed here.
+require_safe_reviewer_backup_store() { # store
+  local store="$1" mode
+  [[ -e "$store" || -L "$store" ]] || return 0
+  if symlink_component "$store"; then
+    log "REFUSE: the reviewer backup store is reached through a symlinked path component ($SYMLINK_COMPONENT); refusing recovery"
+    return 1
+  fi
+  if [[ ! -d "$store" || -L "$store" ]]; then
+    log "REFUSE: the reviewer backup store exists but is not a real directory ($store); refusing recovery"
+    return 1
+  fi
+  if [[ "$(realpath -m -- "$store")" != "$store" ]]; then
+    log "REFUSE: the reviewer backup store is not canonical ($store); refusing recovery"
+    return 1
+  fi
+  if [[ "$(stat -c '%u' "$store")" != "$EUID" ]]; then
+    log "REFUSE: the reviewer backup store is not owned by you ($store); refusing recovery"
+    return 1
+  fi
+  mode="$(stat -c '%a' "$store")"
+  if (( (8#${mode} & 8#077) != 0 )); then
+    log "REFUSE: the reviewer backup store is not owner-private (mode 0${mode}): $store; set it to 0700 deliberately before recovering - this script never changes your store mode"
+    return 1
+  fi
+  return 0
+}
+
+# ── The installer's exact per-mode plan: the ONLY destination set this script may act on ──────────────────────────────
+PLAN_CANON=()
+derive_plan() {
+  local line dest output
+  if ! output="$(bash "$SCRIPT_DIR/install-user-files-v2" --mode "$MODE" --list-plan 2>/dev/null)"; then
+    log "REFUSE: cannot derive the exact $MODE install plan (install-user-files-v2 --list-plan failed); leaving every journal destination alone"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ "$line" == *"|"* ]] || continue
+    dest="${line#*|}"
+    [[ -n "$dest" ]] || continue
+    PLAN_CANON+=("$(realpath -m -- "$dest")")
+  done <<<"$output"
+  if [[ "${#PLAN_CANON[@]}" -eq 0 ]]; then
+    log "REFUSE: the $MODE install plan is empty; refusing to act on a journal-only destination set"
+    return 1
+  fi
+  return 0
+}
+
+in_plan() { # canonical destination
+  local want="$1" planned
+  for planned in "${PLAN_CANON[@]}"; do
+    [[ "$planned" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+# ── Journal parsing: one pass, last row wins, 3-column legacy rows are main-only removal records ──────────────────────
+# S2a-1 fix r3-6b: an APPLY in reviewer mode takes the shared operation lock BEFORE the journal (or anything else) is
+# read. Planning (`--list-plan`) and the default dry-run stay lock-free and read-only.
+if [[ "$MODE" == "reviewer" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  acquire_reviewer_operation_lock || exit 3
+fi
+declare -A ENTRY_SCHEMA=()
+declare -A ENTRY_DIGEST=()
+declare -A ENTRY_BACKUP=()
+declare -A ENTRY_BACKUP_DIGEST=()
+declare -A SEEN=()
+DESTINATIONS=()
+# Integrated review C: a journal that exists must be a readable regular file. A FIFO, device, directory or symlink would
+# block or mislead the read, and an unreadable journal must not look like "nothing to reverse".
+if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
+  if [[ -L "$JOURNAL" || ! -f "$JOURNAL" ]]; then
+    log "error: the install journal is not a regular file: $JOURNAL; nothing was changed" >&2
+    exit 1
+  fi
+  if [[ ! -r "$JOURNAL" ]]; then
+    log "error: the install journal cannot be read: $JOURNAL; nothing was changed" >&2
+    exit 1
+  fi
+fi
+if [[ -f "$JOURNAL" ]]; then
+  while IFS= read -r _line; do
+    [[ -n "$_line" ]] || continue
+    IFS=$'\t' read -r -a _fields <<<"$_line"
+    _dest=""
+    _digest=""
+    _backup="-"
+    _backup_digest=""
+    _schema=""
+    case "${#_fields[@]}" in
+      3)
+        # HEAD (e4374013) wrote `install <dest> <sha256>`: no root and no backup column. Those rows predate the
+        # reviewer root, so they are MAIN rows, and they can only ever remove - never restore - a managed file.
+        [[ "${_fields[0]}" == "install" ]] || continue
+        [[ "$MODE" == "main" ]] || continue
+        _dest="${_fields[1]}"
+        _digest="${_fields[2]}"
+        _schema="legacy"
+        ;;
+      5)
+        # The intermediate root/backup schema: a backup may be named but its bytes were never bound at creation.
+        [[ "${_fields[0]}" == "install" ]] || continue
+        [[ "${_fields[1]}" == "$MODE" ]] || continue
+        _dest="${_fields[2]}"
+        _digest="${_fields[3]}"
+        _backup="${_fields[4]:--}"
+        _schema="current"
+        ;;
+      6)
+        [[ "${_fields[0]}" == "install" ]] || continue
+        [[ "${_fields[1]}" == "$MODE" ]] || continue
+        _dest="${_fields[2]}"
+        _digest="${_fields[3]}"
+        _backup="${_fields[4]:--}"
+        _backup_digest="${_fields[5]:--}"
+        _schema="current"
+        ;;
+      *)
+        # A torn or unknown row is never guessed at.
+        continue
+        ;;
+    esac
+    [[ -n "$_dest" && -n "$_digest" ]] || continue
+    ENTRY_SCHEMA["$_dest"]="$_schema"
+    ENTRY_DIGEST["$_dest"]="$_digest"
+    ENTRY_BACKUP["$_dest"]="$_backup"
+    ENTRY_BACKUP_DIGEST["$_dest"]="$_backup_digest"
+    if [[ -z "${SEEN[$_dest]:-}" ]]; then
+      SEEN["$_dest"]=1
+      DESTINATIONS+=("$_dest")
+    fi
+  done <"$JOURNAL"
+fi
+
+if [[ "$LIST_PLAN" == "1" ]]; then
+  for dest in "${DESTINATIONS[@]}"; do printf '%s\n' "$dest"; done
+  exit 0
+fi
+
+if [[ "${#DESTINATIONS[@]}" -eq 0 ]]; then
+  log "nothing to reverse for $MODE: no journal entry names it"
+  if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was removed."; fi
+  exit 0
+fi
+
+# Intersect with the installer's plan BEFORE any hashing or acting. A failure here is fail-closed: without the exact
+# per-mode plan there is no safe destination set, so nothing is touched.
+derive_plan || exit 1
+
+# R3-1: revalidate the SAME reviewer store invariant before any recovery (an unsafe store refuses recovery).
+if [[ "$MODE" == "reviewer" ]]; then
+  require_safe_reviewer_backup_store "$REVIEWER_BACKUP_DIR" || exit 1
+fi
+
+# ── A recorded backup is accepted only at the canonical, owner-controlled location for THIS mode, with matching bytes ──
+valid_recorded_backup() { # dest backup expected-backup-digest -> 0 when provenance holds
+  local dest="$1" backup="$2" expected_digest="$3" dest_dir backup_dir dest_base backup_base mode binding actual
+  if symlink_component "$backup"; then
+    log "REFUSE $dest: the recorded backup is reached through a symlinked path component ($SYMLINK_COMPONENT); leaving the installed file in place"
+    return 1
+  fi
+  if [[ ! -f "$backup" || -L "$backup" ]]; then
+    log "DRIFT $dest: the recorded backup is not a regular non-symlinked file ($backup); leaving the installed file in place"
+    return 1
+  fi
+  # The recorded path must be its own canonical spelling, so an alias cannot stand in for the reviewed backup location.
+  if [[ "$(realpath -m -- "$backup")" != "$backup" ]]; then
+    log "REFUSE $dest: the recorded backup path is not canonical ($backup); leaving the installed file in place"
+    return 1
+  fi
+  dest_dir="$(realpath -m -- "$(dirname -- "$dest")")"
+  backup_dir="$(realpath -m -- "$(dirname -- "$backup")")"
+  dest_base="$(basename -- "$dest")"
+  backup_base="$(basename -- "$backup")"
+  if [[ "$MODE" == "reviewer" ]]; then
+    # R3-1: the reviewer backup store is dedicated, owner-private and OUTSIDE the discovered plugin tree. The name binds
+    # the destination digest so a qualifying backup of another destination can never be substituted.
+    local store_canon
+    store_canon="$(realpath -m -- "$REVIEWER_BACKUP_DIR")"
+    if [[ "$backup_dir" != "$store_canon" ]]; then
+      log "REFUSE $dest: the recorded backup is not in the dedicated reviewer backup store ($backup); leaving the installed file in place"
+      return 1
+    fi
+    binding="$(printf '%s' "$dest" | sha256sum)"
+    binding="${binding%% *}"
+    if [[ ! "$backup_base" =~ ^"$binding"\."$dest_base"\.bak-[0-9]{8}T[0-9]{6}\.[0-9]+Z-[0-9]+$ ]]; then
+      log "REFUSE $dest: the recorded backup name is not bound to this destination ($backup); leaving the installed file in place"
+      return 1
+    fi
+  else
+    if [[ "$dest_dir" != "$backup_dir" ]]; then
+      log "REFUSE $dest: the recorded backup is not a SIBLING of the destination ($backup); leaving the installed file in place"
+      return 1
+    fi
+    # The installer names a main backup `<dest-basename>.bak-<UTC timestamp>.<nanoseconds>Z-<pid>`.
+    if [[ ! "$backup_base" =~ ^"$dest_base"\.bak-[0-9]{8}T[0-9]{6}\.[0-9]+Z-[0-9]+$ ]]; then
+      log "REFUSE $dest: the recorded backup name is not the install-created sibling form ($backup); leaving the installed file in place"
+      return 1
+    fi
+  fi
+  if [[ "$(stat -c '%u' "$backup")" != "$EUID" ]]; then
+    log "REFUSE $dest: the recorded backup is not owned by you ($backup); leaving the installed file in place"
+    return 1
+  fi
+  mode="$(stat -c '%a' "$backup")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "REFUSE $dest: the recorded backup is group/other writable (mode 0${mode}): $backup; leaving the installed file in place"
+    return 1
+  fi
+  if [[ "$(realpath -m -- "$backup")" == "$(realpath -m -- "$dest")" ]]; then
+    log "REFUSE $dest: the recorded backup resolves to the destination itself ($backup); leaving the installed file in place"
+    return 1
+  fi
+  # C3-1: the backup's BYTES are bound to the install operation, not merely its path and mode.
+  if [[ -z "$expected_digest" || "$expected_digest" == "-" ]]; then
+    log "REFUSE $dest: the journal records a backup without a creation digest; no restore provenance, leaving the installed file in place"
+    return 1
+  fi
+  if ! actual="$(sha256sum -- "$backup")"; then
+    log "REFUSE $dest: the recorded backup could not be hashed; leaving the installed file in place"
+    return 1
+  fi
+  actual="${actual%% *}"
+  if [[ -z "$actual" || "$actual" != "$expected_digest" ]]; then
+    log "REFUSE $dest: the recorded backup bytes differ from the journaled creation digest; leaving the installed file in place"
+    return 1
+  fi
+  return 0
+}
+
+# S2a-1 fix r3-7(e) / r3-6: the manifest pair is the reviewer's MEASURED launch input, so rollback re-checks the LIVE
+# owner/mode of a manifest destination before touching it. This is an ACTION check, not plan derivation: the installer's
+# `--list-plan` stays derivable when a manifest mode has drifted, and a drifted destination refuses HERE, per
+# destination, while every other journaled destination is still recovered.
+reviewer_manifest_destination() { # canonical dest -> 0 when this is one of the two manifest destinations
+  local dest="$1" want
+  for want in "$V2R_MANIFEST_PATH" "$V2R_MANIFEST_ANCHOR"; do
+    [[ -n "$want" ]] && [[ "$dest" == "$(realpath -m -- "$want")" ]] && return 0
+  done
+  return 1
+}
+
+require_safe_manifest_destination() { # dest label
+  local dest="$1" mode
+  local owner
+  # S2a-1 fix r4-5: both stats must succeed and the mode must be valid octal; otherwise skip ONLY this destination.
+  if ! owner="$(stat -c '%u' -- "$dest" 2>/dev/null)" || ! mode="$(stat -c '%a' -- "$dest" 2>/dev/null)"; then
+    log "REFUSE $dest: could not read the reviewer manifest destination's owner and mode; leaving it in place"
+    return 1
+  fi
+  if [[ "$owner" != "$EUID" ]]; then
+    log "REFUSE $dest: the reviewer manifest destination must be owned by you; leaving it in place"
+    return 1
+  fi
+  if [[ ! "$mode" =~ ^[0-7]+$ ]]; then
+    log "REFUSE $dest: the reviewer manifest destination reported an invalid mode '$mode'; leaving it in place"
+    return 1
+  fi
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "REFUSE $dest: the reviewer manifest destination is group/other writable (mode 0${mode}); leaving it in place - correct its mode deliberately first"
+    return 1
+  fi
+  return 0
+}
+
+reverse_entry() { # dest
+  local dest="$1" canon entry_schema entry_digest entry_backup entry_backup_digest live
+  [[ -n "$dest" ]] || return 0
+  if [[ "$dest" != /* ]]; then
+    log "REFUSE $dest: a journal destination must be absolute; leaving it alone"
+    return 0
+  fi
+  if symlink_component "$dest"; then
+    log "REFUSE $dest: reached through a symlinked path component ($SYMLINK_COMPONENT); leaving it alone"
+    return 0
+  fi
+  canon="$(realpath -m -- "$dest")"
+  if [[ "$canon" != "$dest" ]]; then
+    log "REFUSE $dest: the destination is not canonical ($canon); leaving it alone"
+    return 0
+  fi
+  if ! in_plan "$canon"; then
+    log "REFUSE $dest: not a destination of the exact $MODE install plan; leaving it alone"
+    return 0
+  fi
+  entry_schema="${ENTRY_SCHEMA[$dest]:-}"
+  if [[ -z "$entry_schema" ]]; then
+    log "skip $dest (no journal entry for $MODE; never a repo-copy guess)"
+    return 0
+  fi
+  entry_digest="${ENTRY_DIGEST[$dest]}"
+  entry_backup="${ENTRY_BACKUP[$dest]}"
+  entry_backup_digest="${ENTRY_BACKUP_DIGEST[$dest]:-}"
+  if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+    log "skip $dest (already gone)"
+    return 0
+  fi
+  if [[ -L "$dest" || ! -f "$dest" ]]; then
+    log "DRIFT $dest: not a regular managed file; leaving it alone"
+    return 0
+  fi
+  # Integrated review C: a restore writes through the destination inode, so an unmanaged hard-link alias would change too.
+  if [[ "$(stat -c %h -- "$dest" 2>/dev/null || echo 0)" != "1" ]]; then
+    log "REFUSE $dest: the managed file has another hard link (or its link count is unknown); leaving it alone"
+    return 0
+  fi
+  if ! live="$(sha256sum -- "$dest")"; then
+    log "REFUSE $dest: the live file could not be hashed; leaving it alone"
+    return 0
+  fi
+  live="${live%% *}"
+  if [[ -z "$live" ]]; then
+    log "REFUSE $dest: hashing produced no digest; leaving it alone"
+    return 0
+  fi
+  if [[ "$live" != "$entry_digest" ]]; then
+    log "DRIFT $dest: live bytes differ from the install journal digest; edited file left in place"
+    return 0
+  fi
+  if [[ "$MODE" == "reviewer" ]] && reviewer_manifest_destination "$canon"; then
+    require_safe_manifest_destination "$dest" || return 0
+  fi
+  if [[ "$entry_schema" == "legacy" ]]; then
+    # Legacy rows carry no backup column: removal only. A backup is NEVER guessed for them.
+    log "legacy 3-column main row for $dest: removal only (no backup was ever recorded)"
+    if [[ "$APPLY" == "1" ]]; then
+      rm -f -- "$dest"
+      log "removed $dest (legacy row recorded no backup)"
+    else
+      log "would remove $dest (legacy row recorded no backup)"
+    fi
+    return 0
+  fi
+  if [[ "$entry_backup" == "-" || -z "$entry_backup" ]]; then
+    if [[ "$APPLY" == "1" ]]; then rm -f -- "$dest"; log "removed $dest (no backup was recorded at install)"; else log "would remove $dest (no backup was recorded at install)"; fi
+    return 0
+  fi
+  valid_recorded_backup "$dest" "$entry_backup" "$entry_backup_digest" || return 0
+  if [[ "$APPLY" == "1" ]]; then
+    cp -p -- "$entry_backup" "$dest"
+    log "restored $dest from its recorded backup $entry_backup"
+  else
+    log "would restore $dest from its recorded backup $entry_backup"
+  fi
+}
+
+# ── Act in journal order. Exact raw destinations are already deduplicated at parse time, and an aliased destination is
+#    refused by reverse_entry (canonical mismatch), so a refused alias can never suppress a later valid canonical row.
+for dest in "${DESTINATIONS[@]}"; do
+  reverse_entry "$dest"
 done
-remove_if_ours "$V2_NONO_PROFILE_SRC" "$V2_NONO_PROFILE_DEST"
-for fragment in "${V2_FRAGMENT_FILES[@]}"; do
-  remove_if_ours "$fragment" "$V2_FRAGMENT_DIR/$(basename "$fragment")"
-done
-if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was removed. Re-run with --apply to remove."; fi
+
+if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was changed. Re-run with --apply to act."; fi

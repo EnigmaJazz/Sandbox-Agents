@@ -77,7 +77,7 @@
       "hidden": true,
       "mode": "subagent",
       "model": "openai/gpt-5.6-luna",
-      "variant": "",
+      "variant": "high",
       "prompt": "Follow only the provider-materialized review prompt. Do not inspect the live worktree, delegate, or edit anything.",
       "tools": { "*": false, "bash": false, "edit": false, "read": false, "task": false, "write": false },
       "permission": {

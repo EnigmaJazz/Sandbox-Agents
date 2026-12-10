@@ -198,6 +198,18 @@ const concurrencyRefused = (reason: string) =>
   new RelayRefusal("reviewer_relay_concurrency_refused", reason);
 const taskRefused = (reason: string) => new RelayRefusal("reviewer_relay_task_refused", reason);
 
+/**
+ * Q178 S3b-1 closed gate. The dedicated reviewer dispatch has no ownership gate yet, so both V2
+ * hooks refuse every `asi-review-*` Task before any relay work. This code is disjoint from the
+ * `reviewer_relay_*` family: `reviewer_unavailable` stays reserved for transport, network or
+ * server loss, and the V1 refusal mapping is unchanged.
+ */
+export const CLOSED_REFUSAL_CODES: readonly string[] = ["local_reviewer_refused"];
+
+/** The typed closed-gate refusal. Exported so the V2 hooks throw exactly one shape. */
+export const localReviewerRefused = (reason: string): RelayRefusal =>
+  new RelayRefusal("local_reviewer_refused", reason);
+
 // ---------------------------------------------------------------------------
 // Canonical allowlisted root resolution
 // ---------------------------------------------------------------------------

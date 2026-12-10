@@ -1,0 +1,222 @@
+{
+  "kind": "q178-warmup-wire/v1",
+  "note": "Every `measured` section holds the values the owner probe RECORDED (S0e-w, results-20261202T160021Z), including the probe's own stub model `q178stub/stub-model` with variant `medium`. Everything the launcher tests substitute or reduce is in an `adaptations` list, labelled ADAPTATION. The `high` overlay and the ABSENT overlay are separate sections and are NOT measured responses.",
+  "pin": {
+    "opencodeVersion": "2.3.2",
+    "binarySha256": "e6543f6e5c39c40971ba38afd1819ac852c29ac735b5a89065d3d148d47f27ad",
+    "note": "The full SHA-256 is recorded in the probe's pin.json (`results-20261202T160021Z/pin.json`, key `sha256`). The shortened form `e6543f6e...f27ad` appears only in earlier transcripts.",
+    "evidence": "S0e-w pin.json (`opencode v2.3.2`)"
+  },
+  "origin": "http://127.0.0.1:4198",
+  "warmupIdentity": {
+    "agent": "asi-review-risk",
+    "title": "q178-reviewer-warm-up",
+    "marker": "q178-reviewer-warm-up/v1"
+  },
+  "create": {
+    "evidence": "S0e-w b-create-bound-omit-permissions.json",
+    "measured": true,
+    "request": {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "agent": "asi-review-risk",
+        "title": "q178-reviewer-warm-up",
+        "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" },
+        "model": { "providerID": "q178stub", "id": "stub-model", "variant": "medium" },
+        "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }]
+      },
+      "acceptedKeys": ["agent", "title", "location", "model", "permissions"],
+      "omittedKeys": ["parentID"],
+      "permissionListLength": 1
+    },
+    "response": {
+      "status": 200,
+      "idPaths": ["data.id"],
+      "body": {
+        "data": {
+          "id": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "projectID": "ce28711d82fd8b8de0e6db22dc01eba427d06271",
+          "agent": "asi-review-risk",
+          "model": { "id": "stub-model", "providerID": "q178stub", "variant": "medium" },
+          "cost": 0,
+          "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+          "time": { "created": 1796227223159, "updated": 1796227223159 },
+          "title": "q178-reviewer-warm-up",
+          "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+          "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" }
+        }
+      },
+      "idShape": "1..64 [A-Za-z0-9_-]",
+      "note": "The ID exists at data.id ONLY. There is no top-level `id` fallback: an answer without that one path is an ambiguous create and is never retried."
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher tests substitute `/home/owner/.local/share/opencode-v2-reviewer/location` for the probe's temporary location directory.",
+      "ADAPTATION: the launcher tests substitute the configured model `openai/gpt-5.6-sol` for the probe's `q178stub/stub-model`; the variant is the recorded `medium` only in this measured section (the configured value is the `high` overlay).",
+      "ADAPTATION: the launcher test double answers the create with the REDUCED reply `{\"data\":{\"id\":\"ses_warmup-1\"}}`: the launcher reads only `data.id`, so the other recorded keys are not reproduced."
+    ]
+  },
+  "bind": {
+    "evidence": "S0e-w b-get-bound-omit-permissions.json",
+    "measured": true,
+    "request": { "method": "GET", "path": "/api/session/{id}" },
+    "response": {
+      "status": 200,
+      "prePrompt": true,
+      "dataKeys": ["agent", "cost", "id", "location", "model", "permissions", "projectID", "time", "title", "tokens"],
+      "absentKeys": ["parentID"],
+      "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+      "body": {
+        "data": {
+          "id": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "projectID": "ce28711d82fd8b8de0e6db22dc01eba427d06271",
+          "agent": "asi-review-risk",
+          "model": { "id": "stub-model", "providerID": "q178stub", "variant": "medium" },
+          "cost": 0,
+          "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+          "time": { "created": 1796227223159, "updated": 1796227223159 },
+          "title": "q178-reviewer-warm-up",
+          "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+          "location": { "directory": "/tmp/q178-w-probe.Ca4sP6/location" }
+        }
+      },
+      "note": "This is the PRE-PROMPT form. The recorded post-prompt GET adds `outcome` and `time.busy/idle` (c-read-01.json), so any other key set is an unmeasured shape and refuses rather than being guessed at."
+    },
+    "savedSession": {
+      "evidence": "S0e-w b-get-bound-omit-permissions.json",
+      "measured": true,
+      "variant": "medium",
+      "parentKeyPresent": false
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher test double echoes the identity the launcher sent (configured model, test location, `proj_warmup`, zero timestamps, empty `tokens`) instead of the recorded probe values; the ten-key set, the absent `parentID` and the one-element deny list are the recorded shape."
+    ]
+  },
+  "prompt": {
+    "evidence": "S0e-w c-prompt.json",
+    "measured": true,
+    "request": {
+      "method": "POST",
+      "path": "/api/session/{id}/prompt",
+      "body": { "text": "q178-reviewer-warm-up/v1" },
+      "note": "EXACTLY one prompt, one text field. The marker is the configured literal; an admission never permits a second prompt."
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "data": {
+          "id": "msg_2377c4ead0010IA6hlkYe8vdGV",
+          "sessionID": "ses_dc883b18affeL5Y1CprHcyDkwQ",
+          "time": { "created": 1796227223493 },
+          "type": "user",
+          "payload": { "text": "q178-reviewer-warm-up/v1" },
+          "delivery": "steer"
+        }
+      },
+      "requiredFields": ["data.id", "data.sessionID", "data.type", "data.payload.text"],
+      "typeValue": "user",
+      "note": "This is an ADMISSION only: it proves the prompt was accepted, NOT that the reviewer stopped. It is never stop evidence, never a publication trigger and never a reason to skip the readback. The old launcher's 500 stop check is removed because it would refuse this measured 200."
+    },
+    "adaptations": [
+      "ADAPTATION: the launcher test double uses a reduced session id (`ses_warmup-1`) and a reduced message id (`msg_warmup-1`) while keeping the recorded field set and status."
+    ]
+  },
+  "variantOverlays": {
+    "note": "NEITHER section below is a measured warm-up response. They are recorded CONFIGURATION and synthetic POLICY respectively, kept in their own labelled sections so no consumer can mistake an overlay for probe evidence.",
+    "configuredHigh": {
+      "measured": false,
+      "kind": "configuration-overlay",
+      "source": "scripts/secure-launcher-v2-reviewer.conf:136 V2R_WARMUP_VARIANT=\"high\"",
+      "model": { "id": "gpt-5.6-sol", "providerID": "openai", "variant": "high" },
+      "note": "The active warm-up configuration. The probe's recorded value is `medium`; this overlay is what the launcher SENDS, and the bind must echo it because it follows the configured binding."
+    },
+    "absentVariant": {
+      "measured": false,
+      "kind": "synthetic-policy-overlay",
+      "model": { "id": "gpt-5.6-sol", "providerID": "openai" },
+      "note": "SYNTHETIC. No probe recorded a variant-less binding. When a binding declares no variant the launcher omits the key entirely (never `null`, empty or `default`), and the bind requires its ABSENCE — this is policy, not measurement."
+    }
+  },
+  "absence": {
+    "evidence": "S0e-w e-get-never-created.json, d-unknown-session-get.json",
+    "measured": true,
+    "status": 404,
+    "body": {
+      "_tag": "SessionNotFoundError",
+      "sessionID": "ses_00000000000000000000000000",
+      "message": "Session not found: ses_00000000000000000000000000"
+    }
+  },
+  "delete": {
+    "evidence": "S0e-w q178-s0e-w-probe/results-20261202T160021Z/e-delete.json",
+    "measured": true,
+    "request": { "method": "DELETE", "path": "/api/session/{id}" },
+    "response": { "status": 204, "bodyBytesRead": 0, "recordedHeadersSaved": ["Content-Type", "Location"] },
+    "note": "The recorder saved only Content-Type and Location; the 204 and the zero-byte read ARE recorded. Zero body bytes and NO positive Content-Length are the plan's acceptance RULE, not probe evidence."
+  },
+  "message": {
+    "evidence": "S0e-w2 q178-s0e-w2-probe/results-20261202T171459Z (w21-summary.json and the recorded bodies). Every value in `measured` below is RECORDED, not inferred.",
+    "measured": true,
+    "request": {
+      "method": "GET",
+      "path": "/api/session/{id}/message",
+      "query": "?limit=3",
+      "cursorSent": false,
+      "policy": true,
+      "measured": false,
+      "kind": "policy-overlay",
+      "note": "POLICY, not a recorded request: PLAN r5 chooses ?limit=3 because the default page is capped at 50 of 60 and `limit` is exact for small values. Cursor keys `previous`/`next` are recorded; the recorded body carries a cursor, which the driver deliberately never reads."
+    },
+    "paging": { "defaultPage": 50, "total": 60, "limitExact": { "1": 1, "2": 2, "100": 60 }, "cursorKeys": ["previous", "next"], "pendingShapes": [[], ["user"], ["idle", "user"]] },
+    "pendingEmpty": {
+      "bytes": 50,
+      "body": { "data": [], "cursor": { "previous": null, "next": null } }
+    },
+    "pendingUser": {
+      "bytes": 367,
+      "body": {
+        "data": [{ "id": "msg_237c0a63e001mNW6R2rlp23SOz", "time": { "created": 1796231702081 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }],
+        "cursor": { "previous": "eyJpZCI6Im1zZ18yMzdjMGE2M2UwMDFtTlc2UjJybHAyM1NPeiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0", "next": "eyJpZCI6Im1zZ18yMzdjMGE2M2UwMDFtTlc2UjJybHAyM1NPeiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ" }
+      }
+    },
+    "terminal": {
+      "bytes": 557,
+      "note": "Newest idle record FIRST, then the prompt's user record. The second recorded page correlates the user id with the admission id below.",
+      "body": {
+        "data": [
+          { "id": "msg_237c0a5e000120at481X1nQRsE", "time": { "created": 1796231701984 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } },
+          { "id": "msg_237c0a5d7001y9wAVlKvj0qQCD", "time": { "created": 1796231701978 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }
+        ],
+        "cursor": { "previous": "eyJpZCI6Im1zZ18yMzdjMGE1ZTAwMDEyMGF0NDgxWDFuUVJzRSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0", "next": "eyJpZCI6Im1zZ18yMzdjMGE1ZDcwMDF5OXdBVmxLdmowcVFDRCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ" }
+      },
+      "correlatedExample": {
+        "data": [
+          { "id": "msg_237c0aa2f001VjdMDZp3tILUAy", "time": { "created": 1796231703087 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } },
+          { "id": "msg_237c0a63e001mNW6R2rlp23SOz", "time": { "created": 1796231702081 }, "text": "q178-reviewer-warm-up/v1", "type": "user" }
+        ]
+      }
+    },
+    "admission": {
+      "evidence": "S0e-w2 w22-delay1s-prompt.json (the earlier c-prompt.json reference was incorrect)",
+      "capture": "w22-delay1s-prompt.json",
+      "body": { "id": "msg_237c0a63e001mNW6R2rlp23SOz", "sessionID": "ses_dc83f59c5ffe1RyZptI6ZH9dx0", "time": { "created": 1796231702078 }, "type": "user", "payload": { "text": "q178-reviewer-warm-up/v1" }, "delivery": "steer" }
+    },
+    "refusalRecord": {
+      "evidence": "Owner decision B1 (S0e-w terminal record)",
+      "note": "The recorded terminal idle record IS the stop/refusal record: outcome failed, error.type unknown, message the warm-up stop literal. A wrong field is a NAMED DRIVER refusal (one readback, no DELETE), never a new invented wire error body.",
+      "body": { "id": "msg_237c0a5e000120at481X1nQRsE", "time": { "created": 1796231701984 }, "type": "idle", "outcome": "failed", "error": { "type": "unknown", "message": "reviewer isolation stopped: launcher warm-up" } }
+    },
+    "adaptations": [
+      "ADAPTATION: the test double uses `ses_warmup-1` and `msg_warmup-1`, so the terminal user record's id is the harness's prompt-admission id and the idle id is `msg_warmup-2`; the recorded field sets, order and values are preserved.",
+      "ADAPTATION: the test double uses a null cursor object; the recorded cursor tokens are opaque to the driver, which never reads them, so any recorded cursor shape is accepted.",
+      "ADAPTATION: wrong-factor rows change exactly one recorded field (outcome, error.type, error.message, user text or user id) and assert a named driver refusal; no new wire error body is invented."
+    ]
+  },
+  "negativeBaseBody": {
+    "evidence": "S0e-w b-create-v4-launcher-exact.json, b-get-v4-launcher-exact.json",
+    "measured": true,
+    "requestSends": { "parentID": null, "permission": { "*": "deny" } },
+    "savedSession": { "permissionsKeyPresent": false, "parentKeyPresent": false },
+    "note": "The previous launcher body still answers 200, but the saved session carries NEITHER key: the request shape and the persisted shape disagree, which is the B4 defect this slice corrects."
+  }
+}

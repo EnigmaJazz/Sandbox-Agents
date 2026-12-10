@@ -1,0 +1,77 @@
+{
+  "meta": {
+    "name": "opencode-v2-reviewer-secure",
+    "version": "0.5.0",
+    "description": "Dedicated OpenCode V2 REVIEWER server for Q178 (spec q178-option3 spec r5/r6 section S2). Own root, XDG roots, binary probe and port 4198; the six asi-review-* identities run here with the isolation plugin, never on the main instance. Grants ONLY the reviewer writable storage, state, cache and location directories plus the ONE writable readiness namespace (readiness-staging), the read-only projected config and plugin bytes, the READ-ONLY published readiness directory, and the pinned binary. The control directory, which holds the measured manifest copy, is READ-ONLY. The only reviewer-writable trees are the four stores and the staging readiness directory; readiness/ is readable but NOT writable, and readiness-commit/ is the launcher-only commit namespace granted in no form at all. The operation lock is held outside the sandbox and its state directory is denied. Its single secret read is ONE exact-file grant (read_file) for the server password, which a bootstrap reads inside; the secrets DIRECTORY is never granted, so nothing else under it is reachable. The POOL_PROXY_KEY is granted in no form at all: the credential DIRECTORY is denied and the launcher reads the key outside the sandbox, delivering it on a here-string. Deliberately NOT a copy of the main profile: no project root, no main data/state/cache/config, no Magic Context store, no broker socket, no .git, no ambient ~/.claude or ~/.agents, and no ambient $TMPDIR (the launcher scopes TMPDIR and SQLITE_TMPDIR into the reviewer data root instead). Network is limited to the ENUMERATED provider/model hosts (the Gemini endpoint, opencode.ai and models.opencode.ai) and the fixed loopback proxy's PORT 8788; a Google-wide wildcard is deliberately absent because it reaches far more than the required endpoints. The pinned nono (v0.73.0) exposes no destination-scoped port or address rule, so open_port=8788 is a bare port allowance, not a loopback-only restriction; proving and limiting that route is an OWNER activation gate (H), not something this static profile can express. The server listens only on 4198. This is process confinement under a SAME-USER owner, not OS isolation against that owner or another same-user process. NOT INSTALLED - delivery is manual (S17); the owner reviews and installs these bytes.",
+    "author": "agentic-sandbox-integration"
+  },
+  "extends": "default",
+  "groups": {
+    "include": [
+      "node_runtime",
+      "bun_runtime"
+    ]
+  },
+  "workdir": {
+    "access": "read"
+  },
+  "filesystem": {
+    "allow": [
+      "$HOME/.local/share/opencode-v2-reviewer/data",
+      "$HOME/.local/share/opencode-v2-reviewer/state",
+      "$HOME/.local/share/opencode-v2-reviewer/cache",
+      "$HOME/.local/share/opencode-v2-reviewer/location",
+      "$HOME/.local/share/opencode-v2-reviewer/readiness-staging"
+    ],
+    "allow_file": [],
+    "read": [
+      "$HOME/.local/share/opencode-v2-reviewer/control",
+      "$HOME/.local/share/opencode-v2-reviewer/config",
+      "$HOME/.local/share/opencode-v2-reviewer/readiness",
+      "$HOME/.local/share/opencode-v2/prefix"
+    ],
+    "read_file": [
+      "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password"
+    ],
+    "deny": [
+      "$HOME/.local/share/opencode-v2-reviewer/credential",
+      "$HOME/.local/share/opencode-v2/data",
+      "$HOME/.local/share/opencode-v2/state",
+      "$HOME/.local/share/opencode-v2/cache",
+      "$HOME/.local/share/opencode-v2/config",
+      "$HOME/.local/state/opencode-sandbox",
+      "$HOME/.config/opencode",
+      "$HOME/.opencode",
+      "$HOME/.claude",
+      "$HOME/.agents",
+      "$HOME/.ssh",
+      "$HOME/.aws",
+      "$HOME/.kube",
+      "$HOME/.gnupg",
+      "$HOME/.config/gcloud",
+      "$HOME/.config/gh"
+    ]
+  },
+  "network": {
+    "allow_domain": [
+      "generativelanguage.googleapis.com",
+      "opencode.ai",
+      "models.opencode.ai"
+    ],
+    "open_port": [
+      4198,
+      8788
+    ],
+    "listen_port": [
+      4198
+    ],
+    "no_proxy": [
+      "localhost"
+    ]
+  },
+  "security": {
+    "signal_mode": "isolated",
+    "process_info_mode": "isolated",
+    "capability_elevation": false
+  }
+}

@@ -1,0 +1,518 @@
+/**
+ * Q178 S4-1b-2 RED rows C1-C4 (plan r5 §4.8, §6) and the session HTTP binding. Base 7fff037 lacks runInvocation,
+ * classifyRun, the message parsers and createReviewerSessionHttp, so every row is red for an absent symbol (O1 is red
+ * on the `outcome` key). Wire shapes come from the Tier 2 readback probe on opencode v2.5.1 (fixture
+ * q178-s4-readback-wire-v1.json; stub provider, zero real model calls). Production still passes UNAVAILABLE_SWEEP.
+ */
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const own = () => import("../../opencode/plugins-v2/lib/reviewer-ownership.ts");
+const client = () => import("../../opencode/plugins-v2/lib/reviewer-server-client.ts");
+const WIRE = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/q178-s4-readback-wire-v1.json"), "utf8"));
+const LOC = WIRE.createdLocation as string;
+const MODEL = { providerID: "q178stub", id: "stub-model", variant: "medium" };
+const AGENT = "asi-review-risk";
+const GEN = "a".repeat(32), INV = "c".repeat(32);
+const SID = "ses_" + "1".repeat(26);
+const TEXT = "q178 readback probe: plain reply";
+const msgCursor = (id: string) => Buffer.from(JSON.stringify({ id, order: "desc", direction: "next" })).toString("base64url");
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+/** Raw message records (newest first) for one run, from the fixture, re-keyed to TEXT. */
+function okRecords(source = WIRE.messagesOk) {
+  const data = clone(source.data) as Record<string, unknown>[];
+  for (const r of data) if (r.type === "user") r.text = TEXT;
+  return data;
+}
+
+type Faults = Partial<Record<"create" | "get" | "prompt" | "wait" | "active" | "interrupt" | "remove" | "messages", (n: number) => unknown>>;
+async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown } = {}) {
+  const c = await client();
+  const m = await own();
+  const calls: string[] = [];
+  const marks: string[] = [];
+  const sent: string[] = [];
+  const counts: Record<string, number> = {};
+  const caps: number[] = [];
+  const model = opts.model ?? MODEL;
+  let session: Record<string, unknown> | null = null;
+  let running = false;
+  let ran = false;
+  let deleted = false;
+  const records = opts.records ?? okRecords();
+  const fault = (k: keyof Faults) => { counts[k] = (counts[k] ?? 0) + 1; return opts.faults?.[k]?.(counts[k]); };
+  const api = {
+    async create(body: Record<string, unknown>) {
+      calls.push(`create:${JSON.stringify(body)}`);
+      const f = fault("create"); if (f !== undefined) return f;
+      // the pinned wire: an explicit null parent persists as an absent key; permissions persist as sent
+      session = { id: SID, agent: body.agent, model: body.model, title: body.title, metadata: body.metadata, location: body.location, permissions: body.permissions, time: { created: 1, updated: 1 } };
+      return { kind: "ok", value: c.parseSessionItem(session) };
+    },
+    async get(id: string) {
+      calls.push(`get:${id}`);
+      const f = fault("get"); if (f !== undefined) return f;
+      if (deleted || session === null) return { kind: "absent" };
+      return { kind: "ok", value: c.parseSessionItem(ran ? { ...session, outcome: "succeeded" } : session) };
+    },
+    async prompt(id: string, text: string) {
+      calls.push(`prompt:${id}`);
+      const f = fault("prompt"); if (f !== undefined) return f;
+      running = true;
+      const userID = records.find((r) => r.type === "user")?.id ?? WIRE.promptAck.body.data.id;
+      return { kind: "ok", value: c.parsePromptAck({ data: { ...clone(WIRE.promptAck.body.data), id: userID, sessionID: id, payload: { text } } }) };
+    },
+    async wait(id: string) {
+      calls.push(`wait:${id}`);
+      const f = fault("wait"); if (f !== undefined) return f;
+      running = false;
+      ran = true;
+      return { kind: "ok", value: null };
+    },
+    async active() {
+      calls.push("active");
+      const f = fault("active"); if (f !== undefined) return f;
+      return { kind: "ok", value: new Set(running ? [SID] : []) };
+    },
+    async interrupt(id: string) { calls.push(`interrupt:${id}`); const f = fault("interrupt"); if (f !== undefined) return f; running = false; return { kind: "ok", value: { interrupted: true } }; },
+    async remove(id: string) { calls.push(`remove:${id}`); const f = fault("remove"); if (f !== undefined) return f; deleted = true; return { kind: "ok", value: null }; },
+    async listPage() { return { kind: "failed" }; },
+    async messages(id: string, limit: number, cursor: string | null, _signal?: AbortSignal, maxBytes?: number) {
+      caps.push(maxBytes ?? -1);
+      calls.push(`messages:${limit}:${cursor === null ? "-" : "c"}`);
+      const f = fault("messages"); if (f !== undefined) return f;
+      const start = cursor === null ? 0 : records.findIndex((r) => msgCursor(r.id as string) === cursor) + 1;
+      const slice = records.slice(start, start + Math.min(limit, opts.pageSize ?? limit));
+      const raw = slice.length === 0 ? { data: [], cursor: { previous: null, next: null } }
+        : { data: slice, cursor: { previous: "p", next: msgCursor(slice[slice.length - 1].id as string) } };
+      const page = c.parseMessagePage(raw);
+      return page === undefined ? { kind: "failed" } : { kind: "ok", value: { ...page, bytes: JSON.stringify(raw).length } };
+    },
+  };
+  const settlement = (opts.settlement as ReturnType<typeof m.createSettlement> | undefined) ?? m.createSettlement();
+  let readinessChecks = 0;
+  const result = await m.runInvocation({
+    api: api as never, agent: AGENT, location: LOC, model, text: TEXT, generation: GEN, invocationID: INV,
+    mark: async (state: string, id?: string) => { await opts.markHook?.(state); marks.push(id === undefined ? state : `${state}:${id}`); calls.push(`mark:${state}`); return state !== opts.markFail; },
+    settlement, sendComplete: (out: string) => { sent.push(out); },
+    readiness: async () => { readinessChecks += 1; calls.push(`readiness:${readinessChecks}`); return opts.readiness?.(readinessChecks) ?? "ok"; },
+    deadlineAt: (opts.now ?? (() => performance.now()))() + (opts.deadlineMs ?? 60_000), signal: opts.signal,
+    ...(opts.now === undefined ? {} : { nowMs: opts.now }),
+  });
+  return { result, calls, marks, sent, counts, caps };
+}
+
+test("C1 RED: one create with the exact body and metadata, bound before prompt, verified against persisted readback", async () => {
+  const h = await harness();
+  const creates = h.calls.filter((x) => x.startsWith("create:"));
+  expect(creates.length).toBe(1);
+  const body = JSON.parse(creates[0].slice(7));
+  expect(Object.keys(body).sort()).toEqual(["agent", "location", "metadata", "model", "parentID", "permissions", "title"]);
+  expect(body.parentID).toBeNull(); // the owner-proved no-parent encoding
+  expect(body.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+  expect(body.model).toEqual(MODEL);
+  expect(Object.keys(body.metadata).sort()).toEqual(["expectedSha256", "invocationID", "relayGeneration", "relayOwner"]);
+  expect(body.metadata.relayOwner).toBe("q178-reviewer-relay/v1");
+  expect(body.metadata.expectedSha256).toBe(new Bun.CryptoHasher("sha256").update(TEXT).digest("hex"));
+  expect(body.metadata).toMatchObject({ relayGeneration: GEN, invocationID: INV });
+  // the server id is recorded in the fence before prompt, and the persisted session is read back before prompt
+  expect(h.calls.indexOf("mark:created")).toBeLessThan(h.calls.indexOf(`prompt:${SID}`));
+  expect(h.calls.indexOf(`get:${SID}`)).toBeLessThan(h.calls.indexOf(`prompt:${SID}`));
+  expect(h.marks.slice(0, 2)).toEqual(["creating", `created:${SID}`]);
+  expect(h.result.settled).toEqual({ kind: "complete" });
+  // variant omitted only when the configuration has none
+  const nov = await harness({ model: { providerID: "q178stub", id: "stub-model" } });
+  expect(Object.keys(JSON.parse(nov.calls.find((x) => x.startsWith("create:"))!.slice(7)).model).sort()).toEqual(["id", "providerID"]);
+});
+
+test("C1 RED (r1 B1, B5): a failed ownership proof sends no prompt and mutates nothing; the fence stays", async () => {
+  const c = await client();
+  const persisted = (patch: Record<string, unknown>) => ({ kind: "ok", value: c.parseSessionItem({ ...WIRE.getBoundOk.data, id: SID, title: "q178-reviewer-relay", ...patch }) });
+  for (const patch of [{ agent: "build" }, { permissions: [] }, { permissions: [{ action: "*", resource: "*", effect: "allow" }] }, { parentID: "ses_" + "2".repeat(26) }]) {
+    const h = await harness({ faults: { get: (n) => (n === 1 ? persisted(patch) : undefined) } });
+    expect(h.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "readback_invalid" });
+    expect(h.calls.some((x) => x.startsWith("prompt:") || x.startsWith("remove:") || x.startsWith("interrupt:"))).toBe(false);
+    expect(h.marks).toEqual(["creating", `created:${SID}`]);
+    expect(h.sent).toEqual([]);
+  }
+});
+
+test("C1 RED: an ambiguous create acknowledgement is an orphan: no retry, no prompt, fence kept, cleanup_blocked", async () => {
+  const h = await harness({ faults: { create: () => ({ kind: "failed" }) } });
+  expect(h.calls.filter((x) => x.startsWith("create:")).length).toBe(1);
+  expect(h.calls.some((x) => x.startsWith("prompt:") || x.startsWith("remove:"))).toBe(false);
+  expect(h.marks).toEqual(["creating"]); // never retired: the sweep owns the orphan
+  expect(h.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "reviewer_unavailable" });
+  expect(h.sent).toEqual([]);
+});
+
+test("C2 RED: exactly one prompt; a refused prompt (204 included, see H1) is never retried and never success", async () => {
+  const ok = await harness();
+  expect(ok.calls.filter((x) => x.startsWith("prompt:")).length).toBe(1);
+  const h = await harness({ faults: { prompt: () => ({ kind: "failed" }) } });
+  expect(h.calls.filter((x) => x.startsWith("prompt:")).length).toBe(1);
+  // integrated review A, B1: a missing acknowledgement is ambiguous: no mutation, the fence is never retired
+  expect(h.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "reviewer_unavailable" });
+  expect(h.calls.some((x) => x.startsWith("remove:") || x.startsWith("interrupt:"))).toBe(false);
+  expect(h.marks).toEqual(["creating", `created:${SID}`, `prompting:${SID}`]);
+  expect(h.sent).toEqual([]);
+  const echo = await harness({ faults: { prompt: () => ({ kind: "ok", value: { messageID: "msg_" + "2".repeat(26), sessionID: SID, text: "other" } }) } });
+  expect(echo.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "readback_invalid" });
+  expect(echo.marks.some((x) => x.startsWith("retired"))).toBe(false);
+  // r1 B3: a persisted user record that is not the acknowledged one refuses, even with the same text
+  const other = await harness({ faults: { prompt: () => ({ kind: "ok", value: { messageID: "msg_" + "2".repeat(26), sessionID: SID, text: TEXT } }) } });
+  expect(other.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(other.sent).toEqual([]);
+});
+
+test("C3 RED: terminal readback follows .cursor.next only to the pinned end and returns the exact text parts", async () => {
+  const h = await harness({ pageSize: 1 });
+  expect(h.result.settled).toEqual({ kind: "complete" });
+  expect(h.sent).toEqual(["q178 readback part-B"]);
+  // 3 records + the empty end page, then one head re-read for the stable boundary, then the terminal session readback
+  expect(h.calls.filter((x) => x.startsWith("messages:")).length).toBe(5);
+  expect(h.calls.lastIndexOf(`get:${SID}`)).toBeGreaterThan(h.calls.lastIndexOf("messages:1:-"));
+  const reason = await harness({ records: okRecords(WIRE.messagesReason).map((r) => (r.type === "user" ? { ...r, text: TEXT } : r)) });
+  expect(reason.sent).toEqual(["q178 readback part-B"]); // reasoning never in output
+});
+
+test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a moving boundary refuse", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: "q178 readback probe: STUB-ERROR" };
+  const UID = okRecords()[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const idle = okRecords()[0];
+  // the pinned retry record (provider 500): never success
+  expect(m.classifyRun(parse([idle, ...clone(WIRE.messagesRetry.data)]), ctx, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const base = okRecords();
+  const withPart = (part: unknown) => { const r = clone(base); (r[1].content as unknown[]).push(part); return r; };
+  expect(m.classifyRun(parse(withPart({ type: "tool", name: "bash" })), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  expect(m.classifyRun(parse(withPart({ type: "text", text: "x", extra: 1 })), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const failed = clone(base); failed[0] = { ...failed[0], outcome: "failed" };
+  expect(m.classifyRun(parse(failed), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "model_failed" });
+  const interrupted = clone(base); interrupted[0] = { ...interrupted[0], outcome: "interrupted" };
+  expect(m.classifyRun(parse(interrupted), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const unfinished = clone(base); delete (unfinished[1].time as Record<string, unknown>).completed;
+  expect(m.classifyRun(parse(unfinished), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const empty = clone(base); empty[1].content = [];
+  expect(m.classifyRun(parse(empty), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const otherAgent = clone(base); otherAgent[1].agent = "build";
+  expect(m.classifyRun(parse(otherAgent), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  expect(m.classifyRun(parse(base.slice(0, 2)), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  // r1 B3: incomplete reasoning, a missing or extra assistant field, another raw finish refuse
+  const halfReason = clone(okRecords(WIRE.messagesReason)); delete ((halfReason[1].content as Record<string, Record<string, unknown>>[])[0].time).completed;
+  expect(m.classifyRun(parse(halfReason), { ...ctx, text: TEXT }, halfReason[2].id as string)).toEqual({ ok: false, code: "readback_invalid" });
+  for (const patch of [{ rawFinish: "length" }, { extra: 1 }, { tokens: null }]) {
+    const r = clone(base); Object.assign(r[1], patch);
+    expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  }
+  const noCost = clone(base); delete noCost[1].cost;
+  expect(m.classifyRun(parse(noCost), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  expect(m.classifyRun(parse(base), { ...ctx, text: TEXT }, UID)).toEqual({ ok: true, output: "q178 readback part-B" }); // control
+  expect(m.classifyRun(parse(base), { ...ctx, text: "different" }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  // moving boundary: the head re-read names a newer record
+  const moving = await harness({ faults: { messages: (n) => (n === 2 ? { kind: "ok", value: { records: [{ kind: "idle", id: "msg_" + "9".repeat(26), raw: {} }], next: "x", previous: null, bytes: 10 } } : undefined) } });
+  expect(moving.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(moving.sent).toEqual([]);
+});
+
+test("C3 RED: a cursor that skips, cycles or never ends, or a duplicate record, refuses", async () => {
+  const skip = await harness({ pageSize: 1, faults: { messages: (n) => (n === 1 ? { kind: "ok", value: { records: [{ kind: "idle", id: okRecords()[0].id, raw: okRecords()[0] }], next: msgCursor(okRecords()[2].id as string), previous: "p", bytes: 10 } } : undefined) } });
+  expect(skip.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  const r0 = okRecords()[0];
+  const same = { kind: "ok", value: { records: [{ kind: "idle", id: r0.id, raw: r0 }], next: msgCursor(r0.id as string), previous: "p", bytes: 10 } };
+  const cycle = await harness({ faults: { messages: () => same } });
+  expect(cycle.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(cycle.counts.messages).toBe(2);
+  const dup = clone(okRecords()); dup.splice(1, 0, clone(dup[0]));
+  const d = await harness({ records: dup });
+  expect(d.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  let n = 0;
+  const endless = await harness({ faults: { messages: () => { n += 1; const id = `msg_${String(n).padStart(26, "0")}`; return { kind: "ok", value: { records: [{ kind: "other", id }], next: msgCursor(id), previous: "p", bytes: 10 } }; } } });
+  expect(endless.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(endless.counts.messages).toBe(32);
+});
+
+test("C4 RED: no COMPLETE without proved closure; exactly one COMPLETE with proved closure (control)", async () => {
+  const unproved = await harness({ faults: { remove: () => ({ kind: "failed" }) } });
+  expect(unproved.sent).toEqual([]);
+  expect(unproved.result).toEqual({ settled: { kind: "refused", code: "cleanup_blocked" }, completeSent: false });
+  const stillThere = await harness({ faults: { get: (k) => (k === 2 ? { kind: "ok", value: { id: SID } } : undefined) } });
+  expect(stillThere.sent).toEqual([]);
+  const unrecorded = await harness({ markFail: "retired" });
+  expect(unrecorded.sent).toEqual([]);
+  expect(unrecorded.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked" });
+  const proved = await harness();
+  expect(proved.sent).toEqual(["q178 readback part-B"]);
+  expect(proved.result.completeSent).toBe(true);
+  expect(proved.marks.slice(-2)).toEqual([`closed:${SID}`, `retired:${SID}`]);
+  expect(proved.calls.indexOf(`remove:${SID}`)).toBeGreaterThan(proved.calls.lastIndexOf("messages:1:-"));
+});
+
+test("C5 RED: deadline and abort latch their cause; closure still runs (interrupt once if running)", async () => {
+  const late = await harness({ deadlineMs: 50, faults: { wait: () => new Promise(() => {}) } });
+  expect(late.result.settled).toEqual({ kind: "refused", code: "deadline" });
+  expect(late.calls.filter((x) => x.startsWith("interrupt:")).length).toBe(1);
+  expect(late.calls).toContain(`remove:${SID}`);
+  expect(late.sent).toEqual([]);
+  const ac = new AbortController();
+  const stopped = await harness({ signal: ac.signal, faults: { wait: () => { ac.abort(); return new Promise(() => {}); } } });
+  expect(stopped.result.settled).toEqual({ kind: "refused", code: "aborted" });
+  expect(stopped.sent).toEqual([]);
+  const stuck = await harness({ deadlineMs: 50, faults: { wait: () => new Promise(() => {}), interrupt: () => ({ kind: "ok", value: { interrupted: true } }) } });
+  // interrupt acknowledged but the session stays active: closure is not proved
+  expect(stuck.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "deadline" });
+});
+
+test("H1 RED: the session HTTP binding sends only pinned routes, maps 204 prompt to failed, and proves absence", async () => {
+  const c = await client();
+  const seen: string[] = [];
+  const replies: Record<string, [number, unknown]> = {
+    [`POST /api/session/${SID}/prompt`]: [204, null],
+    [`GET /api/session/${SID}`]: [404, { _tag: "SessionNotFoundError", sessionID: SID, message: "x" }],
+    [`POST /api/experimental/session/${SID}/wait`]: [204, null],
+    [`GET /api/session/${SID}/message?limit=64`]: [200, WIRE.messagesOk],
+    ["POST /api/session"]: [200, JSON.parse(JSON.stringify(WIRE.create.body).replaceAll(WIRE.create.body.data.id, SID))],
+    [`DELETE /api/session/${SID}`]: [204, null],
+  };
+  const fetchImpl = async (url: string, init: { method: string; headers: Record<string, string>; body?: Uint8Array }) => {
+    const u = new URL(url);
+    const key = `${init.method} ${u.pathname}${u.search}`;
+    seen.push(`${key} auth=${init.headers.authorization === "Basic x"} body=${init.body === undefined ? "-" : new TextDecoder().decode(init.body)}`);
+    const [status, json] = replies[key] ?? [500, null];
+    const bytes = json === null ? [] : [new TextEncoder().encode(JSON.stringify(json))];
+    return { status, body: (async function* () { yield* bytes; })() };
+  };
+  const http = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: fetchImpl as never }));
+  const sig = new AbortController().signal;
+  expect(await http.prompt(SID, "t", sig)).toEqual({ kind: "failed" }); // 204 is not success
+  expect(await http.get(SID, sig)).toEqual({ kind: "absent" });
+  expect(await http.wait(SID, sig)).toEqual({ kind: "ok", value: null });
+  expect(await http.remove(SID, sig)).toEqual({ kind: "ok", value: null });
+  const page = await http.messages(SID, 64, null, sig);
+  expect(page.kind).toBe("ok");
+  if (page.kind === "ok") expect(page.value.records.map((r) => r.kind)).toEqual(["idle", "assistant", "user"]);
+  const made = await http.create({ agent: AGENT, title: "t", location: { directory: LOC }, model: MODEL, metadata: { expectedSha256: "0".repeat(64), relayOwner: "q178-reviewer-relay/v1", relayGeneration: GEN, invocationID: INV } }, sig);
+  expect(made.kind).toBe("ok");
+  expect(seen.every((s) => s.includes("auth=true"))).toBe(true);
+  expect(seen[0]).toBe(`POST /api/session/${SID}/prompt auth=true body={"text":"t"}`);
+  // pinned routes only: wrong method, unpinned path or free query refuse before any socket
+  expect(c.pinnedWireRoute("GET", `/api/session/${SID}/message`, "?limit=64&cursor=abc")).toBe(true);
+  expect(c.pinnedWireRoute("GET", `/api/session/${SID}/message`, "?limit=65")).toBe(false);
+  expect(c.pinnedWireRoute("GET", `/api/session/${SID}/message`, "?limit=1&order=asc")).toBe(false);
+  expect(c.pinnedWireRoute("POST", `/api/session/${SID}/interrupt`, "")).toBe(false);
+  expect(c.pinnedWireRoute("GET", `/api/experimental/session/${SID}/wait`, "")).toBe(false);
+  expect(c.pinnedWireRoute("PATCH", `/api/session/${SID}`, "")).toBe(false);
+  expect(c.pinnedWireRoute("GET", "/api/session/../config", "")).toBe(false);
+  // the pinned fixture shapes parse; the message cursor anchors on the last record
+  expect(c.parsePromptAck(WIRE.promptAck.body)?.text).toBe("q178 readback probe: plain reply");
+  expect(c.messageCursorAnchor(WIRE.messagesOk.cursor.next)).toBe(WIRE.messagesOk.data[2].id);
+  expect(c.messageCursorAnchor(WIRE.messagesOk.cursor.previous)).toBeUndefined();
+  expect(WIRE.pagesOkLimit1[3]).toEqual({ data: [], cursor: { previous: null, next: null } });
+});
+
+test("O1 RED (sweep fix): a session that has run carries `outcome` and still parses for the sweep", async () => {
+  const c = await client();
+  const item = c.parseSessionItem(WIRE.getFinalOk.data);
+  expect(item?.id).toBe(WIRE.getFinalOk.data.id);
+  expect(item?.model).toEqual(MODEL);
+  expect(c.parseSessionItem({ ...WIRE.getFinalOk.data, extra: 1 })).toBeUndefined();
+});
+
+test("C6 RED (r1 B4): cleanup runs after the deadline; an abort during closure refuses; terminal readback is rechecked", async () => {
+  const c = await client();
+  // the binding holds no fixed deadline: a request long after construction is still sent
+  let t = 0;
+  const sent: string[] = [];
+  const fetchImpl = async (url: string, init: { method: string }) => { sent.push(`${init.method} ${new URL(url).pathname}`); return { status: 204, body: null }; };
+  const http = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: fetchImpl as never, nowMs: () => t }));
+  t = 10 * 60 * 60 * 1000;
+  expect(await http.remove(SID, new AbortController().signal)).toEqual({ kind: "ok", value: null });
+  expect(sent).toEqual([`DELETE /api/session/${SID}`]);
+  // abort during closure: no COMPLETE
+  const ac = new AbortController();
+  const h = await harness({ signal: ac.signal, faults: { remove: () => { ac.abort(); return undefined; } } });
+  expect(h.result.settled).toEqual({ kind: "refused", code: "aborted" });
+  expect(h.sent).toEqual([]);
+  // terminal session readback must still be ours and `succeeded`
+  const notDone = await harness({ faults: { get: (n) => (n === 2 ? { kind: "ok", value: c.parseSessionItem({ ...WIRE.getFinalOk.data, id: SID, title: "q178-reviewer-relay", outcome: "interrupted" }) } : undefined) } });
+  expect(notDone.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(notDone.sent).toEqual([]);
+});
+
+test("C7 RED (r1 B6, B7): the head re-read counts in the page budget; invalid shapes and overflow are readback_invalid", async () => {
+  const c = await client();
+  // 31 full pages then the empty end: the head re-read would be page 33
+  let n = 0;
+  const h = await harness({ faults: { messages: () => {
+    n += 1;
+    if (n === 32) return { kind: "ok", value: { records: [], next: null, previous: null, bytes: 10 } };
+    const id = `msg_${String(n).padStart(26, "0")}`;
+    return { kind: "ok", value: { records: [{ kind: "other", id }], next: msgCursor(id), previous: "p", bytes: 10 } };
+  } } });
+  expect(h.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(h.counts.messages).toBe(32);
+  const bad = await harness({ faults: { messages: () => ({ kind: "invalid" }) } });
+  expect(bad.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  const down = await harness({ faults: { messages: () => ({ kind: "failed" }) } });
+  expect(down.result.settled).toEqual({ kind: "refused", code: "reviewer_unavailable" });
+  // binding: an overflowing or malformed 200 body is invalid; another status is failed
+  const big = new Uint8Array(17 * 1024 * 1024).fill(0x20);
+  const replies: Record<string, [number, Uint8Array[]]> = {
+    [`GET /api/session/${SID}/message?limit=64`]: [200, [big]],
+    [`GET /api/session/${SID}/message?limit=1`]: [200, [new TextEncoder().encode('{"data":[{"id":"x"}],"cursor":{"previous":null,"next":null}}')]],
+    [`GET /api/session/${SID}/message?limit=2`]: [500, []],
+  };
+  const fetchImpl = async (url: string, init: { method: string; body?: Uint8Array }) => {
+    const u = new URL(url); const [status, chunks] = replies[`${init.method} ${u.pathname}${u.search}`] ?? [200, []];
+    return { status, body: (async function* () { yield* chunks; })() };
+  };
+  const http = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: fetchImpl as never }));
+  const sig = new AbortController().signal;
+  expect(await http.messages(SID, 64, null, sig)).toEqual({ kind: "invalid" });
+  expect(await http.messages(SID, 1, null, sig)).toEqual({ kind: "invalid" });
+  expect(await http.messages(SID, 2, null, sig)).toEqual({ kind: "failed" });
+  // the prompt acknowledgement cap admits a full-size prompt echo (1 MiB of text here, over the 1 MiB session cap)
+  const textBig = "x".repeat(1024 * 1024 + 10);
+  const ack = new TextEncoder().encode(JSON.stringify({ data: { ...WIRE.promptAck.body.data, sessionID: SID, payload: { text: textBig } } }));
+  const promptHttp = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: (async () => ({ status: 200, body: (async function* () { yield ack; })() })) as never }));
+  const r = await promptHttp.prompt(SID, textBig, sig);
+  expect(r.kind).toBe("ok");
+  // an over-size prompt is never sent
+  let calls = 0;
+  const never = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: (async () => { calls += 1; return { status: 200, body: null }; }) as never }));
+  expect(await never.prompt(SID, "y".repeat(16 * 1024 * 1024), sig)).toEqual({ kind: "invalid" });
+  expect(calls).toBe(0);
+});
+
+test("C8 (r2 B4): the first cause wins through closure; fence writes check the deadline; cleanup has an absolute budget", async () => {
+  // the deadline expires first, then an abort arrives during closure: the cause stays `deadline`
+  const ac = new AbortController();
+  const both = await harness({ deadlineMs: 50, signal: ac.signal, faults: { wait: () => new Promise(() => {}), remove: () => { ac.abort(); return undefined; } } });
+  expect(both.result.settled).toEqual({ kind: "refused", code: "deadline" });
+  expect(both.sent).toEqual([]);
+  // the run ends in time, the deadline expires during closure, then an abort arrives: still `deadline`
+  const ac2 = new AbortController();
+  const inClose = await harness({ deadlineMs: 150, signal: ac2.signal, faults: { remove: async () => { await Bun.sleep(250); ac2.abort(); return { kind: "ok", value: null }; } } });
+  expect(inClose.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "deadline" });
+  expect(inClose.sent).toEqual([]);
+  // a fence write that ends after the deadline stops the run before the next request
+  const slow = await harness({ deadlineMs: 30, markHook: (st) => (st === "prompting" ? Bun.sleep(80) : undefined) });
+  expect(slow.result.settled.kind).toBe("refused");
+  expect((slow.result.settled as { code: string }).code === "deadline" || (slow.result.settled as { diagnostic?: string }).diagnostic === "deadline").toBe(true);
+  expect(slow.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  // cleanup: a fence write that uses up the 5 s budget (monotonic clock) is not followed by another write
+  let t = 0;
+  const spent = await harness({ now: () => t, markHook: (st) => { if (st === "closed") t += 6_000; } });
+  expect(spent.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked" });
+  expect(spent.marks).not.toContain(`retired:${SID}`);
+  expect(spent.sent).toEqual([]);
+});
+
+test("C9 (r2 B6, B7, new): aggregate byte cap per request, auth cause, status kept on overflow, exact head re-read, malformed idle", async () => {
+  const c = await client();
+  const m = await own();
+  // B6: each message request carries the remaining aggregate budget
+  const h = await harness({ pageSize: 1 });
+  expect(h.result.settled).toEqual({ kind: "complete" });
+  expect(h.caps[0]).toBe(m.READBACK_MAX_BYTES);
+  expect(h.caps.every((cap, i) => i === 0 || cap < h.caps[i - 1])).toBe(true);
+  // B7: an authenticated 401/403 is the auth cause, also for a large body; an oversized non-success is failed, not invalid
+  const authRun = await harness({ faults: { messages: () => ({ kind: "auth" }) } });
+  expect(authRun.result.settled).toEqual({ kind: "refused", code: "auth" });
+  const big = new Uint8Array(17 * 1024 * 1024).fill(0x20);
+  const small = new TextEncoder().encode(JSON.stringify(WIRE.messagesOk));
+  let read = 0;
+  const replies: Record<string, [number, Uint8Array[]]> = {
+    [`GET /api/session/${SID}/message?limit=64`]: [500, [big]],
+    [`GET /api/session/${SID}/message?limit=1`]: [401, [big]],
+    [`GET /api/session/${SID}/message?limit=2`]: [403, []],
+    [`GET /api/session/${SID}/message?limit=3`]: [200, [small]],
+  };
+  const fetchImpl = async (url: string, init: { method: string }) => {
+    const u = new URL(url); const [status, chunks] = replies[`${init.method} ${u.pathname}${u.search}`] ?? [200, []];
+    return { status, body: (async function* () { for (const ch of chunks) { read += ch.byteLength; yield ch; } })() };
+  };
+  const http = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: fetchImpl as never }));
+  const sig = new AbortController().signal;
+  expect(await http.messages(SID, 64, null, sig)).toEqual({ kind: "failed" });
+  expect(await http.messages(SID, 1, null, sig)).toEqual({ kind: "auth" });
+  expect(await http.messages(SID, 2, null, sig)).toEqual({ kind: "auth" });
+  expect(read).toBe(0); // a status the caller does not read is never buffered
+  expect((await http.messages(SID, 3, null, sig)).kind).toBe("ok");
+  expect(await http.messages(SID, 3, null, sig, small.byteLength - 1)).toEqual({ kind: "invalid" }); // over the remaining budget
+  // new: a head re-read with the same id but another outcome refuses
+  const changed = (patch: Record<string, unknown>) => harness({ faults: { messages: (n) => {
+    if (n !== 3) return undefined;
+    const raw = { data: [{ ...okRecords()[0], ...patch }], cursor: { previous: "p", next: msgCursor(okRecords()[0].id as string) } };
+    return { kind: "ok", value: { ...c.parseMessagePage(raw)!, bytes: 10 } };
+  } } });
+  expect((await changed({})).result.settled).toEqual({ kind: "complete" }); // control
+  for (const patch of [{ outcome: "failed", error: { name: "ProviderError", message: "x" } }, { type: "assistant" }]) {
+    const r = await changed(patch);
+    expect(r.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+    expect(r.sent).toEqual([]);
+  }
+  // new: a failed idle with an extra time key is malformed, not model_failed
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const bad = okRecords(); bad[0] = { ...bad[0], outcome: "failed", time: { ...(bad[0].time as object), extra: 1 } };
+  expect(m.classifyRun(parse(bad), { agent: AGENT, model: MODEL, text: TEXT }, okRecords()[2].id as string)).toEqual({ ok: false, code: "readback_invalid" });
+});
+
+test("integrated review A, B2: readiness bound to the invocation is checked before prompt, after readback and before COMPLETE", async () => {
+  const ok = await harness();
+  const at = (h: { calls: string[] }, x: string) => h.calls.indexOf(x);
+  expect(at(ok, "readiness:1")).toBeLessThan(at(ok, `prompt:${SID}`));
+  expect(at(ok, "readiness:2")).toBeGreaterThan(ok.calls.lastIndexOf("messages:1:-") + 1); // after the terminal readback
+  expect(at(ok, "readiness:2")).toBeLessThan(at(ok, `remove:${SID}`));
+  expect(at(ok, "readiness:3")).toBeGreaterThan(at(ok, "mark:retired"));
+  expect(ok.result.settled).toEqual({ kind: "complete" });
+  // before prompt: no prompt is sent; closure is proved, so the cause settles as itself
+  const before = await harness({ readiness: (n) => (n === 1 ? "mismatch" : "ok") });
+  expect(before.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  expect(before.result.settled).toEqual({ kind: "refused", code: "capability" });
+  // after readback and before COMPLETE: no COMPLETE is sent
+  for (const n of [2, 3]) {
+    const h = await harness({ readiness: (k) => (k === n ? "mismatch" : "ok") });
+    expect(h.result.settled).toEqual({ kind: "refused", code: "capability" });
+    expect(h.sent).toEqual([]);
+  }
+  const malformed = await harness({ readiness: (k) => (k === 3 ? "invalid" : "ok") });
+  expect(malformed.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
+  expect(malformed.sent).toEqual([]);
+});
+
+test("integrated review A, B4: an old COMPLETE verdict grants no new send; the send claim is exclusive", async () => {
+  const m = await own();
+  const first = await harness();
+  expect(first.sent).toHaveLength(1);
+  const reused = m.createSettlement();
+  reused.settle(true); // an old COMPLETE verdict
+  const again = await harness({ settlement: reused });
+  expect(again.calls).toEqual([]); // no I/O
+  expect(again.sent).toEqual([]);
+  expect(again.result.completeSent).toBe(false);
+  const s = m.createSettlement();
+  expect(s.claimSend()).toBe(false); // not settled
+  s.settle(true);
+  expect(s.claimSend()).toBe(true);
+  expect(s.claimSend()).toBe(false);
+  const refused = m.createSettlement();
+  refused.claim("deadline", true);
+  expect(refused.claimSend()).toBe(false);
+});
+
+test("integrated review r2: the readiness check before prompt follows the last awaited fence write", async () => {
+  const h = await harness();
+  const i = h.calls.indexOf("readiness:1");
+  expect(h.calls.indexOf("mark:prompting")).toBeLessThan(i);
+  expect(h.calls[i + 1]).toBe(`prompt:${SID}`); // nothing between the check and the send
+  // a failed check after the `prompting` record sends no prompt; the session is closed, so the fence retires
+  const r = await harness({ readiness: (n) => (n === 1 ? "mismatch" : "ok") });
+  expect(r.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  expect(r.result.settled).toEqual({ kind: "refused", code: "capability" });
+  expect(r.marks.at(-1)).toBe(`retired:${SID}`);
+});

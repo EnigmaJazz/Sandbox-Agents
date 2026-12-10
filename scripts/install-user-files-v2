@@ -1,29 +1,405 @@
 #!/usr/bin/env bash
 #
-# install-user-files-v2 - installer for the parallel OpenCode V2 stack (docs/upgrades/opencode-v2.md, workstream V6).
+# install-user-files-v2 - installer for the OpenCode V2 stack (docs/upgrades/opencode-v2.md, workstream V6; Q178 S2).
 #
-# NOT to be run by an agent without the user's explicit approval. Default mode is --dry-run. It touches ONLY V2 paths:
-#   1. V2 plugins + libraries -> ~/.local/share/opencode-v2/config/opencode/plugins/
-#   2. nono profile           -> ~/.config/nono/profiles/opencode-v2-secure.json
-#   3. config fragments       -> ~/.local/share/opencode-v2/fragments/   (staged; MERGE THEM BY HAND)
-# It never edits any V2 opencode.json, never writes under ~/.config/opencode or ~/.opencode (V1), and never starts or
-# restarts a service. A destination that differs gets a timestamped .bak first. Actions are journalled for rollback-v2.
+# NOT to be run by an agent without the user's explicit approval. Default mode is --dry-run. ONE script, ONE journal
+# schema (root column plus a recorded backup column) and ONE code path for both roots:
+#
+#   --mode main      (default) the main V2 stack:
+#     1. V2 plugins + libraries -> ~/.local/share/opencode-v2/config/opencode/plugins/
+#     2. nono profile           -> ~/.config/nono/profiles/opencode-v2-secure.json
+#     3. config fragments       -> ~/.local/share/opencode-v2/fragments/   (staged; MERGE THEM BY HAND)
+#
+#   --mode reviewer  the dedicated reviewer service (Q178 S2):
+#     1. the isolation entry + its dependency-free leaf -> <reviewer root>/config/opencode/plugins/
+#     2. nono profile           -> ~/.config/nono/profiles/opencode-v2-reviewer-secure.json
+#     3. the reviewer fragment  -> <reviewer root>/fragments/              (staged; MERGE BY HAND)
+#     A reviewer --apply is refused unless the owner-projected config exists in its canonical root AND the
+#     owner-installed projection anchor is a regular, non-symlinked, owner-controlled file carrying exactly
+#     `q178-reviewer-projection/v1` plus one trailing newline (S2w install gate: presence alone is a bare marker, and
+#     surrounding whitespace or an aliased marker is rejected). `--list-plan` is side-effect-free and is the plan
+#     rollback-v2 intersects its journal against for this mode.
+#
+# Journal (one row per installed file, TSV, first column is the action):
+#   install <root> <dest> <sha256> <backup-or-> <backup-sha256-or->
+# The last two columns record the exact .bak this run created AND the digest of its bytes at creation, so rollback can
+# restore THE recorded backup for THE journal entry only when the bytes still match that provenance. `-` means "no
+# backup existed at install time". A main backup is the install-created SIBLING of its destination. A reviewer backup
+# goes to the dedicated owner-private, NON-discovery store `<reviewer root>/backups/` (never `plugins/` or
+# `plugins/lib/`), because the strict launcher inventory refuses any unrelated entry under the plugin directory.
+# R3-1: an EXISTING store is preflighted before ANY mutation (canonical, symlink-free, real, owner-owned, 0700/private);
+# an unsafe existing store is refused, never chmod'ed. C3-T2: an existing group/other-writable reviewer plugin
+# directory, or a byte-identical destination whose mode is group/other writable, is likewise refused with a corrective
+# diagnostic. The explicit 0755 directory mode applies ONLY to reviewer destinations; main destinations keep the
+# caller's umask exactly as at e4374013.
+# Rows written before the root, backup and backup-digest columns existed are 3-column `install <dest> <sha256>` main
+# rows (removal-only) or 5-column rows with no backup digest (no restore provenance).
+#
+# S2a-1 fix round 2 invariants on this script:
+#   * a reviewer --apply walks the EXISTING prefix of every directory it will write into BEFORE any write or journal row,
+#     then creates missing components one at a time, verifying each before the next (r2-2);
+#   * the two reviewer plugin sources are pinned by SHA-256 and must be the reviewed bytes, before any write (r2-3);
+#   * a reviewer --apply takes the ONE owner-controlled operation lock shared with the launcher, non-blocking, and
+#     refuses while a start/generation holds it. It never stops or waits for anything (r2-6);
+#   * the manifest pair is published as ONE transaction: all backups before the first rename, verified restoration on
+#     every post-replacement exit (r2-7).
+#
+# Q178 IH-b1: a main --apply takes the SAME lock (non-blocking, held to exit; dry-run and --list-plan stay lock-free).
+# Every journal append of either mode is ONE checked commit (txn_commit) under that lock, after every destination of the
+# run is in place and verified. If any step fails, every destination this run replaced is put back. The journal must be
+# a regular, non-symlinked file you own, and a torn last row can never swallow this run's first row. N5: a plan that
+# becomes invalid between the two validate_plan passes refuses after the lock directory and lock file exist; that is
+# accepted.
+#
+# Q178 IH-b1 fix-3 contract: A main --apply refuses, before any write, unless the state directory (STATE_DIR, including a BROKER_STATE_DIR override) is a real directory owned by the invoking user with no group/other write permission. The journal is reached only through one descriptor held on that directory, so no other non-root user can create, rename or replace any name the commit uses. 'Restored' is reported only when, after the descriptor-bound truncate, the journal name in the pinned directory still names the descriptor's file at the measured length. Same-UID and root actors are outside the threat model.
+#
+# Residuals (fix-4, recorded and NOT fixed): R-a group-writable ancestors (D1) can still redirect a later rollback-v2
+# pathname open; R-b same-UID and root actors are outside the threat model; R-c an existing 0775 state directory now
+# needs a manual chmod (release note); R-d the D1 lock reopen and D4 interruption behaviour are unchanged; R-e a legacy
+# group-writable journal file (0664, accepted by D5) can still be written IN PLACE by group members with traversal of the
+# state directory - descriptor pinning says which NAME the commit uses and makes no claim about the file mode of a journal
+# that already existed.
+#
+# It never edits any opencode.json, never writes under ~/.config/opencode (V1), and never starts or restarts a
+# service. The whole plan is validated before the first write, so an invalid plan writes zero bytes. No secret path
+# is ever in the plan. IH-a ordering for a reviewer --apply: read-only gates and plan validation (validate_plan) first;
+# only then the state directory, the operation lock, a SECOND validate_plan under the lock, and provisioning/writes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$SCRIPT_DIR/secure-launcher-v2.conf"
 
-STATE_DIR="${BROKER_STATE_DIR:-$HOME/.local/state/opencode-sandbox}"
-JOURNAL="$STATE_DIR/install-journal-v2.tsv"
+MODE="main"
 APPLY=0
-case "${1:-}" in
-  --apply) APPLY=1 ;;
-  --dry-run|"") ;;
-  *) echo "usage: $0 [--dry-run|--apply]" >&2; exit 2 ;;
+LIST_PLAN=0
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode=*) MODE="${1#*=}"; shift ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --list-plan) LIST_PLAN=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --dry-run) shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+case "$MODE" in
+  main|reviewer) ;;
+  *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2; exit 2 ;;
 esac
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+  echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2
+  exit 2
+fi
+
+# shellcheck source=scripts/secure-launcher-v2.conf
+source "$SCRIPT_DIR/secure-launcher-v2.conf"
+if [[ "$MODE" == "reviewer" ]]; then
+  # shellcheck source=scripts/secure-launcher-v2-reviewer.conf
+  source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf"
+fi
+
+# IH-b1 (D1/D3): a main --apply takes the same canonical lock as the reviewer entry points. One source of truth: the
+# reviewer conf, read in a SUBSHELL so no reviewer variable leaks into main mode. Derived ONLY for a real apply: a main
+# dry-run and EVERY --list-plan invocation (including `--apply --list-plan`) never read the reviewer conf (NB1).
+# Q178 S4-1a-2: that one lock is `q178-reviewer-apply.lock`, pinned in the reviewer conf, never hardcoded here.
+OPERATION_LOCK=""
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  OPERATION_LOCK="$(source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf" >/dev/null 2>&1 && printf '%s' "$V2R_APPLY_LOCK")" || OPERATION_LOCK=""
+  if [[ -z "$OPERATION_LOCK" || "$OPERATION_LOCK" != /* || "$OPERATION_LOCK" != "$HOME"/* ]]; then
+    echo "[install-v2] error: the shared operation lock path could not be derived from the reviewer conf (or is not under $HOME): '${OPERATION_LOCK}'" >&2
+    exit 1
+  fi
+fi
+STATE_DIR="${BROKER_STATE_DIR:-$HOME/.local/state/opencode-sandbox}"
+# IH-b1 fix-4 (r4 item 3a) / fix-8 (r8 NB): normalize the state directory spelling BEFORE any check, for the MAIN --apply
+# consumer ONLY. A trailing separator makes `-L` test the RESOLVED directory instead of the leaf, so a symlink spelled
+# `link/` would pass a gate that refuses `link`. Every trailing separator is stripped (a repeated one is the same alias)
+# and the filesystem root stays REFUSED by a real main apply: stripping `/` would leave the empty string, which must never
+# silently become a relative state directory. Reviewer mode keeps the RAW spelling it has on 09afef3, so the reviewer
+# canonical-spelling check below still refuses `canonical/`; dry-run and --list-plan keep the root spelling.
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  while [[ "$STATE_DIR" == */ ]]; do STATE_DIR="${STATE_DIR%/}"; done
+fi
+# IH-b1 fix-6 (r6 item 1): a RELATIVE state path is refused before any lock by a real main apply: it would resolve
+# against the caller's working directory, so the directory this run pins would not be the one the caller named. The
+# read-only paths keep their independence (see below).
+if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" && -n "$STATE_DIR" && "$STATE_DIR" != /* ]]; then
+  echo "[install-v2] error: the state directory must be an absolute path (BROKER_STATE_DIR='${BROKER_STATE_DIR:-}'): a relative path would resolve against the caller's working directory" >&2
+  exit 1
+fi
+if [[ -z "$STATE_DIR" ]]; then
+  # IH-b1 fix-5 (r5 item 4): only a real main apply consumes the state path (it is the one caller that pins and locks it).
+  # `--list-plan` (rollback-v2's plan derivation), a dry-run and every reviewer path stay independent of this setting, so
+  # the slash-only refusal is scoped to that apply and the root spelling is kept for the read-only paths.
+  if [[ "$MODE" == "main" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+    echo "[install-v2] error: the state directory may not be the filesystem root (BROKER_STATE_DIR='${BROKER_STATE_DIR:-/}'): give it a real directory path" >&2
+    exit 1
+  fi
+  STATE_DIR="/"
+fi
+JOURNAL_NAME="install-journal-v2.tsv"
+JOURNAL="$STATE_DIR/$JOURNAL_NAME"
+# IH-b2 item 4 / fix-2: a restore that FAILED leaves this marker; every later install refuses until the owner recovers
+# the destination and removes the marker by hand. The installer never removes it. The path is keyed to the owner's
+# CANONICAL state directory and is deliberately NOT derived from STATE_DIR: a BROKER_STATE_DIR override must never be
+# able to hide a recorded failure from the next default install.
+PENDING_MARKER="$HOME/.local/state/opencode-sandbox/install-restore-pending"
+# Reviewer backups live OUTSIDE the discovered plugin tree, in an owner-private root-level store (R3-1).
+REVIEWER_BACKUP_DIR=""
+if [[ "$MODE" == "reviewer" ]]; then REVIEWER_BACKUP_DIR="$V2R_ROOT/backups"; fi
 
 log() { echo "[install-v2] $*"; }
+
+# IH-a item 2: create the state directory (holder of the shared journal) so that no component THIS run creates has a
+# group/other write bit, whatever the caller's umask (022 is ORed into it, in a subshell; the caller's umask is untouched).
+make_private_dir() { # path
+  ( umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))" && mkdir -p -m 0700 -- "$1" )
+}
+make_state_dir() { make_private_dir "$STATE_DIR"; }
+
+# IH-b1 fix-6 (r6 items 1/2): ONE no-follow snapshot of the leaf decides everything about it. `-e`/`-L` are false BOTH for
+# an absent leaf and for a lookup that never reached it (ENAMETOOLONG, EACCES, ELOOP), so absence is decided from the stat
+# RESULT: 0 = exists (in STATE_SNAP), 1 = exactly ENOENT = absent, 2 = any other failure, which always refuses.
+STATE_SNAP=""
+state_lookup() { # path
+  local out
+  STATE_SNAP=""
+  if out="$(LC_ALL=C stat -c '%F|%u|%a|%d|%i' -- "$1" 2>&1)"; then STATE_SNAP="$out"; return 0; fi
+  [[ "$out" == *": No such file or directory" ]] || return 2
+  return 1
+}
+STATE_FD=""
+# IH-b1 fix-6 (r6 item 2): the identity the ONE snapshot recorded; the pin's descriptor must name exactly this object.
+STATE_DEVINO=""
+# The leaf's properties, all from the SAME snapshot: type ("directory"; a symlink reports "symbolic link"), owner, octal
+# mode with no group/other write bit, and the identity. The gate and the pin share this ONE decision; the pin passes the
+# identity it must match, so the same code proves the opened object qualifies AND is the gated one. IH-b1 fix-7 (r7 item
+# 1): every caller passes its snapshot EXPLICITLY. There is no fallback to STATE_SNAP, so a probe that succeeds with
+# empty or unparsable output refuses as an unusable snapshot instead of silently validating a different stat.
+state_leaf_ok() { # snapshot [expected-identity]
+  local t u m d i snap="${1:-}"
+  local -a leaf
+  IFS='|' read -r -a leaf <<<"$snap"
+  if [[ -z "$snap" || ${#leaf[@]} -ne 5 ]]; then
+    log "error: the state directory snapshot is empty or malformed (expected five '|'-separated fields): $STATE_DIR; the directory could not be validated, so nothing was written - check the path and re-run" >&2
+    return 1
+  fi
+  t="${leaf[0]}" u="${leaf[1]}" m="${leaf[2]}" d="${leaf[3]}" i="${leaf[4]}"
+  [[ "$t" == "directory" ]] || { log "error: the state directory is not a real directory: $STATE_DIR; create it as a directory you own and re-run" >&2; return 1; }
+  [[ "$u" == "$EUID" ]] || { log "error: the state directory must be owned by you (uid $EUID): $STATE_DIR" >&2; return 1; }
+  [[ "$m" =~ ^[0-7]{3,4}$ ]] || { log "error: the state directory mode could not be read as octal: $STATE_DIR; check it by hand and re-run" >&2; return 1; }
+  (( (8#${m} & 8#022) == 0 )) || { log "error: the state directory is group/other writable (mode 0${m}): $STATE_DIR; REMOVE the group/other write bit (e.g. chmod go-w $STATE_DIR) and re-run - this installer never changes your directory modes" >&2; return 1; }
+  # IH-b1 fix-8 (r8 BLOCKER, owner decision): the commit opens the pinned directory itself read-only (a Bash input
+  # redirection on the gate's own snapshot), so a leaf its owner may write and search but NOT read fails with EACCES after
+  # the lock exists. Refuse it HERE, on the gate's own snapshot, so the refusal lands before lock setup and before any
+  # state write. This is an ACCEPTED D41 compatibility break with the base 09afef3 (which opened only the journal child
+  # and needed no directory read): a 0300 state directory that used to install is now refused with this diagnostic.
+  (( (8#${m} & 8#400) != 0 )) || { log "error: the state directory is not readable by its owner (mode 0${m}): $STATE_DIR; make it owner-readable (e.g. chmod u+r $STATE_DIR) and re-run - this installer never changes your directory modes" >&2; return 1; }
+  [[ -n "$d" && -n "$i" ]] || { log "error: the state directory identity could not be recorded: $STATE_DIR" >&2; return 1; }
+  if [[ -n "${2:-}" && "$d|$i" != "$2" ]]; then
+    log "error: the state directory changed during pin (the descriptor does not name the directory that passed the gate): $STATE_DIR; no journal row and no destination was written - check the directory and re-run" >&2
+    return 1
+  fi
+  STATE_DEVINO="$d|$i"
+}
+# Set only when the leaf lookup returned exactly ENOENT: a directory is created only where its absence was PROVEN.
+STATE_ABSENT=0
+# IH-b1 fix-4 (r4 item 3b) / fix-6 (r6 item 1): a PRE-EXISTING state directory is validated BEFORE the operation lock
+# creates anything, so an invalid one is refused before any write at all (the lock file included). A leaf that is PROVABLY
+# absent is not an error: the create path makes it. Definite absence walks up through ENOENT-absent components to the
+# nearest EXISTING ancestor, which only has to be a searchable directory (D1: ancestors are never policed).
+require_preexisting_state_dir() {
+  local status=0 cursor
+  state_lookup "$STATE_DIR" || status=$?
+  case "$status" in
+    0) state_leaf_ok "$STATE_SNAP" ;;
+    1)
+      cursor="$STATE_DIR"
+      while :; do
+        cursor="$(dirname -- "$cursor")"
+        status=0
+        state_lookup "$cursor" || status=$?
+        case "$status" in
+          0) [[ -d "$cursor" && -x "$cursor" ]] || { log "error: the nearest existing ancestor of the state directory is not a searchable directory: $cursor; make it searchable and re-run" >&2; return 1; }
+             STATE_ABSENT=1; return 0 ;;
+          # `/` is the last candidate: if it reported ENOENT the ancestry is unusable.
+          1) [[ "$cursor" != "/" ]] || { log "error: the state directory has no existing ancestor to create it under: $STATE_DIR" >&2; return 1; } ;;
+          *) log "error: the nearest existing ancestor of the state directory cannot be determined (its lookup failed): $cursor" >&2; return 1 ;;
+        esac
+      done ;;
+    *) log "error: the state directory lookup failed for a reason other than absence (not ENOENT), so neither it nor its nearest existing ancestor can be established: $STATE_DIR; check the path and re-run (a failed lookup is never treated as an absent directory)" >&2; return 1 ;;
+  esac
+}
+
+# IH-b1 fix-3 (r3) / fix-6 (r6 item 2): ONE descriptor held on the gated directory, bound to the snapshot's identity and
+# re-checked through /proc/self/fd. Every journal name below is addressed through it, so a rename or a decoy planted at
+# the pathname can redirect neither the exclusive create, a leaf check, the append open nor the post-truncate recheck.
+pin_state_dir() {
+  local pinned
+  exec {STATE_FD}<"$STATE_DIR" || { STATE_FD=""; log "error: could not pin the state directory: $STATE_DIR" >&2; return 1; }
+  # ONE descriptor snapshot, then the SAME leaf decision bound to the identity the gate recorded. The lock may already
+  # exist, so a refusal here names what this run has NOT written. IH-b1 fix-7 (r7 BLOCKER): LC_ALL=C for the same reason
+  # state_lookup forces it - GNU stat formats %F through gnulib's translated file_type(), so a translated locale would
+  # reject a valid 0700/0755 directory AFTER the lock is taken. The snapshot is then passed explicitly (no fallback).
+  if ! pinned="$(LC_ALL=C stat -L -c '%F|%u|%a|%d|%i' -- "/proc/self/fd/$STATE_FD" 2>/dev/null)"; then
+    close_state_fd
+    log "error: the pinned state directory could not be inspected: $STATE_DIR" >&2
+    return 1
+  fi
+  state_leaf_ok "$pinned" "$STATE_DEVINO" || { close_state_fd; return 1; }
+  JOURNAL="/proc/self/fd/$STATE_FD/$JOURNAL_NAME"
+  trap 'close_journal_fd; close_state_fd' EXIT
+}
+
+# IH-b1: the run's journal rows are collected here (same 6-column schema as before) and appended ONCE by txn_commit.
+TXN_DEST=() TXN_BACKUP=() TXN_BACKUP_SHA=() TXN_ROWS=""
+txn_record() { # root dest sha256 backup backup-sha256
+  TXN_ROWS+="$(printf '%s\t%s\t%s\t%s\t%s\t%s\n' "install" "$1" "$2" "$3" "${4:--}" "${5:--}")"$'\n'
+  TXN_DEST+=("$2")
+  TXN_BACKUP+=("${4:--}")
+  TXN_BACKUP_SHA+=("${5:--}")
+}
+
+# S2a-1 fix r1-2: every EXISTING ancestor from $HOME (the trusted base) down to this path must be a real directory the
+# account owns with no group/other write bit. A missing component ends the walk: the caller creates what follows with an
+# explicit private mode. A path outside $HOME is refused: there is no trusted base to anchor it to.
+require_owner_controlled_chain() { # dir label
+  local dir="$1" label="$2" cursor="$HOME" relative part mode
+  [[ "$dir" == "$HOME" || "$dir" == "$HOME"/* ]] || { log "error: the $label is outside the owner-controlled base $HOME: $dir" >&2; return 1; }
+  [[ -d "$HOME" && ! -L "$HOME" ]] || { log "error: the owner home base is not a real directory: $HOME" >&2; return 1; }
+  [[ "$(stat -c '%u' "$HOME")" == "$EUID" ]] || { log "error: the owner home base must be owned by you: $HOME" >&2; return 1; }
+  mode="$(stat -c '%a' "$HOME")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the owner home base is group/other writable (mode 0${mode}): $HOME" >&2
+    return 1
+  fi
+  relative="${dir#"$HOME"}"
+  local -a parts
+  IFS=/ read -r -a parts <<<"$relative"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    [[ -e "$cursor" || -L "$cursor" ]] || return 0
+    [[ -d "$cursor" && ! -L "$cursor" ]] || { log "error: an ancestor of the $label is not a real directory: $cursor" >&2; return 1; }
+    mode="$(stat -c '%a' "$cursor")"
+    if (( (8#${mode} & 8#022) != 0 )); then
+      log "error: an ancestor of the $label is group/other writable (mode 0${mode}): $cursor; make it owner-controlled before installing" >&2
+      return 1
+    fi
+    [[ "$(stat -c '%u' "$cursor")" == "$EUID" ]] || { log "error: an ancestor of the $label is not owned by you: $cursor" >&2; return 1; }
+  done
+}
+
+# S2a-1 fix r2-2: create every missing directory below $HOME with an EXPLICIT mode, verifying EACH component before the
+# next one is created: an existing ancestor is proven safe first, then the next component is created and proven safe, and
+# so on. The final component takes the caller's explicit mode (reviewer directories are 0755; private stores 0700). The
+# whole existing chain is validated AGAIN at the end. Existing modes are never repaired silently.
+ensure_owner_controlled_dir() { # dir label [final-mode]
+  local dir="$1" label="$2" final_mode="${3:-0700}" cursor="$HOME" relative part mode component_mode
+  local -a parts
+  local index=0 total=0
+  [[ "$dir" == "$HOME"/* ]] || { log "error: the $label is outside the owner-controlled base $HOME: $dir" >&2; return 1; }
+  [[ -d "$HOME" && ! -L "$HOME" ]] || { log "error: the owner home base is not a real directory: $HOME" >&2; return 1; }
+  relative="${dir#"$HOME"}"
+  IFS=/ read -r -a parts <<<"$relative"
+  for part in "${parts[@]}"; do [[ -n "$part" ]] && total=$((total + 1)); done
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    index=$((index + 1))
+    cursor="$cursor/$part"
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      if (( index == total )); then component_mode="$final_mode"; else component_mode="0700"; fi
+      mkdir -m "$component_mode" -- "$cursor" || { log "error: could not create $cursor with an explicit mode" >&2; return 1; }
+    fi
+    [[ -d "$cursor" && ! -L "$cursor" ]] || { log "error: a parent of the $label is not a real directory: $cursor" >&2; return 1; }
+    mode="$(stat -c '%a' "$cursor")"
+    if (( (8#${mode} & 8#022) != 0 )); then
+      log "error: an ancestor of the $label is group/other writable (mode 0${mode}): $cursor" >&2
+      return 1
+    fi
+    [[ "$(stat -c '%u' "$cursor")" == "$EUID" ]] || { log "error: an ancestor of the $label is not owned by you: $cursor" >&2; return 1; }
+  done
+  require_owner_controlled_chain "$dir" "$label"
+}
+
+# S2a-1 fix r1-6: the reviewer may be serving a generation that loaded the current measured bytes. Replacement is
+# allowed only when operational exclusion is ESTABLISHED: the pinned unit is not active and nothing listens on the pinned
+# endpoint. The probes are READ-ONLY; this installer NEVER stops or restarts a service, and an unavailable probe is a
+# refusal (fail closed), never an assumption.
+REVIEWER_SERVICE_UNIT="secure-opencode-v2-reviewer.service"
+
+# The JSON runtime the installer already needs. Resolved once, so every helper below uses the same interpreter.
+json_runtime() {
+  local candidate resolved
+  for candidate in bun node; do
+    if resolved="$(command -v "$candidate" 2>/dev/null)" && [[ -n "$resolved" ]]; then
+      printf '%s' "$resolved"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# An exact, non-mutating TCP connect probe. Exit 0 = something is listening (NOT excluded), 3 = connection refused (the
+# endpoint is free), 4 = the probe itself is indeterminate (EACCES, EHOSTUNREACH, a refused connect a second time, any
+# other error). A verdict is a number, never a parsed message: bash's `/dev/tcp` wording differs across builds, so a
+# message match could turn "unsupported" into "free".
+LISTENER_PROBE='
+const net = require("node:net");
+const [host, portRaw] = process.argv.slice(-2);
+const port = Number(portRaw);
+if (!Number.isInteger(port) || port <= 0 || port > 65535) { process.exit(4); }
+const socket = net.connect({ host, port });
+let settled = false;
+const finish = (code) => { if (settled) return; settled = true; socket.destroy(); process.exit(code); };
+socket.setTimeout(2000, () => finish(4));
+socket.once("connect", () => finish(0));
+socket.once("error", (error) => finish(error && error.code === "ECONNREFUSED" ? 3 : 4));
+'
+tcp_probe() { # host port -> 0 listening / 3 refused / 4 indeterminate
+  local runtime status
+  runtime="$(json_runtime)" || return 4
+  "$runtime" -e "$LISTENER_PROBE" "$1" "$2" >/dev/null 2>&1
+  status=$?
+  case "$status" in
+    0|3) printf '%s' "$status"; return 0 ;;
+    *) return 4 ;;
+  esac
+}
+
+require_reviewer_operationally_stopped() {
+  local systemctl_bin state probe
+  # 1. The pinned unit's state, when a systemd user manager is reachable. `is-active` prints the state and exits
+  # non-zero for every non-running state, so the OUTPUT is what is interpreted. A present-but-unusable systemctl is a
+  # refusal: exclusion cannot be proven. When systemctl is absent altogether there is no unit to be running, and the
+  # endpoint probe below is the whole exclusion argument.
+  systemctl_bin="$(command -v systemctl 2>/dev/null || true)"
+  if [[ -n "$systemctl_bin" ]]; then
+    state="$( "$systemctl_bin" --user is-active "$REVIEWER_SERVICE_UNIT" 2>/dev/null || true )"
+    case "$state" in
+      active|activating|deactivating|reloading)
+        log "error: refusing to replace measured reviewer inputs while $REVIEWER_SERVICE_UNIT is '$state'; stop the reviewer service first (this installer never stops it)" >&2
+        return 1 ;;
+      inactive|failed|unknown) ;;
+      *)
+        log "error: the reviewer unit state could not be established ('${state:-no output}' from $systemctl_bin); refusing to replace measured inputs" >&2
+        return 1 ;;
+    esac
+  fi
+  # 2. The pinned endpoint must be free, so a reviewer started OUTSIDE the unit is excluded too. The verdict is a number,
+  # never a parsed message: `/dev/tcp` wording differs across bash builds, so only an exact ECONNREFUSED frees it.
+  probe="$( { tcp_probe "$V2R_HOSTNAME" "$V2R_PORT"; } 2>/dev/null || printf '4' )"
+  case "$probe" in
+    0)
+      log "error: refusing to replace measured reviewer inputs: something holds ${V2R_HOSTNAME}:${V2R_PORT}; stop the reviewer service first (this installer never stops it)" >&2
+      return 1 ;;
+    3) return 0 ;;
+    *)
+      log "error: the reviewer operational-exclusion probe is unavailable (no JSON runtime or an indeterminate connect on ${V2R_HOSTNAME}:${V2R_PORT}); refusing to replace measured inputs" >&2
+      return 1 ;;
+  esac
+}
 
 reject_symlink_path() {
   local path="$1" cursor="" component
@@ -38,49 +414,1337 @@ reject_symlink_path() {
   done
 }
 
-# install_file <repo-relative src> <dest> <mode>
-install_file() {
-  local src="$REPO_ROOT/$1" dest="$2" mode="$3"
+# C3-4: every EXISTING ancestor of a planned destination must be a real directory, not just the leaf. A regular file
+# (or other non-directory) on a parent path would make `mkdir -p` fail AFTER earlier plan entries were written, so the
+# whole plan is refused before the first write.
+reject_non_directory_ancestors() { # dest
+  local dir cursor="" component
+  local -a parts
+  dir="$(dirname -- "$1")"
+  IFS=/ read -r -a parts <<<"$dir"
+  for component in "${parts[@]}"; do
+    [[ -n "$component" ]] || continue
+    cursor="$cursor/$component"
+    if [[ -e "$cursor" || -L "$cursor" ]]; then
+      [[ -d "$cursor" && ! -L "$cursor" ]] || {
+        log "error: an existing ancestor of a planned destination is not a directory; refusing before any write: $cursor" >&2
+        return 1
+      }
+    fi
+  done
+}
+
+# Structural secret exclusion: the plan may never name the reviewer secrets, the password or the credential source.
+# This is checked on the MANIFEST (repo source, destination and basename), not merely on the copied output.
+reject_secret_destination() {
+  local src="$1" dest="$2" name
+  name="$(basename "$dest")"
+  case "$dest" in
+    */secrets/*|*/credential/*)
+      log "error: the install plan may not include a secret path: $dest" >&2
+      return 1 ;;
+  esac
+  case "$name" in
+    server-password|pool-proxy-key)
+      log "error: the install plan may not include the secret file $name" >&2
+      return 1 ;;
+  esac
+  case "$src" in
+    */secrets/*|*/credential/*)
+      log "error: the install plan may not name a secret source: $src" >&2
+      return 1 ;;
+  esac
+}
+
+# An owner-controlled artifact is a regular non-symlink file the running account owns, with no group/other write bit.
+require_owner_controlled_file() { # path code label
+  local path="$1" code="$2" label="$3" mode
+  [[ -f "$path" && ! -L "$path" ]] || { log "error: the $label must be a regular, non-symlinked file: $path" >&2; exit "$code"; }
+  [[ "$(stat -c '%u' "$path")" == "$EUID" ]] || { log "error: the $label must be owned by you: $path" >&2; exit "$code"; }
+  mode="$(stat -c '%a' "$path")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the $label must not be group/other writable (mode 0${mode}): $path" >&2
+    exit "$code"
+  fi
+}
+
+# C3-T2 / R3-1: an EXISTING path the reviewer install writes into must already be safe. `mkdir -p` leaves an existing
+# directory's mode untouched and a byte-identical destination skips `install -m`, so an existing group/other-writable
+# plugin directory or file would silently survive and the launcher's V07 gate would refuse the next start. These are
+# REFUSALS with a corrective instruction, never a silent chmod of an owner's path.
+require_safe_existing_dir() { # dir label
+  local dir="$1" label="$2" mode
+  [[ -e "$dir" || -L "$dir" ]] || return 0
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the existing $label is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the existing $label must be owned by you: $dir" >&2; return 1; }
+  mode="$(stat -c '%a' "$dir")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the existing $label is group/other writable (mode 0${mode}): $dir; make it owner-controlled (e.g. chmod go-w) before installing - this installer never changes your directory modes" >&2
+    return 1
+  fi
+}
+
+require_safe_existing_file() { # file label
+  local file="$1" label="$2" mode
+  [[ -f "$file" && ! -L "$file" ]] || { log "error: the existing $label is not a regular file: $file" >&2; return 1; }
+  [[ "$(stat -c '%u' "$file")" == "$EUID" ]] || { log "error: the existing $label must be owned by you: $file" >&2; return 1; }
+  mode="$(stat -c '%a' "$file")"
+  if (( (8#${mode} & 8#022) != 0 )); then
+    log "error: the existing $label is group/other writable (mode 0${mode}): $file; correct its mode (e.g. chmod go-w) before installing - this installer never changes your file modes" >&2
+    return 1
+  fi
+}
+
+# R3-1: the EXISTING reviewer backup store is preflighted BEFORE any mutation. `mkdir -p -m 0700` protects a NEW
+# directory only; an existing store can be a symlink (redirecting backups outside the intended store, including back
+# into discovery) or a permissive directory. The store must be canonical, symlink-free, a REAL directory, owner-owned
+# and owner-private (no group/other permission bits). An unsafe store is refused, never chmod'ed.
+require_safe_reviewer_backup_store() { # store
+  local store="$1" mode
+  [[ -e "$store" || -L "$store" ]] || return 0
+  reject_symlink_path "$store" || return 1
+  [[ -d "$store" && ! -L "$store" ]] || { log "error: the reviewer backup store exists but is not a real directory: $store" >&2; return 1; }
+  if [[ "$(realpath -m -- "$store")" != "$store" ]]; then
+    log "error: the reviewer backup store is not canonical ($store; canonical $(realpath -m -- "$store"))" >&2
+    return 1
+  fi
+  [[ "$(stat -c '%u' "$store")" == "$EUID" ]] || { log "error: the reviewer backup store must be owned by you: $store" >&2; return 1; }
+  mode="$(stat -c '%a' "$store")"
+  if (( (8#${mode} & 8#077) != 0 )); then
+    log "error: the reviewer backup store is not owner-private (mode 0${mode}): $store; set it to 0700 deliberately (e.g. chmod 700) - this installer never changes your store mode" >&2
+    return 1
+  fi
+}
+
+# S2a-1 fix r2-6: ONE owner-controlled operation lock, shared with the launcher, serializes this replacement transaction
+# with a reviewer start AND the serving lifetime. It lives OUTSIDE reviewer-writable storage (under the owner state
+# directory the reviewer profile denies) and is created owner-private. This installer takes it NON-BLOCKING and REFUSES
+# when it is unavailable: it never waits and never stops anything. The descriptor stays open for the whole transaction and
+# is released by process exit.
+acquire_reviewer_operation_lock() {
+  local lock="$V2R_APPLY_LOCK" dir cursor="$HOME" relative part mode
+  local -a parts
+  command -v flock >/dev/null 2>&1 || { log "error: flock is unavailable; the reviewer operation lock cannot be established (fail closed)" >&2; return 1; }
+  [[ "$lock" == /* ]] || { log "error: the reviewer operation lock must be an absolute path: $lock" >&2; return 1; }
+  dir="$(dirname -- "$lock")"
+  reject_symlink_path "$lock" || return 1
+  [[ "$dir" == "$HOME"/* ]] || { log "error: the reviewer operation lock is outside the owner-controlled base $HOME: $dir" >&2; return 1; }
+  # Existing prefix first, then each created component verified before the next is created (r2-2 order).
+  relative="${dir#"$HOME"}"
+  IFS=/ read -r -a parts <<<"$relative"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cursor="$cursor/$part"
+    if [[ ! -e "$cursor" && ! -L "$cursor" ]]; then
+      mkdir -m 0700 -- "$cursor" || { log "error: could not create the reviewer lock directory $cursor with an explicit mode" >&2; return 1; }
+    fi
+    require_safe_existing_dir "$cursor" "reviewer operation lock directory" || return 1
+  done
+  require_owner_controlled_chain "$dir" "reviewer operation lock directory" || return 1
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || { log "error: the reviewer operation lock is not a regular file: $lock" >&2; return 1; }
+    [[ "$(stat -c '%u' "$lock")" == "$EUID" ]] || { log "error: the reviewer operation lock must be owned by you: $lock" >&2; return 1; }
+    mode="$(stat -c '%a' "$lock")"
+    if (( (8#${mode} & 8#077) != 0 )); then
+      log "error: the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this installer never changes it" >&2
+      return 1
+    fi
+  else
+    ( umask 077; : >"$lock" ) || { log "error: could not create the reviewer operation lock $lock with an explicit private mode" >&2; return 1; }
+  fi
+  exec {V2R_LOCK_FD}>>"$lock" || { log "error: could not open the reviewer operation lock $lock" >&2; return 1; }
+  if ! flock -n "$V2R_LOCK_FD"; then
+    log "error: another reviewer operation (an install or a running reviewer generation) holds $lock; refusing to replace measured inputs (this installer never stops anything)" >&2
+    return 1
+  fi
+}
+
+# IH-b1 (D1): the main-mode acquirer. Same path, same non-blocking flock and same lock-file identity checks as the
+# reviewer acquirer above (which is not touched), and no symlinked path component. It does NOT apply the ancestor mode
+# walk: a main install never refused a group-writable home or ancestor (IH-a), and such a home already fails every
+# reviewer entry point. The lock directory follows the IH-a rule (caller's umask OR 022, leaf 0700).
+acquire_main_operation_lock() {
+  local lock="$OPERATION_LOCK" dir mode
+  command -v flock >/dev/null 2>&1 || { log "error: flock is unavailable; the operation lock cannot be established (fail closed)" >&2; return 1; }
+  reject_symlink_path "$lock" || return 1
+  dir="$(dirname -- "$lock")"
+  make_private_dir "$dir" || { log "error: could not create the operation lock directory $dir" >&2; return 1; }
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the operation lock directory is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the operation lock directory must be owned by you: $dir" >&2; return 1; }
+  if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" ]] || { log "error: the reviewer operation lock is not a regular file: $lock" >&2; return 1; }
+    [[ "$(stat -c '%u' "$lock")" == "$EUID" ]] || { log "error: the reviewer operation lock must be owned by you: $lock" >&2; return 1; }
+    mode="$(stat -c '%a' "$lock")"
+    if (( (8#${mode} & 8#077) != 0 )); then
+      log "error: the reviewer operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this installer never changes it" >&2
+      return 1
+    fi
+  else
+    # noclobber (O_EXCL): a symlink planted at the lock path after the -e check is refused, never followed or truncated (NB3).
+    ( set -C; umask 077; : >"$lock" ) || { log "error: could not create the reviewer operation lock $lock with an explicit private mode" >&2; return 1; }
+  fi
+  exec {V2R_LOCK_FD}>>"$lock" || { log "error: could not open the reviewer operation lock $lock" >&2; return 1; }
+  if ! flock -n "$V2R_LOCK_FD"; then
+    log "error: another install, a rollback or a running reviewer generation holds $lock; refusing a main install (this installer never stops or waits for anything)" >&2
+    return 1
+  fi
+}
+
+# A destination must be inside the selected root's own declared tree. This is the "disjoint reviewer destination root"
+# rule: a reviewer destination can never land in the main tree (or under the reviewer secrets), and a main destination
+# can never land in the reviewer tree.
+inside_root() { # dest root
+  local dest_canon="$1" root_canon="$2"
+  case "$dest_canon" in
+    "$root_canon"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# IH-a item 1a / IH-b2 items 1-4: every post-replacement failure puts the destination back the way it was found (restored
+# from bytes that still match its recorded digest, or the copy this run created removed) and CHECKS that outcome. A
+# restore is written with -T and --remove-destination, so a link planted at dest is replaced, never followed, and a
+# DIRECTORY planted there is replaced rather than copied into; the restored file must be a regular non-linked file. A
+# FAILED restore leaves a pending marker that refuses the next install until the owner acts. Never a recursive delete;
+# the backup and the journal are untouched.
+record_pending_restore() { # dest reason
+  local dest="$1" reason="$2" marker_dir
+  # fix-2: the MARKER'S OWN directory decides whether the failure can be recorded, never $STATE_DIR - the marker lives in
+  # the canonical state directory, which a BROKER_STATE_DIR override does not move.
+  marker_dir="$(dirname -- "$PENDING_MARKER")"
+  if [[ -L "$PENDING_MARKER" ]] || [[ ! -d "$marker_dir" || -L "$marker_dir" ]] \
+    || [[ "$(stat -c '%u' -- "$marker_dir" 2>/dev/null)" != "$EUID" ]]; then
+    log "error: the restore failure could not be recorded in $PENDING_MARKER" >&2
+    return 0
+  fi
+  # fix-3: APPEND, never truncate - a later failure must never erase a failure the owner has not recovered yet. The first
+  # write of an absent marker still lands 0600 through umask 077.
+  if ! ( umask 077; printf '%s: %s\n' "$dest" "$reason" >>"$PENDING_MARKER" ); then
+    log "error: the restore failure could not be recorded in $PENDING_MARKER" >&2
+  fi
+}
+# IH-b2 fix-r2 (Codex r2 B1): under the lock and before any replacement, PROVE that a failed restore could be recorded.
+# The marker needs a real, owner-owned, writable and searchable canonical directory (an existing lock file only proves
+# write access to the lock file, not to its parent); an existing marker path must be absent (refuse_pending_restore has
+# already refused any other state). Absent canonical components are created 0700; anything else refuses the install.
+require_pending_marker_recordable() {
+  local marker_dir
+  marker_dir="$(dirname -- "$PENDING_MARKER")"
+  if [[ ! -e "$marker_dir" && ! -L "$marker_dir" ]]; then
+    ensure_owner_controlled_dir "$marker_dir" "pending restore marker directory" 0700 || return 1
+  fi
+  if [[ ! -d "$marker_dir" || -L "$marker_dir" ]] \
+    || [[ "$(stat -c '%u' -- "$marker_dir" 2>/dev/null)" != "$EUID" ]] \
+    || [[ ! -w "$marker_dir" || ! -x "$marker_dir" ]]; then
+    log "error: a failed restore could not be recorded in $PENDING_MARKER (its directory must be a real, owner-owned, writable directory); refusing before any replacement" >&2
+    return 1
+  fi
+}
+refuse_pending_restore() {
+  local recorded="" total=0 line
+  if [[ -L "$PENDING_MARKER" ]]; then
+    log "error: $PENDING_MARKER is a symbolic link; a pending restore marker must be a regular file - inspect it and remove it before the next start" >&2
+    return 1
+  fi
+  if [[ -e "$PENDING_MARKER" && ! -f "$PENDING_MARKER" ]]; then
+    log "error: $PENDING_MARKER is not a regular file; remove it deliberately before the next start" >&2
+    return 1
+  fi
+  [[ -f "$PENDING_MARKER" ]] || return 0
+  if ! IFS= read -r recorded <"$PENDING_MARKER"; then
+    recorded="the destination recorded in $PENDING_MARKER (the marker could not be read)"
+  fi
+  # fix-3: the marker keeps EVERY recorded failure, so report how many are recorded; reporting only the first line would
+  # read as if that were the whole story.
+  if [[ -r "$PENDING_MARKER" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do total=$((total + 1)); done <"$PENDING_MARKER"
+  fi
+  if (( total > 1 )); then
+    log "error: a previous install failed to restore $recorded (and $((total - 1)) more); recover every destination listed in $PENDING_MARKER, then remove it before the next start" >&2
+  else
+    log "error: a previous install failed to restore $recorded; recover that destination and remove $PENDING_MARKER before the next start" >&2
+  fi
+  return 1
+}
+restore_failed_install() { # dest backup backup_digest reason
+  local dest="$1" backup="$2" backup_digest="$3" reason="$4" digest existed=0
+  if [[ "$backup" != "-" ]]; then
+    if cp -p -T --remove-destination -- "$backup" "$dest" \
+      && [[ -f "$dest" && ! -L "$dest" ]] \
+      && digest="$(sha256sum -- "$dest" | { read -r digest_first _; printf '%s' "$digest_first"; })" \
+      && [[ -n "$digest" ]] && [[ "$digest" == "$backup_digest" ]]; then
+      log "error: $reason; the destination was restored from $backup" >&2
+    else
+      log "error: $reason AND could not restore it from $backup; recover it before the next start" >&2
+      record_pending_restore "$dest" "$reason"
+      return 1
+    fi
+  else
+    if [[ -e "$dest" || -L "$dest" ]]; then existed=1; fi
+    if rm -f -- "$dest" && [[ ! -e "$dest" && ! -L "$dest" ]]; then
+      if (( existed )); then
+        log "error: $reason; the copy this run created was removed" >&2
+      else
+        log "error: $reason; nothing had been created" >&2
+      fi
+    else
+      log "error: $reason AND could not remove it; recover it before the next start" >&2
+      record_pending_restore "$dest" "$reason"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+install_file() { # root src-abs dest mode
+  local root="$1" src="$2" dest="$3" mode="$4" backup digest backup_digest binding stamp dest_dir
   [[ -f "$src" ]] || { log "error: missing source $src" >&2; return 1; }
-  reject_symlink_path "$dest"
-  if [[ -f "$dest" ]] && cmp -s "$src" "$dest"; then
+  reject_symlink_path "$dest" || return 1
+  reject_secret_destination "$src" "$dest" || return 1
+  # No-target-directory semantics: an existing destination must be a regular file. The plan preflight already refuses
+  # every non-regular destination, and this re-check keeps a late race or a direct call fail-closed.
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    [[ -f "$dest" && ! -L "$dest" ]] || { log "error: an existing destination is not a regular file: $dest" >&2; return 1; }
+  fi
+  # IH-b1 fix-5 (r5 item 5): a comparison of two destination files needs no pinned descriptor either.
+  if [[ -f "$dest" ]] && state_closed cmp -s "$src" "$dest"; then
+    # C3-T2: a byte-identical destination is skipped by `install -m`, so its mode is never corrected. A reviewer
+    # destination must already pass the launcher's V07 owner/mode gate; refuse an unsafe one instead of reporting the
+    # tree installed. (Main destinations keep e4374013's unchanged behaviour.)
+    if [[ "$root" == "reviewer" ]]; then
+      require_safe_existing_file "$dest" "reviewer destination" || return 1
+    fi
     log "ok (unchanged) $dest"
+    return 0
+  fi
+  if [[ "$LIST_PLAN" == "1" ]]; then
+    printf '%s|%s\n' "$src" "$dest"
     return 0
   fi
   if [[ "$APPLY" != "1" ]]; then
     if [[ -f "$dest" ]]; then log "would replace $dest (backup first)"; else log "would install $dest"; fi
     return 0
   fi
-  mkdir -p "$(dirname "$dest")" "$STATE_DIR"
-  if [[ -f "$dest" ]]; then
-    cp -p "$dest" "$dest.bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
-    log "backed up $dest"
+  # Explicit modes: the reviewer tree must pass the launcher's V07 gate regardless of the caller's umask. `install -m`
+  # already fixes the file mode; every created directory is verified before the next one is created (r2-2). The 0755
+  # mode is REVIEWER-only: a main install keeps e4374013's caller-umask behaviour for every directory it creates.
+  if [[ "$root" == "reviewer" ]]; then
+    ensure_owner_controlled_dir "$(dirname "$dest")" "reviewer destination directory" 0755 || return 1
+  else
+    # IH-b1 fix-4 (r4 item 4) / fix-5 (r5 item 5): a destination write needs no pinned descriptor. The dirname is resolved
+    # through the same wrapper, so the command substitution that computes it does not inherit STATE_FD either.
+    dest_dir="$(state_closed dirname -- "$dest")" || { log "error: could not resolve the destination directory for $dest" >&2; return 1; }
+    state_closed mkdir -p -- "$dest_dir" || { log "error: could not create the destination directory for $dest" >&2; return 1; }
   fi
-  install -m "$mode" "$src" "$dest"
-  printf '%s\t%s\t%s\n' "install" "$dest" "$(sha256sum "$dest" | cut -d' ' -f1)" >>"$JOURNAL"
-  log "installed $dest"
+  backup="-"
+  backup_digest="-"
+  if [[ -f "$dest" ]]; then
+    # IH-b1: checked (this function runs on the left of `||`, so errexit is off; every other command here is explicit).
+    # IH-b1 fix-5 (r5 item 5): the clock read and the backup-mode fix address no pinned descriptor.
+    stamp="$(state_closed date -u +%Y%m%dT%H%M%S.%NZ)" || { log "error: could not read the clock for the backup name of $dest" >&2; return 1; }
+    if [[ "$root" == "reviewer" ]]; then
+      # R3-1: NEVER a sibling inside `plugins/` or `plugins/lib/`; the dedicated store is outside discovery. The
+      # destination digest in the filename binds this backup to exactly one planned destination.
+      ensure_owner_controlled_dir "$REVIEWER_BACKUP_DIR" "reviewer backup store" 0700 || return 1
+      binding="$(printf '%s' "$dest" | sha256sum)" || { log "error: could not bind the backup to $dest" >&2; return 1; }
+      binding="${binding%% *}"
+      backup="$REVIEWER_BACKUP_DIR/${binding}.$(basename -- "$dest").bak-${stamp}-$$"
+    else
+      backup="$dest.bak-${stamp}-$$"
+    fi
+    state_closed cp -p -- "$dest" "$backup" || { log "error: could not back up $dest -> $backup" >&2; return 1; }
+    state_closed chmod go-w -- "$backup" || { log "error: could not harden the backup $backup" >&2; return 1; }
+    backup_digest="$(state_closed sha256sum -- "$backup")" || { log "error: could not hash the backup $backup" >&2; return 1; }
+    backup_digest="${backup_digest%% *}"
+    [[ -n "$backup_digest" ]] || { log "error: hashing produced no backup digest for $backup" >&2; return 1; }
+    log "backed up $dest -> $backup"
+  fi
+  # IH-b1 fix-4 (r4 item 4): the copy, the install and the hashes address destinations, never the pinned directory.
+  state_closed install -T -m "$mode" -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "$backup_digest" "could not install $dest"; return 1; }
+  state_closed cmp -s -- "$src" "$dest" || { restore_failed_install "$dest" "$backup" "$backup_digest" "the installed bytes do not match the source: $dest"; return 1; }
+  digest="$(state_closed sha256sum -- "$dest")" || { restore_failed_install "$dest" "$backup" "$backup_digest" "could not hash the installed file $dest"; return 1; }
+  digest="${digest%% *}"
+  [[ -n "$digest" ]] || { restore_failed_install "$dest" "$backup" "$backup_digest" "hashing produced no digest for $dest"; return 1; }
+  # S2a-1 fix r2-7 / IH-b1: a replacement without its provenance row is not a completed install. The row is only RECORDED
+  # here; txn_commit appends every row of the run at once, after all destinations are in place, and a failure there (or on
+  # a later plan entry) puts every recorded destination back (txn_abort).
+  txn_record "$root" "$dest" "$digest" "$backup" "$backup_digest"
 }
 
-# Plan every install first, validate all of it, and only then write: a bad source or destination must not leave a
-# partial install behind.
-PLAN=()
-for pair in "${V2_PLUGIN_FILES[@]}"; do
-  PLAN+=("${pair%%|*}|$V2_PLUGINS_DIR/${pair##*|}")
-done
-PLAN+=("$V2_NONO_PROFILE_SRC|$V2_NONO_PROFILE_DEST")
-for fragment in "${V2_FRAGMENT_FILES[@]}"; do
-  PLAN+=("$fragment|$V2_FRAGMENT_DIR/$(basename "$fragment")")
-done
-for entry in "${PLAN[@]}"; do
-  [[ -f "$REPO_ROOT/${entry%%|*}" ]] || { log "error: missing source ${entry%%|*}" >&2; exit 1; }
-  reject_symlink_path "${entry##*|}" || exit 1
-done
-for entry in "${PLAN[@]}"; do
-  install_file "${entry%%|*}" "${entry##*|}" 0644
-done
+# IH-b1: put back every destination this run replaced (reverse order). Never touches backups or the journal.
+txn_abort() { # reason
+  local i failed=0
+  for (( i=${#TXN_DEST[@]}-1; i>=0; i-- )); do
+    restore_failed_install "${TXN_DEST[$i]}" "${TXN_BACKUP[$i]}" "${TXN_BACKUP_SHA[$i]}" "$1" || failed=1
+  done
+  # Integrated review C: the final word reflects the actual outcome of every put-back above.
+  if (( failed )); then
+    log "error: at least one destination this apply replaced was NOT put back; recover every destination listed in $PENDING_MARKER before the next start" >&2
+  fi
+  return "$failed"
+}
 
-if [[ ! -d "$V2_XDG_CONFIG_HOME/opencode/node_modules/zod" ]]; then
-  log "note: zod is not resolvable from $V2_XDG_CONFIG_HOME/opencode; sandbox-tools.ts imports it (install it there before the first V2 start)"
+# IH-b1 (B2): the journal, when it exists (or is a link), must be a regular, non-symlinked file you own. Its mode is not
+# checked: main journals created by `>>` under umask 0002 are 0664 today. Only the leaf is checked.
+require_safe_journal() {
+  if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
+    if [[ ! -f "$JOURNAL" || -L "$JOURNAL" || "$(journal_closed stat -c '%u' -- "$JOURNAL" 2>/dev/null)" != "$EUID" ]]; then
+      log "error: the install journal is not a regular file you own: $JOURNAL" >&2
+      return 1
+    fi
+  fi
+}
+
+# IH-b1 fix-3 (r3): ONE descriptor carries the whole commit - measure, probe, append, readback and truncate all go
+# through /proc/self/fd; a name that stops mapping to that inode in the PINNED directory is REFUSED, never truncated.
+JOURNAL_FD="" JOURNAL_DEVINO=""
+JOURNAL_REPLACED="the install journal path no longer names the file this apply opened (it was replaced or linked during the commit); NOTHING was truncated and the journal was NOT returned to any previous length - inspect the journal and recover by hand before using rollback-v2"
+JOURNAL_PATH_CHANGED="the journal path changed; not restored - the name in the pinned state directory no longer names the file this apply holds, so nothing further is shortened and no journal length is claimed - inspect the journal and recover by hand before using rollback-v2"
+close_journal_fd() {
+  local fd="${JOURNAL_FD:-}"
+  JOURNAL_FD=""
+  trap - EXIT
+  # NOTE: no `2>/dev/null` on this `exec`: with no command, a redirection applies to the CURRENT shell permanently.
+  [[ -z "$fd" ]] || exec {fd}>&- || true
+}
+close_state_fd() {
+  local fd="${STATE_FD:-}"
+  STATE_FD=""
+  [[ -z "$fd" ]] || exec {fd}>&- || true
+}
+# r3 non-blocking: a foreground child that does not address a pinned descriptor must not inherit it (`journal_closed
+# state_closed cmd` closes both; a child addressing /proc/self/fd keeps exactly the descriptor it reads).
+journal_closed() { ( if [[ -n "${JOURNAL_FD:-}" ]]; then exec {JOURNAL_FD}>&-; fi; "$@" ); }
+state_closed() { ( if [[ -n "${STATE_FD:-}" ]]; then exec {STATE_FD}>&-; fi; "$@" ); }
+# The ONE identity test (the name in the pinned directory still maps to the descriptor's inode, not a link), used at
+# readback, recovery and the post-truncate recheck.
+journal_bound() {
+  local path_devino
+  [[ -n "${JOURNAL_FD:-}" && -n "$JOURNAL_DEVINO" ]] || return 1
+  [[ -f "/proc/self/fd/$JOURNAL_FD" ]] || return 1
+  [[ ! -L "$JOURNAL" ]] || return 1
+  path_devino="$(journal_closed stat -c '%d:%i' -- "$JOURNAL" 2>/dev/null)" || return 1
+  [[ "$path_devino" == "$JOURNAL_DEVINO" ]]
+}
+open_journal() { # opens the validated journal ONCE for the whole commit; closes itself on every failure
+  local fd_devino path_devino
+  JOURNAL_FD="" JOURNAL_DEVINO=""
+  # bash has no O_NOFOLLOW, so the link check repeats immediately before the open; `>>` never truncates.
+  [[ ! -L "$JOURNAL" ]] || { log "error: the install journal path is a link; refusing to open it: $JOURNAL" >&2; return 1; }
+  exec {JOURNAL_FD}>>"$JOURNAL" || { JOURNAL_FD=""; log "error: could not open the install journal $JOURNAL for its one checked append" >&2; return 1; }
+  # The descriptor stays open for the whole commit and is closed on EVERY exit path: success, refusal, error, trap.
+  trap 'close_journal_fd; close_state_fd' EXIT
+  [[ -f "/proc/self/fd/$JOURNAL_FD" ]] || { log "error: the install journal descriptor does not name a regular file: $JOURNAL" >&2; close_journal_fd; return 1; }
+  # IH-b1 fix-4 (r4 item 4): each child keeps exactly the descriptor it resolves and drops the other:
+  # the descriptor stat needs JOURNAL_FD, the pinned-name stat needs STATE_FD.
+  [[ "$(state_closed stat -L -c '%u' -- "/proc/self/fd/$JOURNAL_FD" 2>/dev/null)" == "$EUID" ]] || { log "error: the install journal descriptor does not name a file you own: $JOURNAL" >&2; close_journal_fd; return 1; }
+  if ! fd_devino="$(state_closed stat -L -c '%d:%i' -- "/proc/self/fd/$JOURNAL_FD" 2>/dev/null)" \
+    || ! path_devino="$(journal_closed stat -c '%d:%i' -- "$JOURNAL" 2>/dev/null)"; then
+    log "error: could not prove the install journal path and its descriptor name the same file: $JOURNAL" >&2
+    close_journal_fd
+    return 1
+  fi
+  if [[ -L "$JOURNAL" || "$path_devino" != "$fd_devino" ]]; then
+    log "error: the install journal path no longer names the file this apply opened (it was replaced or linked after the open); refusing to append - delete or restore $JOURNAL deliberately" >&2
+    close_journal_fd
+    return 1
+  fi
+  JOURNAL_DEVINO="$fd_devino"
+}
+
+# IH-b1 (B4): the ONE checked journal append of a run, under the operation lock, after every destination is in place.
+# Every failure puts every recorded destination back and leaves the journal at its length measured here.
+txn_commit() {
+  local journal_size current now last sep="" count="${#TXN_DEST[@]}" expected_file="" readback_file="" dest shortened=1 scratch_dir="$STATE_DIR"
+  [[ -n "$TXN_ROWS" ]] || return 0
+  commit_fail() { # message
+    # fix-4: the scratch names live in the PINNED directory, so the removing child keeps STATE_FD and drops JOURNAL_FD.
+    [[ -z "$expected_file" ]] || journal_closed rm -f -- "$expected_file"
+    [[ -z "$readback_file" ]] || journal_closed rm -f -- "$readback_file"
+    close_journal_fd
+    close_state_fd
+    txn_abort "$1"
+    return 1
+  }
+  # IH-b1 fix-4 (r4 item 2): once main has PINNED the state directory, the verification scratch names are allocated,
+  # written, compared and removed through /proc/self/fd/$STATE_FD, so a writable ancestor cannot redirect them away from
+  # the cleanup path. Main also no longer needs a second pathname mkdir here: the pinned directory already exists and was
+  # verified. Reviewer mode keeps its pathname behaviour unchanged (it never pins a descriptor).
+  if [[ -z "${STATE_FD:-}" ]]; then
+    make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; commit_fail "could not create the state directory"; return 1; }
+  else
+    scratch_dir="/proc/self/fd/$STATE_FD"
+  fi
+  require_safe_journal || { commit_fail "the install journal is not safe to append to"; return 1; }
+  if [[ ! -e "$JOURNAL" && ! -L "$JOURNAL" ]]; then
+    # Fix-2 (r2 NB3): noclobber opens with O_EXCL, so an absent journal is created exclusively and a file OR a link that
+    # appeared since the absence check is refused (a dangling link's referent is never created).
+    ( set -C; umask 077; : >"$JOURNAL" ) || { log "error: could not create the install journal $JOURNAL exclusively (a file or link appeared at that path)" >&2; commit_fail "could not create the install journal"; return 1; }
+    require_safe_journal || { commit_fail "the new install journal is not safe to append to"; return 1; }
+  fi
+  open_journal || { commit_fail "the install journal could not be bound to one validated descriptor"; return 1; }
+  # Scratch files live in the owner-controlled state directory (never TMPDIR) and, once main has pinned it, are addressed
+  # ONLY through that descriptor; every allocation is removed on every path. Each child below KEEPS STATE_FD (it resolves
+  # the pinned path) and drops JOURNAL_FD, which it never touches.
+  if ! expected_file="$(journal_closed mktemp -p "$scratch_dir" .reviewer-expected.XXXXXX)"; then
+    expected_file=""
+    log "error: could not create temporary files to verify the journal rows (nothing was appended)" >&2
+    commit_fail "could not create temporary files to verify the journal rows"; return 1
+  fi
+  if ! readback_file="$(journal_closed mktemp -p "$scratch_dir" .reviewer-readback.XXXXXX)"; then
+    readback_file=""
+    log "error: could not create temporary files to verify the journal rows (nothing was appended)" >&2
+    commit_fail "could not create temporary files to verify the journal rows"; return 1
+  fi
+  if ! printf '%s' "$TXN_ROWS" >"$expected_file"; then
+    log "error: could not write the expected journal rows for verification (nothing was appended)" >&2
+    commit_fail "could not write the expected journal rows for verification"; return 1
+  fi
+  if ! journal_size="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || [[ ! "$journal_size" =~ ^[0-9]+$ ]]; then
+    log "error: could not measure the journal $JOURNAL before appending (refusing to guess its length; nothing was appended)" >&2
+    commit_fail "could not measure the journal"; return 1
+  fi
+  # A pre-existing torn last row (no LF) is never removed (it is not this run's) and never swallows this run's first row.
+  # `od`, not `tail`: tail is what the readback uses. Both go through the descriptor.
+  if (( journal_size > 0 )); then
+    if ! last="$(state_closed od -An -tx1 -j $((journal_size - 1)) -N1 -- "/proc/self/fd/$JOURNAL_FD")"; then
+      log "error: could not read the last byte of the journal $JOURNAL (nothing was appended)" >&2
+      commit_fail "could not inspect the end of the journal"; return 1
+    fi
+    [[ "${last//[[:space:]]/}" == "0a" ]] || sep=$'\n'
+  fi
+  # The append, readback and truncate all address the descriptor, so a path swapped meanwhile cannot redirect the bytes.
+  if ! printf '%s%s' "$sep" "$TXN_ROWS" >&"$JOURNAL_FD" \
+    || ! state_closed tail -n "$count" -- "/proc/self/fd/$JOURNAL_FD" >"$readback_file" || ! journal_closed cmp -s -- "$expected_file" "$readback_file"; then
+    # Fix-2 (r2 NB2/NB3): a path that no longer names THIS descriptor's inode is a distinct refusal, decided before any
+    # length reasoning, because the truncate would target a different file. The destinations are still put back.
+    if ! journal_bound; then commit_fail "$JOURNAL_REPLACED"; return 1; fi
+    # Return the journal to the length measured under the lock in THIS run: only when it is longer, and verified.
+    if ! current="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || [[ ! "$current" =~ ^[0-9]+$ ]]; then
+      shortened=0
+    elif (( current > journal_size )); then
+      # `-c` never creates the file.
+      if state_closed truncate -c -s "$journal_size" -- "/proc/self/fd/$JOURNAL_FD"; then :; else shortened=0; fi
+      now="$(state_closed stat -L -c '%s' -- "/proc/self/fd/$JOURNAL_FD")" || now=""
+      [[ "$now" == "$journal_size" ]] || shortened=0
+    elif (( current < journal_size )); then
+      shortened=0
+    fi
+    if (( shortened )); then
+      # Fix-3 (r3 BLOCKER): 'restored' is claimed only when the NAME in the pinned directory still maps to this
+      # descriptor's file at the measured length; a name swapped inside the truncate window is a distinct refusal.
+      if ! journal_bound || [[ "$(journal_closed stat -L -c '%s' -- "$JOURNAL" 2>/dev/null)" != "$journal_size" ]]; then
+        commit_fail "$JOURNAL_PATH_CHANGED"
+        return 1
+      fi
+      commit_fail "the journal rows of this apply could not be read back and verified; the journal was restored to its previous length; each destination this apply replaced is put back below, and any that could not be is reported"
+    else
+      commit_fail "the journal rows of this apply could not be read back and verified AND the journal could not be returned to its previous length ($journal_size bytes); rows of this failed apply may remain - recover before using rollback-v2"
+    fi
+    return 1
+  fi
+  # Fix-3: the rows verified through the descriptor, but a name swapped after that readback means rollback would read a
+  # different file; nothing is claimed as restored.
+  journal_bound || { commit_fail "$JOURNAL_PATH_CHANGED"; return 1; }
+  # fix-4: the scratch names are addressed through STATE_FD, so they are removed BEFORE that descriptor is closed, and the
+  # removing child keeps STATE_FD while dropping the journal descriptor it never touches.
+  journal_closed rm -f -- "$expected_file" "$readback_file"
+  close_journal_fd
+  close_state_fd
+  for dest in "${TXN_DEST[@]}"; do log "installed $dest"; done
+}
+
+# S2a-1 manifest v1. The byte stream is BUILT from the measured inputs (never from a repo file, never a self-digest,
+# never reserialized at launch) and written IDENTICALLY to the reviewer control path and the trusted main anchor.
+MANIFEST_BUILD='
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const argv = process.argv.slice(-16);
+const [out, reviewerRoot, configHome, dataHome, stateHome, cacheHome, location, controlDir, pluginsDir, configFile, binaryPath, binaryVersion, profilePath, reviewerConf, sharedConf, launcherPath] = argv;
+const fail = (why) => { process.stderr.write("error: " + why + "\n"); process.exit(1); };
+const digest = (file) => { try { return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"); } catch { return fail("a measured input could not be read: " + file); } };
+let config;
+try { config = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { fail("the projected reviewer config is not valid JSON: " + configFile); }
+if (config === null || typeof config !== "object" || Array.isArray(config)) fail("the projected reviewer config is not a JSON object");
+const rawAgents = config.agent;
+if (rawAgents === null || typeof rawAgents !== "object" || Array.isArray(rawAgents)) fail("the projected reviewer config declares no agent map");
+const reviewers = ["asi-review-readability", "asi-review-refuter", "asi-review-reliability", "asi-review-resilience", "asi-review-risk", "asi-review-validator"];
+const agents = {};
+for (const name of reviewers) {
+  const row = rawAgents[name];
+  if (row === null || typeof row !== "object" || Array.isArray(row) || typeof row.model !== "string") fail("the projected reviewer config does not define " + name);
+  const slash = row.model.indexOf("/");
+  if (slash <= 0 || slash === row.model.length - 1) fail("the projected reviewer config identity " + name + " is not provider/model");
+  let variant = null;
+  if (Object.prototype.hasOwnProperty.call(row, "variant")) { if (typeof row.variant !== "string" || row.variant.length === 0) fail("the projected reviewer config variant for " + name + " is empty"); variant = row.variant; }
+  // S2a-1 fix r1-4: `variant: null` is the ABSENT-VARIANT encoding only. A missing prompt is a refusal on BOTH sides, so
+  // a config without prompt bytes can never be blessed by a manifest derived from the same omission.
+  if (typeof row.prompt !== "string" || row.prompt.length === 0) fail("the projected reviewer config carries no prompt bytes for " + name);
+  agents[name] = { providerID: row.model.slice(0, slash), id: row.model.slice(slash + 1), variant, promptSha256: crypto.createHash("sha256").update(row.prompt, "utf8").digest("hex") };
+}
+// S2a-1 fix r1-4: the built-in denial is the PINNED policy set, not whatever rows look disabled. The seven built-ins on
+// the pin must each be present and disabled, and no unrecognised non-reviewer row may exist.
+const pinnedBuiltins = ["build", "compaction", "explore", "general", "plan", "summary", "title"];
+const otherRows = Object.keys(rawAgents).filter((name) => !reviewers.includes(name)).sort();
+for (const name of otherRows) if (!pinnedBuiltins.includes(name)) fail("the projected reviewer config declares an unrecognised agent row: " + name);
+for (const name of pinnedBuiltins) {
+  if (!otherRows.includes(name)) fail("the pinned built-in " + name + " is missing from the projected reviewer config");
+  const row = rawAgents[name];
+  if (row === null || typeof row !== "object" || Array.isArray(row) || row.disable !== true) fail("the pinned built-in " + name + " is not disabled (hidden or a tool deny alone is not neutralization)");
+}
+const deniedBuiltins = pinnedBuiltins.slice().sort();
+const entry = path.join(pluginsDir, "reviewer-server-isolation.ts");
+const leaf = path.join(pluginsDir, "lib/reviewer-isolation-policy.ts");
+for (const file of [entry, leaf, configFile, profilePath, reviewerConf, sharedConf, binaryPath, launcherPath]) if (!fs.existsSync(file)) fail("missing measured input for reviewer manifest v1: " + file);
+// S2a-1 fix r1-1: the installer passes the RESOLVED executable it already validated, so the hash below covers exactly
+// that file. An alias that still resolves elsewhere is refused rather than silently bound.
+const binaryReal = fs.realpathSync(binaryPath);
+if (binaryReal !== binaryPath) fail("the pinned V2 binary is not the resolved path the installer validated: " + binaryPath);
+// S2a-1 fix r1-3: the reviewed dependency inventory for the fixed approved bytes (empty array = explicit zero
+// dependencies). The four module-loading forms are collected; unsupported resolver forms are refused.
+const pinnedDependencies = {
+  "lib/reviewer-isolation-policy.ts": ["node:crypto", "node:path"],
+  // S2A-4b-1: the entry performs the measured init reads and the ONE staged write, so `node:fs` is its single reviewed
+  // filesystem exception (plan C5). Nothing else is added: no spawn, network, path or relay-core import.
+  "reviewer-server-isolation.ts": ["./lib/reviewer-isolation-policy.ts", "node:fs"],
+};
+const pinnedPlugins = ["lib/reviewer-isolation-policy.ts", "reviewer-server-isolation.ts"];
+const nodeAllowlist = ["node:crypto", "node:path", "node:fs"];
+for (const relative of pinnedPlugins) {
+  if (!Object.prototype.hasOwnProperty.call(pinnedDependencies, relative)) fail("the pinned file has no reviewed dependency inventory: " + relative);
+  const expected = pinnedDependencies[relative];
+  const source = fs.readFileSync(path.join(pluginsDir, relative), "utf8");
+  const directory = path.posix.dirname(relative);
+  // A template-literal or otherwise non-literal specifier is refused by the literal check below; only genuine
+  // module-loading FORMS need naming, because a form the scanner does not know is how a dependency disappears.
+  for (const form of ["createRequire(", "require.resolve(", "import.meta.resolve(", "process.binding("]) {
+    if (source.includes(form)) fail("an unsupported dependency form (" + form + ") is present in " + relative);
+  }
+  const specifiers = [];
+  const staticRe = /\b(?:import|export)\b[\s\S]*?\bfrom\s*["\x27]([^"\x27]+)["\x27]|\bimport\s*["\x27]([^"\x27]+)["\x27]/g;
+  let match; while ((match = staticRe.exec(source)) !== null) specifiers.push(match[1] || match[2]);
+  const dynamicRe = /\b(?:import|require)\s*\(\s*([^)]*?)\)/g;
+  while ((match = dynamicRe.exec(source)) !== null) {
+    const literal = /^["\x27]([^"\x27]+)["\x27]$/.exec(match[1].trim());
+    if (!literal) fail("an unresolved dynamic import specifier is present in " + relative);
+    specifiers.push(literal[1]);
+  }
+  const normalize = (specifier) => (specifier.startsWith("./") || specifier.startsWith("../")) ? path.posix.normalize(path.posix.join(directory, specifier)) : specifier;
+  const observed = specifiers.map(normalize).sort();
+  const wanted = expected.map(normalize).sort();
+  if (JSON.stringify(observed) !== JSON.stringify(wanted)) fail("the dependency inventory of " + relative + " is not the reviewed exact set");
+  for (const specifier of wanted) {
+    if (nodeAllowlist.includes(specifier)) continue;
+    if (!pinnedPlugins.includes(specifier)) fail("a plugin import escapes the pinned closure: " + relative + " -> " + specifier);
+  }
+}
+// S2a-1 fix r2-3: the reviewed inventory is bound to INDEPENDENTLY PINNED SHA-256 digests of the two reviewed source
+// files (the narrow option for these two fixed files). The structural inventory above still runs; this outer binding
+// makes the exact reviewed BYTES authoritative instead of "whatever installed source passes the heuristic". It pins
+// THESE two files only and is not a general closure proof: a later change to either reviewed file must update this pin
+// in the same commit.
+const pinnedSourceSha256 = {
+  "lib/reviewer-isolation-policy.ts": "7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b",
+  "reviewer-server-isolation.ts": "a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf",
+};
+for (const relative of pinnedPlugins) {
+  if (digest(path.join(pluginsDir, relative)) !== pinnedSourceSha256[relative]) fail("the installed source of " + relative + " is not the independently pinned reviewed bytes");
+}
+const manifest = {
+  schemaVersion: 1,
+  kind: "q178-reviewer-manifest/v1",
+  roots: { reviewerRoot, configHome, dataHome, stateHome, cacheHome, location, controlDir, pluginsDir, configFile },
+  binary: { version: binaryVersion, path: binaryReal, sha256: digest(binaryReal) },
+  configSha256: digest(configFile),
+  profile: { sha256: digest(profilePath) },
+  // S2a-1 fix r2-GAP: the reviewed LAUNCHER bytes own the discovery allowlists, the clean-environment switches and the
+  // final invocation, so they are part of the measured launch policy exactly like the two sourced confs.
+  launchPolicy: { reviewerConfSha256: digest(reviewerConf), sharedConfSha256: digest(sharedConf), launcherSha256: digest(launcherPath) },
+  plugins: { "reviewer-server-isolation.ts": digest(entry), "lib/reviewer-isolation-policy.ts": digest(leaf) },
+  agents,
+  deniedBuiltins
+};
+fs.writeFileSync(out, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+'
+install_manifest() {
+  local runtime candidate bin_real bin_version tmp dest dest_dir dest_tmp backup backup_digest binding generated_sha index entry_value
+  local -a staged_dest=() staged_tmp=() staged_old=() backup_of=() backup_digest_of=() replaced=() replaced_backup=() replaced_digest=()
+  runtime=""
+  for candidate in bun node; do
+    if runtime="$(command -v "$candidate" 2>/dev/null)" && [[ -n "$runtime" ]]; then break; fi
+    runtime=""
+  done
+  [[ -n "$runtime" ]] || { log "error: no JSON runtime (bun or node) is available; cannot build reviewer manifest v1" >&2; return 1; }
+  # S2a-1 fix r1-1: RESOLVE and VALIDATE the executable before probing it, and bind the SAME resolved path that was
+  # validated. The config's alias is never hashed and never served.
+  [[ -e "$V2R_BIN" ]] || { log "error: the pinned V2 binary is missing; cannot bind its SHA-256 in reviewer manifest v1 ($V2R_BIN)" >&2; return 1; }
+  bin_real="$(realpath -- "$V2R_BIN")" || { log "error: the pinned V2 binary cannot be resolved: $V2R_BIN" >&2; return 1; }
+  [[ -f "$bin_real" && ! -L "$bin_real" ]] || { log "error: the pinned V2 binary does not resolve to a regular file: $V2R_BIN" >&2; return 1; }
+  [[ -x "$bin_real" ]] || { log "error: the pinned V2 binary is not executable: $bin_real" >&2; return 1; }
+  require_owner_controlled_file "$bin_real" 1 "V2 binary"
+  require_owner_controlled_chain "$(dirname -- "$bin_real")" "V2 binary resolution path" || return 1
+  bin_version="$("$bin_real" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+  bin_version="${bin_version#opencodev}" # 2.5.1 prints `opencode v2.5.1`; the launcher drops the same prefix
+  [[ "$bin_version" == "$V2R_EXPECTED_VERSION" ]] || { log "error: the pinned V2 binary reports '${bin_version:-unknown}', not $V2R_EXPECTED_VERSION; refusing to bind reviewer manifest v1" >&2; return 1; }
+  # Owner gate (H): the digest below covers the ACTUAL serving executable because this resolved path is what the manifest
+  # binds and what the launcher hands to `serve`. If the owner's pin is a wrapper, confirming the digest covers the
+  # wrapper AND its target on the installed pin is owner proof, not something these bytes can self-certify.
+  # S2a-1 fix r1-2: explicit private modes on every created parent, and the anchor chain is proven owner-controlled.
+  ensure_owner_controlled_dir "$V2R_CONTROL_DIR" "reviewer control directory" || return 1
+  ensure_owner_controlled_dir "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "trusted reviewer manifest anchor directory" || return 1
+  make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; return 1; }
+  tmp="$STATE_DIR/.q178-reviewer-manifest-v1.$$.json"
+  if ! "$runtime" -e "$MANIFEST_BUILD" \
+    "$tmp" "$(realpath -m "$V2R_ROOT")" "$(realpath -m "$V2R_XDG_CONFIG_HOME")" "$(realpath -m "$V2R_XDG_DATA_HOME")" \
+    "$(realpath -m "$V2R_XDG_STATE_HOME")" "$(realpath -m "$V2R_XDG_CACHE_HOME")" "$(realpath -m "$V2R_LOCATION")" \
+    "$(realpath -m "$V2R_CONTROL_DIR")" "$(realpath -m "$V2R_PLUGINS_DIR")" "$(realpath -m "$MANIFEST_CONFIG")" \
+    "$bin_real" "$bin_version" "$(realpath -m "$REPO_ROOT/$V2R_NONO_PROFILE_SRC")" \
+    "$(realpath -m "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf")" "$(realpath -m "$SCRIPT_DIR/secure-launcher.conf")" \
+    "$(realpath -m "$SCRIPT_DIR/start-secure-opencode-v2-reviewer")"; then
+    rm -f -- "$tmp"
+    log "error: could not build reviewer manifest v1 from the measured inputs" >&2
+    return 1
+  fi
+  generated_sha="$(sha256sum -- "$tmp")" || { rm -f -- "$tmp"; log "error: could not hash the generated reviewer manifest" >&2; return 1; }
+  generated_sha="${generated_sha%% *}"
+  [[ -n "$generated_sha" ]] || { rm -f -- "$tmp"; log "error: hashing produced no digest for the generated reviewer manifest" >&2; return 1; }
+  # S2a-1 fix r2-7: the pair is published as ONE transaction:
+  #   1. stage every copy (checked) - nothing replaced yet;
+  #   2. prepare ALL backups (and their digests) BEFORE the FIRST rename - a failure here leaves both old copies;
+  #   3. rename both copies;
+  #   4. on ANY post-replacement exit, restore every replaced copy and VERIFY each restoration, remove the copies this
+  #      run created, and clean every staged file;
+  #   5. IH-b1: hand the pair's journal rows to the run's transaction (txn_record); txn_commit appends them, together with
+  #      the plan rows, under the lock, and a failure there restores the pair and every plan destination (txn_abort).
+  # Every step is checked explicitly: this function runs on the left of `||`, so `set -e` does NOT protect its body.
+  stage_cleanup() {
+    local staged_entry
+    for staged_entry in "${staged_tmp[@]}"; do
+      rm -f -- "$staged_entry" || log "error: could not remove the staged file $staged_entry" >&2
+    done
+  }
+  backup_cleanup() {
+    local created
+    for created in "${backup_of[@]}"; do
+      [[ "$created" == "-" ]] && continue
+      rm -f -- "$created" || log "error: could not remove the unused backup $created" >&2
+    done
+  }
+  fail_backup() { # message: nothing was replaced yet, so clean every staged file and every backup this run made
+    stage_cleanup
+    [[ "${backup:--}" == "-" ]] || rm -f -- "$backup" || log "error: could not remove the unused backup $backup" >&2
+    backup_cleanup
+    rm -f -- "$tmp"
+    log "error: $1 (nothing was replaced)" >&2
+    return 1
+  }
+  # IH-b2: ONE restore rule for the whole module. A restore is written with --remove-destination, so a link planted at
+  # the destination is replaced and never followed, the restored file must be a regular non-linked file, and its digest
+  # must match the record taken when the backup was prepared - never `cmp` against the backup file, whose bytes may
+  # have changed since. Any failed restore leaves the pending marker, exactly like a failed plan restore.
+  restore_replaced() {
+    local idx target source expected digest failed=0
+    for (( idx=${#replaced[@]}-1; idx>=0; idx-- )); do
+      target="${replaced[$idx]}"
+      source="${replaced_backup[$idx]}"
+      expected="${replaced_digest[$idx]}"
+      if [[ "$source" != "-" ]]; then
+        if cp -p -T --remove-destination -- "$source" "$target" \
+          && [[ -f "$target" && ! -L "$target" ]] \
+          && digest="$(sha256sum -- "$target" | { read -r digest_first _; printf '%s' "$digest_first"; })" \
+          && [[ -n "$digest" ]] && [[ "$expected" != "-" ]] && [[ "$digest" == "$expected" ]]; then
+          log "restored $target from its prepared backup"
+        else
+          log "error: could not restore $target from $source" >&2
+          record_pending_restore "$target" "a published reviewer manifest copy could not be restored"
+          failed=1
+        fi
+      else
+        if rm -f -- "$target" && [[ ! -e "$target" && ! -L "$target" ]]; then
+          log "removed $target (this run created it)"
+        else
+          log "error: could not remove $target (this run created it)" >&2
+          record_pending_restore "$target" "a published reviewer manifest copy could not be restored"
+          failed=1
+        fi
+      fi
+    done
+    return "$failed"
+  }
+  fail_publish() { # message
+    local restore_failed=0
+    stage_cleanup
+    rm -f -- "$tmp"
+    restore_replaced || restore_failed=1
+    if (( restore_failed )); then
+      log "error: $1; the pair could NOT be fully restored - recover it from $REVIEWER_BACKUP_DIR before starting the reviewer" >&2
+    else
+      log "error: $1; the pair was restored" >&2
+    fi
+    return 1
+  }
+
+  # 1. Stage every copy. Nothing is replaced and no journal row exists yet.
+  for dest in "${MANIFEST_DESTS[@]}"; do
+    dest_dir="$(dirname -- "$dest")"
+    if [[ ! -d "$dest_dir" || -L "$dest_dir" ]]; then rm -f -- "$tmp"; log "error: the reviewer manifest directory is missing or not real: $dest_dir" >&2; return 1; fi
+    require_safe_existing_dir "$dest_dir" "reviewer manifest directory" || { rm -f -- "$tmp"; return 1; }
+    if [[ -e "$dest" || -L "$dest" ]]; then
+      [[ -f "$dest" && ! -L "$dest" ]] || { rm -f -- "$tmp"; log "error: an existing reviewer manifest destination is not a regular file: $dest" >&2; return 1; }
+      require_safe_existing_file "$dest" "reviewer manifest destination" || { rm -f -- "$tmp"; return 1; }
+      # An already-correct, already-safe copy is left alone: re-publishing identical bytes would only churn the journal.
+      if cmp -s -- "$tmp" "$dest"; then
+        log "ok (unchanged) $dest"
+        continue
+      fi
+    fi
+    dest_tmp="$dest_dir/.${V2R_MANIFEST_NAME}.tmp-$$"
+    if ! cp -- "$tmp" "$dest_tmp"; then rm -f -- "$tmp" "$dest_tmp"; stage_cleanup; log "error: could not stage the reviewer manifest at $dest_tmp (nothing was replaced)" >&2; return 1; fi
+    if ! chmod 0644 -- "$dest_tmp"; then rm -f -- "$tmp" "$dest_tmp"; stage_cleanup; log "error: could not set the staged reviewer manifest mode at $dest_tmp (nothing was replaced)" >&2; return 1; fi
+    if ! cmp -s -- "$tmp" "$dest_tmp"; then rm -f -- "$tmp" "$dest_tmp"; stage_cleanup; log "error: the staged reviewer manifest does not match the generated bytes at $dest_tmp (nothing was replaced)" >&2; return 1; fi
+    staged_dest+=("$dest")
+    staged_tmp+=("$dest_tmp")
+    staged_old+=("$( [[ -f "$dest" ]] && printf '1' || printf '0' )")
+  done
+
+  # 2. Prepare EVERY backup (and its digest) before the first rename, so a backup failure can never follow a rename.
+  for index in "${!staged_dest[@]}"; do
+    dest="${staged_dest[$index]}"
+    backup="-"
+    backup_digest="-"
+    if [[ "${staged_old[$index]}" == "1" ]]; then
+      mkdir -p -m 0700 -- "$REVIEWER_BACKUP_DIR" || { fail_backup "could not create the reviewer backup store"; return 1; }
+      binding="$(printf '%s' "$dest" | sha256sum)" || { fail_backup "could not bind the backup to $dest"; return 1; }
+      binding="${binding%% *}"
+      backup="$REVIEWER_BACKUP_DIR/${binding}.$(basename -- "$dest").bak-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
+      cp -p -- "$dest" "$backup" || { fail_backup "could not back up $dest"; return 1; }
+      chmod go-w -- "$backup" || { fail_backup "could not harden the backup $backup"; return 1; }
+      cmp -s -- "$dest" "$backup" || { fail_backup "the backup $backup does not match $dest"; return 1; }
+      backup_digest="$(sha256sum -- "$backup")" || { fail_backup "could not hash the backup $backup"; return 1; }
+      backup_digest="${backup_digest%% *}"
+      [[ -n "$backup_digest" ]] || { fail_backup "hashing produced no digest for the backup $backup"; return 1; }
+    fi
+    backup_of+=("$backup")
+    backup_digest_of+=("$backup_digest")
+  done
+
+  # 3. Publish both staged copies. Every post-replacement exit restores and verifies.
+  for index in "${!staged_dest[@]}"; do
+    dest="${staged_dest[$index]}"
+    dest_tmp="${staged_tmp[$index]}"
+    if ! mv -f -- "$dest_tmp" "$dest"; then
+      rm -f -- "$dest_tmp"
+      fail_publish "could not publish the reviewer manifest at $dest"
+      return 1
+    fi
+    replaced+=("$dest")
+    replaced_backup+=("${backup_of[$index]}")
+    replaced_digest+=("${backup_digest_of[$index]}")
+    if ! cmp -s -- "$tmp" "$dest"; then
+      fail_publish "a published reviewer manifest copy does not match the generated bytes: $dest"
+      return 1
+    fi
+  done
+  # Both copies must be the generated bytes AND byte-identical to each other before any journal row exists.
+  for dest in "${MANIFEST_DESTS[@]}"; do
+    if ! cmp -s -- "$tmp" "$dest"; then
+      fail_publish "the reviewer manifest pair is not the generated bytes: $dest"
+      return 1
+    fi
+  done
+  if ! cmp -s -- "${MANIFEST_DESTS[0]}" "${MANIFEST_DESTS[1]}"; then
+    fail_publish "the reviewer manifest pair is not byte-identical"
+    return 1
+  fi
+
+  # 4. IH-b1: the pair is recorded ONLY now, after both copies are published and verified; txn_commit writes the rows.
+  # A re-run that found identical bytes adds no churn (replaced is empty).
+  for index in "${!replaced[@]}"; do
+    txn_record reviewer "${replaced[$index]}" "$generated_sha" "${replaced_backup[$index]}" "${replaced_digest[$index]}"
+  done
+  rm -f -- "$tmp"
+}
+
+# Q178 S2A-3 / S2A-4b-2b-1: the coordination directories (readiness/, readiness-staging/, readiness-commit/ and
+# control/warmup/) are created ONCE by this installer (0700; the same-device check covers only readiness/, readiness-staging/ and
+# readiness-commit/, not warmup) and never recreated, moved, chmod-ed or cleared
+# here: the launcher clears its own residue under the operation lock and rollback never touches them. An EXISTING directory
+# must already be exactly right; a wrong one is refused, never repaired. READ-ONLY, before the installer's first write,
+# then again under the lock before provisioning (fix r1-B2).
+# Fix r1-B3: a device number is only evidence when the stat SUCCEEDED and printed digits; two failed stats must never
+# compare equal as two empty strings.
+readiness_device() { # path -> prints the numeric device, fails when it cannot be read
+  local out
+  out="$(stat -c '%d' -- "$1" 2>/dev/null)" || return 1
+  [[ "$out" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$out"
+}
+# S2A-4b-2b-1: ONE list, so the preflight, the provisioning loop and the plan exclusion can never disagree. It is defined
+# only in reviewer mode, because main mode never sources the reviewer conf these paths come from.
+if [[ "$MODE" == "reviewer" ]]; then
+  COORDINATION_DIRS=("$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" "$V2R_WARMUP_DIR")
 fi
-log "fragments are STAGED in $V2_FRAGMENT_DIR; merge them into the V2 opencode.json by hand (S17)"
+validate_readiness_dirs() {
+  local dir root_canon mode reference="" dev_here dev_root present="" missing=""
+  root_canon="$(realpath -m -- "$V2R_ROOT")"
+  for dir in "${COORDINATION_DIRS[@]}"; do
+    if [[ -e "$dir" || -L "$dir" ]]; then
+      # Only the three readiness namespaces decide the partial-layout fallback below: control/warmup/ keeps its own
+      # checks (real directory, owner, mode, placement) but its presence is not evidence about the publication rename.
+      [[ "$dir" == "$V2R_WARMUP_DIR" ]] || present="$present $dir"
+    else
+      [[ "$dir" == "$V2R_WARMUP_DIR" ]] || missing="$dir"
+      continue
+    fi
+    reject_symlink_path "$dir" || return 1
+    [[ -d "$dir" ]] || { log "error: a reviewer coordination path is not a directory: $dir; remove it so the installer can create the directory" >&2; return 1; }
+    [[ "$(stat -c '%u' "$dir")" == "$EUID" ]] || { log "error: the reviewer coordination directory is not owned by you: $dir" >&2; return 1; }
+    mode="$(stat -c '%a' "$dir")"
+    [[ "$mode" == "700" ]] || { log "error: the reviewer coordination directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself" >&2; return 1; }
+  done
+  # Placement: the three readiness namespaces sit DIRECTLY under the reviewer root; the warm-up binding directory sits
+  # directly in the READ control directory. Neither may be an aliased or nested stand-in.
+  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR"; do
+    [[ -e "$dir" || -L "$dir" ]] || continue
+    [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$root_canon" ]] \
+      || { log "error: the reviewer coordination directory is not directly under the reviewer root: $dir" >&2; return 1; }
+  done
+  if [[ -e "$V2R_WARMUP_DIR" || -L "$V2R_WARMUP_DIR" ]]; then
+    [[ "$(dirname -- "$(realpath -m -- "$V2R_WARMUP_DIR")")" == "$(realpath -m -- "$V2R_CONTROL_DIR")" ]] \
+      || { log "error: the reviewer warm-up binding directory must live directly in the reviewer control directory: $V2R_WARMUP_DIR" >&2; return 1; }
+  fi
+  # Three-way device equality (S2A-4b-2b-1, narrowed by fix cycle 2 r2-B2): readiness/, readiness-staging/ and
+  # readiness-commit/ must share one filesystem, so the single publication rename can never cross a mount. control/warmup/
+  # is deliberately NOT compared: no rename crosses into it (the binding is linked inside it), so its device is no evidence
+  # about publication, and refusing it would refuse a perfectly valid placement. Any unreadable device is still a refusal.
+  for dir in "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR"; do
+    [[ -d "$dir" ]] || continue
+    dev_here="$(readiness_device "$dir")" || { log "error: the device of a reviewer coordination directory cannot be read ($dir); refusing" >&2; return 1; }
+    if [[ -z "$reference" ]]; then reference="$dev_here"; continue; fi
+    [[ "$dev_here" == "$reference" ]] || { log "error: the reviewer coordination directories are on different filesystems ($dir vs $V2R_READINESS_DIR); readiness-commit must share readiness' filesystem" >&2; return 1; }
+  done
+  # A partially provisioned slot: the missing siblings would be created on the reviewer root's filesystem.
+  if [[ -n "$present" && -n "$missing" ]]; then
+    dev_root="$(readiness_device "$V2R_ROOT")" || { log "error: the device of the reviewer root cannot be read; refusing" >&2; return 1; }
+    if [[ -z "$reference" ]]; then reference="$dev_root"; fi
+    [[ "$reference" == "$dev_root" ]] || { log "error: an existing reviewer coordination directory is on a different filesystem than the reviewer root, where $missing would be created" >&2; return 1; }
+  fi
+  return 0
+}
+
+# ── Build ONE plan for the selected root, then validate all of it before any write ──────────────────────────────────
+PLAN=()          # "root|src-abs|dest"
+if [[ "$MODE" == "main" ]]; then
+  for pair in "${V2_PLUGIN_FILES[@]}"; do
+    PLAN+=("main|$REPO_ROOT/${pair%%|*}|$V2_PLUGINS_DIR/${pair##*|}")
+  done
+  PLAN+=("main|$REPO_ROOT/$V2_NONO_PROFILE_SRC|$V2_NONO_PROFILE_DEST")
+  for fragment in "${V2_FRAGMENT_FILES[@]}"; do
+    PLAN+=("main|$REPO_ROOT/$fragment|$V2_FRAGMENT_DIR/$(basename "$fragment")")
+  done
+  # The main inventory must never carry the reviewer isolation module (Opus 7 holds it in the test as an exact pin;
+  # this is the same statement at the manifest layer, so a conf edit cannot quietly widen the main stack).
+  for entry in "${PLAN[@]}"; do
+    case "${entry##*|}" in
+      */reviewer-server-isolation.ts|*/reviewer-isolation-policy.ts)
+        log "error: the main V2 inventory may not include the reviewer isolation module: ${entry##*|}" >&2; exit 1 ;;
+    esac
+  done
+  DISJOINT_ROOTS=("$V2_PLUGINS_DIR" "$V2_FRAGMENT_DIR" "$(dirname "$V2_NONO_PROFILE_DEST")")
+else
+  # The S2w install gate applies to --apply only: `--list-plan` is side-effect-free and is the exact per-mode plan
+  # rollback-v2 intersects its journal against (so a plan stays derivable even if the projection is later removed).
+  if [[ "$APPLY" == "1" ]]; then
+    # S2a-1 fix r7-A: a reviewer apply writes only into the CANONICAL owner state directory. An override (any other
+    # BROKER_STATE_DIR) is refused before any write: its ancestry is not walked by anything else in this transaction.
+    # r8-A: `${BROKER_STATE_DIR:-...}` above normalises an explicitly EMPTY override to the canonical path, so the raw
+    # variable is checked here: set-but-empty is an override too and is refused.
+    if [[ -v BROKER_STATE_DIR && -z "$BROKER_STATE_DIR" ]]; then
+      log "error: refusing a reviewer install: BROKER_STATE_DIR is set but empty; it must be unset or the canonical $HOME/.local/state/opencode-sandbox" >&2
+      exit 1
+    fi
+    if [[ "$STATE_DIR" != "$HOME/.local/state/opencode-sandbox" ]]; then
+      log "error: refusing a reviewer install: BROKER_STATE_DIR must be unset or the canonical $HOME/.local/state/opencode-sandbox (got $STATE_DIR)" >&2
+      exit 1
+    fi
+    # C3-2: the RAW absolute reviewer root must already be its canonical spelling. `realpath` is used for containment
+    # checks elsewhere, so an aliased root (`..`, a symlinked component, a redundant slash) could otherwise be applied
+    # to while the canonical tree is silently a different name. This runs before the marker/config checks and any write.
+    [[ "$V2R_ROOT" == /* ]] || { log "error: refusing a reviewer install: the reviewer root must be absolute ($V2R_ROOT)" >&2; exit 1; }
+    reject_symlink_path "$V2R_ROOT" || exit 1
+    if [[ "$(realpath -m -- "$V2R_ROOT")" != "$V2R_ROOT" ]]; then
+      log "error: refusing a reviewer install: the reviewer root is not canonical ($V2R_ROOT; canonical $(realpath -m -- "$V2R_ROOT"))" >&2
+      exit 1
+    fi
+    PROJECTED_CONFIG="$V2R_XDG_CONFIG_HOME/opencode/opencode.json"
+    # The marker must be a real, owner-controlled file in the canonical root: never a symlink, never group/other
+    # writable. Presence alone proves nothing, so the file STREAM is compared with the expected literal plus one LF.
+    # `cmp` reads the file directly (NUL-safe): the previous `cat` into a shell variable dropped embedded NUL bytes and
+    # could accept a marker that was not byte-exact.
+    reject_symlink_path "$V2R_PROJECTION_ANCHOR" || exit 1
+    if [[ ! -e "$V2R_PROJECTION_ANCHOR" ]]; then
+      log "error: refusing a reviewer install: the owner projection anchor is absent ($V2R_PROJECTION_ANCHOR); derive and apply the reviewer projection first (S2w)" >&2
+      exit 1
+    fi
+    require_owner_controlled_file "$V2R_PROJECTION_ANCHOR" 1 "owner projection anchor"
+    if ! cmp -s -- "$V2R_PROJECTION_ANCHOR" <(printf '%s\n' "$V2R_PROJECTION_ANCHOR_CONTENT"); then
+      log "error: refusing a reviewer install: the projection anchor content must be exactly the bytes '${V2R_PROJECTION_ANCHOR_CONTENT}' followed by one newline (a bare marker, a whitespace-padded marker or an aliased marker is not the owner projection)" >&2
+      exit 1
+    fi
+    # The marker is not the projection: the actual owner-projected config must exist in its canonical root too.
+    reject_symlink_path "$PROJECTED_CONFIG" || exit 1
+    if [[ ! -s "$PROJECTED_CONFIG" ]]; then
+      log "error: refusing a reviewer install: the owner-projected config is absent or empty ($PROJECTED_CONFIG); the anchor alone is not a projection" >&2
+      exit 1
+    fi
+    require_owner_controlled_file "$PROJECTED_CONFIG" 1 "owner-projected config"
+    if [[ "$(realpath -m -- "$PROJECTED_CONFIG")" != "$(realpath -m -- "$V2R_XDG_CONFIG_HOME/opencode")/opencode.json" ]]; then
+      log "error: refusing a reviewer install: the projection is not in its canonical root ($PROJECTED_CONFIG)" >&2
+      exit 1
+    fi
+    # R3-1: an EXISTING backup store is preflighted before the first mutation (creation stays mkdir -p -m 0700).
+    require_safe_reviewer_backup_store "$REVIEWER_BACKUP_DIR" || exit 1
+    # S2a-1 fix r2-2: a FRESH install walks the EXISTING prefix of EVERY directory it will write into BEFORE any write
+    # (including the operation lock, the journal and every destination), so an unsafe existing ancestor is refused
+    # instead of being discovered only after the loop created descendants. Missing components are created later, one at
+    # a time, each verified before the next is created (ensure_owner_controlled_dir).
+    for _dest in "$V2R_PLUGINS_DIR" "$V2R_ROOT/fragments" "$(dirname -- "$V2R_NONO_PROFILE_DEST")" \
+      "$V2R_CONTROL_DIR" "$V2R_READINESS_DIR" "$V2R_READINESS_STAGING_DIR" "$V2R_READINESS_COMMIT_DIR" "$V2R_WARMUP_DIR" "$(dirname -- "$V2R_MANIFEST_ANCHOR")" "$STATE_DIR" "$REVIEWER_BACKUP_DIR" "$(dirname -- "$V2R_APPLY_LOCK")"; do
+      require_owner_controlled_chain "$_dest" "reviewer destination directory" || exit 1
+    done
+    # Q178 S2A-3 fix r1-B2: read-only readiness preflight BEFORE the first write (state directory, lock, anything).
+    validate_readiness_dirs || exit 1
+  fi
+  for pair in "${V2R_PLUGIN_FILES[@]}"; do
+    PLAN+=("reviewer|$REPO_ROOT/${pair%%|*}|$V2R_PLUGINS_DIR/${pair##*|}")
+  done
+  PLAN+=("reviewer|$REPO_ROOT/$V2R_NONO_PROFILE_SRC|$V2R_NONO_PROFILE_DEST")
+  for fragment in "${V2R_FRAGMENT_FILES[@]}"; do
+    PLAN+=("reviewer|$REPO_ROOT/$fragment|$V2R_ROOT/fragments/$(basename "$fragment")")
+  done
+  # The reviewer install must never mirror the main plugin array into the reviewer root.
+  for entry in "${PLAN[@]}"; do
+    dest="${entry##*|}"
+    [[ "$dest" == "$V2R_PLUGINS_DIR/"* ]] || continue
+    case "${dest##*/}" in
+      reviewer-server-isolation.ts|reviewer-isolation-policy.ts) ;;
+      *) log "error: unexpected reviewer plugin entry in the plan: $dest" >&2; exit 1 ;;
+    esac
+  done
+  # S2a-1: the manifest is GENERATED from the measured inputs at --apply, so it is not a source-file copy; its two exact
+  # destinations join the side-effect-free plan rollback intersects a journal row against (printed as `-|dest`).
+  MANIFEST_DESTS=("$V2R_MANIFEST_PATH" "$V2R_MANIFEST_ANCHOR")
+  MANIFEST_CONFIG="$V2R_XDG_CONFIG_HOME/opencode/opencode.json"
+  DISJOINT_ROOTS=("$V2R_PLUGINS_DIR" "$V2R_ROOT/fragments" "$(dirname "$V2R_NONO_PROFILE_DEST")")
+fi
+
+# The reviewer destination root is proven disjoint from every main/ambient root here as well as in the launcher, so an
+# install can never put reviewer bytes into a main tree (or the reverse) even if the launcher is bypassed.
+if [[ "$MODE" == "reviewer" ]]; then
+  REVIEWER_ROOT_CANON="$(realpath -m "$V2R_ROOT")"
+  for forbidden in "${V2R_FORBIDDEN_ROOTS[@]}"; do
+    FORBIDDEN_CANON="$(realpath -m "$forbidden")"
+    case "$REVIEWER_ROOT_CANON" in
+      "$FORBIDDEN_CANON"|"$FORBIDDEN_CANON"/*)
+        log "error: the reviewer root overlaps a main root: $V2R_ROOT is inside $forbidden" >&2; exit 1 ;;
+    esac
+    case "$FORBIDDEN_CANON" in
+      "$REVIEWER_ROOT_CANON"/*)
+        log "error: the reviewer root contains a main root: $forbidden" >&2; exit 1 ;;
+    esac
+  done
+fi
+
+# Q178 IH-a: the whole-plan validation (plan loop, source pins, manifest destinations, readiness). Read-only; run once
+# before the lock and, for a reviewer --apply, again under it.
+validate_plan() {
+  for entry in "${PLAN[@]}"; do
+    IFS='|' read -r _root _src _dest <<<"$entry"
+    [[ -f "$_src" ]] || { log "error: missing source $_src" >&2; exit 1; }
+    reject_symlink_path "$_dest" || exit 1
+    reject_non_directory_ancestors "$_dest" || exit 1
+    reject_secret_destination "$_src" "$_dest" || exit 1
+    # C3-4: an existing destination must be a regular file before ANY write. A directory (or other non-regular node) at
+    # a planned file path would make `install` treat that path as a directory, so the whole plan is refused up front.
+    if [[ -e "$_dest" || -L "$_dest" ]]; then
+      [[ -f "$_dest" && ! -L "$_dest" ]] || { log "error: an existing destination is not a regular file; refusing before any write: $_dest" >&2; exit 1; }
+    fi
+    # C3-T2 r5: a byte-identical EXISTING reviewer file is skipped by `install -m`, so its unsafe mode would survive; refuse
+    # it in this whole-plan pass, before any earlier plan entry or the journal is written. install_file keeps the same
+    # check as defence in depth. Install only: `--list-plan` (rollback-v2's planning) never reaches this refusal.
+    if [[ "$_root" == "reviewer" && "$LIST_PLAN" != "1" && -f "$_dest" ]] && cmp -s "$_src" "$_dest"; then
+      require_safe_existing_file "$_dest" "reviewer destination" || exit 1
+    fi
+    DEST_CANON="$(realpath -m "$_dest")"
+    if [[ "$_root" == "reviewer" ]]; then
+      # The reviewer install writes ONLY inside the reviewer root, plus the ONE declared nono profile destination (nono's
+      # shared profile directory is the owner's, and both profiles live there by design).
+      PROFILE_DEST_CANON="$(realpath -m "$V2R_NONO_PROFILE_DEST")"
+      if [[ "$DEST_CANON" == "$PROFILE_DEST_CANON" ]]; then
+        :
+      elif inside_root "$DEST_CANON" "$REVIEWER_ROOT_CANON"; then
+        # The reviewer PLUGIN tree is the one that must never coincide with a main plugin/fragment tree.
+        for main_root in "$V2_PLUGINS_DIR" "$V2_FRAGMENT_DIR"; do
+          inside_root "$DEST_CANON" "$(realpath -m "$main_root")" && { log "error: a reviewer destination lands in the main tree: $_dest" >&2; exit 1; }
+        done
+        # C3-T2: an EXISTING directory this reviewer install writes into must already pass V07's owner/mode rule.
+        # `mkdir -p` would leave a group/other-writable plugin directory exactly as it found it.
+        require_safe_existing_dir "$(dirname -- "$_dest")" "reviewer destination directory" || exit 1
+      else
+        log "error: a reviewer destination escapes the reviewer root: $_dest" >&2; exit 1
+      fi
+    else
+      allowed=0
+      for main_root in "${DISJOINT_ROOTS[@]}"; do
+        inside_root "$DEST_CANON" "$(realpath -m "$main_root")" && allowed=1
+      done
+      [[ "$allowed" == "1" ]] || { log "error: a main destination escapes its declared tree: $_dest" >&2; exit 1; }
+    fi
+  done
+
+  # S2a-1 fix r2-3: the two reviewed plugin SOURCES are pinned by SHA-256. A source tree whose bytes are not the reviewed
+  # bytes refuses before any write (the manifest builder repeats the check on the INSTALLED bytes). `--list-plan` stays the
+  # side-effect-free plan derivation rollback needs, so this source check never runs there.
+  if [[ "$MODE" == "reviewer" && "$LIST_PLAN" != "1" ]]; then
+    for entry in "${PLAN[@]}"; do
+      IFS='|' read -r _root _src _dest <<<"$entry"
+      case "${_dest##*/}" in
+        reviewer-server-isolation.ts) _pinned="a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf" ;;
+        reviewer-isolation-policy.ts) _pinned="7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b" ;;
+        *) continue ;;
+      esac
+      _actual="$(sha256sum -- "$_src")" || { log "error: could not hash the reviewer source $_src" >&2; exit 1; }
+      _actual="${_actual%% *}"
+      [[ "$_actual" == "$_pinned" ]] || {
+        log "error: the source $_src is not the independently pinned reviewed bytes (pinned $_pinned, found $_actual); update the pin only together with the reviewed file" >&2
+        exit 1
+      }
+    done
+  fi
+
+  # S2a-1: the two generated manifest destinations are validated before the first write, exactly like a copied plan entry,
+  # including the mode of an EXISTING destination and the ownership of its whole ancestor chain (r1-2/r1-7). This runs
+  # before the plugin loop below, so an unsafe destination cannot be discovered after the plan already mutated files.
+  if [[ "$MODE" == "reviewer" ]]; then
+    for _dest in "${MANIFEST_DESTS[@]}"; do
+      reject_symlink_path "$_dest" || exit 1
+      reject_non_directory_ancestors "$_dest" || exit 1
+      if [[ -e "$_dest" || -L "$_dest" ]]; then
+        [[ -f "$_dest" && ! -L "$_dest" ]] || { log "error: an existing reviewer manifest destination is not a regular file; refusing before any write: $_dest" >&2; exit 1; }
+      fi
+      # S2a-1 fix r2-7(e): the OWNER/MODE validations are apply-only. `--list-plan` is the side-effect-free per-mode plan
+      # rollback-v2 intersects its journal against, so a chmod drift on one manifest must never block enumerating the plan
+      # (rollback then refuses that destination per-destination when it acts, and still recovers the others).
+      if [[ "$LIST_PLAN" != "1" ]]; then
+        if [[ -e "$_dest" || -L "$_dest" ]]; then
+          require_safe_existing_file "$_dest" "reviewer manifest destination" || exit 1
+        fi
+        if [[ -d "$(dirname -- "$_dest")" ]]; then
+          require_safe_existing_dir "$(dirname -- "$_dest")" "reviewer manifest directory" || exit 1
+          require_owner_controlled_chain "$(dirname -- "$_dest")" "reviewer manifest directory" || exit 1
+        fi
+      fi
+    done
+    # Exact locations only: the launch copy under the reviewer control dir, the trusted anchor directly in the MAIN V2
+    # config root. The anchor in the main tree is the ONE deliberate exception to "a reviewer destination never lands in a
+    # main tree" — it is the trusted reference the reviewer tree cannot write — so it is pinned to that exact directory.
+    [[ "$(dirname -- "$(realpath -m "$V2R_MANIFEST_PATH")")" == "$(realpath -m "$V2R_CONTROL_DIR")" ]] \
+      || { log "error: the reviewer manifest v1 must live directly in the reviewer control directory: $V2R_MANIFEST_PATH" >&2; exit 1; }
+    [[ "$(dirname -- "$(realpath -m "$V2R_MANIFEST_ANCHOR")")" == "$(realpath -m "$HOME/.local/share/opencode-v2/config/opencode")" ]] \
+      || { log "error: the trusted reviewer manifest anchor must live directly in the MAIN V2 config root: $V2R_MANIFEST_ANCHOR" >&2; exit 1; }
+    # Q178 S2A-3: existing readiness directories are validated before the first write (never for --list-plan).
+    if [[ "$LIST_PLAN" != "1" ]]; then
+      validate_readiness_dirs || exit 1
+    fi
+  fi
+}
+validate_plan
+
+# Q178 S4-1a-2: --list-plan stays side-effect-free. Its would-create report goes to STDERR only,
+# so rollback-v2's stdout plan stream stays exactly "src|dest" and no lease state is created.
+if [[ "$MODE" == "main" && "$LIST_PLAN" == "1" ]]; then
+  _relay_dir="$V2_XDG_STATE_HOME/q178-relay-owner"
+  [[ -e "$_relay_dir" || -L "$_relay_dir" ]] || log "would create $_relay_dir (0700)" >&2
+  [[ -e "$_relay_dir/lease" || -L "$_relay_dir/lease" ]] || log "would create $_relay_dir/lease (0600)" >&2
+fi
+
+if [[ "$LIST_PLAN" == "1" ]]; then
+  for entry in "${PLAN[@]}"; do
+    IFS='|' read -r _root _src _dest <<<"$entry"
+    printf '%s|%s\n' "$_src" "$_dest"
+  done
+  if [[ "$MODE" == "reviewer" ]]; then
+    for _dest in "${MANIFEST_DESTS[@]}"; do printf '%s|%s\n' "-" "$_dest"; done
+  fi
+  exit 0
+fi
+
+# Q178 IH-a (item 3): the write transaction starts HERE, after the side-effect-free validation above and the --list-plan
+# exit. Order: state directory -> the ONE operation lock (shared with the launcher; held to exit) -> the whole plan is
+# revalidated under the lock -> the operational-stop probes. An invalid plan therefore writes zero bytes.
+if [[ "$MODE" == "reviewer" && "$APPLY" == "1" ]]; then
+  # IH-b2 item 4: a pending marker from an earlier failed restore refuses HERE, before the state directory, the lock or
+  # any write. The owner must recover the destination and remove the marker; this installer never clears it.
+  refuse_pending_restore || exit 1
+  # S2a-1 fix r7-A: create/verify the canonical state directory component by component (new components 0700, each
+  # verified before the next is created) BEFORE the first reviewer state-directory write, the lock and the scratch mktemp.
+  ensure_owner_controlled_dir "$STATE_DIR" "reviewer state directory" 0700 || exit 1
+  # S2a-1 fix r2-6: the SAME lock the launcher holds for a start and the whole serving lifetime. A held lock refuses
+  # the replacement (the probes below stay as ADDITIONAL evidence; nothing is ever stopped or waited for).
+  acquire_reviewer_operation_lock || exit 1
+  # IH-b2 fix-2: recheck the pending marker UNDER the lock. A restore that failed between the pre-lock check above and
+  # this acquisition is only visible here; the pre-lock call cannot see a marker that did not exist yet.
+  refuse_pending_restore || exit 1
+  require_pending_marker_recordable || exit 1
+  # r1-B2: revalidate everything under the lock; state may have changed since the read-only pass above.
+  validate_plan
+  # S2a-1 fix r1-6: stop before replacing measured inputs. Operational exclusion is VERIFIED read-only (the pinned
+  # unit is not active and nothing listens on the pinned endpoint); the installer never stops the owner's service and
+  # an unavailable probe is a refusal, never an assumption.
+  require_reviewer_operationally_stopped || exit 1
+fi
+if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then
+  # IH-b2 item 4: the pending marker refuses before the state-directory gate, the lock or any write, in main mode too.
+  refuse_pending_restore || exit 1
+  # IH-b1 fix-4 (r4 item 3b) / fix-6 (r6 item 1): an INVALID pre-existing state directory is refused HERE, before the lock
+  # setup creates the lock directory or the lock file. Only a leaf whose lookup returned exactly ENOENT is created below.
+  require_preexisting_state_dir || exit 1
+  # IH-b1: the same lock, taken before any destination write (this also creates ~/.local/state first, N3), then the same
+  # second validation pass as the reviewer.
+  acquire_main_operation_lock || exit 1
+  # IH-b2 fix-2: recheck the pending marker UNDER the lock. A restore that failed between the pre-lock check above and
+  # this acquisition is only visible here; the pre-lock call cannot see a marker that did not exist yet.
+  refuse_pending_restore || exit 1
+  require_pending_marker_recordable || exit 1
+  # IH-b1 fix-3 (r3) / fix-6 (r6 items 1/2): a leaf whose absence the pre-lock gate PROVED (exactly ENOENT) is created
+  # 0700 explicitly; any other leaf is not created over. Then ONE snapshot of the result validates type/owner/mode and
+  # records the identity, and the directory is pinned by one descriptor bound to that identity.
+  if (( STATE_ABSENT )); then
+    make_state_dir || { log "error: could not create the state directory $STATE_DIR" >&2; exit 1; }
+    state_lookup "$STATE_DIR" || { log "error: the newly created state directory cannot be inspected: $STATE_DIR" >&2; exit 1; }
+    state_leaf_ok "$STATE_SNAP" || exit 1
+  fi
+  pin_state_dir || exit 1
+  # IH-b1 fix-4 (r4 item 4): the plan revalidation needs no pinned descriptor, so its children do not inherit it.
+  state_closed validate_plan || exit 1
+fi
+if [[ "$APPLY" == "1" ]]; then
+  # IH-b1: both modes, under the lock and before any write: the journal must be safe and the commit's rollback tool exists.
+  command -v truncate >/dev/null 2>&1 || { log "error: truncate is unavailable; a failed journal commit could not be undone (fail closed: no destination and no journal row was written; the lock and state directories may already exist)" >&2; exit 1; }
+  require_safe_journal || exit 1
+fi
+
+if [[ "$MODE" == "reviewer" ]]; then
+  # Q178 S2A-3 / S2A-4b-2b-1: provision the four empty coordination directories once, after all validation and before the
+  # first plan write. They are NOT plan destinations: nothing is journaled for them and rollback-v2 only reverses journaled
+  # plan destinations, so it can never remove them. The launcher validates and uses them; it never creates them.
+  if [[ "$APPLY" == "1" ]]; then
+    ensure_owner_controlled_dir "$V2R_ROOT" "reviewer root" 0700 || exit 1
+    # The warm-up binding directory lives UNDER control/, so the control directory is provisioned first (0700, explicit).
+    ensure_owner_controlled_dir "$V2R_CONTROL_DIR" "reviewer control directory" 0700 || exit 1
+    validate_readiness_dirs || exit 1   # r1-B2: revalidated under the lock immediately before provisioning
+  fi
+  for _dest in "${COORDINATION_DIRS[@]}"; do
+    if [[ -e "$_dest" || -L "$_dest" ]]; then
+      log "readiness directory present and valid: $_dest"
+    elif [[ "$APPLY" == "1" ]]; then
+      mkdir -m 0700 -- "$_dest" || { log "error: could not create $_dest (0700)" >&2; exit 1; }
+      log "created $_dest (0700)"
+    else
+      log "would create $_dest (0700)"
+    fi
+  done
+  if [[ "$APPLY" == "1" ]]; then
+    validate_readiness_dirs || exit 1
+  fi
+fi
+
+# Q178 S4-1a-2 Part A: the relay-owner lease state. Provisioned ONCE in main mode, under the main
+# operation lock acquired above and before the plan write loop. This is runtime state, NOT a plan
+# destination: no journal row, no backup and no rollback entry. An existing object must already be
+# exactly right; this installer never repairs, recreates or chmod-s over one.
+RELAY_OWNER_DIR="$V2_XDG_STATE_HOME/q178-relay-owner"
+RELAY_OWNER_LEASE="$RELAY_OWNER_DIR/lease"
+
+require_relay_owner_dir() { # dir
+  local dir="$1" mode
+  reject_symlink_path "$dir" || return 1
+  [[ -d "$dir" && ! -L "$dir" ]] || { log "error: the relay-owner state directory is not a real directory: $dir" >&2; return 1; }
+  [[ "$(stat -c '%u' -- "$dir")" == "$EUID" ]] || { log "error: the relay-owner state directory must be owned by you: $dir" >&2; return 1; }
+  mode="$(stat -c '%a' -- "$dir")"
+  [[ "$mode" == "700" ]] || { log "error: the relay-owner state directory must be mode 0700 (found 0${mode}): $dir; run chmod 700 on it yourself - this installer never changes it" >&2; return 1; }
+  [[ "$(dirname -- "$(realpath -m -- "$dir")")" == "$(realpath -m -- "$V2_XDG_STATE_HOME")" ]] \
+    || { log "error: the relay-owner state directory must live directly under $V2_XDG_STATE_HOME: $dir" >&2; return 1; }
+  # No ancestor-mode walk: the existing V2 state home can be 0775 on a real install, and a group-writable ancestor
+  # matters only to other local users (out of scope, D41). The directory itself is symlink-free, owned and 0700.
+}
+
+require_relay_owner_lease() { # file
+  local file="$1" mode links
+  reject_symlink_path "$file" || return 1
+  [[ -f "$file" && ! -L "$file" ]] || { log "error: the relay-owner lease is not a regular file: $file" >&2; return 1; }
+  [[ "$(stat -c '%u' -- "$file")" == "$EUID" ]] || { log "error: the relay-owner lease must be owned by you: $file" >&2; return 1; }
+  mode="$(stat -c '%a' -- "$file")"
+  [[ "$mode" == "600" ]] || { log "error: the relay-owner lease must be mode 0600 (found 0${mode}): $file; run chmod 600 on it yourself - this installer never changes it" >&2; return 1; }
+  links="$(stat -c '%h' -- "$file")"
+  [[ "$links" == "1" ]] || { log "error: the relay-owner lease must have exactly one link (found ${links}): $file; remove the extra links yourself - this installer never changes it" >&2; return 1; }
+}
+
+if [[ "$MODE" == "main" ]]; then
+  if [[ -e "$RELAY_OWNER_DIR" || -L "$RELAY_OWNER_DIR" ]]; then
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1
+    log "relay-owner state directory present and valid: $RELAY_OWNER_DIR"
+  elif [[ "$APPLY" == "1" ]]; then
+    # The state home may already exist at 0775 on a real install; missing parents are created private. Only the
+    # leaf is the relay-owner directory, created with an explicit mode; a planted object makes mkdir fail.
+    ( umask 077; mkdir -p -- "$V2_XDG_STATE_HOME" ) || { log "error: could not create $V2_XDG_STATE_HOME" >&2; exit 1; }
+    mkdir -m 0700 -- "$RELAY_OWNER_DIR" || { log "error: could not create $RELAY_OWNER_DIR (0700)" >&2; exit 1; }
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1 # validate the object that actually exists
+    log "created $RELAY_OWNER_DIR (0700)"
+  else
+    log "would create $RELAY_OWNER_DIR (0700)"
+  fi
+  if [[ -e "$RELAY_OWNER_LEASE" || -L "$RELAY_OWNER_LEASE" ]]; then
+    require_relay_owner_lease "$RELAY_OWNER_LEASE" || exit 1
+    log "relay-owner lease present and valid: $RELAY_OWNER_LEASE"
+  elif [[ "$APPLY" == "1" ]]; then
+    # Bind the create to the validated directory object: cd -P holds that inode as the cwd, so a parent path
+    # replaced after validation cannot redirect the write. The directory is checked again through its physical
+    # path before the create. noclobber: a file or link planted after the check is refused, never followed.
+    ( cd -P -- "$RELAY_OWNER_DIR" && [[ "$(pwd -P)" == "$(realpath -m -- "$RELAY_OWNER_DIR")" ]] \
+        && require_relay_owner_dir "$(pwd -P)" && set -C && umask 077 && : >lease ) \
+      || { log "error: could not create the relay-owner lease $RELAY_OWNER_LEASE exclusively (0600)" >&2; exit 1; }
+    require_relay_owner_lease "$RELAY_OWNER_LEASE" || exit 1
+    require_relay_owner_dir "$RELAY_OWNER_DIR" || exit 1 # refuse a directory swapped during lease creation
+    log "created $RELAY_OWNER_LEASE (0600)"
+  else
+    log "would create $RELAY_OWNER_LEASE (0600)"
+  fi
+fi
+
+for entry in "${PLAN[@]}"; do
+  IFS='|' read -r _root _src _dest <<<"$entry"
+  install_file "$_root" "$_src" "$_dest" 0644 || { if txn_abort "a later plan entry failed"; then log "error: a later plan entry failed; this apply was undone" >&2; fi; exit 1; }
+done
+if [[ "$MODE" == "main" && "$APPLY" == "1" ]]; then txn_commit || exit 1; fi
+
+if [[ "$MODE" == "reviewer" ]]; then
+  if [[ "$APPLY" == "1" ]]; then
+    install_manifest || { if txn_abort "the reviewer manifest could not be published"; then log "error: the reviewer manifest could not be published; this apply was undone" >&2; fi; exit 1; }
+    txn_commit || exit 1
+  else
+    log "would install the reviewer manifest v1 at $V2R_MANIFEST_PATH and its trusted anchor $V2R_MANIFEST_ANCHOR (measured from the installed inputs at --apply)"
+  fi
+fi
+
+if [[ "$MODE" == "main" ]]; then
+  if [[ ! -d "$V2_XDG_CONFIG_HOME/opencode/node_modules/zod" ]]; then
+    log "note: zod is not resolvable from $V2_XDG_CONFIG_HOME/opencode; sandbox-tools.ts imports it (install it there before the first V2 start)"
+  fi
+  log "fragments are STAGED in $V2_FRAGMENT_DIR; merge them into the V2 opencode.json by hand (S17)"
+else
+  log "reviewer artifact is INSTALLED in $V2R_PLUGINS_DIR; the fragment is STAGED in $V2R_ROOT/fragments (merge by hand, S17)"
+  log "the reviewer service is NOT enabled by this script: the owner reviews the unit and starts it"
+fi
 if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was installed. Re-run with --apply ONLY after manual review."; fi

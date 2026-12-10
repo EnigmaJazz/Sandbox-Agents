@@ -1418,6 +1418,110 @@ describe("reviewer relay lifecycle", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Requirement: gentle-ai 5 compatibility at the real parser/spawn boundary
+// ---------------------------------------------------------------------------
+
+describe("gentle-ai 5 provider compatibility", () => {
+  const start = () => {
+    const recorder = recordingSpawn();
+    const relay = startRelay({
+      cwd: canonicalRepo,
+      prompt: BINDING_PROMPT,
+      spawn: recorder.spawn,
+      realpath: realpathSync,
+      env: ENV,
+    });
+    return { recorder, relay };
+  };
+
+  test("a non-JSON provider line is a typed malformed-frame refusal before any prompt injection", async () => {
+    const { recorder, relay } = start();
+    const pending = refusalOf(() => relay.prompt);
+    recorder.child().emitStdout("not a transport frame\n");
+    const refusal = await pending;
+    expect(refusal.code).toBe("reviewer_relay_frame_malformed");
+    expect(recorder.specs[0]!.command).toBe(TRANSPORT_BINARY);
+    expect(recorder.child().killed).toBe(true);
+  });
+
+  test("a materialization-envelope-missing prompt is refused distinctly from a subject-hash mismatch", async () => {
+    const { recorder, relay } = start();
+    const pending = refusalOf(() => relay.prompt);
+    // A well-formed provider context block without the Go materialization
+    // envelope: provider content the host cannot attribute to a provider
+    // materialization is refused. This is the envelope invariant, separate
+    // from the reviewer service's materialized-bytes SHA-256 binding (S3).
+    recorder.child().emitStdout(promptFrame("nonce-envelope", `${CONTEXT_START}\nreview body\n${CONTEXT_END}`));
+    const refusal = await pending;
+    expect(refusal.code).toBe("reviewer_relay_frame_refused");
+    expect(refusal.message).toContain("GENTLE_AI_REVIEW_PROVIDER_MATERIALIZATION");
+    expect(refusal.message).not.toMatch(/sha-?256|hash/i);
+    expect(recorder.child().killed).toBe(true);
+  });
+
+  test("a premature EOF after the prompt refuses the completion instead of admitting reviewer prose", async () => {
+    const { recorder, relay } = start();
+    recorder.child().emitStdout(promptFrame("nonce-eof", MATERIALIZED_PROMPT));
+    expect((await relay.prompt).nonce).toBe("nonce-eof");
+    const pending = refusalOf(() => relay.complete("raw reviewer prose"));
+    recorder.child().emitClose(0, null);
+    const refusal = await pending;
+    expect(refusal.code).toBe("reviewer_relay_child_exited");
+    expect(refusal.message).toContain("exited before completion");
+  });
+
+  test("a nonzero exit after the prompt refuses the completion and reports the exit status", async () => {
+    const { recorder, relay } = start();
+    recorder.child().emitStdout(promptFrame("nonce-exit", MATERIALIZED_PROMPT));
+    await relay.prompt;
+    const pending = refusalOf(() => relay.complete("raw reviewer prose"));
+    recorder.child().emitStderr("binding_mismatch: start agent does not match the review binding\n");
+    recorder.child().emitClose(1, null);
+    const refusal = await pending;
+    expect(refusal.code).toBe("reviewer_relay_child_exited");
+    expect(refusal.message).toContain("(1)");
+    expect(refusal.message).toContain("binding_mismatch");
+  });
+
+  test("the relay forwards the declared relay contract verbatim; provider admission is not a local check", () => {
+    // Core is a forwarder: the contract string is provider-owned. A wrong
+    // declaration reaches the child byte-identically and fails closed at the
+    // provider boundary, never by a local re-interpretation.
+    const recorder = recordingSpawn();
+    startRelay({
+      cwd: canonicalRepo,
+      prompt: BINDING_PROMPT,
+      spawn: recorder.spawn,
+      realpath: realpathSync,
+      env: ENV,
+      relayContract: "gentle-ai.opencode-relay/v3-unadmitted",
+    });
+    expect(recorder.specs[0]!.env[RELAY_CONTRACT_ENV]).toBe("gentle-ai.opencode-relay/v3-unadmitted");
+    expect(recorder.specs[0]!.argv).toEqual(TRANSPORT_ARGV);
+  });
+
+  test("pins the exact relay aliases and installed review names, disjoint and in declaration order", () => {
+    expect([...RELAY_AGENTS]).toEqual([
+      "asi-review-risk",
+      "asi-review-resilience",
+      "asi-review-readability",
+      "asi-review-reliability",
+      "asi-review-refuter",
+      "asi-review-validator",
+    ]);
+    expect([...INSTALLED_REVIEW_AGENTS]).toEqual([
+      "review-risk",
+      "review-resilience",
+      "review-readability",
+      "review-reliability",
+      "review-refuter",
+      "review-validator",
+    ]);
+    for (const agent of RELAY_AGENTS) expect(INSTALLED_REVIEW_AGENTS).not.toContain(agent);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Requirement: disjoint reviewer hook scope and binding-only Task boundary
 // ---------------------------------------------------------------------------
 
@@ -1880,7 +1984,7 @@ function stripJsoncComments(source: string): string {
 const COUNTERPART_MODELS: Record<string, readonly [string, string]> = {
   "asi-review-risk": ["openai/gpt-5.6-sol", "high"],
   "asi-review-resilience": ["openai/gpt-5.6-luna", "high"],
-  "asi-review-readability": ["openai/gpt-5.6-luna", ""],
+  "asi-review-readability": ["openai/gpt-5.6-luna", "high"],
   "asi-review-reliability": ["opencode-go/glm-5.3-flash", "high"],
   "asi-review-refuter": ["opencode-go/qwen3.7-plus", "high"],
   "asi-review-validator": ["opencode-go/glm-5.3-flash", "max"],

@@ -1,4 +1,4 @@
-# Manual verification — Gates 0–10
+# Manual verification — Gates 0–13
 
 Status: the OpenCode V2 cutover is complete (owner-attested, before
 2026-11-01). Manual gate sign-off remains user-owned; do not infer completion
@@ -275,3 +275,172 @@ bun build --target=bun src/main.ts                       # must compile
 Rollback: remove the installed plugin file and the six `asi-review-*` agent
 entries, then restart. The previous loud `binding_invalid` refusal returns; no
 persisted schema changes remain.
+
+## Gate 12 — V2 reviewer relay isolation and background capture (S17, MANUAL — user completes)
+
+Status: **prepared, not installed.** Gate 11 covers the V1 entry; this gate is
+the V2 entry and is NOT satisfied by V1 results. Agents ran the unit and build
+gates below; the USER performs every install and live-transport step. Per
+AGENTS.md constraint 3, agents never self-certify a manual gate.
+
+```sh
+cd /home/james/agent-sandbox-integration
+git status                                   # only repo-local changes
+cd broker && bun test                        # unit tests must pass
+bun build --target=bun src/main.ts           # must compile
+```
+
+Preconditions (USER):
+
+- [ ] gentle-ai upgraded to the approved 5.0.0 at the agreed window
+- [ ] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [ ] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [ ] no unscoped `gentle-ai sync` was run into either plugin root
+- [ ] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
+- [ ] six `asi-review-*` agents merged from the V2 fragment into the V2 `opencode.json`
+
+Live checks (USER, one reviewer Task per lens):
+
+- [ ] a real V2 reviewer Task reaches the provider child: start, one prompt, one complete, one result; the completion nonce equals the provider prompt nonce
+- [ ] provider refusals (capability unavailable, wrong relay declaration, agent mismatch) surface a typed refusal, never reviewer prose
+- [ ] malformed frame, missing materialization envelope, missing END, premature EOF and nonzero exit all refuse closed
+- [ ] no reviewer prompt or result bytes appear in main logs, Magic Context, a main reviewer session, a Job or a `<subagent>` report at success, failure and interruption
+- [ ] V1 `review-*` lanes and ordinary subagents stay disjoint and unchanged after the V2 install
+
+Rollback: remove the installed V2 entry and its two library files from the V2
+plugin root and restart; V1 stays untouched. Do not restore the upstream
+`opencode-review-transport.ts` — a local relay is not an acceptable review path.
+
+## Gate 13 — dedicated reviewer server: isolation, refusal matrix and readiness (S17, MANUAL — user completes)
+
+Status: **prepared, not installed.** Every artifact below is S17 source for the
+USER to review, install and start; no agent installs, enables, starts or restarts
+any of it, and no agent certifies this gate. Agents ran the unit/build gates.
+
+```sh
+cd broker && bun test                              # includes tests/v2-reviewer-server.test.ts
+bun build --target=bun src/main.ts
+```
+
+Artifacts (all S17):
+
+- `scripts/start-secure-opencode-v2-reviewer` and `scripts/secure-launcher-v2-reviewer.conf`
+- `systemd-user/secure-opencode-v2-reviewer.service`
+- `nono/profile/opencode-v2-reviewer-secure.json`
+- `opencode/plugins-v2/reviewer-server-isolation.ts` + `opencode/plugins-v2/lib/reviewer-isolation-policy.ts`
+- install/rollback support in `scripts/install-user-files-v2` and `scripts/rollback-v2`
+
+Behaviour the USER should observe before enabling anything:
+
+- [ ] `scripts/install-user-files-v2 --mode reviewer --list-plan` names only reviewer
+      artifacts and no secret path, and `--apply` refuses unless the owner-projected
+      `config/opencode/opencode.json` exists in its canonical root and the projection
+      anchor is a regular, owner-controlled, non-symlinked file whose byte STREAM equals
+      `q178-reviewer-projection/v1` followed by exactly one LF (compared directly, NUL-safe;
+      a bare, whitespace-padded, NUL-suffixed, aliased or group/other-writable marker is
+      refused). The RAW absolute reviewer root must also equal its own canonical value
+      before anything is written, so `..`, a redundant slash or a symlinked component is
+      refused even when it resolves to the same tree. `--list-plan` remains side-effect-free
+      and does not require the anchor.
+- [ ] `scripts/rollback-v2 --mode reviewer` acts only on destinations in the reviewer
+      installer plan. It restores the EXACT backup recorded in each journal row only when
+      that backup is the canonical, owner-controlled `<reviewer root>/backups/` file bound
+      to that destination and its bytes still match the separate creation digest recorded
+      beside it. A missing, aliased, foreign, group/other-writable or altered backup — or a
+      backup row with no digest — leaves the managed file unchanged and reports the refusal.
+      A hand-edited managed file is reported as drift instead of being deleted.
+- [ ] With the installer or its conf removed from the scripts location, the pinned
+      underivable-plan case behaves correctly: even with an otherwise-actionable journal row
+      (matching file and digest), `scripts/rollback-v2 --mode reviewer --apply` exits
+      NONZERO and changes nothing. Recover by restoring the reviewed plan inputs and
+      previewing again; never clean up from the journal alone. Removing the reviewer
+      projection alone does NOT make the plan underivable (`--list-plan` still derives it).
+- [ ] An EXISTING `<reviewer root>/backups/` store that is a symlink, a
+      non-directory, or has any group/other permission bit makes
+      `scripts/install-user-files-v2 --mode reviewer --apply` refuse with a
+      corrective diagnostic and ZERO install or journal writes. `scripts/rollback-v2
+      --mode reviewer --apply` also refuses before restoring when that store is
+      unsafe, leaving the managed file as-is. A safe 0700 store still installs,
+      launches and restores. An existing group/other-writable reviewer plugin
+      directory, or a byte-identical destination with a group/other-writable mode,
+      is likewise refused and never silently chmod'ed.
+- [ ] The 0755 directory override is reviewer-only: a main-mode install
+      (`--apply` without `--mode reviewer`) still honours the caller's umask, so
+      `umask 0077` yields a 0700 main plugin directory, while the reviewer branch
+      creates its plugin tree 0755 by explicit mode.
+- [ ] The installer does not deliver the reviewer launcher or its two confs. If the owner
+      installs them by hand, `chmod 0755` the scripts directory and launcher and `chmod 0644`
+      both confs and the profile; the launcher's V07 gate refuses a group/other-writable
+      launcher directory or conf.
+- [ ] the launcher refuses a non-loopback hostname, a symlinked reviewer root, a root that
+      overlaps a main root in EITHER direction, a reviewer subtree that resolves outside
+      the root, a missing/foreign plugin in the reviewer `plugins/` directory, and a port
+      already held by another listener
+- [ ] the launcher rebuilds the sandboxed server's environment (`env -i` + an explicit
+      allowlist): no ambient main config, plugin variable, proxy setting or model reaches it
+- [ ] no secret value appears in any argv, in nono's own environment, or in the journal:
+      the pool key is read outside the sandbox and handed to the wrapper on a here-string,
+      and the server password is read inside from its single-file grant
+- [ ] the isolation hook arms only inside the canonical reviewer roots and throws for EVERY
+      `tool.execute.before`, including built-ins and future tools
+- [ ] the launcher refuses (exit 6) a pool-key source inside any grant of the reviewer
+      profile or of the main `opencode-v2-secure.json` profile
+- [ ] after a normal relay event is accepted, a change to the reviewer config bytes makes the
+      next event refuse, although the published readiness record is unchanged
+- [ ] `scripts/start-secure-opencode-v2-reviewer --dispatch` refuses (exit 8) with its fixed
+      readiness refusal while the same fixture starts normally without the flag. The binary's
+      own `--version` pin is never accepted in place of readiness.
+- [ ] **Pin 2.5.1 (owner decision 10/12/26).** The installed binary prints `opencode v2.5.1`,
+      and the launcher and installer accept it as `2.5.1`. Before the pin is trusted, observe
+      again on 2.5.1 what was observed on 2.3.2:
+      - S0b/S0c: the confined reviewer server reaches nothing outside its roots and allowlist;
+      - S0d: plugin init is lazy (none at `serve` start, on `/api/info` or on session create),
+        and the first prompt in the fixed location starts it once for each generation;
+      - the warm-up wire shape (the launcher's PINNED V2 WIRE SHAPE block and fixture
+        `q178-warmup-wire-v1.json`) is unchanged.
+
+Not claimed here: **attestation in production.** S2a publishes the measured readiness record
+at warm-up, but the main relay still passes `UNAVAILABLE_SWEEP`, so nothing is dispatched
+(Gate 14). A version string is not readiness, and no HTTP endpoint (`/api-version`,
+`/api/info`) is consulted for the pin.
+
+Rollback: stop the reviewer unit if the USER enabled it, then
+`scripts/rollback-v2 --mode reviewer --apply`. Reviewer data, the secrets directory and the
+credential source are never touched by rollback.
+
+## Gate 14 — reviewer ownership gate and orphan closure (S17, MANUAL — user completes)
+
+Status: **prepared, not observed; every item below is pending.** Each item is owner-observed
+and unchecked here. No agent certifies this gate, and no agent removes `UNAVAILABLE_SWEEP`.
+Unit gates only (not installed proof): `cd broker && bun test`, which includes
+`tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 runs it at umask
+0002 and 0022 before each owner commit).
+
+- [ ] 1. The read-tool deny on `~/.local/share/opencode-v2/state/q178-relay-owner/` is observed
+      live, with a sibling-file control that is still readable.
+- [ ] 2. The **effective merged** permission set in the installed V2 `opencode.json` (manual
+      merge, `secure-launcher-v2.conf:67`) contains both deny patterns, and a read attempt from
+      the installed main agent is refused.
+- [ ] 3. A real `flock` is held on `lease` for the serving lifetime and is **not inherited** by
+      the confined child (`/proc/<pid>/fd`).
+- [ ] 4. Lease and fence are provisioned, a detector positive is seen, and a fence record
+      survives a hard kill.
+- [ ] 5. A second owner is refused, and a replaced lease inode is detected.
+- [ ] 6. A dirty fence refuses dispatch, and the real fd shows `O_CLOEXEC` and `O_NOFOLLOW`.
+- [ ] 7. Restart recovery with `owner-confirmed-termination` works, and its `startID` is
+      bound against the **fence** record.
+- [ ] 8. Magic Context ingests nothing: canaries in prompt and result do not appear in the main
+      Magic Context store or history, and a positive-control canary that passed through normal
+      main ingestion is found.
+- [ ] 9. A real sweep closes active and unprompted orphans; only content-free counts are logged.
+- [ ] 10. An orderly stop returns launcher status 0.
+- [ ] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
+      executor (row G1i) cannot open the context hook.
+- [ ] 11a. **Pin 2.5.1.** The Gate 13 pin item passed on the installed 2.5.1 binary: S0b/S0c
+      isolation and S0d lazy plugin init are observed again, and the session wire matches the
+      fixtures `q178-s4-session-wire-v1.json` and `q178-s4-readback-wire-v1.json`.
+- [ ] 11b. An unanswered prompt (a stopped listener after the prompt POST) leaves the fence
+      unretired and settles `cleanup_blocked`; only owner-confirmed termination, a new attested
+      generation and a full sweep clear it.
+- [ ] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
+      dispatch is authorized. This is the precondition for `openingPermitted()`.
