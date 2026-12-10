@@ -1,0 +1,151 @@
+{
+ "_source": "Tier 2 S4 sweep wire probe 2026-12-10T06:34Z, OpenCode 2.4.5 scratch server, stub provider, zero model calls; location path replaced",
+ "pin": "opencode v2.4.5",
+ "listFirstPage": {
+  "data": [
+   {
+    "id": "ses_da15753f3ffe0ZXrtR7xKvydFM",
+    "parentID": "ses_da1575406ffekVf2XoYhVeT30F",
+    "projectID": "67b8234f91d1d84f5ee2b68cc7419d7f393fbcf7",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "cost": 0,
+    "tokens": {
+     "input": 0,
+     "output": 0,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    },
+    "time": {
+     "created": 1796884442125,
+     "updated": 1796884442125
+    },
+    "title": "q178-reviewer-warm-up",
+    "metadata": {
+     "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "relayOwner": "q178-reviewer-relay/v1",
+     "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "invocationID": "000000000000000000000000000000c8"
+    },
+    "location": {
+     "directory": "/reviewer/location"
+    }
+   },
+   {
+    "id": "ses_da15753f6ffeSiJR6SgHtcTN4x",
+    "projectID": "67b8234f91d1d84f5ee2b68cc7419d7f393fbcf7",
+    "agent": "asi-review-risk",
+    "model": {
+     "id": "stub-model",
+     "providerID": "q178stub",
+     "variant": "medium"
+    },
+    "cost": 0,
+    "tokens": {
+     "input": 0,
+     "output": 0,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    },
+    "time": {
+     "created": 1796884442122,
+     "updated": 1796884442122
+    },
+    "title": "q178-reviewer-warm-up",
+    "metadata": {
+     "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "relayOwner": "q178-reviewer-relay/v1",
+     "relayGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "invocationID": "00000000000000000000000000000068"
+    },
+    "location": {
+     "directory": "/reviewer/location"
+    }
+   }
+  ],
+  "cursor": {
+   "previous": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGExNTc1M2YzZmZlMFpYcnRSN3hLdnlkRk0iLCJ0aW1lIjoxNzk2ODg0NDQyMTI1LCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9fQ",
+   "next": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGExNTc1M2Y2ZmZlU2lKUjZTZ0h0Y1RONHgiLCJ0aW1lIjoxNzk2ODg0NDQyMTIyLCJkaXJlY3Rpb24iOiJuZXh0In19"
+  }
+ },
+ "listEndPage": {
+  "data": [],
+  "cursor": {
+   "previous": null,
+   "next": null
+  }
+ },
+ "listBadCursor": {
+  "status": 400,
+  "body": {
+   "_tag": "InvalidCursorError",
+   "message": "Invalid cursor"
+  }
+ },
+ "activeIdle": {
+  "data": {}
+ },
+ "activeRunning": {
+  "data": {
+   "ses_da15753ddffeDh8hjzTQjIT17x": {
+    "type": "running"
+   }
+  }
+ },
+ "interruptRunning": {
+  "interrupted": true
+ },
+ "interruptIdle": {
+  "interrupted": false
+ },
+ "deleteStatus": 204,
+ "notFound": {
+  "status": 404,
+  "body": {
+   "_tag": "SessionNotFoundError",
+   "sessionID": "ses_da1575400ffeGDw3givxNEx87u",
+   "message": "Session not found: ses_da1575400ffeGDw3givxNEx87u"
+  }
+ },
+ "unauthorized": {
+  "status": 401,
+  "body": {
+   "_tag": "UnauthorizedError",
+   "message": "Authentication required"
+  }
+ },
+ "messagesAfterInterrupt": {
+  "data": [
+   {
+    "id": "msg_25ea8b011001Vh2BEC7ISBc1vZ",
+    "time": {
+     "created": 1796884443153
+    },
+    "type": "idle",
+    "outcome": "interrupted"
+   },
+   {
+    "id": "msg_25ea8ac40001G5dgKyIHwrNyN6",
+    "time": {
+     "created": 1796884442384
+    },
+    "text": "q178-reviewer-warm-up/v1",
+    "type": "user"
+   }
+  ],
+  "cursor": {
+   "previous": "eyJpZCI6Im1zZ18yNWVhOGIwMTEwMDFWaDJCRUM3SVNCYzF2WiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+   "next": "eyJpZCI6Im1zZ18yNWVhOGFjNDAwMDFHNWRnS3lJSHdyTnlONiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+  }
+ }
+}

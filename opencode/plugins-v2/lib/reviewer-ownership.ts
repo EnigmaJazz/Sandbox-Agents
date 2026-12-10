@@ -19,6 +19,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { constants as fsConstants } from "fs";
 import { open as fsOpen, lstat as fsLstat, rename as fsRename, unlink as fsUnlink } from "fs/promises";
 import { join } from "path";
+import type { ReviewerSessionItem, ReviewerSessionPage } from "./reviewer-server-client.ts";
 
 /** The closed set of refusal codes this slice can emit. No free strings. */
 export type ClosedCode = "cleanup_blocked" | "local_reviewer_refused";
@@ -619,4 +620,178 @@ export function recoverWithTermination(paths: { dir: string; fence: string; term
       await t?.close().catch(() => {});
     }
   });
+}
+
+// ---- S4-1b-1: sweep, timeouts, interrupt and DELETE (plan §4.6, §4.7; spec r9 :546-562) ----
+/**
+ * The session API seam. A binding returns `absent` ONLY for an authenticated 404 that `isSessionNotFound`
+ * accepts for the same id; every other refusal, timeout or bad shape is `failed`. A binding must stop its
+ * request when `signal` aborts (the sweep budget expired).
+ */
+export type ApiAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "failed" };
+export interface SessionApi {
+  listPage(cursor: string | null, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionPage>>;
+  get(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionItem>>;
+  active(signal: AbortSignal): Promise<ApiAnswer<ReadonlySet<string>>>;
+  interrupt(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<{ interrupted: boolean }>>;
+  remove(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<null>>;
+}
+export const STARTUP_SWEEP_BUDGET_MS = 30_000;
+export const CLEANUP_BUDGET_MS = 5_000;
+export const SWEEP_MAX_PAGES = 64;
+export const RELAY_OWNER_LITERAL = "q178-reviewer-relay/v1";
+const HEX64 = /^[0-9a-f]{64}$/;
+const METADATA_KEYS = ["expectedSha256", "relayOwner", "relayGeneration", "invocationID"] as const;
+
+export interface SweepContext {
+  api: SessionApi;
+  /** The fixed reviewer location directory. */
+  location: string;
+  /** The configured reviewer agent names. */
+  agents: ReadonlySet<string>;
+  /** This main process's ownership generation. */
+  currentGeneration: string;
+  /** Invocation IDs of THIS generation with a live reservation: never mutated (§4.6). */
+  liveInvocations: ReadonlySet<string>;
+  /** The fence records: the owner-generation records a session must correlate with. */
+  fence: readonly FenceRecord[];
+  budgetMs: number;
+  /** A monotonic clock (default performance.now); the budget is one deadline from the start. */
+  nowMs?: () => number;
+  setTimer?: (ms: number, fire: () => void) => () => void;
+}
+export type SweepResult =
+  | { ok: true; removed: string[]; skipped: string[]; mutations: number }
+  | { ok: false; code: "cleanup_blocked"; mutations: number };
+
+type Proof = { id: string; agent: string; expectedSha256: string; generation: string; invocationID: string };
+type Ownership = { owned: true; proof: Proof } | { owned: false; relayMarked: boolean };
+/**
+ * Positive ownership: exact metadata, fixed location, no parent key, configured reviewer, AND a fence record with
+ * the same (mainGeneration, invocationID) that accounts for this session id. Otherwise the session is not owned.
+ */
+export function classifyOwnership(item: ReviewerSessionItem, location: string, agents: ReadonlySet<string>, fence: readonly FenceRecord[]): Ownership {
+  const m = item.metadata;
+  const relayMarked = m !== null && typeof m === "object" && !Array.isArray(m) && (m as Record<string, unknown>).relayOwner === RELAY_OWNER_LITERAL;
+  if (!relayMarked) return { owned: false, relayMarked: false };
+  const r = m as Record<string, unknown>;
+  const exact = Object.keys(r).length === METADATA_KEYS.length && METADATA_KEYS.every((k) => typeof r[k] === "string");
+  if (!exact || !HEX64.test(r.expectedSha256 as string) || !HEX32.test(r.relayGeneration as string) || !HEX32.test(r.invocationID as string)
+    || item.directory !== location || !item.noParent || typeof item.agent !== "string" || !agents.has(item.agent)) return { owned: false, relayMarked: true };
+  const generation = r.relayGeneration as string, invocationID = r.invocationID as string;
+  // The latest record of that invocation must account for THIS session: a bound record names its id; an unbound
+  // one is only `creating` (create sent, acknowledgement lost: the orphan the sweep exists to close). `reserved`
+  // (no create sent), `retired` (closed) or another bound id do not explain the session.
+  let latest: FenceRecord | undefined;
+  for (const f of fence) if (f.mainGeneration === generation && f.invocationID === invocationID) latest = f;
+  const explained = latest !== undefined && latest.state !== "retired"
+    && (latest.sessionID === undefined ? latest.state === "creating" : latest.sessionID === item.id);
+  if (!explained) return { owned: false, relayMarked: true };
+  return { owned: true, proof: { id: item.id, agent: item.agent, expectedSha256: r.expectedSha256 as string, generation, invocationID } };
+}
+const sameProof = (a: Proof, b: Ownership): boolean =>
+  b.owned && a.id === b.proof.id && a.agent === b.proof.agent && a.expectedSha256 === b.proof.expectedSha256
+  && a.generation === b.proof.generation && a.invocationID === b.proof.invocationID;
+
+class Blocked extends Error {}
+const defaultTimer = (ms: number, fire: () => void): (() => void) => { const t = setTimeout(fire, ms); return () => clearTimeout(t); };
+const monotonic = (): number => performance.now();
+
+/**
+ * One bounded sweep. Every page of the verified cursor chain is read first: each `next` cursor must anchor on the
+ * last item of its page. A failed or short page, a cursor cycle or skip, a duplicate id, too many pages,
+ * unexplained reviewer activity or an expired budget refuses `cleanup_blocked` with ZERO mutations. Then each
+ * positively owned stale session is re-read by id, interrupted once if running, confirmed stopped, re-read again,
+ * deleted once, and confirmed absent by authenticated readback. Every `active` read must name only sessions this
+ * sweep accounts for. Any doubt stops the sweep: no retry and no second mutation.
+ */
+export async function runSweep(ctx: SweepContext, anchorOf: (cursor: string) => { id: string; time: number } | undefined): Promise<SweepResult> {
+  const now = ctx.nowMs ?? monotonic;
+  const deadline = now() + ctx.budgetMs;
+  const controller = new AbortController();
+  let expired = false;
+  let onExpire = (): void => {};
+  const expiry = new Promise<"expired">((resolve) => { onExpire = () => resolve("expired"); });
+  const disarm = (ctx.setTimer ?? defaultTimer)(ctx.budgetMs, () => { expired = true; controller.abort(); onExpire(); });
+  let mutations = 0;
+  const within = async <T>(op: (signal: AbortSignal) => Promise<ApiAnswer<T>>): Promise<ApiAnswer<T>> => {
+    if (expired || now() >= deadline) throw new Blocked();
+    const answer = await Promise.race([op(controller.signal).catch((): ApiAnswer<T> => ({ kind: "failed" })), expiry]);
+    if (answer === "expired" || expired || now() > deadline) throw new Blocked();
+    return answer;
+  };
+  const ok = <T>(a: ApiAnswer<T>): T => { if (a.kind !== "ok") throw new Blocked(); return a.value; };
+  try {
+    // 1. Full enumeration. The pinned end is an empty page with both cursors null.
+    const items: ReviewerSessionItem[] = [];
+    const seenCursors = new Set<string>();
+    const seenIds = new Set<string>();
+    let cursor: string | null = null;
+    for (let pages = 0; ; pages += 1) {
+      if (pages >= SWEEP_MAX_PAGES) throw new Blocked();
+      const page = ok(await within((sig) => ctx.api.listPage(cursor, sig)));
+      if (page.items.length === 0) {
+        if (page.next !== null || page.previous !== null) throw new Blocked();
+        break;
+      }
+      const last = page.items[page.items.length - 1];
+      const anchor = page.next === null ? undefined : anchorOf(page.next);
+      if (page.next === null || seenCursors.has(page.next) || anchor === undefined || last.created === undefined
+        || anchor.id !== last.id || anchor.time !== last.created) throw new Blocked(); // short, cycle or skip
+      for (const item of page.items) {
+        if (seenIds.has(item.id)) throw new Blocked();
+        seenIds.add(item.id);
+        items.push(item);
+      }
+      seenCursors.add(page.next);
+      cursor = page.next;
+    }
+    // 2. Classify. Relay-marked sessions that fail proof, and running sessions that are not owned, are unexplained.
+    const running = ok(await within((sig) => ctx.api.active(sig)));
+    const stale: Proof[] = [];
+    const skipped: string[] = [];
+    for (const item of items) {
+      const own = classifyOwnership(item, ctx.location, ctx.agents, ctx.fence);
+      if (!own.owned) {
+        if (own.relayMarked || running.has(item.id)) throw new Blocked();
+        continue; // unrelated idle history: never touched
+      }
+      if (own.proof.generation === ctx.currentGeneration && ctx.liveInvocations.has(own.proof.invocationID)) { skipped.push(item.id); continue; }
+      stale.push(own.proof);
+    }
+    const accounted = new Set([...skipped, ...stale.map((p) => p.id)]);
+    const activeNow = async (): Promise<ReadonlySet<string>> => {
+      const ids = ok(await within((sig) => ctx.api.active(sig)));
+      for (const id of ids) if (!accounted.has(id)) throw new Blocked(); // activity this sweep does not explain
+      return ids;
+    };
+    for (const id of running) if (!accounted.has(id)) throw new Blocked();
+    // 3. Clean up each stale owned session.
+    const recheck = async (proof: Proof): Promise<void> => {
+      const again = ok(await within((sig) => ctx.api.get(proof.id, sig)));
+      if (!sameProof(proof, classifyOwnership(again, ctx.location, ctx.agents, ctx.fence))) throw new Blocked();
+    };
+    const removed: string[] = [];
+    for (const proof of stale) {
+      await recheck(proof);
+      if ((await activeNow()).has(proof.id)) {
+        mutations += 1;
+        ok(await within((sig) => ctx.api.interrupt(proof.id, sig)));
+        if ((await activeNow()).has(proof.id)) throw new Blocked(); // acknowledgement is not proof
+        await recheck(proof);
+      }
+      mutations += 1;
+      ok(await within((sig) => ctx.api.remove(proof.id, sig)));
+      if ((await within((sig) => ctx.api.get(proof.id, sig))).kind !== "absent") throw new Blocked();
+      accounted.delete(proof.id);
+      removed.push(proof.id);
+    }
+    if (expired || now() > deadline) throw new Blocked(); // local work after the last answer counts too
+    return { ok: true, removed, skipped, mutations };
+  } catch {
+    return { ok: false, code: "cleanup_blocked", mutations };
+  } finally {
+    disarm();
+    controller.abort(); // no read of this sweep outlives it
+  }
 }

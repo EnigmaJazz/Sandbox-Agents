@@ -851,3 +851,94 @@ export function refusalFor(outcome: { cause: ReviewerClientCause; detail?: strin
   const code = refusalCodeFor(outcome.cause, stage);
   return { code, message: refusalMessage(code) };
 }
+
+// ---- Q178 S4-1b-1: pinned session wire shapes (Tier 2 probe on opencode v2.4.5, 10/12/26; fixture
+// broker/tests/fixtures/q178-s4-session-wire-v1.json). Anything outside these shapes is refused, never guessed. ----
+export const SESSION_ID_PATTERN = /^ses_[0-9A-Za-z]{26}$/;
+const SESSION_ITEM_KEYS = new Set(["id", "parentID", "projectID", "agent", "model", "cost", "tokens", "time", "title", "metadata", "location"]);
+const MAX_CURSOR_CHARS = 2048;
+const MAX_PAGE_ITEMS = 1000;
+export interface ReviewerSessionItem {
+  readonly id: string;
+  readonly agent: unknown;
+  /** True only when the `parentID` key is absent: the pinned list form of a root session. */
+  readonly noParent: boolean;
+  readonly directory: unknown;
+  readonly metadata: unknown;
+  /** `time.created` (ms); the list cursor anchors on it. */
+  readonly created: number | undefined;
+}
+export interface ReviewerSessionPage { readonly items: readonly ReviewerSessionItem[]; readonly next: string | null; readonly previous: string | null; }
+const exactKeys = (v: Record<string, unknown>, keys: readonly string[]): boolean =>
+  Object.keys(v).length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
+const cursorOk = (c: unknown): c is string | null => c === null || (typeof c === "string" && c.length > 0 && c.length <= MAX_CURSOR_CHARS);
+
+/** One session as listed or read back. Unknown keys, a bad id or a non-object refuse. */
+export function parseSessionItem(value: unknown): ReviewerSessionItem | undefined {
+  if (!isObject(value) || !Object.keys(value).every((k) => SESSION_ITEM_KEYS.has(k))) return undefined;
+  if (typeof value.id !== "string" || !SESSION_ID_PATTERN.test(value.id)) return undefined;
+  const location = value.location;
+  return {
+    id: value.id,
+    agent: value.agent,
+    noParent: !Object.prototype.hasOwnProperty.call(value, "parentID"),
+    directory: isObject(location) && exactKeys(location, ["directory"]) ? location.directory : undefined,
+    metadata: value.metadata,
+    created: isObject(value.time) && typeof value.time.created === "number" ? value.time.created : undefined,
+  };
+}
+
+/** `GET /api/session` page: exactly `{data, cursor:{previous, next}}`, newest first. */
+export function parseSessionPage(value: unknown): ReviewerSessionPage | undefined {
+  if (!isObject(value) || !exactKeys(value, ["data", "cursor"]) || !Array.isArray(value.data) || value.data.length > MAX_PAGE_ITEMS) return undefined;
+  const cursor = value.cursor;
+  if (!isObject(cursor) || !exactKeys(cursor, ["previous", "next"]) || !cursorOk(cursor.previous) || !cursorOk(cursor.next)) return undefined;
+  const items: ReviewerSessionItem[] = [];
+  for (const raw of value.data) {
+    const item = parseSessionItem(raw);
+    if (item === undefined) return undefined;
+    items.push(item);
+  }
+  return { items, next: cursor.next, previous: cursor.previous };
+}
+
+/** `GET /api/session/active`: exactly `{data:{<id>:{type:string}}}`. Returns the listed ids. */
+export function parseActiveSessions(value: unknown): ReadonlySet<string> | undefined {
+  if (!isObject(value) || !exactKeys(value, ["data"]) || !isObject(value.data)) return undefined;
+  const ids = new Set<string>();
+  for (const [id, entry] of Object.entries(value.data)) {
+    if (!SESSION_ID_PATTERN.test(id) || !isObject(entry) || !exactKeys(entry, ["type"]) || typeof entry.type !== "string") return undefined;
+    ids.add(id);
+  }
+  return ids;
+}
+
+/** `POST /api/session/:id/interrupt?resume=false`: exactly `{interrupted: boolean}`. An acknowledgement is not proof. */
+export function parseInterrupt(value: unknown): { interrupted: boolean } | undefined {
+  return isObject(value) && exactKeys(value, ["interrupted"]) && typeof value.interrupted === "boolean" ? { interrupted: value.interrupted } : undefined;
+}
+
+/**
+ * Absence proof: an AUTHENTICATED 404 whose body is exactly the pinned SessionNotFoundError naming the same id.
+ * A 401, another tag, another id or any other 404 is not proof.
+ */
+export function isSessionNotFound(status: number, value: unknown, sessionID: string, authenticated: boolean): boolean {
+  return authenticated && status === 404 && isObject(value) && exactKeys(value, ["_tag", "sessionID", "message"])
+    && value._tag === "SessionNotFoundError" && value.sessionID === sessionID && typeof value.message === "string";
+}
+
+/**
+ * The anchor id of a pinned session-list cursor: base64url JSON exactly `{anchor:{id, time, direction}}`.
+ * The sweep requires each `next` cursor to anchor on the last item of its page (same id AND same `time.created`),
+ * so no page can be skipped.
+ */
+export function sessionCursorAnchor(cursor: string): { id: string; time: number } | undefined {
+  if (!/^[A-Za-z0-9_-]{1,2048}$/.test(cursor)) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")); } catch { return undefined; }
+  if (!isObject(value) || !exactKeys(value, ["anchor"]) || !isObject(value.anchor)) return undefined;
+  const a = value.anchor;
+  if (!exactKeys(a, ["id", "time", "direction"]) || typeof a.id !== "string" || !SESSION_ID_PATTERN.test(a.id)
+    || typeof a.time !== "number" || a.direction !== "next") return undefined;
+  return { id: a.id, time: a.time };
+}
