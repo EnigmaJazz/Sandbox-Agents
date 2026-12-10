@@ -214,6 +214,58 @@ The pin never answers the admission question, and no HTTP endpoint — `/api-ver
 `--version` string and nothing else. A matching version is therefore not readiness, and a
 newer one still refuses at the pin. Starting the server is not a dispatch.
 
+### Ownership, dirty fence and recovery (Q178 S4)
+
+One main OpenCode V2 process owns the reviewer store at a time. It holds an OS `flock` on a
+fixed lease for its whole lifetime. The files are in
+`$HOME/.local/share/opencode-v2/state/q178-relay-owner/` (directory 0700, installer-created):
+
+| File | Mode | Content |
+|---|---|---|
+| `lease` | 0600 | empty; created once, never unlinked by the runtime |
+| `fence` | 0600 | append-only framed records: ids and states only, never prompt or result bytes |
+| `owner-confirmed-termination` | 0600 | written by the owner only, for recovery |
+
+Before a reviewer session is created or prompted, the relay writes a durable fence record and
+syncs the directory. Each record names the main ownership generation (`mainGeneration`) and the
+listener start (`startID`). A COMPLETE result is sent once, only after a stable terminal readback
+and a proved closure of the session (interrupt if running, DELETE, authenticated absence).
+
+**`cleanup_blocked`.** Dispatch refuses with `cleanup_blocked` while ownership, the session
+sweep, the closure of an earlier session or an opening precondition is not proved. The relay
+does not retry and does not heal itself. Two budgets apply:
+
+- 5 s of cleanup for each invocation, separate from the invocation deadline;
+- 30 s for the startup sweep of sessions that this store owns.
+
+**Recovery.** If the main runtime reports `cleanup_blocked`:
+
+1. Stop the reviewer generation.
+2. Write `owner-confirmed-termination` (0600) with exactly three keys: `schema`
+   (`q178-owner-termination/v1`), `mainGeneration` and `startID`.
+3. Copy `mainGeneration` and `startID` from the dirty **fence** record, not from the live
+   ownership state. A record that names another pair changes nothing.
+4. Start a new reviewer generation on the same store.
+
+The relay clears the fence only when all of these hold:
+
+- the record parses with exactly those three keys and matches the fence record's pair;
+- an authenticated readback attests a **different** `startID` on the **same** store;
+- a **full** sweep completes clean: every page present, every candidate classified, no
+  unexplained activity;
+- the lease is held and its inode re-check passes.
+
+If one condition is missing, the fence stays, the code stays `cleanup_blocked`, and the record
+stays for correction. A clear fence does not open dispatch: the opening preconditions below and
+a separate, owner-authorized removal of `UNAVAILABLE_SWEEP` still apply. Recovery is never a
+retry of the old slot.
+
+**Readiness is not admission.** Dispatch needs all of: the S2a readiness record, the relay
+ownership gate, the exact installed executor identity, the effective merged read deny for the
+relay-owner directory in the installed V2 `opencode.json` (the staged fragment alone does not
+count), and recorded owner acceptance (Gate 14 item 12). Until a separate, owner-authorized
+change removes `UNAVAILABLE_SWEEP`, production dispatch refuses.
+
 ## Running the broker
 
 ```sh

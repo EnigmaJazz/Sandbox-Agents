@@ -36,6 +36,8 @@ boundary between broker and OpenCode process; session IDs are opencode-issued.
 | S15 | No direct worker→host write path | Result crosses via git bundle → import under `refs/opencode-sandbox/result/<id>` → apply is broker-side, gated. |
 | S16 | Divergence detected | `computeDivergence` (baseline tree vs current host tree) before apply; refusal retains result (unit-tested). STAGE apply may exempt a host path absent from the pinned stage baseline only when it is also untracked, non-ignored and outside the stage's pinned delta; plain applyResult keeps strict treatment (no exemption); a path the baseline tracks is divergence even when `git rm --cached` later leaves it looking untracked; the B→C delta listing itself is fail-closed (truncated, incomplete or mis-rooted reads refuse). |
 | S17 | Config cannot modify itself | `protectedSecurityFiles` globs (broker src, nono profile, plugins, fragments, systemd unit, scripts, security/acceptance tests, threat model) rejected in apply; changes require manual review. |
+| Q178-O | One owner of the reviewer store; no unproved COMPLETE | **Code landed, installed proof pending (Gate 14); dispatch stays closed (`UNAVAILABLE_SWEEP`).** Lease and fence are two files under the already-granted main state root (no new nono grant); the **effective merged** read deny on `q178-relay-owner/` (both patterns; required, not yet observed: Gate 14 item 2); install inventory entries for the directory; dispatch requires the exact installed executor identity (`ownedVerified`, reference comparison), a healthy gate and `openingPermitted()`; unproved closure refuses `cleanup_blocked` (S4 rows G1–G3, C1–C9). |
+| Q178-MC | Relay-owner state never reaches Magic Context | **Installed proof pending (Gate 14 item 8).** The fence holds ids and states only, the lease is empty, the termination record holds a schema and two ids (row F4); configured-root disjointness is supporting evidence; the authority will be the installed positive-control proof. |
 
 ## Direct project-document mutation (`planDocAppend`)
 
@@ -255,6 +257,13 @@ copy, or restores the prior files.
    narrower TOCTOU also remains: probe and send are separate spawns, so a
    dispatch that settles or is revoked between them is still sent; this is
    inherent to preflight and accepted on the same basis.
+8. **Q178 relay-owner state, same-user boundary (risk R7).** The lease, fence and termination
+   record are meant to be protected from the model by the effective read deny and from the
+   reviewer by its profile; both stay unobserved until Gate 14 items 1, 2 and 8 pass. Any process
+   that runs as the owner can write them. A replaced lease inode is detected at the next
+   admission, not prevented. Magic Context exclusion will rest on the installed
+   positive-control proof (Gate 14 item 8, pending); the configured-root disjointness must be proved
+   again if Magic Context discovery widens.
 
 ## §29 adversarial checklist (review guide for the reviewer agent)
 

@@ -395,3 +395,34 @@ string is not readiness, and no HTTP endpoint (`/api-version`, `/api/info`) is c
 Rollback: stop the reviewer unit if the USER enabled it, then
 `scripts/rollback-v2 --mode reviewer --apply`. Reviewer data, the secrets directory and the
 credential source are never touched by rollback.
+
+## Gate 14 — reviewer ownership gate and orphan closure (S17, MANUAL — user completes)
+
+Status: **prepared, not observed; every item below is pending.** Each item is owner-observed
+and unchecked here. No agent certifies this gate, and no agent removes `UNAVAILABLE_SWEEP`.
+Unit gates only (not installed proof): `cd broker && bun test`, which includes
+`tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 ran it on
+10/12/26 at umask 0002 and 0022: 3384 pass, 16 skip, 0 fail, tree `3bda7a41`).
+
+- [ ] 1. The read-tool deny on `~/.local/share/opencode-v2/state/q178-relay-owner/` is observed
+      live, with a sibling-file control that is still readable.
+- [ ] 2. The **effective merged** permission set in the installed V2 `opencode.json` (manual
+      merge, `secure-launcher-v2.conf:67`) contains both deny patterns, and a read attempt from
+      the installed main agent is refused.
+- [ ] 3. A real `flock` is held on `lease` for the serving lifetime and is **not inherited** by
+      the confined child (`/proc/<pid>/fd`).
+- [ ] 4. Lease and fence are provisioned, a detector positive is seen, and a fence record
+      survives a hard kill.
+- [ ] 5. A second owner is refused, and a replaced lease inode is detected.
+- [ ] 6. A dirty fence refuses dispatch, and the real fd shows `O_CLOEXEC` and `O_NOFOLLOW`.
+- [ ] 7. Restart recovery with `owner-confirmed-termination` works, and its `startID` is
+      bound against the **fence** record.
+- [ ] 8. Magic Context ingests nothing: canaries in prompt and result do not appear in the main
+      Magic Context store or history, and a positive-control canary that passed through normal
+      main ingestion is found.
+- [ ] 9. A real sweep closes active and unprompted orphans; only content-free counts are logged.
+- [ ] 10. An orderly stop returns launcher status 0.
+- [ ] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
+      executor (row G1i) cannot open the context hook.
+- [ ] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
+      dispatch is authorized. This is the precondition for `openingPermitted()`.
