@@ -269,6 +269,52 @@ export function chainConsentBinding(ctx: OpContext, id: string): { projectID: st
   return chain.label === undefined ? { projectID: chain.projectID } : { projectID: chain.projectID, label: chain.label };
 }
 
+// The three reads below are dormant until S0-b wires the staged-START resolver
+// into reviewStart. They only expose existing private primitives unchanged.
+
+/** Full pinned stage ref: attempt 1 is `stage/<n>`, a rebuild `stage/<n>.<m>` (D7). */
+export function stageRef(chainID: string, n: number, attempt: number): string {
+  const id = assertChainID(chainID);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new ValidationError("n must be a positive safe integer");
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) throw new ValidationError("attempt must be a positive safe integer");
+  return `${REF_ROOT}/${id}/stage/${stageKey(n, attempt)}`;
+}
+
+/** The stored chain record, or undefined when it does not exist. Corruption stays a StateError. */
+export function loadChainForBinding(ctx: OpContext, chainID: string): ChainRecord | undefined {
+  const id = assertChainID(chainID);
+  return existsSync(chainPath(ctx, id)) ? loadChain(ctx, id) : undefined;
+}
+
+/** The pinned stage commit and the recorded decision for one exact attempt. */
+export async function stagePinState(
+  ctx: OpContext,
+  chainID: string,
+  n: number,
+  attempt: number,
+): Promise<{ pinned?: string; decided?: StageStatus["state"] }> {
+  const chain = loadChain(ctx, chainID);
+  const git = gitFor(ctx, chain);
+  const pinned = await commitOf(git, stageRef(chainID, n, attempt));
+  const decided = decidedState(loadEvents(ctx, chainID), n, attempt);
+  return { ...(pinned === undefined ? {} : { pinned }), ...(decided === undefined ? {} : { decided }) };
+}
+
+/** The one eligibility detail shared by the resolver and the synchronous check. */
+export const STAGE_NOT_REVIEW_ELIGIBLE = "the review clone's stage is not review-eligible";
+
+/**
+ * Synchronous exact-attempt eligibility: only READY (no decision) or APPROVED.
+ * No await and no git: the caller runs this immediately after its last await, so
+ * a decision recorded during that await is read before the clone is reserved.
+ */
+export function assertStageReviewEligible(ctx: OpContext, chainID: string, n: number, attempt: number): void {
+  const decided = decidedState(loadEvents(ctx, chainID), n, attempt);
+  if (decided !== undefined && decided !== "APPROVED") {
+    throw new ValidationError(`CONSENT_START_REFUSED: ${STAGE_NOT_REVIEW_ELIGIBLE}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Owner decisions. Stage refs stay immutable; a decision is an event appended to
 // <stateDir>/chains/<id>.decisions.json (temp + rename, rewritten whole). The

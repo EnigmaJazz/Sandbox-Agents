@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
+import type { CheckedBinding, ReviewDispatchOptions, ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
+import { parseReviewClonePath, reviewCloneRoot, type ReviewCloneIdentity } from "./review-clone.ts";
 import type {
   ApprovalContext,
   BrokerRequestEnvelope,
@@ -10,7 +11,7 @@ import type {
   OwnerConsentRequired,
   PendingApproval,
 } from "./types.ts";
-import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, resolveProjectID, ValidationError } from "./validation.ts";
+import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, findProject, hasPathSegmentPrefix, isWithin, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
@@ -20,7 +21,7 @@ import {
   reserveReviewConsent,
   type ConsentReservation,
 } from "./review-consent.ts";
-import { chainConsentBinding } from "./staging-chain.ts";
+import { assertStageReviewEligible, chainConsentBinding, loadChainForBinding, stagePinState, stageRef } from "./staging-chain.ts";
 import { assertLegacySddEnabled } from "./legacy-sdd.ts";
 import {
   CAPTURE_LINEAGE_MISSING,
@@ -33,6 +34,7 @@ import {
   readLineageOwner,
   recordLineageOwner,
   type CaptureBindingCode,
+  type LineageCloneRecord,
 } from "./advisor-lineages.ts";
 import { readRelayableLensResponse } from "./advisor-records.ts";
 import { guardExternalLensCapture, relayAdvisorResponse } from "./advisor-relay.ts";
@@ -161,8 +163,9 @@ export function buildReviewStatusOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewStatus", req.sessionID, req.agent);
-    return ctx.sddRuntime.reviewStatus({
-      projectDir: requireProjectDir(payload),
+    const projectDir = requireProjectDir(payload);
+    const args = {
+      projectDir,
       agent: optionalString(payload, "agent"),
       lineage: optionalString(payload, "lineage"),
       repositoryContext: optionalString(payload, "repositoryContext"),
@@ -173,7 +176,62 @@ export function buildReviewStatusOp(ctx: SddOpContext) {
       ...(payload.projection !== undefined
         ? { projection: payload.projection as "workspace" | "staged" }
         : {}),
-    });
+    };
+    if (classifyProjectDir(ctx.config.stateDir, projectDir) !== "inside") {
+      // A clone-bound lineage belongs to its exact clone path, even when the
+      // caller names the backing plain root. Read the owner record under the
+      // plain project id before the provider sees this STATUS request.
+      if (typeof payload.lineage === "string" && CAPTURE_LINEAGE_RE.test(payload.lineage)) {
+        let plainProjectId: string | undefined;
+        try {
+          plainProjectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
+        } catch {
+          plainProjectId = undefined;
+        }
+        if (plainProjectId !== undefined && readLineageOwner(ctx, plainProjectId, payload.lineage)?.clone !== undefined) {
+          throw bindingRefusal("reviewStatus", payload.lineage, CAPTURE_LINEAGE_UNKNOWN, "the lineage is bound to a review clone, not to this project root");
+        }
+      }
+      return ctx.sddRuntime.reviewStatus(args);
+    }
+    // A bound STATUS is a read, but the provider must not see it until the
+    // stored owner record and the calling session both authorize this clone.
+    const clone = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+    if (clone === undefined) {
+      throw bindingRefusal("reviewStatus", undefined, CAPTURE_LINEAGE_UNKNOWN, "the lineage is not bound to this review clone");
+    }
+    const projectId = baseProjectID(clone.projectID);
+    const rawLineage = payload.lineage;
+    if (typeof rawLineage !== "string" || !CAPTURE_LINEAGE_RE.test(rawLineage)) {
+      // Keep the public-root diagnostic for an unbound clone path: without a
+      // lineage token this directory is not an approved STATUS root at all.
+      throw bindingRefusal(
+        "reviewStatus",
+        undefined,
+        CAPTURE_LINEAGE_UNKNOWN,
+        "directory is not an approved project root without a bound review-lineage token",
+      );
+    }
+    const owner = readLineageOwner(ctx, projectId, rawLineage);
+    if (
+      owner === undefined ||
+      owner.clone === undefined ||
+      owner.clone.path !== projectDir ||
+      owner.clone.chainID !== clone.chainID ||
+      owner.clone.n !== clone.n ||
+      owner.clone.attempt !== clone.attempt
+    ) {
+      throw bindingRefusal("reviewStatus", rawLineage, CAPTURE_LINEAGE_UNKNOWN, "the lineage is not bound to this review clone");
+    }
+    const session = ctx.store.get(req.sessionID);
+    if (!session || owner.sessionID !== req.sessionID) {
+      throw bindingRefusal("reviewStatus", rawLineage, CAPTURE_LINEAGE_NON_OWNER, "the requesting session is not the lineage owner");
+    }
+    const dispatch: ReviewDispatchOptions = {
+      verifiedReviewClone: { projectID: clone.projectID, projectRoot: projectDir, clone },
+      reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
+    };
+    return ctx.sddRuntime.reviewStatus(args, dispatch);
   };
 }
 
@@ -185,6 +243,9 @@ export function buildReviewLensContextOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewLensContext", req.sessionID, req.agent);
+    const dispatch = classifyProjectDir(ctx.config.stateDir, payload.projectDir) === "inside"
+      ? (await gateCapture(ctx, req, payload, "reviewLensContext")).dispatch
+      : undefined;
     return ctx.sddRuntime.reviewLensContext({
       projectDir: requireProjectDir(payload),
       repositoryContext: requireString(payload, "repositoryContext"),
@@ -192,7 +253,7 @@ export function buildReviewLensContextOp(ctx: SddOpContext) {
       target: requireString(payload, "target"),
       expectedRevision: requireString(payload, "expectedRevision"),
       lens: requireString(payload, "lens"),
-    });
+    }, dispatch);
   };
 }
 
@@ -327,7 +388,11 @@ function assertOwnership(
  * only — the caller carries no revision there by construction and the relay's
  * own fresh status refetch stays the revision-freshness control.
  */
-export async function assertCaptureOwner(ctx: SddOpContext, request: CaptureBindingRequest): Promise<void> {
+export async function assertCaptureOwner(
+  ctx: SddOpContext,
+  request: CaptureBindingRequest,
+  dispatch?: ReviewDispatchOptions,
+): Promise<void> {
   const { operation, projectDir, projectId, sessionID } = request;
 
   if (request.relayResponseID !== undefined) {
@@ -355,7 +420,7 @@ export async function assertCaptureOwner(ctx: SddOpContext, request: CaptureBind
     throw bindingRefusal(operation, lineage, CAPTURE_REVISION_MISSING, "expectedRevision is missing");
   }
   // Status failure is unknown, never non-owner: ownership already passed.
-  const status = await ctx.sddRuntime.reviewStatus({ projectDir, lineage });
+  const status = await ctx.sddRuntime.reviewStatus({ projectDir, lineage }, dispatch);
   if (status.status !== 0) {
     throw bindingRefusal(operation, lineage, CAPTURE_LINEAGE_UNKNOWN, "the provider status is unavailable");
   }
@@ -373,31 +438,126 @@ export async function assertCaptureOwner(ctx: SddOpContext, request: CaptureBind
   }
 }
 
+type NamespaceClaim = "inside" | "outside";
+
+/**
+ * Classify a projectDir as a CLAIM on the review-clone namespace BEFORE any
+ * ordinary resolution. Three routes make a claim: the raw un-normalized
+ * spelling (so `..` cannot erase it), the lexically resolved path, and the
+ * physical alias behind a symlink. A claim is never sent through ordinary
+ * resolution; only `parseReviewClonePath` may admit it.
+ */
+function classifyProjectDir(stateDir: string, projectDir: unknown): NamespaceClaim {
+  if (
+    typeof projectDir !== "string" ||
+    projectDir.length === 0 ||
+    !isAbsolute(projectDir) ||
+    START_CONTROL_CHARACTERS.test(projectDir)
+  ) {
+    return "outside";
+  }
+  const root = resolve(reviewCloneRoot(stateDir));
+  // Raw lexical claim, before '..' removal: test the un-normalized string and
+  // its resolve() form segment by segment. A `..` that would escape still counts.
+  if (projectDir === root || hasPathSegmentPrefix(projectDir, root)) return "inside";
+  const lexical = resolve(projectDir);
+  if (lexical === root || hasPathSegmentPrefix(lexical, root)) return "inside";
+  // Physical claim: a symlink alias that resolves into the namespace is a
+  // claim even though its spelling is outside it.
+  let physical: string;
+  try {
+    physical = realpathSync(projectDir);
+  } catch {
+    return "outside";
+  }
+  let realRoot = root;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    // A missing root has no physical alias; the lexical root stands.
+  }
+  return isWithin(realRoot, physical) ? "inside" : "outside";
+}
+
+/** The lineage that binds one capture, resolved from local records only. */
+function captureLineage(ctx: SddOpContext, projectId: string, payload: SddPayload): string | undefined {
+  const lineage = payload.inputFromAdvisorResponse !== undefined
+    ? readRelayableLensResponse(ctx, projectId, payload.inputFromAdvisorResponse).review.lineage
+    : payload.lineage;
+  return typeof lineage === "string" && CAPTURE_LINEAGE_RE.test(lineage) ? lineage : undefined;
+}
+
 /**
  * Resolve the project and run the gate for one builder. An unresolvable
  * project is a TYPED refusal: without a project id the ownership store cannot
  * be keyed, so the capture must fail closed instead of passing through.
+ * A derived review clone binds to its owner record and returns the per-call
+ * dispatch the runtime needs to run in that clone.
  */
 async function gateCapture(
   ctx: SddOpContext,
   req: BrokerRequestEnvelope,
   payload: SddPayload,
   operation: string,
-): Promise<void> {
+): Promise<{ dispatch: ReviewDispatchOptions | undefined; clone?: LineageCloneRecord }> {
   const projectDir = requireProjectDir(payload);
+  const named =
+    typeof payload.lineage === "string" && CAPTURE_LINEAGE_RE.test(payload.lineage)
+      ? payload.lineage
+      : undefined;
+  if (classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
+    const clone = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+    if (clone === undefined) {
+      throw bindingRefusal(operation, named, CAPTURE_LINEAGE_UNKNOWN, "the lineage is not bound to this review clone");
+    }
+    const projectId = baseProjectID(clone.projectID);
+    const lineage = captureLineage(ctx, projectId, payload);
+    const bound = lineage === undefined ? undefined : readLineageOwner(ctx, projectId, lineage)?.clone;
+    const pinned = bound === undefined ? undefined
+      : await directGitStdout(ctx, projectDir, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+    // Every binding check settles BEFORE the provider read inside
+    // assertCaptureOwner; git here is a local read, never a provider call.
+    if (
+      bound === undefined || bound.path !== projectDir || bound.chainID !== clone.chainID ||
+      bound.n !== clone.n || bound.attempt !== clone.attempt || bound.result !== pinned
+    ) {
+      throw bindingRefusal(operation, named, CAPTURE_LINEAGE_UNKNOWN, "the lineage is not bound to this review clone");
+    }
+    const dispatch: ReviewDispatchOptions = {
+      verifiedReviewClone: { projectID: clone.projectID, projectRoot: projectDir, clone },
+      reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir),
+    };
+    await assertCaptureOwner(ctx, {
+      projectDir,
+      projectId,
+      sessionID: req.sessionID,
+      operation,
+      ...(payload.inputFromAdvisorResponse !== undefined
+        ? { relayResponseID: payload.inputFromAdvisorResponse }
+        : { lineage: payload.lineage, expectedRevision: payload.expectedRevision }),
+    }, dispatch);
+    // Hand back the exact owner-record clone that was validated above, so
+    // materialize never needs a second git read or an ordinary-root fallback.
+    return { dispatch, clone: bound };
+  }
   let projectId: string;
   try {
     projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
   } catch {
-    const named =
-      typeof payload.lineage === "string" && CAPTURE_LINEAGE_RE.test(payload.lineage)
-        ? payload.lineage
-        : undefined;
     throw bindingRefusal(
       operation,
       named,
       CAPTURE_LINEAGE_UNKNOWN,
       "the project does not resolve in the trusted allowlist",
+    );
+  }
+  const lineage = captureLineage(ctx, projectId, payload);
+  if (lineage !== undefined && readLineageOwner(ctx, projectId, lineage)?.clone !== undefined) {
+    throw bindingRefusal(
+      operation,
+      named,
+      CAPTURE_LINEAGE_UNKNOWN,
+      "the lineage is bound to a review clone, not to this project root",
     );
   }
   await assertCaptureOwner(ctx, {
@@ -409,6 +569,7 @@ async function gateCapture(
       ? { relayResponseID: payload.inputFromAdvisorResponse }
       : { lineage: payload.lineage, expectedRevision: payload.expectedRevision }),
   });
+  return { dispatch: undefined };
 }
 
 /**
@@ -422,6 +583,7 @@ function recordEstablishedLineage(
   projectDir: string,
   operation: string,
   result: { json: unknown },
+  clone?: LineageCloneRecord,
 ): string | undefined {
   const lineage = (result.json as { lineage_id?: unknown } | null)?.lineage_id;
   if (typeof lineage !== "string") return undefined;
@@ -429,17 +591,35 @@ function recordEstablishedLineage(
     throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_UNKNOWN, "the established lineage is unreadable");
   }
   let projectId: string;
-  try {
-    projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
-  } catch {
-    throw bindingRefusal(
-      operation,
-      lineage,
-      CAPTURE_LINEAGE_UNKNOWN,
-      "the project does not resolve in the trusted allowlist",
-    );
+  let attached: LineageCloneRecord | undefined;
+  if (classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
+    // A namespace path NEVER falls back to ordinary-project recording. Its
+    // owner record is keyed by the BASE project id and must carry the verified
+    // clone that the gate already checked.
+    const parsed = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+    if (clone === undefined || parsed === undefined || parsed.path !== projectDir || parsed.projectID !== clone.projectID) {
+      throw bindingRefusal(
+        operation,
+        lineage,
+        CAPTURE_LINEAGE_UNKNOWN,
+        "the review clone is not a derived review clone identity",
+      );
+    }
+    projectId = baseProjectID(parsed.projectID);
+    attached = clone;
+  } else {
+    try {
+      projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
+    } catch {
+      throw bindingRefusal(
+        operation,
+        lineage,
+        CAPTURE_LINEAGE_UNKNOWN,
+        "the project does not resolve in the trusted allowlist",
+      );
+    }
   }
-  recordLineageOwner(ctx, projectId, lineage, req.sessionID, ctx.store.get(req.sessionID)?.agent);
+  recordLineageOwner(ctx, projectId, lineage, req.sessionID, ctx.store.get(req.sessionID)?.agent, attached);
   return projectId;
 }
 
@@ -816,6 +996,98 @@ function consentRefusal(code: ConsentDecisionCode, detail: string): ValidationEr
   return new ValidationError(`${code}: ${detail}`);
 }
 
+/**
+ * D1: everything resolved for a staged START, or a typed refusal. Dormant until
+ * S0-b: this resolver is exported for tests and called by nothing in the broker.
+ */
+export interface ReviewStartBinding {
+  projectID: string;
+  /** The canonical derived clone path (the root the provider must run in). */
+  projectRoot: string;
+  clone: ReviewCloneIdentity;
+  binding: CheckedBinding;
+  /** All fields below come from trusted broker state, never from the request. */
+  label: string;
+  baseline: string;
+  ref: string;
+  result: string;
+  ownerSessionID: string;
+}
+
+const START_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+/** Resolve a staged START into ONE trusted, pinned, review-eligible clone identity. */
+export async function resolveReviewStartBinding(
+  ctx: SddOpContext,
+  projectDir: unknown,
+  sessionID: string,
+  requestChainID: unknown,
+): Promise<ReviewStartBinding> {
+  if (typeof projectDir !== "string" || projectDir.length === 0 || !isAbsolute(projectDir) || START_CONTROL_CHARACTERS.test(projectDir)) {
+    throw new ValidationError("projectDir must be a non-empty string");
+  }
+  if (typeof sessionID !== "string" || sessionID.length === 0) {
+    throw new ValidationError("review start requires a session id");
+  }
+  const clone = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+  if (clone === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review start path is not a derived review clone identity");
+  }
+  // D2: one boolean over all four sources; no source may pass on its own. The
+  // label comes ONLY from the stored chain record, keyed by the registered root
+  // id, so a virtual <root>~<p>~<w> id is refused here as well. A request naming
+  // another chain cannot verify against this clone, even with a matching path.
+  const chain = loadChainForBinding(ctx, clone.chainID);
+  const holds =
+    findProject(ctx.config.projects, clone.projectID) !== undefined &&
+    chain !== undefined &&
+    chain.projectID === clone.projectID &&
+    chain.id === clone.chainID &&
+    chain.label !== undefined &&
+    clone.chainID === requestChainID &&
+    baseProjectID(clone.projectID) === clone.projectID;
+  if (!holds || chain === undefined || chain.label === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone does not name one trusted project and chain");
+  }
+  // D3a: ownership comes from the store, never from the caller's session id.
+  const owners = ctx.store.list().filter((record) => {
+    const member = record.chain;
+    return member !== undefined &&
+      member.id === clone.chainID &&
+      member.n === clone.n &&
+      (member.attempt ?? 1) === clone.attempt &&
+      record.state !== "FAILED_CLOSED";
+  });
+  const member = owners[0]?.chain;
+  if (owners.length !== 1 || member === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone has no single owning worker session for its stage");
+  }
+  const ownerSessionID = owners[0]!.sessionID;
+  const pin = await stagePinState(ctx, clone.chainID, clone.n, clone.attempt);
+  if (pin.pinned === undefined) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone's stage ref does not resolve to its pinned result");
+  }
+  const result = pin.pinned;
+  const head = await directGitStdout(ctx, clone.path, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+  if (head === null || !DIRECT_COMMIT_RE.test(head) || head !== result) {
+    throw consentRefusal("CONSENT_START_REFUSED", "the review clone HEAD is not the pinned stage result");
+  }
+  // D3b/D4: eligibility is read synchronously AFTER the HEAD await, so a
+  // decision recorded during that await cannot be missed (B2).
+  assertStageReviewEligible(ctx, clone.chainID, clone.n, clone.attempt);
+  return {
+    projectID: clone.projectID,
+    projectRoot: clone.path,
+    clone,
+    binding: { projectID: clone.projectID, projectRoot: clone.path, clone },
+    label: chain.label,
+    baseline: member.baseline,
+    ref: stageRef(clone.chainID, clone.n, clone.attempt),
+    result,
+    ownerSessionID,
+  };
+}
+
 /** Canonical fingerprint from broker-built values: sorted keys, never a caller digest. */
 function startArgsFingerprint(args: SddPayload): string {
   const keys = Object.keys(args).sort();
@@ -1074,6 +1346,7 @@ async function negotiateStartCandidate(
   payload: SddPayload,
   projectDir: string,
   identity: StartIdentity,
+  dispatch?: ReviewDispatchOptions,
 ): Promise<ReviewStartCandidateEvidence> {
   const candidate = await ctx.sddRuntime.reviewStartCandidate({
     projectDir,
@@ -1090,7 +1363,9 @@ async function negotiateStartCandidate(
     ...(payload.lensesReason === undefined ? {} : { lensesReason: payload.lensesReason }),
     ...(payload.target === undefined ? {} : { target: payload.target }),
     ...(payload.targetEvidence === undefined ? {} : { targetEvidence: payload.targetEvidence }),
-  });
+    // Broker-internal: ask the real runtime for the provider's base-ref token.
+    includeBaseSelector: true,
+  }, dispatch);
   // Q177: the evidence base field is a 40-hex TREE, checked in its raw form
   // (lowercase only: no normalizing, trimming or case folding).
   if (!DIRECT_COMMIT_RE.test(candidate.baseTree)) {
@@ -1115,6 +1390,22 @@ async function negotiateStartCandidate(
       "CONSENT_START_REFUSED",
       "the provider-negotiated candidate does not bind the approved base tree",
     );
+  }
+  // Fourth check, kept separate from the three above: the evidence base FIELD
+  // is a tree, while the base SELECTOR is a different provider argument. The
+  // selector must resolve at the broker's approved root to the same base
+  // commit. A stand-in runtime that omits the selector cannot assert this;
+  // the real runtime always returns it when asked.
+  if (candidate.baseSelector !== undefined) {
+    const selected = await directGitStdout(ctx, identity.projectRoot, [
+      "rev-parse", "--verify", "--end-of-options", `${candidate.baseSelector}^{commit}`,
+    ]);
+    if (selected === null || !DIRECT_COMMIT_RE.test(selected) || selected !== identity.baseCommit) {
+      throw consentRefusal(
+        "CONSENT_START_REFUSED",
+        "the provider-negotiated base selector does not resolve to the staged baseline",
+      );
+    }
   }
   return candidate;
 }
@@ -1158,6 +1449,132 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     }
     if (externalLenses === true && payload.agent !== undefined) {
       throw new PolicyError("externalLenses starts a review without a runtime agent; do not pass agent");
+    }
+    // Q174 staged START: the clone namespace is prefix-committed. Everything that
+    // can fail settles before the synchronous reserve; the reserve has no await.
+    if (classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
+      if (externalLenses === true) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "a staged review start has no external-lens routing (the stored consent funds only the runtime review)",
+        );
+      }
+      if (payload.agent === undefined) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "an agentless staged review start has no internal capture path in this unit",
+        );
+      }
+      // The staged dispatch always pins the provider to the staged result, and a
+      // pinned start requires committed-only content. Refuse the argument shape
+      // BEFORE the reserve so an input mistake never consumes the owner's consent.
+      if (payload.committedOnly !== true || (payload.workspaceOverlay !== undefined && payload.workspaceOverlay !== false)) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "a staged review start requires committedOnly without a workspace overlay",
+        );
+      }
+      const binding = await resolveReviewStartBinding(ctx, projectDir, req.sessionID, payload.chainID);
+      // D6: the caller's base must resolve AT THE CLONE to the staged baseline.
+      const stagedBase = await directGitStdout(ctx, binding.projectRoot, [
+        "rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`,
+      ]);
+      if (stagedBase !== binding.baseline) {
+        throw consentRefusal("CONSENT_START_REFUSED", "the review base ref does not resolve to the staged baseline at the review clone");
+      }
+      // The committed candidate is ALWAYS negotiated at the verified clone,
+      // with or without caller evidence; a caller token is never the source.
+      const identity: StartIdentity = {
+        projectID: binding.projectID,
+        projectRoot: binding.projectRoot,
+        head: binding.result,
+        baseCommit: binding.baseline,
+      };
+      const candidate = await negotiateStartCandidate(
+        ctx, payload, binding.projectRoot, identity, verifiedReviewDispatch(ctx, binding),
+      );
+      // Three distinct comparisons: (1) base selector -> commit above,
+      // (2) negotiated evidence base tree inside negotiateStartCandidate,
+      // (3) the pinned stage result tree here. Never merge them.
+      const pinnedTree = await directGitStdout(ctx, binding.projectRoot, [
+        "rev-parse", "--verify", "--end-of-options", `${binding.result}^{tree}`,
+      ]);
+      if (pinnedTree === null || !DIRECT_COMMIT_RE.test(pinnedTree) || pinnedTree !== candidate.candidateTree) {
+        throw consentRefusal(
+          "CONSENT_START_REFUSED",
+          "the pinned stage result tree does not match the negotiated candidate tree",
+        );
+      }
+      // SYNCHRONOUS reserve section: no await from here through the RESERVED write.
+      assertStageReviewEligible(ctx, binding.clone.chainID, binding.clone.n, binding.clone.attempt);
+      const reservation = reserveReviewConsent(ctx, {
+        projectID: binding.projectID,
+        chainID: binding.clone.chainID,
+        label: binding.label,
+        stage: {
+          n: binding.clone.n,
+          attempt: binding.clone.attempt,
+          ref: binding.ref,
+          commit: binding.result,
+          baseline: binding.baseline,
+        },
+      });
+      if (reservation === undefined) {
+        throw consentRefusal("CONSENT_START_REFUSED", "the staged review's chain consent cannot fund this start");
+      }
+      let started: SddRuntimeResult;
+      try {
+        started = await ctx.sddRuntime.reviewStart({
+          projectDir: binding.projectRoot,
+          ...reviewOptional(payload, REVIEW_START_FORWARD_KEYS),
+          target: candidate.target,
+          targetEvidence: candidate.targetEvidence,
+          consent: "granted",
+          // The evidence and both trees were already verified above; carry the
+          // pin under the broker-internal key so the legacy binder is skipped
+          // while the early and post-start probes still run in the runtime.
+          verifiedPinnedHead: binding.result,
+        }, verifiedReviewDispatch(ctx, binding));
+      } catch (error) {
+        completeConsentConsumption(ctx, req.sessionID, reservation, {
+          failure: `review start did not run: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        throw error;
+      }
+      const lineage = startedLineage(started);
+      if (started.status === 0) {
+        try {
+          if (lineage !== undefined) {
+            recordEstablishedLineage(ctx, req, binding.projectRoot, "reviewStart", started, {
+              root: binding.clone.root,
+              path: binding.clone.path,
+              projectID: binding.clone.projectID,
+              chainID: binding.clone.chainID,
+              n: binding.clone.n,
+              attempt: binding.clone.attempt,
+              ref: binding.ref,
+              result: binding.result,
+            });
+          }
+        } catch (error) {
+          completeConsentConsumption(ctx, req.sessionID, reservation, {
+            failure: "review start succeeded but its lineage ownership record could not be written",
+          });
+          if (error instanceof CaptureBindingError || error instanceof PolicyError || error instanceof ValidationError) {
+            throw error;
+          }
+          throw bindingRefusal("reviewStart", lineage, CAPTURE_LINEAGE_UNKNOWN, "the lineage ownership record could not be written");
+        }
+      }
+      completeConsentConsumption(
+        ctx,
+        req.sessionID,
+        reservation,
+        lineage !== undefined
+          ? { lineage }
+          : { failure: `review start ${started.status === null ? "returned no exit status" : `exited ${started.status}`} without a usable lineage_id` },
+      );
+      return started;
     }
     // Q173 authority selection. The order is fixed: existing authorization ->
     // canonical identity/base checks -> Q162 pre-approval FIRST -> validated
@@ -1361,11 +1778,11 @@ export function buildReviewCaptureResultOp(ctx: SddOpContext) {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureResult", req.sessionID, req.agent);
     const projectDir = requireProjectDir(payload);
-    await gateCapture(ctx, req, payload, "reviewCaptureResult");
+    const { dispatch, clone: gatedClone } = await gateCapture(ctx, req, payload, "reviewCaptureResult");
     if (payload.inputFromAdvisorResponse !== undefined) {
       return relayAdvisorResponse(ctx, projectDir, payload);
     }
-    guardExternalLensCapture(ctx, projectDir, payload);
+    guardExternalLensCapture(ctx, projectDir, payload, dispatch?.verifiedReviewClone?.projectID);
     const captured = await ctx.sddRuntime.reviewCaptureResult({
       projectDir,
       ...reviewOptional(payload, [
@@ -1382,11 +1799,15 @@ export function buildReviewCaptureResultOp(ctx: SddOpContext) {
         "materialize",
         "preflight",
       ]),
-    });
+    }, dispatch);
     // A materialize route that establishes a lineage records this session as
     // its owner, exactly like a start; a response without lineage_id is inert.
     if (payload.materialize === true && captured.status === 0) {
-      recordEstablishedLineage(ctx, req, projectDir, "reviewCaptureResult", captured);
+      // The gate already validated this clone (path, tuple and result) from
+      // the owner record. No second HEAD read: materialize adds no provenance
+      // evidence, and a namespace path can never fall back to ordinary
+      // project recording.
+      recordEstablishedLineage(ctx, req, projectDir, "reviewCaptureResult", captured, gatedClone);
     }
     return captured;
   };
@@ -1397,7 +1818,7 @@ export function buildReviewCaptureUnachievableOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureUnachievable", req.sessionID, req.agent);
-    await gateCapture(ctx, req, payload, "reviewCaptureUnachievable");
+    const dispatch = (await gateCapture(ctx, req, payload, "reviewCaptureUnachievable")).dispatch;
     return ctx.sddRuntime.reviewCaptureUnachievable({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -1410,7 +1831,7 @@ export function buildReviewCaptureUnachievableOp(ctx: SddOpContext) {
         "detail",
         "withdraw",
       ]),
-    });
+    }, dispatch);
   };
 }
 
@@ -1419,11 +1840,11 @@ export function buildReviewAcknowledgeApprovedOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewAcknowledgeApproved", req.sessionID, req.agent);
-    await gateCapture(ctx, req, payload, "reviewAcknowledgeApproved");
+    const dispatch = (await gateCapture(ctx, req, payload, "reviewAcknowledgeApproved")).dispatch;
     return ctx.sddRuntime.reviewAcknowledgeApproved({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, ["lineage", "target", "expectedRevision", "token"]),
-    });
+    }, dispatch);
   };
 }
 
@@ -1432,7 +1853,7 @@ export function buildReviewCaptureCorrectionPlanOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureCorrectionPlan", req.sessionID, req.agent);
-    await gateCapture(ctx, req, payload, "reviewCaptureCorrectionPlan");
+    const dispatch = (await gateCapture(ctx, req, payload, "reviewCaptureCorrectionPlan")).dispatch;
     return ctx.sddRuntime.reviewCaptureCorrectionPlan({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -1443,7 +1864,7 @@ export function buildReviewCaptureCorrectionPlanOp(ctx: SddOpContext) {
         "requestHash",
         "correctionLines",
       ]),
-    });
+    }, dispatch);
   };
 }
 
@@ -1452,7 +1873,7 @@ export function buildReviewCaptureRefuterOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureRefuter", req.sessionID, req.agent);
-    await gateCapture(ctx, req, payload, "reviewCaptureRefuter");
+    const dispatch = (await gateCapture(ctx, req, payload, "reviewCaptureRefuter")).dispatch;
     return ctx.sddRuntime.reviewCaptureRefuter({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -1464,7 +1885,7 @@ export function buildReviewCaptureRefuterOp(ctx: SddOpContext) {
         "materialize",
         "execute",
       ]),
-    });
+    }, dispatch);
   };
 }
 
@@ -1473,7 +1894,7 @@ export function buildReviewCaptureValidationOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewCaptureValidation", req.sessionID, req.agent);
-    await gateCapture(ctx, req, payload, "reviewCaptureValidation");
+    const dispatch = (await gateCapture(ctx, req, payload, "reviewCaptureValidation")).dispatch;
     return ctx.sddRuntime.reviewCaptureValidation({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, [
@@ -1486,7 +1907,7 @@ export function buildReviewCaptureValidationOp(ctx: SddOpContext) {
         "materialize",
         "execute",
       ]),
-    });
+    }, dispatch);
   };
 }
 
@@ -1542,4 +1963,13 @@ export function buildReviewRecoverOp(ctx: SddOpContext) {
       ]),
     });
   };
+}
+
+/**
+ * The per-call dispatch options a verified binding needs. Dormant until S0-b:
+ * no operation supplies these options yet, so every bound refusal stays
+ * unreachable in production.
+ */
+export function verifiedReviewDispatch(ctx: SddOpContext, binding: ReviewStartBinding): ReviewDispatchOptions {
+  return { verifiedReviewClone: binding.binding, reviewCloneRoot: reviewCloneRoot(ctx.config.stateDir) };
 }

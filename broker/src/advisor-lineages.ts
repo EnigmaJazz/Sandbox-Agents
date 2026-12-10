@@ -18,7 +18,7 @@
  * external-lens one; a marker without a record is refused fail-closed.
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { PolicyError } from "./policy.ts";
 import type { OpContext } from "./service.ts";
 import { ValidationError } from "./validation.ts";
@@ -29,6 +29,10 @@ const OWNER_SCHEMA = "advisor-lineage-owner/v1";
 const OWNER_SUFFIX = ".owner";
 const OWNER_MAX_BYTES = 4096;
 const SESSION_MAX_BYTES = 512;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const CLONE_REF_RE = /^refs\/opencode-sandbox\/chain\/c[0-9a-f]{12}\/stage\/[1-9][0-9]*(\.[1-9][0-9]*)?$/;
+const CLONE_RESULT_RE = /^[0-9a-f]{40}$/;
+const CLONE_KEYS = ["root", "path", "projectID", "chainID", "n", "attempt", "ref", "result"] as const;
 
 /** Stable capture-binding refusal codes (tested by name, never by message). */
 export const CAPTURE_LINEAGE_UNKNOWN = "capture_lineage_unknown";
@@ -55,12 +59,49 @@ export class CaptureBindingError extends Error {
   }
 }
 
+/** The immutable staged-clone identity stored once with an owner record (D8). */
+export interface LineageCloneRecord {
+  root: string;
+  path: string;
+  projectID: string;
+  chainID: string;
+  n: number;
+  attempt: number;
+  ref: string;
+  result: string;
+}
+
 /** Broker-written owner record; contents are never echoed to a caller. */
 export interface LineageOwnerRecord {
   schema: typeof OWNER_SCHEMA;
   sessionID: string;
   agent: string | null;
   projectId: string;
+  clone?: LineageCloneRecord;
+}
+
+/** Strict reader for the optional clone: any deviation makes the whole record unreadable. */
+function validCloneRecord(value: unknown): value is LineageCloneRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const c = value as Record<string, unknown>;
+  if (Object.keys(c).length !== CLONE_KEYS.length || !CLONE_KEYS.every((key) => Object.hasOwn(c, key))) return false;
+  const absolute = (v: unknown): boolean =>
+    typeof v === "string" && v.length > 0 && isAbsolute(v) && !CONTROL_CHARACTERS.test(v);
+  return (
+    absolute(c.root) && absolute(c.path) &&
+    typeof c.projectID === "string" && c.projectID.length > 0 &&
+    typeof c.chainID === "string" && c.chainID.length > 0 &&
+    Number.isSafeInteger(c.n) && (c.n as number) > 0 &&
+    Number.isSafeInteger(c.attempt) && (c.attempt as number) > 0 &&
+    typeof c.ref === "string" && CLONE_REF_RE.test(c.ref) &&
+    typeof c.result === "string" && CLONE_RESULT_RE.test(c.result)
+  );
+}
+
+/** Deep equality over the eight immutable clone fields; absence counts too. */
+function sameLineageClone(a: LineageCloneRecord | undefined, b: LineageCloneRecord | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return CLONE_KEYS.every((key) => a[key] === b[key]);
 }
 
 function lineagesDir(ctx: Pick<OpContext, "config">, projectId: string): string {
@@ -112,7 +153,14 @@ function readOwnerRecord(path: string): LineageOwnerRecord | undefined {
     ) {
       return undefined;
     }
-    return { schema: OWNER_SCHEMA, sessionID: parsed.sessionID, agent: parsed.agent, projectId: parsed.projectId };
+    if (parsed.clone !== undefined && !validCloneRecord(parsed.clone)) return undefined;
+    return {
+      schema: OWNER_SCHEMA,
+      sessionID: parsed.sessionID,
+      agent: parsed.agent,
+      projectId: parsed.projectId,
+      ...(parsed.clone === undefined ? {} : { clone: parsed.clone }),
+    };
   } catch {
     return undefined;
   }
@@ -135,6 +183,7 @@ export function recordLineageOwner(
   lineage: string,
   sessionID: string,
   agent?: string,
+  clone?: LineageCloneRecord,
 ): void {
   const ownerSession = assertOwnerSession(sessionID);
   const path = join(lineagesDir(ctx, projectId), assertLineage(lineage) + OWNER_SUFFIX);
@@ -143,6 +192,7 @@ export function recordLineageOwner(
     sessionID: ownerSession,
     agent: agent ?? null,
     projectId,
+    ...(clone === undefined ? {} : { clone }),
   } satisfies LineageOwnerRecord);
   try {
     writeFileSync(path, body, { mode: 0o600, flag: "wx" });
@@ -158,6 +208,12 @@ export function recordLineageOwner(
     }
     if (existing.sessionID !== ownerSession) {
       throw new PolicyError(`review lineage ${lineage} is already bound to another session`);
+    }
+    // Same-session replay is idempotent ONLY for the exact same binding. A
+    // different clone, or a clone present on just one side, is a contradiction:
+    // refuse it and never rewrite the existing immutable record.
+    if (!sameLineageClone(existing.clone, clone)) {
+      throw new PolicyError(`review lineage ${lineage} is already bound to a different review binding`);
     }
   }
 }
