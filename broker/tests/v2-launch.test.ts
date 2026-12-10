@@ -373,9 +373,11 @@ describe("Q178 main/reviewer plugin inventory separation", () => {
   /** The pinned main inventory as of Q178; a change to it must be a reviewed decision, not a side effect. */
   const MAIN_PLUGIN_FILES = [
     "opencode/plugins-v2/00-routing-guard.ts|00-routing-guard.ts",
+    "opencode/plugins-v2/01-peak-hours-guard.ts|01-peak-hours-guard.ts",
     "opencode/plugins-v2/reviewer-relay-transport.ts|reviewer-relay-transport.ts",
     "opencode/plugins-v2/sandbox-tools.ts|sandbox-tools.ts",
     "opencode/plugins-v2/lib/guard-core.ts|lib/guard-core.ts",
+    "opencode/plugins-v2/lib/peak-hours-core.ts|lib/peak-hours-core.ts",
     "opencode/plugins-v2/lib/relay-v2.ts|lib/relay-v2.ts",
     "opencode/plugins-v2/lib/reviewer-ownership.ts|lib/reviewer-ownership.ts",
     "opencode/plugins-v2/lib/reviewer-server-client.ts|lib/reviewer-server-client.ts",
