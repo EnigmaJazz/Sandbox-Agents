@@ -1,13 +1,15 @@
 /**
  * Q178 S4-3a-1 rows (opening plan r4 §0, §0a, §4): the process-wide owner state, NOT wired into production.
  * Fakes and temp directories only: no network, no reviewer server. Each row has its control.
- * Production still passes UNAVAILABLE_SWEEP (row G2). Gate 1: NOT installed (S17).
+ * S4-3b composes the owner and the invoker in production. The earlier S4-3a rows P1-P19 stay valid because
+ * they test the modules directly. Gate 1: NOT installed (S17).
  */
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename as fsRename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const prod = () => import("../../opencode/plugins-v2/lib/reviewer-production.ts");
@@ -426,16 +428,34 @@ test("P-leak: refusals carry only a fixed code and reason; no path or id appears
   expect(JSON.stringify({ p: h.home }).includes(h.home)).toBe(true);
 });
 
-test("G2: production still passes UNAVAILABLE_SWEEP, does not import the new module, and the main inventory lists it", () => {
+test("G2: production composes the owner and the invoker, and the main inventory lists both modules", () => {
   const transport = readFileSync(join(ROOT, "opencode/plugins-v2/reviewer-relay-transport.ts"), "utf8");
-  expect(transport).toContain("createOwnershipGate({ sweep: UNAVAILABLE_SWEEP })");
-  expect(transport.includes("reviewer-production")).toBe(false);
-  const relay = readFileSync(join(ROOT, "opencode/plugins-v2/lib/relay-v2.ts"), "utf8");
-  expect(relay.includes("reviewer-production")).toBe(false);
-  // Control: the importing predicate does match a module that imports the new file's neighbour.
-  expect(transport.includes("reviewer-ownership")).toBe(true);
+  expect(transport).toContain("acquireOwnerReference");
+  expect(transport).toContain("createInvoker");
+  const start = transport.indexOf("acquireOwnerReference({");
+  expect(start).toBeGreaterThan(-1); // positive control: the composition call exists
+  const end = transport.indexOf("});", start);
+  const region = transport.slice(start, end > start ? end : start + 300);
+  expect(region.length).toBeGreaterThan(0); // positive control: the extracted region is non-empty
+  for (const dep of ["home", "attest", "currentStartID", "location", "agents"]) {
+    expect({ dep, present: region.includes(dep) }).toEqual({ dep, present: true });
+  }
+  for (const old of ["UNAVAILABLE_SWEEP", "createOwnershipGate"]) {
+    expect({ old, present: transport.includes(old) }).toEqual({ old, present: false });
+    // Control: the same matcher reports the token in a deliberately poisoned sibling string.
+    const poisoned = `import { ${old} } from "./lib/reviewer-ownership.ts";`;
+    expect({ old, control: poisoned.includes(old) }).toEqual({ old, control: true });
+  }
+  // The importing predicate matches the module the composition needs.
+  expect(transport.includes("reviewer-production")).toBe(true);
+  expect(transport).toContain("RELAY_HOME_ENV");
+  expect(transport).not.toContain("process.env.HOME");
+  expect("const home = process.env.HOME;".includes("process.env.HOME")).toBe(true); // negative matcher control
   const conf = readFileSync(join(ROOT, "scripts/secure-launcher-v2.conf"), "utf8");
-  expect(conf.split("\n").filter((l) => l.trim() === '"opencode/plugins-v2/lib/reviewer-production.ts|lib/reviewer-production.ts"').length).toBe(1);
+  for (const module of ["reviewer-production", "reviewer-host"]) {
+    const line = `"opencode/plugins-v2/lib/${module}.ts|lib/${module}.ts"`;
+    expect({ module, count: conf.split("\n").filter((l) => l.trim() === line).length }).toEqual({ module, count: 1 });
+  }
 });
 
 // ---- Codex S4-3a-1 r1 fixes ----
@@ -885,13 +905,25 @@ test("P13: a denied permission, a failed root/depth check or a missing host fiel
 });
 const readFileExists = (p: string) => existsSync(p);
 
-test("G2b: the invoker stays out of production; the transport contract constant matches", async () => {
+test("G2b: production composes the invoker; the transport contract constant matches", async () => {
   const transport = readFileSync(join(ROOT, "opencode/plugins-v2/reviewer-relay-transport.ts"), "utf8");
-  expect(transport.includes("createInvoker")).toBe(false);
-  expect(transport.includes("reviewer-production")).toBe(false);
+  expect(transport.includes("createInvoker")).toBe(true);
+  expect(transport.includes("reviewer-production")).toBe(true);
   const p = await prod();
   const m = /V2_RELAY_CONTRACT = "([^"]+)"/.exec(transport);
   expect(m?.[1]).toBe(p.INVOKER_RELAY_CONTRACT);
+  const start = transport.indexOf("createInvoker({");
+  expect(start).toBeGreaterThan(-1); // positive control: the invoker construction exists
+  const end = transport.indexOf("});", start);
+  const region = transport.slice(start, end > start ? end : start + 400);
+  expect(region.length).toBeGreaterThan(0); // positive control: the extracted region is non-empty
+  for (const part of ["owner", "home", "location", "bind", "permission", "rootDepth"]) {
+    expect({ part, present: region.includes(part) }).toEqual({ part, present: true });
+  }
+  // Source pin, not a runtime probe: without a relay home the gate is undefined, so no reviewer
+  // dispatch is composed for an ordinary caller.
+  expect(transport).toContain("invoker === undefined ? undefined :");
+  expect("const gate = invoker === undefined ? undefined : {}".includes("invoker === undefined ? undefined :")).toBe(true);
 });
 
 // ---- Codex S4-3a-2 r1 fixes ----
@@ -1009,3 +1041,432 @@ test("R5 (codes): a root/depth failure is permission_denied; a missing host bind
   expect(y.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
   expect(y.slots.live().size).toBe(0);
 });
+
+// ======================================================================================================
+// S4-3b fix cycle: one row per fix. Base failure reason is stated in each name. Source pins cover the
+// transport composition (the plugin entry cannot be driven without a live broker socket); the behaviour
+// halves drive the real exported modules through the transport's deps shape. Fakes only.
+// ======================================================================================================
+
+const transportSource = () => readFileSync(join(ROOT, "opencode/plugins-v2/reviewer-relay-transport.ts"), "utf8");
+const productionSource = () => readFileSync(join(ROOT, "opencode/plugins-v2/lib/reviewer-production.ts"), "utf8");
+
+test("TX1 (root authorization): a root outside the broker allowlist refuses permission_denied with no spawn; control: an allowlisted root proceeds", async () => {
+  const t = transportSource();
+  // Base failure: rootDepth returned the parent-chain root with no broker allowlist check at all.
+  expect(t.includes("createAllowlistedRootLoader")).toBe(true);
+  expect(t.includes("selectCanonicalSessionRoot")).toBe(true);
+  expect(t.includes("realpathSync.native")).toBe(true);
+  expect(t.includes("rootDepth: (b, ctx) => hostRootDirectory(ctx, b)")).toBe(false);
+  const core = await coreMod();
+  const allowed = realpathSync(mkdtempSync(join(tmpdir(), "q178-allow-"))); dirs.push(allowed);
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), "q178-outside-"))); dirs.push(outside);
+  const brokerRequest = async () => ({ projects: [{ path: allowed }] });
+  const composedRootDepth = async (root: string): Promise<string | undefined> => {
+    try {
+      const projectPaths = await core.createAllowlistedRootLoader(brokerRequest)();
+      return core.selectCanonicalSessionRoot({
+        sessionDirectory: root, projectPaths, realpath: (p: string) => realpathSync.native(p) as string, serverRoot: process.cwd(),
+      });
+    } catch {
+      return undefined;
+    }
+  };
+  const keep = console.log; console.log = () => {};
+  let deniedRoot: string | undefined, allowedRoot: string | undefined;
+  try {
+    deniedRoot = await composedRootDepth(outside);
+    allowedRoot = await composedRootDepth(allowed);
+  } finally { console.log = keep; }
+  expect(deniedRoot).toBeUndefined();
+  expect(allowedRoot).toBe(allowed); // control: the exact allowlisted root is admitted
+  const no = await invoker({ host: { rootDepth: async () => deniedRoot } });
+  expect(await no.invoker.invoke(no.req())).toEqual({ ok: false, code: "permission_denied", reason: "root_depth" });
+  expect(no.spawn.spawns.length).toBe(0);
+  expect(no.api.calls.length).toBe(0);
+  const yes = await invoker({ host: { rootDepth: async () => allowedRoot } });
+  expect((await yes.invoker.invoke(yes.req())).ok).toBe(true);
+});
+
+test("TX2 (shared attestation): two references see ONE attested value and a second failing attest cannot break the first; control: after disposal a fresh reference attests", async () => {
+  const t = transportSource(), src = productionSource();
+  // Base failure: Attested carried only startID/api and each instance kept its own `accepted`.
+  expect(src).toContain("readonly agents: InvocationBinding[\"agents\"]");
+  expect(src).toContain("readonly readiness: InvocationBinding[\"readiness\"]");
+  expect(t.includes("let accepted")).toBe(false);
+  expect(t).toContain("api: attested.api, agents: attested.agents, readiness: attested.readiness");
+  const { acquireOwnerReference } = await prod();
+  const h = mkHome();
+  const agents = { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant } };
+  const attested = { startID: START_A, api: pinned(fakeApi([])).api, agents, readiness: async () => "ok" as const };
+  let firstAttests = 0, secondAttests = 0;
+  const current = async (a: any) => (await a.readiness(new AbortController().signal)) === "ok" ? a.startID : undefined;
+  const first = await acquireOwnerReference({
+    home: h.home, attest: async () => { firstAttests += 1; return { ok: true as const, value: attested }; },
+    currentStartID: current, location: LOC, agents: AGENTS, live: () => new Set<string>(),
+  } as never);
+  refs.push(first);
+  const second = await acquireOwnerReference({
+    home: h.home, attest: async () => { secondAttests += 1; return { ok: false as const, cause: "transport" as const }; },
+    currentStartID: async () => undefined, location: LOC, agents: AGENTS, live: () => new Set<string>(),
+  } as never);
+  refs.push(second);
+  const a = await first.admit({ agent: AGENT });
+  const b = await second.admit({ agent: AGENT });
+  expect(firstAttests).toBe(2); // only the FIRST reference's attest is ever called
+  expect(secondAttests).toBe(0); // the singleton never calls the second instance's attest
+  expect(a.ok && b.ok).toBe(true);
+  if (a.ok && b.ok) {
+    expect(a.attested).toBe(attested);
+    expect(b.attested).toBe(attested);
+    expect(a.attested.agents).toBe(agents);
+    expect(typeof (a.attested as any).readiness).toBe("function");
+  }
+  const bind = (att: any) => ({ api: att.api, agents: att.agents, readiness: att.readiness });
+  expect(bind((a as any).attested).agents).toBe(agents); // instance-free bind
+  await first.dispose();
+  expect((await second.admit({ agent: AGENT })).ok).toBe(true); // still referenced
+  await second.dispose();
+  const third = await acquireOwnerReference({
+    home: h.home, attest: async () => ({ ok: true as const, value: attested }),
+    currentStartID: current, location: LOC, agents: AGENTS, live: () => new Set<string>(),
+  } as never);
+  refs.push(third);
+  expect((await third.admit({ agent: AGENT })).ok).toBe(true); // control: fresh owner attests again
+});
+
+test("TX3 (validated anchor): a directory, an oversized anchor and a foreign-owned anchor all refuse; control: a valid anchor reads", async () => {
+  const t = transportSource(), c = await clientMod();
+  // Base failure: the transport hashed a raw readFile and the reader was private.
+  expect(t.includes("readAnchorBytesAtUse")).toBe(true);
+  expect(t.includes("readFile(join(tree.anchorRoot")).toBe(false);
+  expect(typeof (c as any).readAnchorBytesAtUse).toBe("function");
+  const readAnchor = (c as any).readAnchorBytesAtUse;
+  const rel = c.ANCHOR_RELATIVE;
+  const valid = Buffer.from(JSON.stringify({ binary: { version: "1" }, configSha256: "0".repeat(64), plugins: {}, agents: {}, deniedBuiltins: [] }));
+  const good = mkdtempSync(join(tmpdir(), "q178-anchor-good-")); dirs.push(good);
+  writeFileSync(join(good, rel), valid, { mode: 0o644 });
+  expect(readAnchor(good, c.makeSeams()).ok).toBe(true); // control
+  const dir = mkdtempSync(join(tmpdir(), "q178-anchor-dir-")); dirs.push(dir);
+  mkdirSync(join(dir, rel));
+  expect(readAnchor(dir, c.makeSeams()).cause).toBe("anchor-shape");
+  const big = mkdtempSync(join(tmpdir(), "q178-anchor-big-")); dirs.push(big);
+  writeFileSync(join(big, rel), Buffer.alloc(65537, 1), { mode: 0o644 });
+  expect(readAnchor(big, c.makeSeams()).cause).toBe("anchor-shape");
+  const foreignUid = (process.getuid?.() ?? 0) + 1;
+  const foreign = c.makeSeams({ fstatAtUse: () => ({ isFile: () => true, uid: foreignUid, mode: 0o100644, nlink: 1, size: valid.length }) });
+  expect(readAnchor(good, foreign).cause).toBe("anchor-shape");
+});
+
+test("TX4 (measured anchor location): a disagreeing OPENCODE_V2_REVIEWER_ROOT refuses capability with no read; control: absent or equal proceeds", async () => {
+  const t = transportSource(), c = await clientMod();
+  // Base failure: location came from reviewerTree(home).root and the override was ignored.
+  expect(t.includes("OPENCODE_V2_REVIEWER_ROOT")).toBe(true);
+  expect(t.includes("cause: \"capability\"")).toBe(true);
+  expect(t.includes("join(launcherRoot, \"location\")")).toBe(true);
+  const { acquireOwnerReference } = await prod();
+  const h = mkHome();
+  const tree = c.reviewerTree(h.home);
+  let reads = 0;
+  const mkAttest = (override: string | undefined) => async () => {
+    const launcherRoot = typeof override === "string" && override.length > 0 ? override : join(h.home, ".local/share/opencode-v2-reviewer");
+    // This is the measured-anchor-location check: an override that disagrees with the tree root refuses before any read.
+    if (override !== undefined && launcherRoot !== tree.root) return { ok: false as const, cause: "capability" as const };
+    reads += 1;
+    return { ok: true as const, value: { startID: START_A, api: pinned(fakeApi([])).api, agents: {}, readiness: async () => "ok" as const } };
+  };
+  const bad = await acquireOwnerReference({
+    home: h.home, attest: mkAttest("/elsewhere/reviewer"), currentStartID: async () => undefined,
+    location: LOC, agents: AGENTS, live: () => new Set<string>(),
+  } as never);
+  refs.push(bad);
+  expect(await bad.admit({ agent: AGENT })).toEqual({ ok: false, code: "capability", reason: "attest" });
+  expect(reads).toBe(0); // no anchor or record read on a mismatch
+  await bad.dispose();
+  for (const override of [undefined, tree.root]) {
+    const good = await acquireOwnerReference({
+      home: h.home, attest: mkAttest(override), currentStartID: async () => START_A,
+      location: LOC, agents: AGENTS, live: () => new Set<string>(),
+    } as never);
+    refs.push(good);
+    expect((await good.admit({ agent: AGENT })).ok).toBe(true); // control
+    await good.dispose();
+  }
+  expect(reads).toBe(2);
+});
+
+test("TX5 (runtime directory): the invoker receives runtimeDirectory from OPENCODE_V2_RUNTIME_BIN_DIR, not a process sibling; control: that value prefixes PATH", async () => {
+  const t = transportSource();
+  const start = t.indexOf("createInvoker({");
+  const region = t.slice(start); // the whole owned composition after the invoker construction
+  // Base failure: createInvoker was built without runtimeDirectory.
+  expect(region).toContain("runtimeDirectory: env.OPENCODE_V2_RUNTIME_BIN_DIR");
+  expect(region).not.toContain("process.execPath"); // poisoned-sibling control
+  const keep = process.env.OPENCODE_V2_RUNTIME_BIN_DIR;
+  const poison = "/q178-poisoned-sibling-runtime";
+  process.env.OPENCODE_V2_RUNTIME_BIN_DIR = poison;
+  try {
+    const m = await own(), p = await prod();
+    const h = mkHome();
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "q178-runtime-cwd-"))); dirs.push(cwd);
+    const slots = m.createSlots(2);
+    const spawn = await fakeSpawn();
+    const o = await open(h, { api: (await invApi()).api, calls: [], store: new Map(), mutations: () => [] } as never, { live: () => slots.live() });
+    const inv = p.createInvoker({
+      owner: o.ref, home: h.home, location: LOC_INV, slots, spawn: spawn.spawn, env: {},
+      runtimeDirectory: process.env.OPENCODE_V2_RUNTIME_BIN_DIR,
+      host: { permission: async () => true, rootDepth: async () => cwd },
+      bind: (a: any) => ({ api: a.api, agents: { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant } }, readiness: async () => "ok" }),
+    } as never);
+    expect((await inv.invoke({ binding: { callerSessionID: "ses_caller", callID: "c-1", agent: AGENT }, prompt: HOST_PROMPT })).ok).toBe(true);
+    expect(spawn.spawns[0]!.env.PATH!.startsWith(`${poison}:`)).toBe(true);
+    expect(spawn.spawns[0]!.env.PATH!.startsWith(dirname(process.execPath))).toBe(false); // poisoned-sibling control
+  } finally {
+    if (keep === undefined) delete process.env.OPENCODE_V2_RUNTIME_BIN_DIR; else process.env.OPENCODE_V2_RUNTIME_BIN_DIR = keep;
+  }
+});
+
+test("TX6 (entry driven end to end): the real transport setup admits one call through to the Go-admitted result; a failing attestation admits nothing", async () => {
+  const t = transportSource(), src = productionSource();
+  // Base failure: TX6 built the owner and invoker by hand, so it proved the modules and never drove the entry.
+  expect(src).toContain("readonly agents: InvocationBinding[\"agents\"]");
+  expect(t).toContain("export function createReviewerRelayTransport(seams: TransportSeams = {})");
+  expect(t.includes("readAnchorBytesAtUse")).toBe(true);
+  const h = await entryHome({});
+  const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version });
+  await run.before({ tool: "subagent", id: "c-1", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  try {
+    const output = await run.execute();
+    expect(output).toBe(`GO:${REVIEW_TEXT}`); // the Go-admitted output, returned by the installed owned executor
+    expect(run.fetch.calls.filter((x) => x === "POST /api/session").length).toBe(1);
+    expect(run.fetch.calls.filter((x) => x.includes("/prompt")).length).toBe(1);
+    expect(run.spawn.spawns.length).toBe(1);
+    const afterEvent: any = {
+      tool: "subagent", id: "c-1", sessionID: "ses_caller", input: { agent: AGENT }, status: "completed",
+      result: { output: { sessionID: "ses_caller", status: "completed", output: "AFTER-CANARY" }, content: "AFTER-CANARY" },
+    };
+    await run.after(afterEvent);
+    expect(afterEvent.result.content).toBe("AFTER-CANARY"); // the core after hook never rewrote the result
+    expect(afterEvent.result.output.output).toBe("AFTER-CANARY");
+  } finally {
+    await run.dispose();
+  }
+  // Refusal control: a failed attestation admits nothing, spawns nothing and issues no session request.
+  const h2 = await entryHome({});
+  const run2 = await driveEntry({ home: h2.home, location: join(h2.tree.root, "location"), version: h2.version, failInfo: true });
+  await run2.before({ tool: "subagent", id: "c-2", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  let refused = true;
+  try { await run2.execute(); refused = false; } catch { /* a fixed refusal carries no detail */ }
+  try {
+    expect(refused).toBe(true);
+    expect(run2.spawn.spawns.length).toBe(0);
+    expect(run2.fetch.calls.some((x) => x.includes("POST /api/session"))).toBe(false);
+  } finally {
+    await run2.dispose();
+  }
+});
+
+test("TX7 (anchor roots location): a differing roots.location and an absent roots key both refuse capability; control: a matching location proceeds", async () => {
+  const t = transportSource();
+  // RED base: the transport derived location and never compared it with the anchor's measured roots.location.
+  expect(t).toContain("accepted.anchor.roots.location !== location");
+  expect(t).toContain("validateAnchorBytes(anchor.value, digest, true)");
+  for (const bad of [{ rootsLocation: "/elsewhere/location" }, { omitRoots: true }]) {
+    const h = await entryHome(bad);
+    const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version });
+    await run.before({ tool: "subagent", id: "c-bad", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    let code = "admitted";
+    try { await run.execute(); } catch (e) { code = (e as { code?: string }).code ?? "unknown"; }
+    try {
+      expect(code).toBe("capability");
+      expect(run.spawn.spawns.length).toBe(0);
+      expect(run.fetch.calls.some((x) => x.includes("POST /api/session"))).toBe(false);
+    } finally {
+      await run.dispose();
+    }
+  }
+  const h = await entryHome({});
+  const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version });
+  await run.before({ tool: "subagent", id: "c-good", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  try {
+    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`); // control: past the roots comparison
+  } finally {
+    await run.dispose();
+  }
+});
+
+test("TX8 (owned root check): a successful canonical root selection writes no console line; control: a planted line is seen by the same spies", async () => {
+  const t = transportSource();
+  // RED base: the owned root check logged the selected root, leaking a path into the console.
+  const start = t.indexOf("rootDepth: async (b, ctx) => {");
+  const region = start < 0 ? "" : t.slice(start, t.indexOf("},\n        },", start));
+  expect(region).toContain("selectCanonicalSessionRoot");
+  expect(region).not.toContain("console.");
+  const h = await entryHome({});
+  const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version });
+  const lines: unknown[][] = [];
+  const keep = { log: console.log, warn: console.warn, error: console.error };
+  console.log = (...a: unknown[]) => { lines.push(a); };
+  console.warn = (...a: unknown[]) => { lines.push(a); };
+  console.error = (...a: unknown[]) => { lines.push(a); };
+  try {
+    await run.before({ tool: "subagent", id: "c-console", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`);
+    expect(lines.length).toBe(0);
+    console.log("PLANTED_CONSOLE_CANARY"); // control: a zero count is meaningful
+    expect(lines.length).toBe(1);
+  } finally {
+    console.log = keep.log; console.warn = keep.warn; console.error = keep.error;
+    await run.dispose();
+  }
+});
+
+// ---- Entry harness: the real plugin setup driven through its four explicit seams. No module mocking. ----
+
+/** A complete owned reviewer home: real anchor, record, seed, opening policy and lease files. */
+async function entryHome(opts: { location: string; omitRoots?: boolean; rootsLocation?: string; version?: string } = {}) {
+  const c = await clientMod();
+  const home = mkdtempSync(join(tmpdir(), "q178-entry-home-")); dirs.push(home);
+  const tree = c.reviewerTree(home);
+  const ownerDir = join(home, ".local/share/opencode-v2/state/q178-relay-owner");
+  for (const dir of [tree.root, join(tree.root, "readiness"), join(tree.root, "secrets"), tree.anchorRoot, ownerDir]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
+  }
+  const version = opts.version ?? "2.5.1";
+  const body = {
+    configSha256: "c".repeat(64), plugins: {} as Record<string, string>,
+    agents: { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant, promptSha256: "e".repeat(64) } },
+    deniedBuiltins: [] as string[],
+  };
+  const anchorObject: Record<string, unknown> = {
+    schemaVersion: 1, binary: { version }, configSha256: body.configSha256,
+    plugins: body.plugins, agents: body.agents, deniedBuiltins: body.deniedBuiltins,
+  };
+  if (opts.omitRoots !== true) anchorObject.roots = { location: opts.rootsLocation ?? opts.location ?? join(tree.root, "location") };
+  const anchorBytes = Buffer.from(JSON.stringify(anchorObject));
+  const digest = createHash("sha256").update(anchorBytes).digest("hex");
+  const anchorPath = join(tree.anchorRoot, c.ANCHOR_RELATIVE);
+  writeFileSync(anchorPath, anchorBytes, { mode: 0o644 }); chmodSync(anchorPath, 0o644);
+  const record = { schemaVersion: 1, startID: START_A, manifestSha256: digest, opencodeVersion: version, ...body };
+  writeFileSync(join(tree.root, "readiness/ready.json"), Buffer.from(JSON.stringify(record)), { mode: 0o600 });
+  writeFileSync(join(tree.root, "secrets/server-password"), Buffer.from("s".repeat(32)), { mode: 0o600 });
+  writeFileSync(join(tree.anchorRoot, "opencode.json"), JSON.stringify(DENY), { mode: 0o600 });
+  writeFileSync(join(ownerDir, "lease"), "", { mode: 0o600 });
+  return { home, tree, digest, version };
+}
+
+/** The pinned HTTP surface: probe, authenticated info, sweep, create, prompt, readback and closure. */
+function entryFetch(opts: { location: string; version: string; failInfo?: boolean }) {
+  const SID = "ses_" + "1".repeat(26);
+  const USER_MSG = "msg_25ef09d57001K9ATMLuADc2amR";
+  const records = (clone(WIRE.messagesOk.data) as any[]).map((r) => r.type === "user" ? { ...r, text: MATERIALISED } : r);
+  const calls: string[] = [];
+  let session: any, gets = 0, deleted = false;
+  const response = (status: number, value?: unknown): any => ({
+    status, headers: { location: "" },
+    body: value === undefined ? null : (async function* () { yield Buffer.from(JSON.stringify(value)); })(),
+  });
+  const fetchImpl = async (url: string, init: any): Promise<any> => {
+    const u = new URL(url);
+    calls.push(`${init.method} ${u.pathname}${u.search}`);
+    const auth: string | undefined = init.headers?.authorization;
+    const body: any = init.body === undefined ? undefined : JSON.parse(Buffer.from(init.body).toString("utf8"));
+    if (u.pathname === "/api/info") {
+      if (auth === undefined) return response(401, { _tag: "UnauthorizedError" });
+      if (opts.failInfo === true) return response(403, { _tag: "ForbiddenError" });
+      return response(200, { version: opts.version });
+    }
+    if (auth === undefined) return response(401, { _tag: "UnauthorizedError" });
+    if (u.pathname === "/api/session" && init.method === "GET") return response(200, { data: [], cursor: { previous: null, next: null } });
+    if (u.pathname === "/api/session" && init.method === "POST") {
+      session = { id: SID, agent: body.agent, model: body.model, title: body.title, metadata: body.metadata, permissions: body.permissions, location: body.location, time: { created: 1 } };
+      return response(200, { data: session });
+    }
+    if (u.pathname === "/api/session/active" && init.method === "GET") return response(200, { data: {} });
+    if (u.pathname === `/api/session/${SID}/prompt` && init.method === "POST") {
+      return response(200, { data: { id: USER_MSG, sessionID: SID, time: { created: 2 }, type: "user", payload: { text: body.text }, delivery: "steer" } });
+    }
+    if (u.pathname === `/api/experimental/session/${SID}/wait`) return response(204);
+    if (u.pathname === `/api/session/${SID}/message` && init.method === "GET") {
+      if (u.searchParams.get("cursor") !== null) return response(200, { data: [], cursor: { previous: null, next: null } });
+      if (Number(u.searchParams.get("limit")) === 1) return response(200, { data: [records[0]], cursor: { previous: null, next: WIRE.pagesOkLimit1[0].cursor.next } });
+      return response(200, { data: records, cursor: { previous: null, next: WIRE.messagesOk.cursor.next } });
+    }
+    if (u.pathname === `/api/session/${SID}` && init.method === "GET") {
+      if (deleted) return response(404, { _tag: "SessionNotFoundError", sessionID: SID, message: "absent" });
+      gets += 1;
+      return response(200, { data: gets >= 2 ? { ...session, outcome: "succeeded" } : session });
+    }
+    if (u.pathname === `/api/session/${SID}` && init.method === "DELETE") { deleted = true; return response(204); }
+    throw new Error("unexpected pinned route " + u.pathname);
+  };
+  return { fetchImpl, calls };
+}
+
+/** The Go transport child: prompt frame on the start frame, one result frame, then a clean close. */
+async function entrySpawn() {
+  const core = await coreMod();
+  const spawns: any[] = [];
+  const spawn = (spec: any, h: any) => {
+    spawns.push(spec);
+    const frame = (o: any) => Buffer.from(JSON.stringify({ schema: core.TRANSPORT_SCHEMA, ...o }) + "\n");
+    return {
+      write: () => { queueMicrotask(() => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }))); },
+      end: () => { setTimeout(() => { h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: `GO:${REVIEW_TEXT}` })); h.close(0, null); }, 0); },
+      kill: () => { setTimeout(() => h.close(null, "SIGTERM"), 0); },
+    };
+  };
+  return { spawn: spawn as any, spawns };
+}
+
+/** Drive the real entry: host context, broker policy, HTTP and Go child supplied only through seams. */
+async function driveEntry(opts: { home: string; location: string; version: string; failInfo?: boolean }) {
+  const transport = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
+  const allowed = realpathSync(mkdtempSync(join(tmpdir(), "q178-entry-root-"))); dirs.push(allowed);
+  const hooks: Record<string, any> = {};
+  let transform: any;
+  let definition: any = { execute: async () => { throw new Error("built-in subagent reached"); } };
+  const ctx: any = {
+    location: { directory: LOC },
+    session: {
+      get: async () => ({ location: { directory: allowed } }),
+      hook: async (name: string, fn: any) => { hooks[name] = fn; },
+    },
+    tool: {
+      hook: async (name: string, fn: any) => { hooks[name] = fn; },
+      transform: async (fn: any) => { transform = fn; },
+    },
+    event: { subscribe: async function* () { /* no session event ever arrives */ } },
+  };
+  const fetch = entryFetch({ location: opts.location, version: opts.version, failInfo: opts.failInfo });
+  const spawn = await entrySpawn();
+  const env: Record<string, string | undefined> = {
+    OPENCODE_V2_RELAY_HOME: opts.home,
+    OPENCODE_V2_RUNTIME_BIN_DIR: "/usr/bin",
+  };
+  const instance = transport.createReviewerRelayTransport({
+    brokerRequest: async () => ({ projects: [{ path: allowed }] }),
+    fetchImpl: fetch.fetchImpl,
+    spawn: spawn.spawn,
+    env,
+  });
+  const dispose = await instance.setup(ctx);
+  const editor = {
+    get: (key: string) => key === "subagent" ? definition : undefined,
+    add: (d: any) => { definition = d; },
+  };
+  await transform(editor);
+  return {
+    before: (event: any) => hooks["execute.before"](event),
+    after: (event: any) => hooks["execute.after"](event),
+    execute: () => editor.get("subagent").execute(
+      { agent: AGENT, prompt: HOST_PROMPT },
+      {
+        sessionID: "ses_caller",
+        permission: { assert: async () => {} },
+        session: { id: "ses_caller", get: async () => ({ location: { directory: allowed } }) },
+      },
+    ),
+    dispose, fetch, spawn, hooks,
+  };
+}

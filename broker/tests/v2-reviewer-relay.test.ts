@@ -391,9 +391,14 @@ describe("closed reviewer gate: the before hook refuses every dedicated reviewer
     const mapper = readFileSync(new URL("../../opencode/plugins-v2/lib/relay-v2.ts", import.meta.url), "utf8");
     expect(mapper).toContain("export function createOwnedSubagent");
     expect(mapper).toContain("export function installOwnedSubagent");
-    // The only call site passes the never-admitting gate plus the two latch inputs; nothing in the
-    // module builds a gate instance of its own.
-    expect(mapper).toContain("createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute })");
+    // The only call site passes a dispatch and the two latch inputs. Its option list grew with the
+    // pending registry, so the pin matches the stable prefix instead of the full argument list.
+    // Nothing in the module builds a gate instance of its own.
+    const callPrefix = "createOwnedSubagent({ original, dispatch";
+    expect(mapper).toContain(callPrefix);
+    const wrongSibling = "createOwnedSubagent({ original, dispatch, WRONG_LATCHES })";
+    expect(wrongSibling).toContain(callPrefix); // control: the prefix predicate matches a wrong sibling
+    expect("createOwnedSubagent({ original })").not.toContain(callPrefix); // control: no dispatch is caught
     expect(mapper).not.toContain("new ReviewerDispatch");
     expect(mapper).not.toMatch(/dispatch:\s*\{/);
     const owned = createOwnedSubagent({ original: { execute: async () => "should-not-run" } });
@@ -671,7 +676,8 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
   test("the entry wires the transform and passes only the outcome fields to the log", () => {
     const entry = readFileSync(new URL("../../opencode/plugins-v2/reviewer-relay-transport.ts", import.meta.url), "utf8");
     expect(entry).toContain("ctx.tool.transform");
-    expect(entry).toContain("installOwnedSubagent({ editor, dispatch: gate })");
+    expect(entry).toContain("installOwnedSubagent({ editor, dispatch");
+    expect(entry).toContain("owned"); // the shared owned/pending record object reaches both sites
     // The transform is guarded, so an absent surface cannot throw during setup.
     expect(entry).toContain("typeof ctx.tool.transform");
     // Positive control: the mapper does NOT call the transform; only the entry does.
@@ -729,11 +735,42 @@ describe("closed gate source pins", () => {
   const mapper = readV2("../../opencode/plugins-v2/lib/relay-v2.ts");
   const core = readV2("../../opencode/plugins/lib/reviewer-relay-core.ts");
 
-  test("the V2 entry never imports the reviewer server client", async () => {
-    expect(entry).not.toContain("reviewer-server-client");
-    // Control: this test imports that module, so its path and name are real.
+  test("the V2 entry imports only client attestation and tree functions and logs no sensitive token", async () => {
+    const clientPath = '"./lib/reviewer-server-client.ts"';
+    const fromIndex = entry.indexOf(clientPath);
+    expect(fromIndex).toBeGreaterThan(-1); // positive control: the attestation import is present
+    const importStart = entry.lastIndexOf("import {", fromIndex);
+    expect(importStart).toBeGreaterThan(-1);
+    const namesEnd = entry.lastIndexOf("}", fromIndex);
+    const namesText = entry.slice(importStart + "import {".length, namesEnd);
+    const imported = namesText.split(",").map((part) => part.trim()).filter((part) => part.length > 0)
+      .map((part) => part.replace(/^type\s+/, "")).sort();
+    expect(imported).toEqual([
+      "ANCHOR_RELATIVE", "AcceptedAttestation", "REVIEWER_ORIGIN", "createReviewerSessionHttp",
+      "makeSeams", "readAttestation", "recheckAttestation", "reviewerTree",
+    ]);
+    for (const forbidden of ["deriveBasicPassword", "secrets/server-password", "SEED_RELATIVE", "configSha256"]) {
+      expect({ forbidden, present: namesText.includes(forbidden) }).toEqual({ forbidden, present: false });
+      expect({ forbidden, scope: "entry", present: entry.includes(forbidden) })
+        .toEqual({ forbidden, scope: "entry", present: false });
+    }
+    // Control: this test imports that module, so its path and pinned origin are real.
     const module = await import("../../opencode/plugins-v2/lib/reviewer-server-client.ts");
     expect(typeof (module as Record<string, unknown>).REVIEWER_ORIGIN).toBe("string");
+
+    // Scan EVERY console call in the entry, not only one log line.
+    const logs = [...entry.matchAll(/console\.(?:log|warn|error|info)\(([\s\S]*?)\);/g)].map((match) => match[0]);
+    expect(logs.length).toBeGreaterThan(0); // positive control: log statements were found
+    const forbiddenLogTokens = ["prompt", "password", "credential", "directory", "startID", "session"];
+    for (const log of logs) {
+      for (const token of forbiddenLogTokens) {
+        expect({ token, present: log.includes(token) }).toEqual({ token, present: false });
+      }
+    }
+    // Control: the same scan reports tokens in a deliberately poisoned sibling string.
+    const scan = (text: string) => forbiddenLogTokens.filter((token) => text.includes(token));
+    const poisoned = "console.log(`[reviewer-relay] directory=${dir} prompt=${text}`);";
+    expect(scan(poisoned)).toEqual(["prompt", "directory"]);
   });
 
   test("neither V2 module spawns a child process", () => {

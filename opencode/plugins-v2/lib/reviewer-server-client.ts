@@ -138,7 +138,7 @@ export type ReviewerClientCause =
   | "seed-unsafe" | "record-changed" | "record-absent"
   | "anonymous-accepted" | "origin-unpinned" | "anonymous-other" | "transport"
   | "authenticated-401" | "authenticated-403" | "version-mismatch"
-  | "redirect-refused" | "deadline" | "stream-overflow";
+  | "redirect-refused" | "deadline" | "stream-overflow" | "capability";
 
 export type ReviewerClientOutcome<T> = { ok: true; value: T } | { ok: false; cause: ReviewerClientCause; detail: string };
 
@@ -196,9 +196,16 @@ export interface AnchorContract {
   plugins: Record<string, string>;
   agents: Record<string, { providerID: string; id: string; variant: string | null; promptSha256: string }>;
   deniedBuiltins: string[];
+  /** The launcher-measured roots from the same anchor bytes; `location` is the invocation location. */
+  roots: { location: string };
 }
 
-export function validateAnchorBytes(bytes: Uint8Array, expectedManifestSha256: string): ReviewerClientOutcome<AnchorContract> {
+/**
+ * `requireRoots` is the transport's strict mode: an absent, non-object or empty `roots.location` is an
+ * `anchor-shape` failure there. Other callers of this pure validator keep the staged fixture contract and
+ * receive an empty `location` when the field is absent; no caller can forge a location from the environment.
+ */
+export function validateAnchorBytes(bytes: Uint8Array, expectedManifestSha256: string, requireRoots = false): ReviewerClientOutcome<AnchorContract> {
   const digest = createHash("sha256").update(bytes).digest("hex");
   if (digest !== expectedManifestSha256) return fail("anchor-hash", "anchor bytes do not match the expected manifest digest");
 
@@ -220,6 +227,13 @@ export function validateAnchorBytes(bytes: Uint8Array, expectedManifestSha256: s
   if (!agents.ok) return fail("anchor-shape", agents.detail);
   const denied = validateBuiltins(parsed.deniedBuiltins, "anchor");
   if (!denied.ok) return fail("anchor-shape", denied.detail);
+  let rootsLocation = "";
+  if (parsed.roots !== undefined) {
+    if (!isObject(parsed.roots) || !nonEmptyString(parsed.roots.location)) return fail("anchor-shape", "anchor roots.location is empty");
+    rootsLocation = parsed.roots.location;
+  } else if (requireRoots) {
+    return fail("anchor-shape", "anchor roots are absent");
+  }
   return {
     ok: true,
     value: {
@@ -229,6 +243,7 @@ export function validateAnchorBytes(bytes: Uint8Array, expectedManifestSha256: s
       plugins: plugins.value,
       agents: agents.value,
       deniedBuiltins: denied.value,
+      roots: { location: rootsLocation },
     },
   };
 }
@@ -319,7 +334,7 @@ export function validateRecordBytes(bytes: Uint8Array, anchor: AnchorContract): 
 
 // ── S3a-2: at-use readers, seed read and invocation binding. No HTTP wire in this slice. ──────────────────────
 
-const ANCHOR_RELATIVE = ".q178-reviewer-manifest-v1.anchor";
+export const ANCHOR_RELATIVE = ".q178-reviewer-manifest-v1.anchor";
 const RECORD_RELATIVE = "readiness/ready.json";
 const SEED_RELATIVE = "secrets/server-password";
 const READ_MAX_BYTES = 65536;
@@ -338,6 +353,8 @@ export interface ReviewerClientSeams {
   nowMs?: () => number;
   openAtUse?: (path: string, flags: number) => number;
   fetchImpl?: ReviewerWireFetch;
+  /** The probe/authenticated-info fetch, selected in `wireOnce`; defaults to the real pinned wire transport. */
+  fetch?: ReviewerWireFetch;
   setDeadlineAlarm?: (delayMs: number, onExpire: () => void) => () => void;
   fstatAtUse?: (fd: number) => FileStatsLike;
   readAtUseFd?: (fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) => number;
@@ -352,6 +369,7 @@ export function makeSeams(overrides: Partial<ReviewerClientSeams> = {}): Reviewe
     nowMs: overrides.nowMs ?? Date.now,
     openAtUse: overrides.openAtUse ?? ((path, flags) => openSync(path, flags)),
     ...(overrides.fetchImpl === undefined ? {} : { fetchImpl: overrides.fetchImpl }),
+    ...(overrides.fetch === undefined ? {} : { fetch: overrides.fetch }),
     setDeadlineAlarm: overrides.setDeadlineAlarm ?? defaultDeadlineAlarm,
     fstatAtUse: overrides.fstatAtUse ?? ((fd) => fstatSync(fd)),
     readAtUseFd: overrides.readAtUseFd ?? ((fd, buffer, offset, length, position) => readSync(fd, buffer, offset, length, position)),
@@ -472,6 +490,15 @@ export interface AcceptedReadiness {
   password: string;
   manifestSha256: string;
   readAtMs: number;
+}
+
+/**
+ * Read the anchor through the one validated at-use reader: directory chain, no-follow open, fstat before any byte,
+ * owner and mode checks, size bounds and a re-check of the chain identity. A caller that needs the anchor digest
+ * must use these bytes; a raw readFile bypasses every one of those checks.
+ */
+export function readAnchorBytesAtUse(anchorRoot: string, seams: ReviewerClientSeams): ReviewerClientOutcome<Uint8Array> {
+  return readAtUse(anchorRoot, ANCHOR_RELATIVE, { min: 1, max: READ_MAX_BYTES, unsafe: "anchor-shape", installed: true }, seams);
 }
 
 /** One start instant, sampled before any read. Anchor and record validate first; only then is the seed opened. */
@@ -610,7 +637,9 @@ function wireOnce(
   deadlineAt: number,
   seams: ReviewerClientSeams,
 ): Promise<ReviewerClientOutcome<WireAnswer>> {
-  return wireRequest(url, "GET", undefined, authorization, deadlineAt, WIRE_MAX_BODY_BYTES, seams);
+  // The probe and authenticated-info fetches have their own seam; defaultWireFetch is the real pinned transport.
+  const wireSeams = seams.fetch === undefined ? seams : { ...seams, fetchImpl: seams.fetch };
+  return wireRequest(url, "GET", undefined, authorization, deadlineAt, WIRE_MAX_BODY_BYTES, wireSeams);
 }
 
 async function wireRequest(
@@ -845,7 +874,7 @@ const CAUSE_CODE: Readonly<Record<Exclude<ReviewerClientCause, "redirect-refused
   "record-absent": "readback_invalid", "record-unsafe": "readback_invalid", "stream-overflow": "readback_invalid",
   "seed-unsafe": "auth", "anonymous-accepted": "auth", "anonymous-other": "auth",
   "authenticated-401": "auth", "authenticated-403": "auth",
-  "transport": "reviewer_unavailable", "deadline": "deadline",
+  "transport": "reviewer_unavailable", "deadline": "deadline", "capability": "capability",
 });
 
 /** Authenticated-stage redirect ⇒ capability; probe-stage redirect ⇒ auth (plan §3 judgement call). */
