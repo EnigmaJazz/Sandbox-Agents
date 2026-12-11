@@ -5,16 +5,22 @@
  * mutex, the in-flight registry and the sweep proof bound to the attested `startID`. NOT wired into production:
  * nothing in the production entry imports this module, and production still passes UNAVAILABLE_SWEEP (row G2).
  *
+ * Q178 S4-3a-2 (same file, below the owner state): the invocation runner, `createInvoker`. Also NOT wired.
+ *
  * Refusals carry a closed code and a fixed reason only. No path, id, cursor or upstream text crosses into a
  * refusal, and this module writes no log line. Gate 1: NOT installed. Delivery is manual (S17).
  */
 import { lstat as fsLstat, stat as fsStat, readFile as fsReadFile } from "fs/promises";
 import { join } from "path";
 import {
-  CLEANUP_BUDGET_MS, PROCESS_SLOTS, STARTUP_SWEEP_BUDGET_MS, acquireLease, appendFenceRecord, createFenceProof, latestByInvocation,
-  readFence, recoverWithTermination, relayOwnerPaths, runSweep,
+  CLEANUP_BUDGET_MS, FENCE_SCHEMA, PROCESS_SLOTS, STARTUP_SWEEP_BUDGET_MS, acquireLease, appendFenceRecord, createFenceDurably, syncFenceDirectory,
+  createFenceProof, createSettlement, latestByInvocation, readFence, recoverWithTermination, relayOwnerPaths, runInvocation, runSweep,
 } from "./reviewer-ownership.ts";
-import type { FenceIO, FenceRecord, Lease, LeaseSeams, RecoverySeams, SessionApi } from "./reviewer-ownership.ts";
+import type {
+  FenceIO, FenceRecord, FenceState, InvocationApi, Lease, LeaseSeams, RecoverySeams, SessionApi, Slots,
+} from "./reviewer-ownership.ts";
+import { RELAY_DEADLINE_MS, RelayRefusal, createNodeTransportSpawn, startRelay } from "../../plugins/lib/reviewer-relay-core.ts";
+import type { Relay, TransportSpawn } from "../../plugins/lib/reviewer-relay-core.ts";
 import { refusalCodeFor, reviewerTree, sessionCursorAnchor } from "./reviewer-server-client.ts";
 import type { Q178RefusalCode, ReviewerClientCause } from "./reviewer-server-client.ts";
 
@@ -24,7 +30,7 @@ export const RELAY_HOME_ENV = "OPENCODE_V2_RELAY_HOME";
 /** The fixed reasons. A reason names the failed step and nothing else. */
 export type AdmitReason =
   | "no_home" | "closing" | "lease" | "opening" | "attest" | "lease_changed" | "start_id_changed" | "sweep"
-  | "fence" | "retire" | "termination_latch" | "fence_not_clear" | "internal";
+  | "slots" | "fence" | "retire" | "termination_latch" | "fence_not_clear" | "internal";
 export type AdmitResult =
   | { ok: true; attested: Attested; mainGeneration: string }
   | { ok: false; code: Q178RefusalCode; reason: AdmitReason };
@@ -68,7 +74,11 @@ export interface InFlight { abort(): void; settled: Promise<unknown>; }
 
 export interface OwnerState {
   readonly mainGeneration: string;
-  admit(request: { agent: string }): Promise<AdmitResult>;
+  /**
+   * `reserve` (plan §3.2 step 3) runs INSIDE the admission mutex, before the lease check (B2): false refuses `slots`
+   * (`reviewer_unavailable`) with no further step. A reservation it made is released by the caller.
+   */
+  admit(request: { agent: string; reserve?: () => boolean }): Promise<AdmitResult>;
   /** Undefined when the owner is closing: the caller must refuse. The returned function unregisters. */
   registerInFlight(entry: InFlight): (() => void) | undefined;
 }
@@ -118,11 +128,11 @@ class ProductionOwner {
     return () => { this.inFlight.delete(entry); };
   };
 
-  admit = (_request: { agent: string }): Promise<AdmitResult> => {
+  admit = (request: { agent: string; reserve?: () => boolean }): Promise<AdmitResult> => {
     if (this.home === undefined) return Promise.resolve(this.refused("no_home"));
     if (this.closing) return Promise.resolve(this.refused("closing"));
     return this.mutex.run(async () => {
-      try { return await this.admitLocked(); } catch { return this.refused("internal"); }
+      try { return await this.admitLocked(request.reserve); } catch { return this.refused("internal"); }
     });
   };
 
@@ -132,8 +142,9 @@ class ProductionOwner {
   }
 
   /** Steps 4-9 of plan §3.2 under the one mutex (§0 B2). The mutex is released before inference. */
-  private async admitLocked(): Promise<AdmitResult> {
+  private async admitLocked(reserve?: () => boolean): Promise<AdmitResult> {
     if (this.closing) return this.refused("closing");
+    if (reserve !== undefined && reserve() !== true) return this.refused("slots", "reviewer_unavailable"); // step 3
     const { lease } = this;
     if (lease === undefined || (await lease.verify()) !== true) return this.refused("lease"); // step 4
     if (!(await this.openingOk())) return this.refused("opening"); // step 5: before any sweep mutation
@@ -327,4 +338,231 @@ export async function acquireOwnerReference(deps: ProductionDeps): Promise<Owner
       return done;
     },
   };
+}
+
+// ======================================================================================================
+// Q178 S4-3a-2: the invocation runner (opening plan r4 §0 B2/B4/B5, §3.2 steps 1-3, §3.4). NOT wired.
+// ======================================================================================================
+
+/** The relay contract the V2 host declares to the provider. Pinned equal to the transport plugin's constant by a test. */
+export const INVOKER_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
+
+/** The validated host binding (B4): the caller session, the tool call id and the reviewer agent, all from the host. */
+export interface HostBinding { callerSessionID: string; callID: string; agent: string; }
+/** The host seams. Their real wiring (permission ask, parent chain) is proved on the pin by S4-3b. */
+export interface HostSeams {
+  /** The original `subagent` permission ask from the host execute context. Only `true` allows. */
+  permission(binding: HostBinding): Promise<boolean>;
+  /** Root and depth check from the host session parent chain: the canonical root directory, or undefined to refuse. */
+  rootDepth(binding: HostBinding): Promise<string | undefined>;
+}
+/** What the attested listener supplies for one invocation: the HTTP API, the readiness `agents` map and its re-check. */
+export interface InvocationBinding {
+  api: InvocationApi;
+  agents: Readonly<Record<string, { providerID: string; id: string; variant: string | null }>>;
+  readiness(signal: AbortSignal): Promise<"ok" | "mismatch" | "invalid">;
+}
+
+export type InvokeReason =
+  | "binding" | "no_home" | "permission" | "root_depth" | "closing" | "slots" | "admit" | "bind" | "model" | "aborted"
+  | "deadline" | "relay" | "invocation" | "delivery" | "exit";
+export type InvokeResult =
+  | { ok: true; output: string }
+  | { ok: false; code: Q178RefusalCode; reason: InvokeReason };
+
+export interface InvokerDeps {
+  owner: OwnerState;
+  /** Default: process.env[RELAY_HOME_ENV]. Absent or empty refuses (no fallback). */
+  home?: string;
+  host: HostSeams;
+  /** Injected: builds the invocation API and readiness re-check for the attested listener. Undefined refuses. */
+  bind: (attested: Attested) => InvocationBinding | undefined;
+  /** The fixed reviewer location directory. */
+  location: string;
+  /** Default: PROCESS_SLOTS (the registry the owner's fence proof reads through `live`). */
+  slots?: Slots;
+  spawn?: TransportSpawn;
+  realpath?: (path: string) => string;
+  env?: Record<string, string | undefined>;
+  runtimeDirectory?: string;
+  fenceIO?: FenceIO;
+  expectedUid?: number;
+  lstatPath?: (path: string) => Promise<unknown>;
+  deadlineMs?: number;
+  nowMs?: () => number;
+  setTimer?: (ms: number, fire: () => void) => () => void;
+  newInvocationID?: () => string;
+  /** Called with the fixed reason of each refusal (tests only). Never carries a path, id or prompt. */
+  onRefuse?: (reason: InvokeReason) => void;
+}
+export interface InvokeRequest {
+  /** Fields come from the host only. A missing call id refuses; there is no `invocationID` substitute (Q7). */
+  binding: { callerSessionID?: unknown; callID?: unknown; agent?: unknown };
+  /** The host-authored Task prompt (the start frame). The materialised prompt comes back from Go. */
+  prompt: string;
+  signal?: AbortSignal;
+}
+export interface Invoker { invoke(request: InvokeRequest): Promise<InvokeResult>; }
+
+const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+export function createInvoker(deps: InvokerDeps): Invoker {
+  const slots = deps.slots ?? PROCESS_SLOTS;
+  const now = deps.nowMs ?? (() => performance.now());
+  const deny = (reason: InvokeReason, code: Q178RefusalCode): InvokeResult => {
+    try { deps.onRefuse?.(reason); } catch { /* a hook never changes the decision */ }
+    return { ok: false, code, reason };
+  };
+
+  const invoke = async (request: InvokeRequest): Promise<InvokeResult> => {
+    // Step 1, no I/O: the host binding (B4/Q7). Before reserve, spawn or HTTP.
+    const b = request.binding;
+    if (!nonEmpty(b?.callerSessionID) || !nonEmpty(b?.callID) || !nonEmpty(b?.agent) || !nonEmpty(request.prompt)) return deny("binding", "local_reviewer_refused");
+    const binding: HostBinding = { callerSessionID: b.callerSessionID, callID: b.callID, agent: b.agent };
+    const rawHome = deps.home ?? process.env[RELAY_HOME_ENV];
+    if (!nonEmpty(rawHome)) return deny("no_home", "cleanup_blocked");
+    const home = rawHome;
+    // Step 2: the host permission, then root and depth. No slot, no spawn, no HTTP before both pass.
+    let permitted = false;
+    try { permitted = (await deps.host.permission(binding)) === true; } catch { permitted = false; }
+    if (!permitted) return deny("permission", "permission_denied");
+    let cwd: string | undefined;
+    try { cwd = await deps.host.rootDepth(binding); } catch { cwd = undefined; }
+    if (!nonEmpty(cwd)) return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
+    // Step 3: reserve, INSIDE the owner's admission mutex (B2). The deadline is fixed at the reservation and never reset.
+    // The fifth live call refuses before any create or spawn.
+    const invocationID = (deps.newInvocationID ?? hex128)();
+    let deadlineAt = Number.NEGATIVE_INFINITY;
+    let release: (() => void) | undefined;
+    const reserve = (): boolean => {
+      release = slots.reserve({ callerSessionID: binding.callerSessionID, callID: binding.callID, agent: binding.agent, invocationID });
+      if (release !== undefined) deadlineAt = now() + (deps.deadlineMs ?? RELAY_DEADLINE_MS);
+      return release !== undefined;
+    };
+
+    const controller = new AbortController();
+    const forward = (): void => controller.abort();
+    request.signal?.addEventListener("abort", forward, { once: true });
+    if (request.signal?.aborted === true) controller.abort();
+    // Child closure (B5): resolves on the transport child's `close` event. Nothing waits on it before a child exists.
+    let childClosed: Promise<void> = Promise.resolve();
+    const exit: { code: number | null; signal: string | null; seen: boolean } = { code: null, signal: null, seen: false };
+    let relay: Relay | undefined;
+    let finish!: () => void;
+    const settled = new Promise<void>((resolve) => { finish = resolve; });
+    const unregister = deps.owner.registerInFlight({ abort: () => controller.abort(), settled });
+    let result: InvokeResult;
+    try {
+      if (unregister === undefined) result = deny("closing", "cleanup_blocked");
+      else result = await run();
+      if (!result.ok || !exit.seen) relay?.close(); // kill the child; closure is awaited below
+    } catch {
+      relay?.close();
+      result = deny("invocation", "reviewer_unavailable");
+    }
+    // Every refusal waits for the child to close before the slot is released (B5).
+    await childClosed.catch(() => {});
+    request.signal?.removeEventListener("abort", forward);
+    unregister?.();
+    finish();
+    release?.();
+    return result;
+
+    async function run(): Promise<InvokeResult> {
+      // Steps 4-9 run under the S4-3a-1 mutex inside `admit`; the mutex is released before inference (B2).
+      const admitted = await deps.owner.admit({ agent: binding.agent, reserve });
+      if (!admitted.ok) return admitted.reason === "slots" ? deny("slots", "reviewer_unavailable") : deny("admit", admitted.code);
+      if (controller.signal.aborted) return deny("aborted", "aborted");
+      if (deadlineAt - now() <= 0) return deny("deadline", "deadline"); // before any spawn
+      const { attested, mainGeneration } = admitted;
+      let bound: InvocationBinding | undefined;
+      try { bound = deps.bind(attested); } catch { bound = undefined; }
+      if (bound === undefined) return deny("bind", "capability");
+      const agents = bound.agents;
+      const entry = agents !== null && typeof agents === "object" && Object.prototype.hasOwnProperty.call(agents, binding.agent) ? agents[binding.agent] : undefined;
+      if (entry === undefined || !nonEmpty(entry.providerID) || !nonEmpty(entry.id) || !(entry.variant === null || nonEmpty(entry.variant))) return deny("model", "capability");
+      // Model from the attested readiness record; `variant` is omitted when the record has null.
+      const model = { providerID: entry.providerID, id: entry.id, ...(entry.variant === null ? {} : { variant: entry.variant }) };
+
+      // Go transport child: core startRelay (fixed argv, shell:false, allowlist env), remaining deadline only.
+      const baseSpawn = deps.spawn ?? createNodeTransportSpawn();
+      let late: "aborted" | "deadline" | undefined;
+      const spawn: TransportSpawn = (spec, handlers) => {
+        let done!: () => void;
+        const closed = new Promise<void>((resolve) => { done = resolve; });
+        // R3: the deadline and abort are checked again at the spawn itself, after core preflight (root realpath).
+        if (controller.signal.aborted) { late = "aborted"; throw new Error("late spawn"); }
+        if (deadlineAt - now() <= 0) { late = "deadline"; throw new Error("late spawn"); }
+        const child = baseSpawn(spec, {
+          ...handlers,
+          close: (code, signal) => { exit.code = code; exit.signal = signal; exit.seen = true; done(); handlers.close(code, signal); },
+        });
+        childClosed = closed; // only a real child can close: a synchronous spawn throw never reaches this line
+        return child;
+      };
+      let materialised: string;
+      try {
+        relay = startRelay({
+          cwd, prompt: request.prompt, agent: binding.agent, relayContract: INVOKER_RELAY_CONTRACT, home, spawn,
+          signal: controller.signal, deadlineMs: Math.max(1, deadlineAt - now()),
+          ...(deps.env === undefined ? {} : { env: deps.env }),
+          ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
+          ...(deps.runtimeDirectory === undefined ? {} : { runtimeDirectory: deps.runtimeDirectory }),
+        });
+        materialised = (await relay.prompt).prompt; // the provider-materialised bytes: `text`, byte for byte
+      } catch (e) {
+        // Only the closed core code is read; core text and child stderr never cross into the refusal.
+        if (late === "aborted") return deny("aborted", "aborted");
+        if (late === "deadline") return deny("deadline", "deadline");
+        const code = e instanceof RelayRefusal ? e.code : undefined;
+        if (code === "reviewer_relay_root_refused") return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
+        if (code === "reviewer_relay_deadline_expired") return deny("deadline", "deadline");
+        if (code === "reviewer_relay_aborted") return deny("aborted", "aborted");
+        return deny("relay", "reviewer_unavailable");
+      }
+      const live = relay;
+
+      const paths = relayOwnerPaths(home);
+      const fenceExists = async (): Promise<boolean> => {
+        try { await (deps.lstatPath ?? fsLstat)(paths.fence); return true; } catch (e) { return (e as { code?: string }).code !== "ENOENT"; }
+      };
+      // Fence mark: createFenceDurably when absent, else appendFenceRecord after a directory fsync. A failed create
+      // always refuses (no fallback): a file it left behind is not proved durable. An existing fence is trusted only
+      // after its directory entry is fsynced, so an empty or partial file from an earlier failed create cannot
+      // authorize a reviewer create on its own.
+      const mark = async (state: FenceState, sessionID?: string): Promise<boolean> => {
+        const record: FenceRecord = { schema: FENCE_SCHEMA, mainGeneration, startID: attested.startID, invocationID, state, ...(sessionID === undefined ? {} : { sessionID }) };
+        if (!(await fenceExists())) return createFenceDurably(paths, record, deps.fenceIO);
+        if (!(await syncFenceDirectory(paths, deps.fenceIO))) return false;
+        return appendFenceRecord(paths, record, deps.fenceIO, deps.expectedUid);
+      };
+      // B5: the Go-admitted value counts only if the send returned it; a throw or a non-string is a failed send.
+      const sent: { ok: boolean; output?: string } = { ok: false };
+      const settlement = createSettlement();
+      const outcome = await runInvocation({
+        api: bound.api, agent: binding.agent, location: deps.location, model, text: materialised, generation: mainGeneration, invocationID,
+        mark, settlement, deadlineAt, signal: controller.signal, readiness: (signal) => (bound as InvocationBinding).readiness(signal),
+        sendComplete: async (output: string) => {
+          try {
+            const admittedOutput = await live.complete(output);
+            sent.ok = typeof admittedOutput === "string" && admittedOutput.length > 0;
+            if (sent.ok) sent.output = admittedOutput;
+          } catch { sent.ok = false; }
+          return sent.ok;
+        },
+        ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
+        ...(deps.setTimer === undefined ? {} : { setTimer: deps.setTimer }),
+      });
+      if (outcome.settled.kind !== "complete") return deny("invocation", outcome.settled.code);
+      if (!outcome.completeSent || !sent.ok || sent.output === undefined) return deny("delivery", "reviewer_unavailable");
+      // The result counts only after the child exited with status 0 and stdout reached EOF (the `close` event).
+      await childClosed;
+      // An aborted or expired call is a refusal even if Go sent a result before EOF.
+      if (controller.signal.aborted) return deny("aborted", "aborted");
+      if (deadlineAt - now() <= 0) return deny("deadline", "deadline");
+      if (!exit.seen || exit.code !== 0 || exit.signal !== null) return deny("exit", "reviewer_unavailable");
+      return { ok: true, output: sent.output };
+    }
+  };
+  return { invoke };
 }
