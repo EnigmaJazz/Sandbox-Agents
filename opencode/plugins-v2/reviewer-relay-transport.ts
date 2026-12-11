@@ -35,6 +35,12 @@ import { hostPermission, hostRootDirectory } from "./lib/reviewer-host.ts";
 /** The provider admits a 2.x OpenCode runtime only under this declaration (gentle-ai 4 managed V2 relay). */
 export const V2_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
 
+/** Q178 S4-3d: the fixed post-dispatch stages; one invocation refusal maps to exactly one stage. */
+export type TransportRefusalStage = "permission" | "root" | "invoke";
+export function transportRefusalStage(reason: string): TransportRefusalStage {
+  return reason === "permission" ? "permission" : reason === "root_depth" ? "root" : "invoke";
+}
+
 let brokerClientPromise: Promise<BrokerClient> | null = null;
 
 /** Lazy, fail-closed broker client. Never connected at module load. */
@@ -54,8 +60,10 @@ const brokerRequest = async (operation: string, sessionID: string, payload?: unk
 
 interface V2Context {
   location: { directory: string };
+  /** The setup-context permission ask; it is absent from the per-call tool execute context. */
+  permission: { assert(request: any): Promise<unknown> };
   session: {
-    get(input: { sessionID: string }): Promise<{ location?: { directory?: string } } | undefined>;
+    get(input: { sessionID: string }): Promise<{ location?: { directory?: string }; parentID?: string | null } | undefined>;
     hook(name: "context", fn: (event: any) => Promise<void>): Promise<unknown>;
   };
   tool: {
@@ -166,9 +174,16 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
       });
       invoker = createInvoker({
         owner, home, location, bind,
+        // The ONE refusal journal line: a fixed stage token only. No path, session id, prompt,
+        // agent text or credential can reach it. Every other InvokeReason maps to `invoke`.
+        onRefuse: (reason) => {
+          console.log(`[reviewer-relay] owned refusal stage=${transportRefusalStage(reason)}`);
+        },
         host: {
-          permission: (b, ctx) => hostPermission(ctx, b),
-          rootDepth: async (b, ctx) => {
+          // Both seams close over the ONE immutable plugin setup context. The per-call tool execute
+          // context carries neither permission.assert nor session.get, so it is never forwarded.
+          permission: (b) => hostPermission(ctx, b),
+          rootDepth: async (b) => {
             try {
               const root = await hostRootDirectory(ctx, b);
               if (typeof root !== "string" || root.length === 0) return undefined;
@@ -192,9 +207,8 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
     }
     const gate: ReviewerDispatch | undefined = invoker === undefined ? undefined : {
       invoke: (request) => invoker!.invoke({
-        binding: { callerSessionID: request.callerSessionID, callID: request.callID, agent: request.agent },
+        binding: { callerSessionID: request.callerSessionID, callerAgent: request.callerAgent, callID: request.callID, agent: request.agent },
         prompt: request.prompt,
-        hostContext: request.hostContext,
       }),
     };
     // Latch 1 input. The install fills it only after its re-read confirms the owned marker, so a
