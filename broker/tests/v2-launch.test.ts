@@ -380,6 +380,7 @@ describe("Q178 main/reviewer plugin inventory separation", () => {
     "opencode/plugins-v2/lib/peak-hours-core.ts|lib/peak-hours-core.ts",
     "opencode/plugins-v2/lib/relay-v2.ts|lib/relay-v2.ts",
     "opencode/plugins-v2/lib/reviewer-ownership.ts|lib/reviewer-ownership.ts",
+    "opencode/plugins-v2/lib/reviewer-production.ts|lib/reviewer-production.ts",
     "opencode/plugins-v2/lib/reviewer-server-client.ts|lib/reviewer-server-client.ts",
     "opencode/plugins-v2/lib/v2-adapter.ts|lib/v2-adapter.ts",
     "opencode/plugins/lib/apply-preview-guard.ts|lib/apply-preview-guard.ts",
