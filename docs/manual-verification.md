@@ -416,9 +416,9 @@ Unit gates only (not installed proof): `cd broker && bun test`, which includes
 `tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 runs it at umask
 0002 and 0022 before each owner commit).
 
-- [ ] 1. The read-tool deny on `~/.local/share/opencode-v2/state/q178-relay-owner/` is observed
+- [x] 1. The read-tool deny on `~/.local/share/opencode-v2/state/q178-relay-owner/` is observed
       live, with a sibling-file control that is still readable.
-- [ ] 2. The **effective merged** permission set in the installed V2 `opencode.json` (manual
+- [x] 2. The **effective merged** permission set in the installed V2 `opencode.json` (manual
       merge, `secure-launcher-v2.conf:67`) contains both deny patterns, and a read attempt from
       the installed main agent is refused.
 - [ ] 3. A real `flock` is held on `lease` for the serving lifetime and is **not inherited** by
@@ -442,5 +442,6 @@ Unit gates only (not installed proof): `cd broker && bun test`, which includes
 - [ ] 11b. An unanswered prompt (a stopped listener after the prompt POST) leaves the fence
       unretired and settles `cleanup_blocked`; only owner-confirmed termination, a new attested
       generation and a full sweep clear it.
-- [ ] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
+- [x] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
       dispatch is authorized. This is the precondition for `openingPermitted()`.
+.
