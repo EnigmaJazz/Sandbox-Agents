@@ -2883,7 +2883,7 @@ const pinnedDependencies = {
 // makes the exact reviewed BYTES authoritative instead of "whatever passes the heuristic". It pins THESE two files only
 // and is not a general closure proof: a later change to either reviewed file must update this pin in the same commit.
 const pinnedSourceSha256 = {
-  "lib/reviewer-isolation-policy.ts": "7f6917b16d3b23566d32a550240b85aa2c3a6536e7c03b34e7c6ddcba896f05b",
+  "lib/reviewer-isolation-policy.ts": "38397453ca9eccd937478176ef84820d6481733fc0aa778a9c96aa43c909b38c",
   "reviewer-server-isolation.ts": "a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf",
 };
 for (const relative of pinnedPlugins) {
