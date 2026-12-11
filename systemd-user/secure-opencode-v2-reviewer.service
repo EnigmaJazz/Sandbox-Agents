@@ -38,6 +38,10 @@ ExecStart=/home/james/agent-sandbox-integration/scripts/start-secure-opencode-v2
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# Gate 14 item 10 (11/12/26): signal ONLY the launcher on stop. The launcher forwards one TERM to the server;
+# the default control-group mode also signalled the server directly, so OpenCode saw a second SIGTERM and exited 1.
+# Processes left at TimeoutStopSec still get SIGKILL for the whole group.
+KillMode=mixed
 # Pinned non-debug log level (Opus 8): INFO, never a verbose level, so no prompt, answer, tool body or secret
 # reaches a log line.
 Environment=OPENCODE_LOG_LEVEL=INFO

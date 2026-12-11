@@ -2690,6 +2690,11 @@ describe("G. reviewer unit pins", () => {
   }
   const section = (name: string): string => (sections.get(name) ?? []).join("\n");
 
+  test("Gate 14 item 10: KillMode=mixed, so a stop signals only the launcher and the server sees one forwarded TERM", () => {
+    const kill = section("Service").split("\n").filter((l) => /^KillMode=/.test(l));
+    expect(kill).toEqual(["KillMode=mixed"]);
+  });
+
   test("round 2: the launcher is told the original LoadCredential source, by the same path", () => {
     const load = /^LoadCredential=pool-proxy-key:(\/[^\s]+)$/m.exec(section("Service"));
     const env = /^Environment=Q178_REVIEWER_CREDENTIAL_FILE=(\/[^\s]+)$/m.exec(section("Service"));
