@@ -23,13 +23,13 @@ import {
 import { createRelayV2Handlers, createOwnedRecords, installOwnedSubagent, type ReviewerDispatch } from "./lib/relay-v2.ts";
 import {
   acquireOwnerReference, createInvoker, RELAY_HOME_ENV,
-  type AttestOutcome, type Attested, type InvocationBinding, type Invoker, type OwnerReference,
+  type AdmitReason, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
 } from "./lib/reviewer-production.ts";
 import {
   ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
   readAttestation, recheckAttestation, reviewerTree,
 } from "./lib/reviewer-server-client.ts";
-import { readAnchorBytesAtUse, validateAnchorBytes } from "./lib/reviewer-server-client.ts";
+import { readAnchorBytesAtUse, validateAnchorBytes, type ReviewerClientCause } from "./lib/reviewer-server-client.ts";
 import { hostPermission, hostRootDirectory } from "./lib/reviewer-host.ts";
 
 /** The provider admits a 2.x OpenCode runtime only under this declaration (gentle-ai 4 managed V2 relay). */
@@ -39,6 +39,41 @@ export const V2_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
 export type TransportRefusalStage = "permission" | "root" | "invoke";
 export function transportRefusalStage(reason: string): TransportRefusalStage {
   return reason === "permission" ? "permission" : reason === "root_depth" ? "root" : "invoke";
+}
+
+/**
+ * Q178 S4-3e: content-free diagnostic tokens for a refused owned invocation. Each table is total over its closed
+ * union (a new member fails the type check), and a value outside the table journals as `other`, so no path,
+ * session id, prompt, agent text or credential can reach a line. None of these lines carries `stage=`.
+ */
+const INVOKE_TOKENS: Readonly<Record<InvokeReason, true>> = Object.freeze({
+  binding: true, no_home: true, permission: true, root_depth: true, closing: true, slots: true, admit: true, bind: true,
+  model: true, aborted: true, deadline: true, relay: true, invocation: true, delivery: true, exit: true,
+});
+const ADMIT_TOKENS: Readonly<Record<AdmitReason, true>> = Object.freeze({
+  no_home: true, closing: true, lease: true, opening: true, attest: true, lease_changed: true, start_id_changed: true,
+  sweep: true, slots: true, fence: true, retire: true, termination_latch: true, fence_not_clear: true, internal: true,
+});
+const CAUSE_TOKENS: Readonly<Record<ReviewerClientCause, true>> = Object.freeze({
+  "anchor-hash": true, "anchor-shape": true, "record-unsafe": true, "record-bytes": true, "record-shape": true,
+  "record-digest": true, "record-measured-mismatch": true, "seed-unsafe": true, "record-changed": true,
+  "record-absent": true, "anonymous-accepted": true, "origin-unpinned": true, "anonymous-other": true, transport: true,
+  "authenticated-401": true, "authenticated-403": true, "version-mismatch": true, "redirect-refused": true,
+  deadline: true, "stream-overflow": true, capability: true,
+});
+export type AttestStep = "override" | "anchor" | "roots" | "attestation" | "location" | "thrown";
+const ATTEST_STEPS: ReadonlySet<string> = new Set<AttestStep>(["override", "anchor", "roots", "attestation", "location", "thrown"]);
+const token = (table: Readonly<Record<string, true>>, value: unknown): string =>
+  typeof value === "string" && Object.prototype.hasOwnProperty.call(table, value) ? value : "other";
+export function invokeRefusalLine(reason: unknown): string {
+  return `[reviewer-relay] owned refusal reason=${token(INVOKE_TOKENS, reason)}`;
+}
+export function admitRefusalLine(reason: unknown): string {
+  return `[reviewer-relay] owned admission refused reason=${token(ADMIT_TOKENS, reason)}`;
+}
+export function attestRefusalLine(step: unknown, cause: unknown): string {
+  const at = typeof step === "string" && ATTEST_STEPS.has(step) ? step : "other";
+  return `[reviewer-relay] owned attest refused at=${at} cause=${token(CAUSE_TOKENS, cause)}`;
 }
 
 let brokerClientPromise: Promise<BrokerClient> | null = null;
@@ -131,20 +166,25 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
       const clientSeams = makeSeams(
         seams.fetchImpl === undefined ? {} : { fetch: seams.fetchImpl as never, fetchImpl: seams.fetchImpl as never },
       );
+      // Q178 S4-3e: one content-free line per refused attestation: a fixed step token and the closed cause token.
+      const attestRefused = (step: AttestStep, cause: ReviewerClientCause): AttestOutcome => {
+        console.log(attestRefusalLine(step, cause));
+        return { ok: false, cause };
+      };
       const attest = async (): Promise<AttestOutcome> => {
         try {
-          if (override !== undefined && launcherRoot !== tree.root) return { ok: false, cause: "capability" };
+          if (override !== undefined && launcherRoot !== tree.root) return attestRefused("override", "capability");
           const anchor = readAnchorBytesAtUse(tree.anchorRoot, clientSeams);
-          if (!anchor.ok) return { ok: false, cause: anchor.cause };
+          if (!anchor.ok) return attestRefused("anchor", anchor.cause);
           const digest = createHash("sha256").update(anchor.value).digest("hex");
           // Strict roots validation on the very bytes whose digest readAttestation checks; never a second read.
           const parsedAnchor = validateAnchorBytes(anchor.value, digest, true);
-          if (!parsedAnchor.ok) return { ok: false, cause: "capability" };
+          if (!parsedAnchor.ok) return attestRefused("roots", "capability");
           const answer = await readAttestation(tree.anchorRoot, tree.root, digest, REVIEWER_ORIGIN, clientSeams);
-          if (!answer.ok) return { ok: false, cause: answer.cause }; // detail never crosses
+          if (!answer.ok) return attestRefused("attestation", answer.cause); // detail never crosses
           const accepted = answer.value;
           // The invocation location must be the one anchored by the measured bytes, not a derived guess.
-          if (accepted.anchor.roots.location !== location) return { ok: false, cause: "capability" };
+          if (accepted.anchor.roots.location !== location) return attestRefused("location", "capability");
           const readiness = async (): Promise<"ok" | "mismatch" | "invalid"> => {
             const again = recheckAttestation(accepted, tree.root, clientSeams);
             return again.ok ? "ok" : again.cause === "record-changed" ? "mismatch" : "invalid";
@@ -159,7 +199,7 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
             },
           };
         } catch {
-          return { ok: false, cause: "transport" };
+          return attestRefused("thrown", "transport");
         }
       };
       // Re-read the record at sweep entry through the shared attested readiness; no instance state.
@@ -167,17 +207,23 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
         const status = await attested.readiness(new AbortController().signal);
         return status === "ok" ? attested.startID : undefined;
       };
-      owner = await acquireOwnerReference({ home, attest, currentStartID, location, agents });
+      owner = await acquireOwnerReference({
+        home, attest, currentStartID, location, agents,
+        // Q178 S4-3e: the admission check that refused, as one fixed token. Only the first reference's deps
+        // reach the process-wide owner, and every reference passes this same hook.
+        onRefuse: (reason) => { console.log(admitRefusalLine(reason)); },
+      });
       // The owner is process-wide: bind only repackages the shared attested value; it holds no accepted record.
       const bind = (attested: Attested): InvocationBinding | undefined => ({
         api: attested.api, agents: attested.agents, readiness: attested.readiness,
       });
       invoker = createInvoker({
         owner, home, location, bind,
-        // The ONE refusal journal line: a fixed stage token only. No path, session id, prompt,
+        // The refusal journal lines: a fixed stage token, then (S4-3e) the fixed invoke reason token. No path, session id, prompt,
         // agent text or credential can reach it. Every other InvokeReason maps to `invoke`.
         onRefuse: (reason) => {
           console.log(`[reviewer-relay] owned refusal stage=${transportRefusalStage(reason)}`);
+          console.log(invokeRefusalLine(reason));
         },
         host: {
           // Both seams close over the ONE immutable plugin setup context. The per-call tool execute

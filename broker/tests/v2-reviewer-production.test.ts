@@ -1162,7 +1162,7 @@ test("TX4 (measured anchor location): a disagreeing OPENCODE_V2_REVIEWER_ROOT re
   const t = transportSource(), c = await clientMod();
   // Base failure: location came from reviewerTree(home).root and the override was ignored.
   expect(t.includes("OPENCODE_V2_REVIEWER_ROOT")).toBe(true);
-  expect(t.includes("cause: \"capability\"")).toBe(true);
+  expect(t.includes("attestRefused(\"override\", \"capability\")")).toBe(true);
   expect(t.includes("join(launcherRoot, \"location\")")).toBe(true);
   const { acquireOwnerReference } = await prod();
   const h = mkHome();
@@ -1444,6 +1444,42 @@ test("N4: the owned refusal journal line is fixed, content-free and stage-mapped
   const poisoned = "[reviewer-relay] owned refusal stage=permission sessionID=ses_caller path=/home/u";
   expect(stageLines([poisoned])).toEqual([poisoned]);
   expect(EXACT.test(poisoned)).toBe(false);
+});
+
+test("N5: a refused owned invocation journals the admission, attest and invoke reasons as fixed tokens", async () => {
+  // Base failure reason: the owner's onRefuse is not wired, so the live journal shows only `stage=invoke`.
+  const t = (await import("../../opencode/plugins-v2/reviewer-relay-transport.ts")) as Record<string, any>;
+  const lines: string[] = [];
+  const keep = { log: console.log, warn: console.warn, error: console.error, info: console.info };
+  console.log = console.warn = console.error = console.info = ((...a: unknown[]) => { lines.push(a.map(String).join(" ")); }) as never;
+  let code = "admitted";
+  try {
+    const h = await entryHome({});
+    const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version, failInfo: true });
+    await run.before({ tool: "subagent", id: "c-n5", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    try { await run.execute(); } catch (e) { code = (e as { code?: string }).code ?? "unknown"; }
+    await run.dispose();
+  } finally {
+    Object.assign(console, keep);
+  }
+  expect(code).toBe("auth");
+  const diag = lines.filter((l) => /^\[reviewer-relay\] owned (refusal reason|admission refused|attest refused)/.test(l));
+  expect(diag).toEqual([
+    "[reviewer-relay] owned attest refused at=attestation cause=" + diag[0]?.split("cause=")[1],
+    "[reviewer-relay] owned admission refused reason=attest",
+    "[reviewer-relay] owned refusal reason=admit",
+  ]);
+  expect(/^\[reviewer-relay\] owned attest refused at=attestation cause=[a-z0-9-]+$/.test(diag[0] ?? "")).toBe(true);
+  for (const l of diag) expect({ l, leak: /ses_|\/|stage=/.test(l) }).toEqual({ l, leak: false });
+  // A value outside each closed table journals as `other`; no foreign text reaches a line.
+  expect(t.invokeRefusalLine("x /home/u ses_1")).toBe("[reviewer-relay] owned refusal reason=other");
+  expect(t.admitRefusalLine({ toString: () => "lease" })).toBe("[reviewer-relay] owned admission refused reason=other");
+  expect(t.admitRefusalLine("toString")).toBe("[reviewer-relay] owned admission refused reason=other");
+  expect(t.attestRefusalLine("anchor\nX", "transport")).toBe("[reviewer-relay] owned attest refused at=other cause=transport");
+  expect(t.attestRefusalLine("roots", "secret-token")).toBe("[reviewer-relay] owned attest refused at=roots cause=other");
+  for (const r of ["lease", "opening", "sweep", "fence_not_clear"]) {
+    expect(t.admitRefusalLine(r)).toBe(`[reviewer-relay] owned admission refused reason=${r}`);
+  }
 });
 
 // ---- Entry harness: the real plugin setup driven through its four explicit seams. No module mocking. ----
