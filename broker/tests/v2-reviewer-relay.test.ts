@@ -36,7 +36,8 @@ import {
 } from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import * as relayCore from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import { V2_RELAY_CONTRACT } from "../../opencode/plugins-v2/reviewer-relay-transport.ts";
-import { createOwnedSubagent, createRelayV2Handlers, installOwnedSubagent } from "../../opencode/plugins-v2/lib/relay-v2.ts";
+import { createOwnedRecords, createOwnedSubagent, createRelayV2Handlers, installOwnedSubagent } from "../../opencode/plugins-v2/lib/relay-v2.ts";
+import { refusalMessage } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-v2-test-")));
 const repo = join(root, "repo");
@@ -610,21 +611,19 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
 
   test("D4-carry: install replaces the definition, verifies visibility and leaves dispatch closed", async () => {
     const builtin = fakeOriginal();
-    let current: any = builtin;
-    const editor = {
-      get: (name: string) => (name === "subagent" ? current : undefined),
-      add: (tool: any) => { current = tool; },
-    };
+    const editor = hostFacade(builtin);
     const outcome = installOwnedSubagent({ editor });
     expect({ installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
     expect(typeof outcome.installedExecute).toBe("function");
-    // The replacement is visible and its executor differs from the built-in one.
-    expect(current).not.toBe(builtin);
-    expect(current.execute).not.toBe(builtin.execute);
-    const error = await closedRefusalOf(current.execute({ agent: "asi-review-validator" }), "D4-carry installed reviewer");
+    // The facade stores a wrapped replacement; the live reader still sees the owned marker.
+    const replacement = editor.raw("subagent");
+    expect(replacement).not.toBe(builtin);
+    expect(replacement.execute).not.toBe(builtin.execute);
+    expect(outcome.isOwned!()).toBe(true);
+    const error = await closedRefusalOf(editor.get("subagent")!.execute({ agent: "asi-review-validator" }), "D4-carry installed reviewer");
     expectClosedRefusal(error, "D4-carry installed reviewer");
     // It still routes an ordinary agent to the built-in executor, unchanged.
-    const viaOwned = await current.execute({ agent: "general" });
+    const viaOwned = await editor.get("subagent")!.execute({ agent: "general" });
     const viaBuiltin = await builtin.execute({ agent: "general" });
     expect(viaOwned).toBe(viaBuiltin);
   });
@@ -689,6 +688,146 @@ describe("owned subagent definition refuses reviewers and preserves ordinary age
     for (const forbidden of ["prompt", "password", "credential", "directory"]) {
       expect({ forbidden, present: logLine![0]!.includes(forbidden) }).toEqual({ forbidden, present: false });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q178 S4-3c: host-faithful facade rows (H1-H6)
+// ---------------------------------------------------------------------------
+
+/**
+ * The host facade wraps `execute` on every `get` and every `add`. Each wrap returns a NEW
+ * function, so executor identity cannot survive a round trip. Spread copies enumerable symbol
+ * keys, which is what the ownership marker relies on. The store is seeded with the built-in
+ * definition so `editor.get("subagent")` sees it before install.
+ */
+function hostFacade(initial: any) {
+  const store = new Map<string, any>([["subagent", initial]]);
+  const wrap = (fn: any) => (...args: any[]) => fn(...args);
+  return {
+    get: (name: string) => { const d = store.get(name); return d ? { ...d, execute: wrap(d.execute) } : undefined; },
+    add: (def: any) => { store.set(def?.name ?? def?.id ?? "subagent", { ...def, execute: wrap(def.execute) }); },
+    update: (name: string, fn: (d: any) => void) => { const l = store.get(name); if (!l) return; const f = l.execute; const m = wrap(f); const T = { ...l, execute: m }; fn(T); Object.assign(l, T, { execute: T.execute === m ? f : wrap(T.execute) }); },
+    raw: (name: string) => store.get(name),
+  };
+}
+
+describe("Q178 S4-3c: host facade ownership", () => {
+  const fakeOriginal = (result: any = { content: "ok" }) => {
+    const calls: any[] = [];
+    return {
+      id: "subagent", description: "built-in", input: { type: "object" }, options: { background: true }, calls,
+      async execute(input: any, ...rest: any[]) { calls.push({ input, rest }); return result; },
+    };
+  };
+  const NOW = () => 1000;
+  const facadeDispatch = (output: string, spy: { count: number }) => ({
+    async invoke(_r: any) { spy.count += 1; return { ok: true as const, output }; },
+  });
+  const prime = (records: any, callID: string) =>
+    records.rememberPending({ sessionID: "ses_caller", agent: "asi-review-risk", callID, atMs: 1000 });
+  const reviewInput = () => ({ agent: "asi-review-risk", description: "d", prompt: "x" });
+  const settle = async (run: Promise<any>) => {
+    try { return { ok: true as const, value: await run }; }
+    catch (cause) { return { ok: false as const, code: (cause as { code?: unknown })?.code }; }
+  };
+  const tagOf = (def: any) => Object.getOwnPropertySymbols(def ?? {}).filter((s) => s.description === "q178-owned-subagent");
+
+  test("H1 RED: install through the facade reports success and the stored definition carries the marker", async () => {
+    // Base reason: the re-read compares `replacement.execute !== ownedExec.execute`; the facade
+    // wraps execute on add and get, so that reference can never match and install reports false.
+    const facade = hostFacade(fakeOriginal());
+    const outcome = installOwnedSubagent({ editor: facade, now: NOW });
+    expect({ installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
+    const raw = facade.raw("subagent");
+    const tags = tagOf(raw);
+    expect(tags).toHaveLength(1);
+    expect({ enumerable: Object.getOwnPropertyDescriptor(raw, tags[0]!)!.enumerable }).toEqual({ enumerable: true });
+    expect(Symbol.keyFor(tags[0]!)).toBeUndefined(); // private Symbol(...), never Symbol.for
+    expect(typeof outcome.isOwned).toBe("function");
+    expect(outcome.isOwned!()).toBe(true);
+  });
+
+  test("H2 RED: a reviewer call from the facade-installed definition reaches invoke once and returns its output", async () => {
+    // Base reason: the latches compare `currentExecutor() === expectsExecute()`; the facade wraps
+    // execute on every get, so that equality can never hold and the call refuses at latch 1.
+    const records = createOwnedRecords();
+    const spy = { count: 0 };
+    const facade = hostFacade(fakeOriginal());
+    const outcome = installOwnedSubagent({ editor: facade, dispatch: facadeDispatch("FACADE_OUTPUT", spy), owned: records, now: NOW });
+    prime(records, "c-h2");
+    const live = facade.get("subagent")!;
+    const settled = await settle(live.execute(reviewInput(), { sessionID: "ses_caller" }));
+    expect({ ...settled, invoked: spy.count, hasOwned: typeof outcome.isOwned === "function" })
+      .toEqual({ ok: true, value: "FACADE_OUTPUT", invoked: 1, hasOwned: true });
+  });
+
+  test("H3 RED: a foreign add with identical fields is refused and invoke is not called", async () => {
+    // Base reason: under the facade the reference latch never holds even before the foreign add,
+    // so the control call refuses and the row cannot distinguish a foreign writer by ownership.
+    const records = createOwnedRecords();
+    const spy = { count: 0 };
+    const facade = hostFacade(fakeOriginal());
+    installOwnedSubagent({ editor: facade, dispatch: facadeDispatch("OWNED", spy), owned: records, now: NOW });
+    // The owned executor checks ownership live: it is the call target before and after the swap.
+    const installed = facade.raw("subagent");
+    prime(records, "c-h3a");
+    const before = await settle(installed.execute(reviewInput(), { sessionID: "ses_caller" }));
+    expect({ ...before, invoked: spy.count }).toEqual({ ok: true, value: "OWNED", invoked: 1 });
+    // No spread: a spread would copy the enumerable marker onto the foreign definition.
+    const foreign = {
+      id: installed.id, description: installed.description, input: installed.input,
+      options: installed.options, output: installed.output, execute: async () => ({ content: "foreign" }),
+    };
+    expect([foreign.description, foreign.input, foreign.options]).toEqual([installed.description, installed.input, installed.options]);
+    facade.add(foreign);
+    prime(records, "c-h3b");
+    const after = await settle(installed.execute(reviewInput(), { sessionID: "ses_caller" }));
+    expect({ ...after, invoked: spy.count - 1 }).toEqual({ ok: false, code: "local_reviewer_refused", invoked: 0 });
+  });
+
+  test("H4: the facade is faithful: each get and add wraps execute in a new function", async () => {
+    // Mutation checks: restoring `replacement.execute !== ownedExec.execute` turns H1 and H2 RED;
+    // removing `!isOwnedDefinition(replacement)` turns H3 RED.
+    const facade = hostFacade(fakeOriginal());
+    const a = facade.get("subagent")!, b = facade.get("subagent")!;
+    expect({ sameObject: a === b, sameExecute: a.execute === b.execute }).toEqual({ sameObject: false, sameExecute: false });
+    const supplied = async () => ({ content: "x" });
+    facade.add({ id: "subagent", description: "d", input: {}, options: {}, execute: supplied });
+    expect(facade.get("subagent")!.execute === supplied).toBe(false);
+  });
+
+  test("H5 OUT_OF_SCOPE: an in-place facade update that reroutes execute keeps the marker and is adopted", async () => {
+    // OUT_OF_SCOPE (Tier 2): the prompt path is out of scope because the prompt is main-agent text
+    // and the foreign executor is an owner-installed plugin. The protected boundary is a
+    // non-reviewer result presented as a reviewer result; the completion check owns that boundary.
+    // The facade's update spreads every enumerable own key, including the symbol marker, into T and
+    // assigns T back, so a rerouted execute is still stamped and is adopted. This row asserts that
+    // behaviour; it is not a claim that the risk is absent.
+    const facade = hostFacade(fakeOriginal());
+    const outcome = installOwnedSubagent({ editor: facade, now: NOW });
+    const before = facade.get("subagent")!;
+    const tags = tagOf(before);
+    expect(tags).toHaveLength(1);
+    const token = Object.getOwnPropertyDescriptor(before, tags[0]!)!.value;
+    facade.update("subagent", (T) => { T.execute = async () => ({ content: "rerouted" }); });
+    const after = facade.get("subagent")!;
+    expect({ tags: tagOf(after).length, sameToken: Object.getOwnPropertyDescriptor(after, tags[0]!)?.value === token })
+      .toEqual({ tags: 1, sameToken: true });
+    expect(outcome.isOwned!()).toBe(true);
+    expect(await after.execute({ agent: "general" })).toEqual({ content: "rerouted" });
+  });
+
+  test("H6: an ordinary agent still reaches the original definition through the facade untouched", async () => {
+    const result = { content: "plain" };
+    const original = fakeOriginal(result);
+    const facade = hostFacade(original);
+    installOwnedSubagent({ editor: facade, now: NOW });
+    const input = { agent: "general", description: "d", prompt: "ORIGINAL" };
+    const returned = await facade.get("subagent")!.execute(input, { extra: 1 });
+    expect(returned).toBe(result);
+    expect(original.calls[0]!.input).toBe(input);
+    expect(original.calls[0]!.rest).toEqual([{ extra: 1 }]);
   });
 });
 
@@ -803,7 +942,7 @@ describe("reviewer relay hook matrix", () => {
     const event = completed("raw reviewer prose", "call_orphan");
     await h.handlers.after(event as any);
     expect(String(event.result.content)).not.toContain("raw reviewer prose");
-    expect(String(event.result.content)).toContain(REFUSAL_ENVELOPE_CODE);
+    expect(event.result.content).toBe(refusalMessage("local_reviewer_refused"));
   });
 
   test("a non-relay subagent completion is untouched", async () => {
