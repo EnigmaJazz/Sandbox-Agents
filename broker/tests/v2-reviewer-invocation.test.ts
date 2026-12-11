@@ -28,7 +28,7 @@ function okRecords(source = WIRE.messagesOk) {
 }
 
 type Faults = Partial<Record<"create" | "get" | "prompt" | "wait" | "active" | "interrupt" | "remove" | "messages", (n: number) => unknown>>;
-async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown } = {}) {
+async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; persistModel?: Record<string, unknown>; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown } = {}) {
   const c = await client();
   const m = await own();
   const calls: string[] = [];
@@ -48,7 +48,7 @@ async function harness(opts: { records?: Record<string, unknown>[]; faults?: Fau
       calls.push(`create:${JSON.stringify(body)}`);
       const f = fault("create"); if (f !== undefined) return f;
       // the pinned wire: an explicit null parent persists as an absent key; permissions persist as sent
-      session = { id: SID, agent: body.agent, model: body.model, title: body.title, metadata: body.metadata, location: body.location, permissions: body.permissions, time: { created: 1, updated: 1 } };
+      session = { id: SID, agent: body.agent, model: opts.persistModel ?? body.model, title: body.title, metadata: body.metadata, location: body.location, permissions: body.permissions, time: { created: 1, updated: 1 } };
       return { kind: "ok", value: c.parseSessionItem(session) };
     },
     async get(id: string) {
@@ -125,6 +125,29 @@ test("C1 RED: one create with the exact body and metadata, bound before prompt, 
   // variant omitted only when the configuration has none
   const nov = await harness({ model: { providerID: "q178stub", id: "stub-model" } });
   expect(Object.keys(JSON.parse(nov.calls.find((x) => x.startsWith("create:"))!.slice(7)).model).sort()).toEqual(["id", "providerID"]);
+});
+
+test("decision B (11/12/26): a variant-less model binds an omitted key or the 2.5.1 label \"default\", and nothing else", async () => {
+  const bare = { providerID: "q178stub", id: "stub-model" };
+  // The assistant record carries the same reported model as the session, so both checks see one form.
+  const recordsWith = (model: Record<string, unknown>) =>
+    okRecords().map((r) => (Object.hasOwn(r, "model") ? { ...r, model } : r));
+  // Omitted-key control: the persisted model carries no variant key at all.
+  const omitted = await harness({ model: bare, records: recordsWith(bare) });
+  expect(omitted.result.settled).toEqual({ kind: "complete" });
+  // The measured 2.5.1 form: the server reports variant "default" for a session created without one.
+  const defaulted = await harness({ model: bare, persistModel: { ...bare, variant: "default" }, records: recordsWith({ ...bare, variant: "default" }) });
+  expect(defaulted.result.settled).toEqual({ kind: "complete" });
+  // Any other label against a variant-less configuration is a failed ownership proof: no prompt is sent.
+  for (const variant of ["high", "Default", "default "]) {
+    const other = await harness({ model: bare, persistModel: { ...bare, variant }, records: recordsWith(bare) });
+    expect(other.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "readback_invalid" });
+    expect(other.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
+  }
+  // "default" never stands in for a DECLARED variant.
+  const declared = await harness({ persistModel: { providerID: MODEL.providerID, id: MODEL.id, variant: "default" } });
+  expect(declared.result.settled).toEqual({ kind: "refused", code: "cleanup_blocked", diagnostic: "readback_invalid" });
+  expect(declared.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
 });
 
 test("C1 RED (r1 B1, B5): a failed ownership proof sends no prompt and mutates nothing; the fence stays", async () => {

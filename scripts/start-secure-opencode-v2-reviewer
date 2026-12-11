@@ -722,6 +722,10 @@ def _main():
     if data.get("agent") != want_agent:
         return emit("ERR agent")
     model = data.get("model")
+    # OpenCode 2.5.1 reports variant "default" for a session created without one (measured 11/12/26). When the binding
+    # declares NO variant, that one label is read as absence before the key-set check; any other value still refuses.
+    if isinstance(model, dict) and "variant" not in want_model and model.get("variant") == "default":
+        model = {key: value for key, value in model.items() if key != "variant"}
     if not isinstance(model, dict) or sorted(model.keys()) != sorted(want_model.keys()):
         return emit("ERR model")
     if model.get("providerID") != want_model.get("providerID"):
@@ -729,7 +733,7 @@ def _main():
     if model.get("id") != want_model.get("id"):
         return emit("ERR model-id")
     # The variant FOLLOWS THE CONFIGURED BINDING: present and equal when the binding declares one, and ABSENT (no key at
-    # all) when it does not. Neither branch adopts a server default or a measured constant of its own.
+    # all, or the runtime label "default" removed above) when it does not.
     if "variant" in want_model:
         if model.get("variant") != want_model["variant"]:
             return emit("ERR model-variant")
@@ -2883,7 +2887,7 @@ const pinnedDependencies = {
 // makes the exact reviewed BYTES authoritative instead of "whatever passes the heuristic". It pins THESE two files only
 // and is not a general closure proof: a later change to either reviewed file must update this pin in the same commit.
 const pinnedSourceSha256 = {
-  "lib/reviewer-isolation-policy.ts": "38397453ca9eccd937478176ef84820d6481733fc0aa778a9c96aa43c909b38c",
+  "lib/reviewer-isolation-policy.ts": "694bc74e00a32f6de591723d4a9ebff23c45863c201a74708d1e15e4b5c7cbe9",
   "reviewer-server-isolation.ts": "a6709bad72ae3cc4a4a59c972fda6c7b8dbc7db9a977010fc1a02242994198cf",
 };
 for (const relative of pinnedPlugins) {

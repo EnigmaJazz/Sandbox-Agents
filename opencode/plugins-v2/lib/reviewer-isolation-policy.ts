@@ -404,8 +404,20 @@ export function loadReviewerConfig(text: unknown): ReviewerConfig | string {
 }
 
 /** Exact three-field equality, with `null` (absent) never equal to `""` (declared empty). */
+/**
+ * The ONE runtime variant comparison. OpenCode 2.5.1 reports `"default"` for a session created without a variant (measured
+ * 11/12/26 on the pinned binary), so a configured ABSENT variant (`null`) matches an absent runtime variant or exactly the
+ * runtime label `"default"`, and nothing else (owner decision B, 11/12/26). A declared variant still requires byte equality,
+ * so `"default"` never matches a declared `"high"`, and no other label stands in for absence.
+ */
+export const RUNTIME_ABSENT_VARIANT_LABEL = "default";
+export function variantMatches(actual: string | null, expected: string | null): boolean {
+  if (expected === null) return actual === null || actual === RUNTIME_ABSENT_VARIANT_LABEL;
+  return actual === expected;
+}
+
 export function modelMatches(actual: EffectiveModel, expected: ReviewerIdentity): boolean {
-  return actual.providerID === expected.providerID && actual.model === expected.model && actual.variant === expected.variant;
+  return actual.providerID === expected.providerID && actual.model === expected.model && variantMatches(actual.variant, expected.variant);
 }
 
 /**
@@ -999,7 +1011,7 @@ export function matchesWarmupIdentity(event: unknown, expected: unknown): boolea
   if (event.agent !== expected.agent) return false;
   const actual = parseEffectiveModel(event.model);
   if (!actual) return false;
-  return actual.providerID === providerID && actual.model === id && actual.variant === variant;
+  return actual.providerID === providerID && actual.model === id && variantMatches(actual.variant, variant);
 }
 
 // ── S2A-4b: the measured contract, extracted from a VALIDATED manifest copy ─────────────────────────────────────────
