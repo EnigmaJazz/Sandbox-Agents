@@ -81,7 +81,10 @@
       "$HOME/.nanobot/workspace/.git",
       "$HOME/ai-workspace/worktrees/*/*/.git",
       "$HOME/ai-workspace/worktrees/*/*/.codegraph",
-      "/home/james/.engram"
+      "/home/james/.engram",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.git",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.atl",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.codegraph"
     ],
     "allow_file": [
       "$HOME/.auto-update-history.json",
@@ -93,7 +96,8 @@
       "/home/james/ai-workspace/.auto-update-history.json",
       "/home/james/.config/openchamber/.auto-update-history.json",
       "/home/james/ai-workspace/tasker/.auto-update-history.json",
-      "/home/james/.nanobot/.auto-update-history.json"
+      "/home/james/.nanobot/.auto-update-history.json",
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/.auto-update-history.json"
     ],
     "read": [
       "$HOME/agent-sandbox-integration",
@@ -113,7 +117,8 @@
       "$HOME/.local/share/opencode-v2/config",
       "$HOME/.local/share/claude",
       "/home/james/ai-workspace/worktrees",
-      "$HOME/.local/share/opencode-v2-reviewer/readiness"
+      "$HOME/.local/share/opencode-v2-reviewer/readiness",
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b"
     ],
     "read_file": [
       "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password"

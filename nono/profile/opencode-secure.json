@@ -81,7 +81,10 @@
       "/mnt/ai_storage/kinver-hub/proxy/.git",
       "$HOME/.nanobot/workspace/.git",
       "$HOME/.nanobot/workspace/.atl",
-      "$HOME/.nanobot/workspace/.codegraph"
+      "$HOME/.nanobot/workspace/.codegraph",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.git",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.atl",
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.codegraph"
     ],
     "allow_file": [
       "$HOME/.auto-update-history.json",
@@ -93,7 +96,8 @@
       "/home/james/ai-workspace/.auto-update-history.json",
       "/home/james/.config/openchamber/.auto-update-history.json",
       "/home/james/ai-workspace/tasker/.auto-update-history.json",
-      "/home/james/.nanobot/.auto-update-history.json"
+      "/home/james/.nanobot/.auto-update-history.json",
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/.auto-update-history.json"
     ],
     "read": [
       "$HOME/.agents/skills",
@@ -109,7 +113,8 @@
       "/home/james/mem-opt",
       "/home/james/agent-sandbox-integration",
       "/home/james/.nanobot/workspace",
-      "/home/james/ai-workspace/worktrees"
+      "/home/james/ai-workspace/worktrees",
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b"
     ],
     "deny": [
       "$HOME/.ssh",

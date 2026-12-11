@@ -433,7 +433,7 @@ Unit gates only (not installed proof): `cd broker && bun test`, which includes
       Magic Context store or history, and a positive-control canary that passed through normal
       main ingestion is found.
 - [ ] 9. A real sweep closes active and unprompted orphans; only content-free counts are logged.
-- [ ] 10. An orderly stop returns launcher status 0.
+- [x] 10. An orderly stop returns launcher status 0.
 - [ ] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
       executor (row G1i) cannot open the context hook.
 - [ ] 11a. **Pin 2.5.1.** The Gate 13 pin item passed on the installed 2.5.1 binary: S0b/S0c
