@@ -705,7 +705,7 @@ async function invoker(over: { api?: Awaited<ReturnType<typeof invApi>>; spawn?:
     onRefuse: (r: string) => seen.refusals.push(r),
     ...over.inv,
   } as never);
-  const req = (n = 1, extra: Record<string, unknown> = {}) => ({ binding: { callerSessionID: "ses_caller", callID: `call_${n}`, agent: AGENT }, prompt: HOST_PROMPT, ...extra });
+  const req = (n = 1, extra: Record<string, unknown> = {}) => ({ binding: { callerSessionID: "ses_caller", callerAgent: "gentle-orchestrator", callID: `call_${n}`, agent: AGENT }, prompt: HOST_PROMPT, ...extra });
   return { invoker, h, o, api, spawn, slots, seen, cwd, req };
 }
 const LOC_INV = "/fixture/location";
@@ -1218,7 +1218,7 @@ test("TX5 (runtime directory): the invoker receives runtimeDirectory from OPENCO
       host: { permission: async () => true, rootDepth: async () => cwd },
       bind: (a: any) => ({ api: a.api, agents: { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant } }, readiness: async () => "ok" }),
     } as never);
-    expect((await inv.invoke({ binding: { callerSessionID: "ses_caller", callID: "c-1", agent: AGENT }, prompt: HOST_PROMPT })).ok).toBe(true);
+    expect((await inv.invoke({ binding: { callerSessionID: "ses_caller", callerAgent: "gentle-orchestrator", callID: "c-1", agent: AGENT }, prompt: HOST_PROMPT })).ok).toBe(true);
     expect(spawn.spawns[0]!.env.PATH!.startsWith(`${poison}:`)).toBe(true);
     expect(spawn.spawns[0]!.env.PATH!.startsWith(dirname(process.execPath))).toBe(false); // poisoned-sibling control
   } finally {
@@ -1298,7 +1298,7 @@ test("TX7 (anchor roots location): a differing roots.location and an absent root
 test("TX8 (owned root check): a successful canonical root selection writes no console line; control: a planted line is seen by the same spies", async () => {
   const t = transportSource();
   // RED base: the owned root check logged the selected root, leaking a path into the console.
-  const start = t.indexOf("rootDepth: async (b, ctx) => {");
+  const start = t.indexOf("rootDepth: async (b) => {");
   const region = start < 0 ? "" : t.slice(start, t.indexOf("},\n        },", start));
   expect(region).toContain("selectCanonicalSessionRoot");
   expect(region).not.toContain("console.");
@@ -1319,6 +1319,131 @@ test("TX8 (owned root check): a successful canonical root selection writes no co
     console.log = keep.log; console.warn = keep.warn; console.error = keep.error;
     await run.dispose();
   }
+});
+
+test("N1 RED: the setup ctx reaches the subagent assert once with only bound fields, and an allow proceeds", async () => {
+  // Base failure reason: the transport passes the per-call tool execute ctx (no permission.assert)
+  // into hostPermission, so assert is never reached and the call refuses permission_denied.
+  const h = await entryHome({});
+  const asserts: any[] = [];
+  const run = await driveEntry({
+    home: h.home, location: join(h.tree.root, "location"), version: h.version,
+    assertImpl: async (request) => { asserts.push(request); },
+  });
+  await run.before({ tool: "subagent", id: "c-n1", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  try {
+    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`); // proceeds past the permission stage
+    // Mutation check: adding save, source or message to the assert request breaks this exact equality.
+    expect(asserts).toEqual([{ sessionID: "ses_caller", agent: "gentle-orchestrator", action: "subagent", resources: [AGENT], metadata: {} }]);
+  } finally {
+    await run.dispose();
+  }
+  // Control: a rejecting assert refuses permission_denied with exactly one assert and no child.
+  const h2 = await entryHome({});
+  const denied: any[] = [];
+  const run2 = await driveEntry({
+    home: h2.home, location: join(h2.tree.root, "location"), version: h2.version,
+    assertImpl: async (request) => { denied.push(request); throw new Error("DENY_CANARY /secret/path"); },
+  });
+  await run2.before({ tool: "subagent", id: "c-n1d", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  let code = "admitted";
+  try { await run2.execute(); } catch (e) { code = (e as { code?: string }).code ?? "unknown"; }
+  try {
+    expect(code).toBe("permission_denied");
+    expect(denied.length).toBe(1);
+    expect(run2.spawn.spawns.length).toBe(0);
+  } finally {
+    await run2.dispose();
+  }
+});
+
+test("N2 RED: the root seam walks the setup session parent chain from the bound caller", async () => {
+  // Base failure reason: the transport passes the tool execute ctx (no session.get) into
+  // hostRootDirectory, so the walk refuses and the reviewer child is never reached.
+  const h = await entryHome({});
+  const gets: string[] = [];
+  const run = await driveEntry({
+    home: h.home, location: join(h.tree.root, "location"), version: h.version,
+    getImpl: async (input, allowed) => {
+      gets.push(input.sessionID);
+      if (input.sessionID === "ses_caller") return { parentID: "ses_mid", location: { directory: "/not/the/root" } };
+      if (input.sessionID === "ses_mid") return { parentID: null, location: { directory: allowed } };
+      return { location: { directory: allowed } };
+    },
+  });
+  await run.before({ tool: "subagent", id: "c-n2", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  try {
+    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`);
+    // parentID === null ends the walk: only the bound caller and its parent are read.
+    expect(gets.filter((id) => id === "ses_caller")).toEqual(["ses_caller"]);
+    expect(gets.filter((id) => id === "ses_mid")).toEqual(["ses_mid"]);
+    expect(gets.indexOf("ses_caller")).toBeLessThan(gets.indexOf("ses_mid"));
+  } finally {
+    await run.dispose();
+  }
+  // Control: an unreadable link refuses at the root stage and no child is spawned.
+  const h2 = await entryHome({});
+  const run2 = await driveEntry({
+    home: h2.home, location: join(h2.tree.root, "location"), version: h2.version,
+    getImpl: async (input, allowed) => {
+      if (input.sessionID === "ses_caller") return { parentID: "ses_broken", location: { directory: allowed } };
+      throw new Error("UNREADABLE_LINK_CANARY /secret/path");
+    },
+  });
+  await run2.before({ tool: "subagent", id: "c-n2d", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+  let code = "admitted";
+  try { await run2.execute(); } catch (e) { code = (e as { code?: string }).code ?? "unknown"; }
+  try {
+    expect(code).toBe("permission_denied");
+    expect(run2.spawn.spawns.length).toBe(0);
+  } finally {
+    await run2.dispose();
+  }
+});
+
+test("N4: the owned refusal journal line is fixed, content-free and stage-mapped", async () => {
+  // Base failure reason: InvokeDeps.onRefuse is not wired in the transport, so no refusal stage line is emitted.
+  // Mutation check: dropping the stage mapping turns the per-stage pins RED.
+  const EXACT = /^\[reviewer-relay\] owned refusal stage=(permission|root|invoke)$/;
+  const stageLines = (lines: string[]) => lines.filter((line) => line.startsWith("[reviewer-relay] owned refusal stage="));
+  const capture = async (over: {
+    assertImpl?: (r: any) => Promise<unknown>;
+    getImpl?: (i: any, allowed: string) => Promise<any>;
+    failInfo?: boolean;
+  }) => {
+    const lines: string[] = [];
+    const keep = { log: console.log, warn: console.warn, error: console.error, info: console.info };
+    const grab = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+    console.log = console.warn = console.error = console.info = grab as never;
+    let code = "admitted";
+    try {
+      const h = await entryHome({});
+      const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version, ...over });
+      await run.before({ tool: "subagent", id: "c-n4", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+      try { await run.execute(); } catch (e) { code = (e as { code?: string }).code ?? "unknown"; }
+      await run.dispose();
+    } finally {
+      Object.assign(console, keep);
+    }
+    return { lines, code };
+  };
+  const cases: Array<[string, Parameters<typeof capture>[0], string]> = [
+    ["permission", { assertImpl: async () => { throw new Error("DENY"); } }, "permission_denied"],
+    ["root", { getImpl: async (input: any) => { if (input.sessionID === "ses_caller") throw new Error("UNREADABLE"); return {}; } }, "permission_denied"],
+    ["invoke", { failInfo: true }, "auth"],
+  ];
+  for (const [stage, over, expectedCode] of cases) {
+    const { lines, code } = await capture(over);
+    const pinned = stageLines(lines);
+    expect({ stage, code }).toEqual({ stage, code: expectedCode });
+    expect({ stage, pinned }).toEqual({ stage, pinned: [`[reviewer-relay] owned refusal stage=${stage}`] });
+    for (const line of pinned) expect({ stage, line, exact: EXACT.test(line) }).toEqual({ stage, line, exact: true });
+    expect({ stage, stageBearing: lines.filter((l) => l.includes("stage=")) }).toEqual({ stage, stageBearing: pinned });
+  }
+  // A poisoned sibling carrying a session id and a path proves the matcher would catch a leaking line.
+  const poisoned = "[reviewer-relay] owned refusal stage=permission sessionID=ses_caller path=/home/u";
+  expect(stageLines([poisoned])).toEqual([poisoned]);
+  expect(EXACT.test(poisoned)).toBe(false);
 });
 
 // ---- Entry harness: the real plugin setup driven through its four explicit seams. No module mocking. ----
@@ -1432,7 +1557,11 @@ function hostFacade(initial: any) {
 }
 
 /** Drive the real entry: host context, broker policy, HTTP and Go child supplied only through seams. */
-async function driveEntry(opts: { home: string; location: string; version: string; failInfo?: boolean }) {
+async function driveEntry(opts: {
+  home: string; location: string; version: string; failInfo?: boolean;
+  assertImpl?: (request: any) => Promise<unknown>;
+  getImpl?: (input: { sessionID: string }, allowedRoot: string) => Promise<any>;
+}) {
   const transport = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
   const allowed = realpathSync(mkdtempSync(join(tmpdir(), "q178-entry-root-"))); dirs.push(allowed);
   const hooks: Record<string, any> = {};
@@ -1441,9 +1570,13 @@ async function driveEntry(opts: { home: string; location: string; version: strin
   const ctx: any = {
     location: { directory: LOC },
     session: {
-      get: async () => ({ location: { directory: allowed } }),
+      get: opts.getImpl === undefined
+        ? async () => ({ location: { directory: allowed } })
+        : async (input: { sessionID: string }) => opts.getImpl!(input, allowed),
       hook: async (name: string, fn: any) => { hooks[name] = fn; },
     },
+    // Split host shapes: permission.assert and session.get live ONLY on the plugin setup context.
+    permission: { assert: opts.assertImpl ?? (async () => {}) },
     tool: {
       hook: async (name: string, fn: any) => { hooks[name] = fn; },
       transform: async (fn: any) => { transform = fn; },
@@ -1469,16 +1602,40 @@ async function driveEntry(opts: { home: string; location: string; version: strin
   await transform(editor);
   return {
     // The host resolves the subagent definition before `before` and passes it as `info`.
-    before: (event: any) => hooks["execute.before"]({ ...event, info: editor.get("subagent") }),
+    before: (event: any) => hooks["execute.before"]({ agent: "gentle-orchestrator", ...event, info: editor.get("subagent") }),
     after: (event: any) => hooks["execute.after"](event),
     execute: () => editor.get("subagent").execute(
       { agent: AGENT, prompt: HOST_PROMPT },
-      {
-        sessionID: "ses_caller",
-        permission: { assert: async () => {} },
-        session: { id: "ses_caller", get: async () => ({ location: { directory: allowed } }) },
-      },
+      // The tool execute context carries neither permission.assert nor session.get.
+      { sessionID: "ses_caller" },
     ),
     dispose, fetch, spawn, hooks,
   };
 }
+
+test("Q1 RED: the setup assert uses the reviewer target in resources and the caller in agent, exactly once", async () => {
+  // Base failure reason: hostPermission sends agent = binding.agent (the reviewer) and resources = ["*"].
+  // Mutation check: swapping agent and resources in the assert payload turns this row RED.
+  const { createInvoker } = await prod();
+  const { hostPermission } = await import("../../opencode/plugins-v2/lib/reviewer-host.ts");
+  const owner = {
+    mainGeneration: "g",
+    admit: async (r: any) => { r.reserve?.(); return { ok: true as const, attested: { startID: START_A, api: {} as any }, mainGeneration: "g" }; },
+    registerInFlight: () => () => {},
+  };
+  const asserts: any[] = [];
+  const setup = Object.freeze({ permission: { assert: async (request: any) => { asserts.push(request); } } });
+  const callerAgent = "gentle-orchestrator";
+  const invoker = createInvoker({
+    owner, home: "/home/u",
+    host: { permission: (b: any) => hostPermission(setup, b), rootDepth: async () => LOC },
+    bind: () => undefined,
+  });
+  const result = await invoker.invoke({
+    binding: { callerSessionID: "ses_q1", callID: "c-q1", agent: AGENT, callerAgent },
+    prompt: HOST_PROMPT,
+  });
+  expect((result as any).code).toBe("capability");
+  expect(asserts).toEqual([{ action: "subagent", resources: [AGENT], sessionID: "ses_q1", agent: callerAgent, metadata: {} }]);
+  expect(asserts.length).toBe(1);
+});

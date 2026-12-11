@@ -44,6 +44,21 @@ const CLOSED_GATE_REASON = "the dedicated reviewer dispatch is closed until the 
 const closedRefusal = () => localReviewerRefused(CLOSED_GATE_REASON);
 
 /**
+ * Q178 S4-3d: the ONE content-free journal line for a pre-dispatch owned refusal. Every stage token
+ * is fixed and names no caller, path, session, prompt, agent text, reviewer name or credential.
+ * Pre-dispatch refusals log here; post-dispatch refusals log in the transport's `onRefuse`, so no
+ * refusal passes through both layers. The ordinary-agent branch keeps `closedRefusal` and logs nothing.
+ */
+export type OwnedRefusalStage = "latch" | "caller" | "pending" | "invoker" | "completion";
+const journalOwnedRefusal = (stage: OwnedRefusalStage): void => {
+  console.log(`[reviewer-relay] owned refusal stage=${stage}`);
+};
+const ownedRefusal = (stage: OwnedRefusalStage): never => {
+  journalOwnedRefusal(stage);
+  throw closedRefusal();
+};
+
+/**
  * Q178 S4-3c: a process-unique, ENUMERABLE marker on the owned `subagent` definition. The host
  * facade copies enumerable own properties on every `get` and `add` while wrapping `execute`, so a
  * function reference cannot survive the round trip. A spread copies an enumerable symbol key;
@@ -104,10 +119,9 @@ export function hostCallerSessionID(ctx: any): string | undefined {
 export interface ReviewerInvocationRequest {
   agent: string;
   callerSessionID: string;
+  callerAgent: string;
   callID: string;
   prompt: string;
-  /** The host context for THIS call only. Never stored on a shared object. */
-  hostContext?: unknown;
 }
 export type ReviewerInvocationResult = { ok: true; output: string } | { ok: false; code: Q178RefusalCode };
 export interface ReviewerDispatch {
@@ -122,16 +136,20 @@ export interface ReviewerDispatch {
 export interface PendingCall {
   sessionID: string;
   agent: string;
+  /** The caller agent from the host before event; never read from tool input. */
+  callerAgent: string;
   callID: string;
   atMs: number;
   /** Optional per-entry TTL supplied by the before hook when one is configured. */
   ttlMs?: number;
 }
+/** The whole pending match: both the call id and the host-supplied caller agent travel together. */
+export interface ConsumedCall { callID: string; callerAgent: string; }
 export interface OwnedRecords {
   add(key: string): void;
   has(key: string): boolean;
   rememberPending(entry: PendingCall): void;
-  consumePending(sessionID: string, agent: string, atMs: number, ttlMs?: number): string | undefined;
+  consumePending(sessionID: string, agent: string, atMs: number, ttlMs?: number): ConsumedCall | undefined;
   /** Record that OUR execute ran for this call id. Only the owned reviewer branch may call it. */
   witnessRan(callID: string): void;
   /** True once, for the first completion after OUR execute delivered an admitted result for this call id; it consumes the witness. */
@@ -157,11 +175,11 @@ export function createOwnedRecords(ttlMs: number = DEFAULT_PENDING_TTL_MS): Owne
     witnessPresent: (callID) => witnessed.delete(callID),
     rememberPending: (entry) => { pending.push(entry); },
     consumePending: (sessionID, agent, atMs, limitMs = ttlMs) => {
-      const matched: string[] = [];
+      const matched: ConsumedCall[] = [];
       const kept: PendingCall[] = [];
       for (const entry of pending) {
         if (atMs - entry.atMs > (entry.ttlMs ?? limitMs)) continue;
-        if (entry.sessionID === sessionID && entry.agent === agent) matched.push(entry.callID);
+        if (entry.sessionID === sessionID && entry.agent === agent) matched.push({ callID: entry.callID, callerAgent: entry.callerAgent });
         else kept.push(entry);
       }
       pending.length = 0;
@@ -193,29 +211,33 @@ export function createOwnedSubagent({ original, dispatch, isOwned, owned, now, t
     if (isRelayAgent(input?.agent)) {
       // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
       // latch: the caller identity comes only from the host below, never from tool input.
-      if (callerFieldRefusal(input)) throw closedRefusal();
+      if (callerFieldRefusal(input)) throw ownedRefusal("caller");
       // Latch 1 next, with no I/O: identity across the host facade is impossible because it wraps
       // `execute` on every get and add. The enumerable marker is what survives those spreads, so
       // this compares ownership, not a function reference. A missing or false check fails closed.
-      if (isOwned?.() !== true) throw closedRefusal();
+      if (isOwned?.() !== true) throw ownedRefusal("latch");
       // Spec r9:422 — derive the caller from the HOST execution context (the first extra positional
       // argument), never from `input`. An unknown shape refuses rather than guesses.
       const sessionID = deriveCaller(rest[0]);
-      if (sessionID === undefined) throw closedRefusal();
-      // Tier 2: the call id comes from the before event's pending registry, not from any context
-      // field. Zero or several live matches refuse; there is no `invocationID` substitute (Q7).
-      const callID = owned?.consumePending(sessionID, input.agent, currentMs(), ttlMs);
-      if (callID === undefined) throw closedRefusal();
-      if (dispatch === undefined) throw closedRefusal();
+      if (sessionID === undefined) throw ownedRefusal("caller");
+      // Tier 2: the call id and the caller agent come from the before event's pending registry,
+      // never from a context field or tool input. Zero or several live matches refuse; there is no
+      // `invocationID` substitute (Q7).
+      const consumed = owned?.consumePending(sessionID, input.agent, currentMs(), ttlMs);
+      if (consumed === undefined) throw ownedRefusal("pending");
+      if (dispatch === undefined) throw ownedRefusal("invoker");
+      // The tool execute context supplies the caller id above; its permission and session shapes
+      // are not host seams and are never forwarded to the dispatch.
       const result = await dispatch.invoke({
-        agent: input.agent, callerSessionID: sessionID, callID, prompt: input.prompt, hostContext: rest[0],
+        agent: input.agent, callerSessionID: sessionID, callerAgent: consumed.callerAgent,
+        callID: consumed.callID, prompt: input.prompt,
       });
       if (!result.ok) throw new RelayRefusal(result.code, refusalMessage(result.code));
       // This witness proves OUR execute produced an admitted result for this call id. It is written
       // only here, after a successful invoke, so a refused or failed owned call never witnesses. It
       // proves nothing about which definition the host resolved; only that this code path delivered.
-      owned?.witnessRan(callID);
-      owned?.add(ownedKey(sessionID, callID, input.agent));
+      owned?.witnessRan(consumed.callID);
+      owned?.add(ownedKey(sessionID, consumed.callID, input.agent));
       return result.output;
     }
     if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
@@ -338,7 +360,7 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
   }
 
   return {
-    async before(event: { tool: string; id: string; sessionID: string; info?: any; input?: any }): Promise<void> {
+    async before(event: { tool: string; id: string; sessionID: string; agent?: unknown; info?: any; input?: any }): Promise<void> {
       if (event.tool !== "subagent") return;
       const input = event.input;
       if (input === null || typeof input !== "object") return;
@@ -347,22 +369,27 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       if (isRelayAgent(input.agent)) {
         // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
         // latch, any await and any `dispatch` call. Ignoring the field is not rejecting it.
-        if (callerFieldRefusal(input)) throw closedRefusal();
+        if (callerFieldRefusal(input)) throw ownedRefusal("caller");
         // Tier 2: the host resolves the tool definition before this hook and passes it as `info`.
         // The marker on that resolved definition proves definition origin only, never executor
         // identity; re-asserting ownership here could not change the call already being run.
-        if (!isOwnedDefinition(event.info)) throw closedRefusal();
+        if (!isOwnedDefinition(event.info)) throw ownedRefusal("latch");
         // Latch 1 (no I/O): an early refusal when the registered definition lost the marker. It is
         // not proof of executor identity (S4-3c S1): that proof is the witness checked in `after`.
-        if (options.isOwned?.() !== true) throw closedRefusal();
+        if (options.isOwned?.() !== true) throw ownedRefusal("latch");
         // Spec r9:422 — the caller comes from the HOST event, never from tool input.
         const sessionID = typeof event.sessionID === "string" && event.sessionID.length > 0 ? event.sessionID : undefined;
-        if (sessionID === undefined) throw closedRefusal();
+        if (sessionID === undefined) throw ownedRefusal("caller");
+        // Tier 2: the built-in `subagent` assert passes the CALLER agent as the event's top-level
+        // `agent`. A missing, empty or non-string value refuses: the reviewer name in tool input is
+        // never a caller identity.
+        const callerAgent = typeof event.agent === "string" && event.agent.length > 0 ? event.agent : undefined;
+        if (callerAgent === undefined) throw ownedRefusal("caller");
         // Tier 2: the host supplies the call id as `event.id`, ahead of the owned execute. An
         // absent id refuses here; there is no context field or `invocationID` substitute (Q7).
-        if (typeof event.id !== "string" || event.id.length === 0) throw closedRefusal();
+        if (typeof event.id !== "string" || event.id.length === 0) throw ownedRefusal("pending");
         owned?.rememberPending({
-          sessionID, agent: input.agent, callID: event.id, atMs: currentMs(),
+          sessionID, agent: input.agent, callerAgent, callID: event.id, atMs: currentMs(),
           ...(pendingTtlMs === undefined ? {} : { ttlMs: pendingTtlMs }),
         });
         return;
@@ -381,6 +408,8 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       // outlives its call and a retried call id never inherits an earlier approval.
       const witnessed = owned?.witnessPresent(event.id) === true;
       if (event.status === "completed" && !witnessed) {
+        // The completion boundary is an owned refusal too: one fixed stage line, nothing else.
+        journalOwnedRefusal("completion");
         const text = refusalMessage("local_reviewer_refused");
         event.result.content = text;
         if (event.result.output && typeof event.result.output === "object") event.result.output.output = text;

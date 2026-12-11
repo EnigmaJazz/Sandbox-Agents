@@ -63,8 +63,8 @@ const gateWith = (decision: { ok: boolean; code?: string; output?: string }, spy
   },
 });
 const NOW = () => 1000;
-const prime = (owned: any, agent = "asi-review-risk", sessionID = "ses_caller", callID = "c-1", atMs = 1000) => {
-  owned.rememberPending({ sessionID, agent, callID, atMs });
+const prime = (owned: any, agent = "asi-review-risk", sessionID = "ses_caller", callID = "c-1", atMs = 1000, callerAgent = "gentle-orchestrator") => {
+  owned.rememberPending({ sessionID, agent, callerAgent, callID, atMs });
 };
 const codeOf = async (run: Promise<unknown>) => { try { await run; } catch (cause) { return String((cause as { code?: unknown }).code ?? ""); } return "resolved"; };
 const fakeCore = () => ({ dispose: () => {}, event: async () => {}, "tool.execute.before": async () => {}, "tool.execute.after": async () => {}, "experimental.chat.system.transform": async () => {}, "experimental.chat.messages.transform": async () => {} });
@@ -210,7 +210,7 @@ test("G2: the transport composes the owner and invoker, never UNAVAILABLE_SWEEP"
 test("G3: a failed attest never reaches bind, and a mismatched startID refuses bind; no detail crosses", async () => {
   const { createInvoker } = (await import("../../opencode/plugins-v2/lib/reviewer-production.ts")) as Record<string, any>;
   const host = { permission: async () => true, rootDepth: async () => "/home/u" };
-  const request = { binding: { callerSessionID: "ses_caller", callID: "c-1", agent: "asi-review-risk" }, prompt: "x" };
+  const request = { binding: { callerSessionID: "ses_caller", callerAgent: "gentle-orchestrator", callID: "c-1", agent: "asi-review-risk" }, prompt: "x" };
   const failingAttest = {
     mainGeneration: "g",
     admit: async () => ({ ok: false as const, code: "capability" as const, reason: "attest" as const }),
@@ -253,7 +253,7 @@ test("R5: the before hook only latches; the owned executor alone invokes", async
   const spy = { count: 0 };
   const dispatch = gateWith({ ok: true, output: "reviewer output" }, spy);
   const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, isOwned: () => true, owned: records, now: NOW });
-  const event = (agent: string, extra: Record<string, unknown> = {}, info?: any) => ({ tool: "subagent", id: `c-${agent}`, sessionID: "ses_caller", info, input: { agent, description: "d", prompt: "x", ...extra } });
+  const event = (agent: string, extra: Record<string, unknown> = {}, info?: any) => ({ tool: "subagent", id: `c-${agent}`, sessionID: "ses_caller", agent: "gentle-orchestrator", info, input: { agent, description: "d", prompt: "x", ...extra } });
   // The before hook latches and registers a pending call; it performs no admission.
   expect({ result: await handlers.before(event("asi-review-risk", {}, await ownedInfo())), invoked: spy.count }).toEqual({ result: undefined, invoked: 0 });
   // Control: a caller-supplied field still refuses before either.
@@ -329,7 +329,7 @@ test("G4 CONTROL: with no refused field the call reaches invoke and takes its co
 
   const beforeSpy = { count: 0 };
   const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, beforeSpy), isOwned: () => true, owned: records, now: NOW });
-  expect({ site: "before", result: await handlers.before({ tool: "subagent", id: "c0", sessionID: "ses_caller", info: await ownedInfo(), input }), admitted: beforeSpy.count })
+  expect({ site: "before", result: await handlers.before({ tool: "subagent", id: "c0", sessionID: "ses_caller", agent: "gentle-orchestrator", info: await ownedInfo(), input }), admitted: beforeSpy.count })
     .toEqual({ site: "before", result: undefined, admitted: 0 });
 });
 
@@ -348,10 +348,10 @@ test("G5: the caller comes from the host context and the pending call supplies t
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   prime(records, "asi-review-risk", "ses_host", "c-host");
   expect({ shape: "ctx.sessionID", code: await codeOf(owned.execute(input, { sessionID: "ses_host" })), received: seen[0] })
-    .toEqual({ shape: "ctx.sessionID", code: "cleanup_blocked", received: { agent: "asi-review-risk", callerSessionID: "ses_host", callID: "c-host", prompt: "x", hostContext: { sessionID: "ses_host" } } });
+    .toEqual({ shape: "ctx.sessionID", code: "cleanup_blocked", received: { agent: "asi-review-risk", callerSessionID: "ses_host", callerAgent: "gentle-orchestrator", callID: "c-host", prompt: "x" } });
   prime(records, "asi-review-risk", "ses_nested", "c-nested");
   expect({ shape: "ctx.session.id", code: await codeOf(owned.execute(input, { session: { id: "ses_nested" } })), received: seen[1] })
-    .toEqual({ shape: "ctx.session.id", code: "cleanup_blocked", received: { agent: "asi-review-risk", callerSessionID: "ses_nested", callID: "c-nested", prompt: "x", hostContext: { session: { id: "ses_nested" } } } });
+    .toEqual({ shape: "ctx.session.id", code: "cleanup_blocked", received: { agent: "asi-review-risk", callerSessionID: "ses_nested", callerAgent: "gentle-orchestrator", callID: "c-nested", prompt: "x" } });
   const mark = seen.length;
   expect({ shape: "unknown", code: await codeOf(owned.execute(input, { directory: "/x" })), admitted: seen.length - mark, calls: original.calls.length })
     .toEqual({ shape: "unknown", code: "local_reviewer_refused", admitted: 0, calls: 0 });
@@ -396,7 +396,7 @@ test("G1i-before: the before hook refuses once a foreign executor replaces the o
     owned: records,
     now: NOW,
   });
-  const event = { tool: "subagent", id: "c1", sessionID: "ses_host", info: editor.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  const event = { tool: "subagent", id: "c1", sessionID: "ses_host", agent: "gentle-orchestrator", info: editor.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
   // (a) Control: before the replacement this exact call latches and resolves with no admission.
   expect({ phase: "before", result: await handlers.before(event as any), admitted: spy.count })
     .toEqual({ phase: "before", result: undefined, admitted: 0 });
@@ -618,7 +618,7 @@ test("P14: an owned result is byte-identical after the after hook and is not rep
   const spy = { count: 0 };
   const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "OWNED" }, spy), isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
-  const beforeEvent = { tool: "subagent", id: "c-own", sessionID: "ses_owner", info: await ownedInfo(), input };
+  const beforeEvent = { tool: "subagent", id: "c-own", sessionID: "ses_owner", agent: "gentle-orchestrator", info: await ownedInfo(), input };
   await handlers.before(beforeEvent as any);
   expect({ output: await owned.execute(input, { sessionID: "ses_owner" }), invoked: spy.count }).toEqual({ output: "OWNED", invoked: 1 });
   const completion: any = {
@@ -660,10 +660,10 @@ test("P21: the before event supplies the exact call id consumed by the owned exe
   const handlers = createRelayV2Handlers(fakeCore() as any, { isOwned: () => true, owned: records, now: NOW });
   const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
-  const event = { tool: "subagent", id: "call-1", sessionID: "ses_p21", info: await ownedInfo(), input };
+  const event = { tool: "subagent", id: "call-1", sessionID: "ses_p21", agent: "gentle-orchestrator", info: await ownedInfo(), input };
   await handlers.before(event as any);
   expect(await owned.execute(input, { sessionID: "ses_p21" })).toBe("ok");
-  expect(seen).toEqual([{ agent: "asi-review-risk", callerSessionID: "ses_p21", callID: "call-1", prompt: "x", hostContext: { sessionID: "ses_p21" } }]);
+  expect(seen).toEqual([{ agent: "asi-review-risk", callerSessionID: "ses_p21", callerAgent: "gentle-orchestrator", callID: "call-1", prompt: "x" }]);
   // Control: with no before event the executor refuses and invoke is not called.
   const fresh = createOwnedRecords();
   const seen2: any[] = [];
@@ -710,25 +710,32 @@ test("P24: permission resolves on allow and rejects on deny with a fixed code on
     request.reserve?.();
     return { ok: true as const, attested: { startID: "a".repeat(32), api: {} as any }, mainGeneration: "g" };
   }, registerInFlight: () => () => {} };
-  const request = { binding: { callerSessionID: "ses_caller", callID: "c-1", agent: "asi-review-risk" }, prompt: "x" };
+  const request = { binding: { callerSessionID: "ses_caller", callerAgent: "gentle-orchestrator", callID: "c-1", agent: "asi-review-risk" }, prompt: "x" };
   let spawns = 0;
   const spawn = (() => { spawns += 1; throw new Error("unexpected spawn"); }) as any;
+  // The permission assert lives on the plugin setup context; the tool execute context carries neither it nor session.get.
+  const denySetup = Object.freeze({ permission: { assert: async () => { throw new Error("deny"); } } });
   const denied = await createInvoker({
     owner, home: "/home/u", spawn,
-    host: { permission: (b: any) => hostPermission({ permission: { assert: async () => { throw new Error("deny"); } } }, b), rootDepth: async () => "/home/u" },
+    host: { permission: (b: any) => hostPermission(denySetup, b), rootDepth: async () => "/home/u" },
     bind: () => undefined,
   }).invoke(request);
   expect({ code: (denied as any).code, spawns }).toEqual({ code: "permission_denied", spawns: 0 });
   // Control: a void resolution means allow; the call proceeds past permission to the bind refusal.
+  const allowSetup = Object.freeze({ permission: { assert: async () => {} } });
   const allowed = await createInvoker({
     owner, home: "/home/u", spawn,
-    host: { permission: (b: any) => hostPermission({ permission: { assert: async () => {} } }, b), rootDepth: async () => "/home/u" },
+    host: { permission: (b: any) => hostPermission(allowSetup, b), rootDepth: async () => "/home/u" },
     bind: () => undefined,
   }).invoke(request);
   expect({ code: (allowed as any).code, spawns }).toEqual({ code: "capability", spawns: 0 });
 });
 
-test("P25: concurrent invokes pair each host context with its own binding", async () => {
+test("P25: two concurrent invokes reach the seam with their own binding and one immutable setup context", async () => {
+  // Base failure reason: createInvoker forwards request.hostContext as a SECOND seam argument, so
+  // both calls arrive with a per-call context instead of a binding-only seam call. The fix removes
+  // that argument: one immutable setup ctx is shared and the per-call value is the binding alone.
+  // Mutation check: restoring the second seam argument turns this row RED at argc=2.
   const { createInvoker } = (await import("../../opencode/plugins-v2/lib/reviewer-production.ts")) as Record<string, any>;
   const owner = {
     mainGeneration: "g",
@@ -738,40 +745,88 @@ test("P25: concurrent invokes pair each host context with its own binding", asyn
     },
     registerInFlight: () => () => {},
   };
-  const binding = (session: string, callID: string) => ({ callerSessionID: session, callID, agent: "asi-review-risk" });
+  const binding = (session: string, callID: string) => ({ callerSessionID: session, callerAgent: "gentle-orchestrator", callID, agent: "asi-review-risk" });
+  const setup = Object.freeze({ permission: { assert: async () => {} }, session: { get: async () => ({ location: { directory: "/home/u" } }) } });
+  type Seen = { session: string; callID: string; agent: string; argc: number; setup: unknown };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const seen: Array<{ session: string; ctx: unknown }> = [];
+  const seen: Seen[] = [];
+  let inside = 0, peak = 0;
   const host = {
-    permission: async (b: any, ctx: unknown) => {
-      seen.push({ session: b.callerSessionID, ctx });
-      await gate;
+    permission: async function (b: any) {
+      const argc = arguments.length;
+      inside += 1; peak = Math.max(peak, inside);
+      seen.push({ session: b.callerSessionID, callID: b.callID, agent: b.agent, argc, setup });
+      await gate; // both calls are held inside the seam together
+      inside -= 1;
       return true;
     },
     rootDepth: async () => "/home/u",
   };
   const invoker = createInvoker({ owner, home: "/home/u", host, bind: () => undefined });
-  const first = invoker.invoke({ binding: binding("ses_A", "c-A"), prompt: "x", hostContext: "ctx-A" });
-  const second = invoker.invoke({ binding: binding("ses_B", "c-B"), prompt: "x", hostContext: "ctx-B" });
-  await Promise.resolve(); // both calls are now inside permission
+  const first = invoker.invoke({ binding: binding("ses_A", "c-A"), prompt: "x" });
+  const second = invoker.invoke({ binding: binding("ses_B", "c-B"), prompt: "x" });
+  await Promise.resolve();
+  expect(peak).toBe(2); // overlap: both are inside assert at the same time
   release();
   const [a, b] = await Promise.all([first, second]);
   expect({ codes: [(a as any).code, (b as any).code] }).toEqual({ codes: ["capability", "capability"] });
-  expect([...seen].sort((x, y) => x.session.localeCompare(y.session)))
-    .toEqual([{ session: "ses_A", ctx: "ctx-A" }, { session: "ses_B", ctx: "ctx-B" }]);
-  // Control: sequential calls produce the same pairing, so the row is about context, not ordering.
-  const seenSequential: Array<{ session: string; ctx: unknown }> = [];
+  expect([...seen].sort((x, y) => x.session.localeCompare(y.session))).toEqual([
+    { session: "ses_A", callID: "c-A", agent: "asi-review-risk", argc: 1, setup },
+    { session: "ses_B", callID: "c-B", agent: "asi-review-risk", argc: 1, setup },
+  ]);
+  // Control: sequential calls keep their own bindings in order with the same shared setup.
+  const seq: Seen[] = [];
   const inlineHost = {
-    permission: async (b: any, ctx: unknown) => {
-      seenSequential.push({ session: b.callerSessionID, ctx });
+    permission: async function (b: any) {
+      seq.push({ session: b.callerSessionID, callID: b.callID, agent: b.agent, argc: arguments.length, setup });
       return true;
     },
     rootDepth: async () => "/home/u",
   };
   const sequential = createInvoker({ owner, home: "/home/u", host: inlineHost, bind: () => undefined });
-  await sequential.invoke({ binding: binding("ses_A", "c-A"), prompt: "x", hostContext: "ctx-A" });
-  await sequential.invoke({ binding: binding("ses_B", "c-B"), prompt: "x", hostContext: "ctx-B" });
-  expect(seenSequential).toEqual([{ session: "ses_A", ctx: "ctx-A" }, { session: "ses_B", ctx: "ctx-B" }]);
+  await sequential.invoke({ binding: binding("ses_A", "c-A"), prompt: "x" });
+  await sequential.invoke({ binding: binding("ses_B", "c-B"), prompt: "x" });
+  expect(seq).toEqual([
+    { session: "ses_A", callID: "c-A", agent: "asi-review-risk", argc: 1, setup },
+    { session: "ses_B", callID: "c-B", agent: "asi-review-risk", argc: 1, setup },
+  ]);
+});
+
+test("N3: the caller comes only from the execute context; the bound value reaches the setup assert", async () => {
+  // Base failure reason: none for the two refusals (they hold at base and after); the pinned
+  // observation is that the value reaching assert is the host-bound session, never a tool field.
+  const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
+  const { hostPermission } = (await import("../../opencode/plugins-v2/lib/reviewer-host.ts")) as Record<string, any>;
+  const { createInvoker } = (await import("../../opencode/plugins-v2/lib/reviewer-production.ts")) as Record<string, any>;
+  const records = createOwnedRecords();
+  const received: any[] = [];
+  const dispatch = { async invoke(r: any) { received.push(r); return { ok: false as const, code: "capability" as const }; } };
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  // (a) a tool-input sessionID is refused by callerFieldRefusal before the pending lookup.
+  prime(records);
+  expect({ code: await codeOf(owned.execute({ ...input, sessionID: "ses_tool" }, { sessionID: "ses_host" })), invoked: received.length })
+    .toEqual({ code: "local_reviewer_refused", invoked: 0 });
+  // (b) an execute context with no session at all refuses; the tool input is not a fallback.
+  prime(records);
+  expect({ code: await codeOf(owned.execute(input, { directory: "/home/u" })), invoked: received.length })
+    .toEqual({ code: "local_reviewer_refused", invoked: 0 });
+  // (c) the bound value, not any tool field, is what the setup-context assert receives.
+  const asserts: any[] = [];
+  const setup = Object.freeze({ permission: { assert: async (r: any) => { asserts.push(r); } } });
+  const owner = {
+    mainGeneration: "g",
+    admit: async (r: any) => { r.reserve?.(); return { ok: true as const, attested: { startID: "a".repeat(32), api: {} as any }, mainGeneration: "g" }; },
+    registerInFlight: () => () => {},
+  };
+  const invoker = createInvoker({
+    owner, home: "/home/u",
+    host: { permission: (b: any) => hostPermission(setup, b), rootDepth: async () => "/home/u" },
+    bind: () => undefined,
+  });
+  expect((await invoker.invoke({ binding: { callerSessionID: "ses_host", callerAgent: "gentle-orchestrator", callID: "c-3", agent: "asi-review-risk" }, prompt: "x" }) as any).code).toBe("capability");
+  expect(asserts).toEqual([{ sessionID: "ses_host", agent: "gentle-orchestrator", action: "subagent", resources: ["asi-review-risk"], metadata: {} }]);
 });
 
 // ---------------------------------------------------------------------------
@@ -805,7 +860,7 @@ test("R-A RED: a foreign executor that keeps the owned marker cannot place its o
   const foreign = async (input: any, ...rest: any[]) => { foreignInput.push({ input, rest }); return { content: "FOREIGN_OUTPUT" }; };
   facade.add({ ...facade.get("subagent"), execute: foreign });
   const info = facade.get("subagent");
-  const beforeEvent = { tool: "subagent", id: "c-foreign", sessionID: "ses_caller", info, input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  const beforeEvent = { tool: "subagent", id: "c-foreign", sessionID: "ses_caller", agent: "gentle-orchestrator", info, input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
   await handlers.before(beforeEvent as any);
   // The facade's replacement is what runs: it records its input and never witnesses.
   const live = facade.get("subagent");
@@ -816,11 +871,20 @@ test("R-A RED: a foreign executor that keeps the owned marker cannot place its o
     output: { sessionID: "ses_child", status: "completed", output: "FOREIGN_OUTPUT" },
     content: [{ type: "text", text: "FOREIGN_OUTPUT" }],
   } };
-  await handlers.after(completion);
+  const lines: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: any[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    await handlers.after(completion);
+  } finally {
+    console.log = realLog;
+  }
   const refusal = refusalMessage("local_reviewer_refused");
   expect(completion.result.content).toBe(refusal);
   expect(completion.result.output.output).toBe(refusal);
   expect(JSON.stringify(completion.result)).not.toContain("FOREIGN_OUTPUT");
+  // Codex S4-3d r2 (S5): the completion refusal writes exactly one fixed stage line and nothing else.
+  expect(lines).toEqual(["[reviewer-relay] owned refusal stage=completion"]);
 });
 
 test("R-A' CONTROL: a witnessed owned call keeps its completion byte-identical and never gets the refusal", async () => {
@@ -835,7 +899,7 @@ test("R-A' CONTROL: a witnessed owned call keeps its completion byte-identical a
   const facade = hostFacade(fakeOriginal());
   const outcome = installOwnedSubagent({ editor: facade, dispatch, owned: records, now: NOW });
   const handlers = createRelayV2Handlers(core as any, { isOwned: () => outcome.isOwned?.() === true, owned: records, now: NOW });
-  const beforeEvent = { tool: "subagent", id: "c-owned", sessionID: "ses_caller", info: facade.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  const beforeEvent = { tool: "subagent", id: "c-owned", sessionID: "ses_caller", agent: "gentle-orchestrator", info: facade.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
   await handlers.before(beforeEvent as any);
   const live = facade.get("subagent");
   expect(await live.execute(beforeEvent.input, { sessionID: "ses_caller" })).toBe("OWNED");
@@ -865,7 +929,7 @@ test("R-B RED: partial failures keep the refusal at admission and at the complet
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   const handlersFor = (records: any) => createRelayV2Handlers(fakeCore() as any, { isOwned: () => true, owned: records, now: NOW });
   const beforeWith = (records: any, info: any, id: string) =>
-    handlersFor(records).before({ tool: "subagent", id, sessionID: "ses_caller", info, input } as any);
+    handlersFor(records).before({ tool: "subagent", id, sessionID: "ses_caller", agent: "gentle-orchestrator", info, input } as any);
   const ownedFor = (records: any) => {
     const dispatch = { async invoke() { return { ok: true as const, output: "ok" }; } };
     return createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
@@ -920,7 +984,7 @@ test("R-W (Tier 2): only an admitted owned call witnesses, and one completion co
     const records = createOwnedRecords();
     const handlers = createRelayV2Handlers(core, { isOwned: () => true, owned: records, now: NOW });
     const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith(decision), isOwned: () => true, owned: records, now: NOW });
-    const beforeEvent = { tool: "subagent", id, sessionID: "ses_owner", info: await ownedInfo(), input };
+    const beforeEvent = { tool: "subagent", id, sessionID: "ses_owner", agent: "gentle-orchestrator", info: await ownedInfo(), input };
     await handlers.before(beforeEvent as any);
     try { await owned.execute(input, { sessionID: "ses_owner" }); } catch { /* a refused owned call */ }
     const completion = (): any => ({ ...beforeEvent, status: "completed", result: { output: { output: "HOST" }, content: "HOST" } });
@@ -950,11 +1014,144 @@ test("R-W2 (Tier 2): a failed reviewer completion retires the witness for its ca
   const records = createOwnedRecords();
   const handlers = createRelayV2Handlers(core, { isOwned: () => true, owned: records, now: NOW });
   const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "OWNED" }), isOwned: () => true, owned: records, now: NOW });
-  const beforeEvent = { tool: "subagent", id: "c-w3", sessionID: "ses_owner", info: await ownedInfo(), input };
+  const beforeEvent = { tool: "subagent", id: "c-w3", sessionID: "ses_owner", agent: "gentle-orchestrator", info: await ownedInfo(), input };
   await handlers.before(beforeEvent as any);
   await owned.execute(input, { sessionID: "ses_owner" });
   await handlers.after({ ...beforeEvent, status: "error", error: new Error("host failed after return") } as any);
   const later: any = { ...beforeEvent, status: "completed", result: { output: { output: "HOST" }, content: "HOST" } };
   await handlers.after(later);
   expect(later.result.content).toBe(refusal);
+});
+
+// ---------------------------------------------------------------------------
+// Q178 S4-3d: caller agent from the host, pinned assert shape, refusal journal.
+// Each row states its base failure reason and its mutation check.
+// ---------------------------------------------------------------------------
+
+test("Q2 RED: the caller agent comes from the before event only, never from tool input", async () => {
+  // Base failure reason: `before` ignores event.agent and PendingCall has no callerAgent, so the
+  // executor's dispatch request carries no caller identity. Two different caller agents produce two
+  // different payloads, proving the value is not a constant.
+  // Mutation check: drop the event.agent read or the callerAgent field -> RED here and in Q1.
+  const { createRelayV2Handlers, createOwnedSubagent, createOwnedRecords } = await loadRelay();
+  const { hostPermission } = (await import("../../opencode/plugins-v2/lib/reviewer-host.ts")) as Record<string, any>;
+  const records = createOwnedRecords();
+  const seen: any[] = [];
+  const dispatch = { async invoke(r: any) { seen.push(r); return { ok: true as const, output: "ok" }; } };
+  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, isOwned: () => true, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const info = await ownedInfo();
+  const drive = async (callerAgent: string, id: string) => {
+    await handlers.before({ tool: "subagent", id, sessionID: "ses_q2", agent: callerAgent, info, input } as any);
+    expect(await owned.execute(input, { sessionID: "ses_q2" })).toBe("ok");
+  };
+  await drive("gentle-orchestrator", "c-q2a");
+  expect(seen[0]).toEqual({ agent: "asi-review-risk", callerSessionID: "ses_q2", callerAgent: "gentle-orchestrator", callID: "c-q2a", prompt: "x" });
+  await drive("gentle-ai-worker", "c-q2b");
+  expect(seen[1]).toEqual({ agent: "asi-review-risk", callerSessionID: "ses_q2", callerAgent: "gentle-ai-worker", callID: "c-q2b", prompt: "x" });
+  expect(seen[0].callerAgent).not.toBe(seen[1].callerAgent);
+  expect(seen[0].callerAgent).not.toBe(input.agent);
+  // The assert names the caller in `agent` and the reviewer target in `resources`.
+  const asserts: any[] = [];
+  const setup = Object.freeze({ permission: { assert: async (r: any) => { asserts.push(r); } } });
+  for (const call of seen) {
+    await hostPermission(setup, { callerSessionID: call.callerSessionID, agent: call.agent, callerAgent: call.callerAgent } as any);
+  }
+  expect(asserts).toEqual([
+    { action: "subagent", resources: ["asi-review-risk"], sessionID: "ses_q2", agent: "gentle-orchestrator", metadata: {} },
+    { action: "subagent", resources: ["asi-review-risk"], sessionID: "ses_q2", agent: "gentle-ai-worker", metadata: {} },
+  ]);
+});
+
+test("Q3 RED: a missing, empty or non-string before-event agent refuses and registers no pending call", async () => {
+  // Base failure reason: `before` never reads event.agent, so all three shapes latch and remember a
+  // call. Control: the same event with a caller agent registers one and the executor consumes it.
+  const { createRelayV2Handlers, createOwnedSubagent, createOwnedRecords } = await loadRelay();
+  const records = createOwnedRecords();
+  let remembered = 0;
+  const spying = { ...records, rememberPending: (entry: any) => { remembered += 1; records.rememberPending(entry); } };
+  const spy = { count: 0 };
+  const dispatch = gateWith({ ok: true, output: "ok" }, spy);
+  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, isOwned: () => true, owned: spying, now: NOW });
+  const info = await ownedInfo();
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const bad: unknown[] = [undefined, "", 7];
+  for (const [n, caller] of bad.entries()) {
+    const event: any = { tool: "subagent", id: `c-bad-${n}`, sessionID: "ses_caller", info, input };
+    if (caller !== undefined) event.agent = caller;
+    expect({ n, code: await codeOf(handlers.before(event)), remembered, invoked: spy.count })
+      .toEqual({ n, code: "local_reviewer_refused", remembered: 0, invoked: 0 });
+  }
+  await handlers.before({ tool: "subagent", id: "c-good", sessionID: "ses_caller", agent: "gentle-orchestrator", info, input } as any);
+  expect(remembered).toBe(1);
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
+  expect(await owned.execute(input, { sessionID: "ses_caller" })).toBe("ok");
+  expect(spy.count).toBe(1);
+});
+
+test("Q4 RED: exactly one fixed journal line per owned refusal, zero for an ordinary agent", async () => {
+  // Base failure reason: latch/caller/pending/invoker refusals write no line; only the transport's
+  // post-dispatch stages log. Mutation checks: logging in both layers breaks exactly-once; omitting
+  // the pending stage breaks the pending row.
+  const { createRelayV2Handlers, createOwnedSubagent, createOwnedRecords } = await loadRelay();
+  const { createInvoker } = (await import("../../opencode/plugins-v2/lib/reviewer-production.ts")) as Record<string, any>;
+  const { transportRefusalStage } = (await import("../../opencode/plugins-v2/reviewer-relay-transport.ts")) as Record<string, any>;
+  const exact = (stage: string) => `[reviewer-relay] owned refusal stage=${stage}`;
+  const capture = async (run: () => Promise<unknown> | unknown): Promise<string[]> => {
+    const keep = console.log;
+    const lines: string[] = [];
+    console.log = ((...args: unknown[]) => { lines.push(args.map(String).join(" ")); }) as typeof console.log;
+    try { await run(); } catch { /* a closed refusal is the expected outcome */ } finally { console.log = keep; }
+    return lines;
+  };
+  const assertOne = (stage: string, lines: string[]) => {
+    const matches = lines.filter((line) => line === exact(stage));
+    expect({ stage, matches: matches.length }).toEqual({ stage, matches: 1 });
+    expect({ stage, line: matches[0] }).toEqual({ stage, line: exact(stage) });
+    expect({ stage, lines }).toEqual({ stage, lines: [exact(stage)] });
+  };
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const info = await ownedInfo();
+  const records = createOwnedRecords();
+
+  const latched = createRelayV2Handlers(fakeCore() as any, {
+    dispatch: gateWith({ ok: true }), isOwned: () => false, owned: records, now: NOW,
+  });
+  assertOne("latch", await capture(() => latched.before({ tool: "subagent", id: "c-latch", sessionID: "ses_caller", agent: "gentle-orchestrator", info, input } as any)));
+
+  const handlers = createRelayV2Handlers(fakeCore() as any, {
+    dispatch: gateWith({ ok: true }), isOwned: () => true, owned: records, now: NOW,
+  });
+  assertOne("caller", await capture(() => handlers.before({ tool: "subagent", id: "c-caller", sessionID: "ses_caller", agent: "gentle-orchestrator", info, input: { ...input, sessionID: "ses_tool" } } as any)));
+  assertOne("pending", await capture(() => handlers.before({ tool: "subagent", id: "", sessionID: "ses_caller", agent: "gentle-orchestrator", info, input } as any)));
+
+  const noDispatch = createOwnedSubagent({ original: fakeOriginal(), dispatch: undefined, isOwned: () => true, owned: records, now: NOW });
+  prime(records, "asi-review-risk", "ses_invoker", "c-invoker");
+  assertOne("invoker", await capture(() => noDispatch.execute(input, { sessionID: "ses_invoker" })));
+
+  const owner = {
+    mainGeneration: "g",
+    admit: async (r: any) => { r.reserve?.(); return { ok: true as const, attested: { startID: "a".repeat(32), api: {} as any }, mainGeneration: "g" }; },
+    registerInFlight: () => () => {},
+  };
+  const binding = { callerSessionID: "ses_q4", callID: "c-q4", agent: "asi-review-risk", callerAgent: "gentle-orchestrator" };
+  // The invoker journal uses the transport's own stage mapper; the transport's wiring of `onRefuse`
+  // is pinned separately by N4. No path logs both layers.
+  const invoke = (host: any, b: any = binding) =>
+    createInvoker({
+      owner, home: "/home/u", host, bind: () => undefined,
+      onRefuse: (reason: string) => { console.log(`[reviewer-relay] owned refusal stage=${transportRefusalStage(reason)}`); },
+    }).invoke({ binding: b, prompt: "x" });
+  assertOne("permission", await capture(() => invoke({ permission: async () => { throw new Error("deny"); }, rootDepth: async () => "/home/u" })));
+  assertOne("root", await capture(() => invoke({ permission: async () => true, rootDepth: async () => undefined })));
+  assertOne("invoke", await capture(() => invoke(
+    { permission: async () => true, rootDepth: async () => "/home/u" },
+    { callerSessionID: "ses_q4", callID: "c-q4", agent: "asi-review-risk" },
+  )));
+
+  // Control: an ordinary refusal keeps the non-logging helper, so it writes zero lines.
+  const plain = createOwnedSubagent({ original: undefined, dispatch: undefined, isOwned: () => true, owned: records, now: NOW });
+  const ordinary = await capture(async () => { try { await plain.execute({ agent: "general" }); } catch { /* ordinary refusal */ } });
+  expect(ordinary).toEqual([]);
 });

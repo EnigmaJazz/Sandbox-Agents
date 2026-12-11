@@ -356,13 +356,13 @@ export async function acquireOwnerReference(deps: ProductionDeps): Promise<Owner
 export const INVOKER_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
 
 /** The validated host binding (B4): the caller session, the tool call id and the reviewer agent, all from the host. */
-export interface HostBinding { callerSessionID: string; callID: string; agent: string; }
-/** The host seams. Their real wiring (permission ask, parent chain) is proved on the pin by S4-3b. */
+export interface HostBinding { callerSessionID: string; callerAgent: string; callID: string; agent: string; }
+/** The host seams. Each closes once over the immutable plugin setup context; only the binding is per call. */
 export interface HostSeams {
-  /** The original `subagent` permission ask from the host execute context. Only `true` allows. */
-  permission(binding: HostBinding, hostContext?: unknown): Promise<boolean>;
-  /** Root and depth check from the host session parent chain: the canonical root directory, or undefined to refuse. */
-  rootDepth(binding: HostBinding, hostContext?: unknown): Promise<string | undefined>;
+  /** The `subagent` permission ask from the plugin setup context, never a tool execute context. Only `true` allows. */
+  permission(binding: HostBinding): Promise<boolean>;
+  /** Root and depth check over the setup context's session parent chain: the canonical root directory, or undefined to refuse. */
+  rootDepth(binding: HostBinding): Promise<string | undefined>;
 }
 /** What the attested listener supplies for one invocation: the HTTP API, the readiness `agents` map and its re-check. */
 export interface InvocationBinding {
@@ -400,16 +400,14 @@ export interface InvokerDeps {
   nowMs?: () => number;
   setTimer?: (ms: number, fire: () => void) => () => void;
   newInvocationID?: () => string;
-  /** Called with the fixed reason of each refusal (tests only). Never carries a path, id or prompt. */
+  /** Called with the fixed reason of each refusal; the transport journals one content-free stage line from it. Never carries a path, id or prompt. */
   onRefuse?: (reason: InvokeReason) => void;
 }
 export interface InvokeRequest {
   /** Fields come from the host only. A missing call id refuses; there is no `invocationID` substitute (Q7). */
-  binding: { callerSessionID?: unknown; callID?: unknown; agent?: unknown };
+  binding: { callerSessionID?: unknown; callerAgent?: unknown; callID?: unknown; agent?: unknown };
   /** The host-authored Task prompt (the start frame). The materialised prompt comes back from Go. */
   prompt: string;
-  /** The context of THIS call, passed to both host seams. Never stored on a shared object. */
-  hostContext?: unknown;
   signal?: AbortSignal;
 }
 export interface Invoker { invoke(request: InvokeRequest): Promise<InvokeResult>; }
@@ -427,17 +425,17 @@ export function createInvoker(deps: InvokerDeps): Invoker {
   const invoke = async (request: InvokeRequest): Promise<InvokeResult> => {
     // Step 1, no I/O: the host binding (B4/Q7). Before reserve, spawn or HTTP.
     const b = request.binding;
-    if (!nonEmpty(b?.callerSessionID) || !nonEmpty(b?.callID) || !nonEmpty(b?.agent) || !nonEmpty(request.prompt)) return deny("binding", "local_reviewer_refused");
-    const binding: HostBinding = { callerSessionID: b.callerSessionID, callID: b.callID, agent: b.agent };
+    if (!nonEmpty(b?.callerSessionID) || !nonEmpty(b?.callerAgent) || !nonEmpty(b?.callID) || !nonEmpty(b?.agent) || !nonEmpty(request.prompt)) return deny("binding", "local_reviewer_refused");
+    const binding: HostBinding = { callerSessionID: b.callerSessionID, callerAgent: b.callerAgent, callID: b.callID, agent: b.agent };
     const rawHome = deps.home ?? process.env[RELAY_HOME_ENV];
     if (!nonEmpty(rawHome)) return deny("no_home", "cleanup_blocked");
     const home = rawHome;
     // Step 2: the host permission, then root and depth. No slot, no spawn, no HTTP before both pass.
     let permitted = false;
-    try { permitted = (await deps.host.permission(binding, request.hostContext)) === true; } catch { permitted = false; }
+    try { permitted = (await deps.host.permission(binding)) === true; } catch { permitted = false; }
     if (!permitted) return deny("permission", "permission_denied");
     let cwd: string | undefined;
-    try { cwd = await deps.host.rootDepth(binding, request.hostContext); } catch { cwd = undefined; }
+    try { cwd = await deps.host.rootDepth(binding); } catch { cwd = undefined; }
     if (!nonEmpty(cwd)) return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
     // Step 3: reserve, INSIDE the owner's admission mutex (B2). The deadline is fixed at the reservation and never reset.
     // The fifth live call refuses before any create or spawn.
