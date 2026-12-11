@@ -512,15 +512,19 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
     join(root, "readiness"), options.termGate ?? "", options.normalGate ?? "", options.startID ?? STUB_START].map((value) => JSON.stringify(value));
   return { script, log, args };
 }
-/** The fake-nono tail: emit the ONE framed handoff on fd 9, close it, then run the committed HTTP double. */
+/** The fake-nono tail: emit the ONE framed handoff on stdout, point stdout at stderr, then run the committed HTTP double. */
 function serveStubTail(home: string, stub: { script: string; log: string; args?: string[] }, mode = "ok", gate = ""): string {
-  if (mode === "no-handoff") return "exec 9>&- || true\nexit 0";
+  if (mode === "no-handoff") return "exec 1>&2 || true\nexit 0";
+  // `supervisor-late`: like the nono supervisor, something still writes to the handoff pipe AFTER the framed line.
+  const late = mode === "supervisor-late" ? ["printf 'q178-test-supervisor-late\\n'"] : [];
+  if (mode === "supervisor-late") mode = "ok";
   const anchor = join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor");
   const args = [`"${mode}"`, `"${gate}"`, ...(stub.args ?? [])].join(" ");
   return [
     `digest=$(sha256sum "${anchor}" | cut -d' ' -f1) || exit 8`,
-    `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
-    "exec 9>&-",
+    `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest"`,
+    ...late,
+    "exec 1>&2",
     `exec "/usr/bin/python3" "${stub.script}" "${stub.log}" ${args}`,
   ].join("\n");
 }
@@ -1604,7 +1608,7 @@ function fixture(name: string, options: {
   /** S2A-4b-2a-2 fix 2 (3c): hold the prompt response at a bounded gate until this path exists. */
   serveStubGate?: string;
   /** S2A-4b-2a-2: which fixed HTTP-double shape the fake nono serves (`no-handoff` = no listener at all). */
-  serveStubMode?: "ok" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty" | "hold-absence" | "stage-foreign" | "stage-adopted" | "stay" | "stay-published" | "stop-on-term-143" | "stop-on-term-1" | "stop-on-term-9" | "stop-on-term-42" | "release-exit-6" | "release-exit-143" | "bind-refused-exit-6";
+  serveStubMode?: "ok" | "supervisor-late" | "prompt" | "queued" | "generic" | "short" | "no-handoff" | "hold-bind" | "bind-refused" | "admission-session" | "admission-text" | "admission-type" | "admission-id" | "admission-status" | "late-info" | "pending-empty" | "pending-user" | "pending-then-terminal" | "pending-user-then-terminal" | "pending-bound" | "message-3" | "message-idle-only" | "message-idle-outcome" | "message-idle-error-type" | "message-idle-error-message" | "message-user-text" | "message-user-id" | "message-user-foreign-id" | "message-non200-pending" | "message-non200-terminal" | "message-missing-data" | "message-data-not-array" | "message-overflow" | "message-overflow-invalid" | "message-short" | "message-pending-slow" | "delete-500" | "delete-positive-length" | "absence-200" | "absence-401" | "absence-wrong-tag" | "absence-session-mismatch" | "absence-message-mismatch" | "absence-message-id-mismatch" | "absence-late" | "delete-200" | "delete-202" | "absence-wrong-credential" | "absence-empty" | "hold-absence" | "stage-foreign" | "stage-adopted" | "stay" | "stay-published" | "stop-on-term-143" | "stop-on-term-1" | "stop-on-term-9" | "stop-on-term-42" | "release-exit-6" | "release-exit-143" | "bind-refused-exit-6";
   /** S2A-4b-2a-2 fix 1 (B4): the double expects a DIFFERENT credential than the frame carries, so the run must refuse. */
   serveStubWrongCredential?: boolean;
   /** S11b: a DIFFERENT credential expectation at the post-DELETE absence GET only. */
@@ -1795,7 +1799,7 @@ function fixture(name: string, options: {
   const fakeNono = join(home, "nono");
   // `$*` is flattened to one line: the sandboxed wrapper is a multi-line literal, and a raw echo would split the
   // recorded argv. The environment dump follows, so both argv and env are inspectable.
-  // S2A-4b-2a-2: every non-pass-through fixture now tails with the ONE framed handoff line on fd 9 plus the fixed HTTP
+  // S2A-4b-2a-2: every non-pass-through fixture now tails with the ONE framed handoff line on stdout plus the fixed HTTP
   // double, because the serve path calls the driver after listen. A refusal that happens BEFORE the spawn still leaves
   // `nono.log` absent (the fake nono is never invoked), so the zero-spawn assertions keep their meaning. `no-handoff`
   // withholds the line so the handoff-failure path has a fixture.
@@ -5052,9 +5056,11 @@ describe("O. S2a-1 fix round 2 controls", () => {
       // The double answers the driver's requests in the BACKGROUND and then HOLDS the bind at a bounded gate, so this
       // shell keeps the serving role and the test can observe the live generation before releasing anything.
       `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
-      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
-      "exec 9>&-",
-      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
+      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest"`,
+      // Like the nono supervisor, THIS shell keeps a write end of the handoff pipe (fd 3) while it serves, so the
+      // launcher's drain stays alive and can be observed; the double itself never holds it.
+      "exec 3>&1 1>&2",
+      `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" 3>&- &`,
       "stubpid=$!",
       "trap 'kill -9 $stubpid 2>/dev/null; exit 0' TERM INT",
       "i=0",
@@ -5089,6 +5095,19 @@ describe("O. S2a-1 fix round 2 controls", () => {
       // ...while the served child does not inherit it.
       expect(childTargets).not.toContain(lockOf(home));
       expect(childTargets.trim().length).toBeGreaterThan(0);
+      // Codex r2 (stdout handoff): the drain runs while the generation serves, and it never holds the lock.
+      const procs = readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d));
+      const fdTargets = (pid: string) => {
+        try { return readdirSync(`/proc/${pid}/fd`).map((fd) => { try { return readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { return ""; } }); } catch { return []; }
+      };
+      const parentOf = (pid: string) => { try { return (/^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8")) ?? [])[1] ?? ""; } catch { return ""; } };
+      const drains = procs.filter((d) => parentOf(d) === String(child!.pid)).filter((d) => {
+        try { return readFileSync(`/proc/${d}/cmdline`, "utf8").includes("import os, select"); } catch { return false; }
+      });
+      expect(drains.length).toBe(1); // positive control: the drain is a live child of the launcher right now
+      expect(fdTargets(drains[0]).some((target) => target.startsWith("pipe:"))).toBe(true);
+      expect(fdTargets(drains[0])).not.toContain(lockOf(home));
+      // (The trusted warm-up driver, a launcher helper, may hold it here: it is not the drain and not the served child.)
       // A reviewer apply is refused while the generation serves: no bytes and no journal row (either mode) change.
       const manifestBefore = readFileSync(manifestOf(home));
       const journalBefore = readFileSync(journalOf(home));
@@ -5237,8 +5256,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
       'case "$*" in *validate*|*--dry-run*) exit 0 ;; esac',
       `: > "${ready}"`,
       `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
-      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
-      "exec 9>&-",
+      `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest"`,
+      "exec 1>&2",
       `"/usr/bin/python3" "${stub.script}" "${stub.log}" hold-bind "${gate}" &`,
       "stubpid=$!",
       `trap 'printf "TERM\\n" >> "${received}"; printf "trap-127\\n" > "${ownExit}"; kill -9 "$stubpid" 2>/dev/null; exit 127' TERM`,
@@ -5319,8 +5338,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
         `for fd in /proc/$$/fd/*; do readlink "$fd" 2>/dev/null; done > "${fds}"`,
         `: > "${ready}"`,
         `digest=$(sha256sum "${join(home, ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor")}" | cut -d' ' -f1)`,
-        `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest" >&9`,
-        "exec 9>&-",
+        `printf 'q178-handoff/v1 ${STUB_START} %s ${STUB_PASSWORD}\\n' "$digest"`,
+        "exec 1>&2",
         // 3c: the BIND response is HELD at a bounded gate, so the test signals while the launcher is provably inside the
         // driver. ONE trap per signal, each recording arrival AND the chosen exit
         // status; the completed record is written atomically so the two lines cannot be sampled apart.
@@ -7144,14 +7163,16 @@ function markedBlock(name: string): string {
 }
 
 /** Runs python exactly as the launcher does (`-I -S -B -c`), with an explicit environment and stdin. S2A-4b-2a-2: the
- * bootstrap now WRITES the framed handoff on fd 9, so every direct call opens `handoff` (default: a temp file) as fd 9. */
+ * bootstrap now WRITES the framed handoff on STDOUT (owner decision 10/12/26), so every direct call sends stdout to
+ * `handoff` (default: a temp file), and `out` is what reached that channel. */
 function py(script: string, args: string[], opts: { stdin?: Buffer; env?: Record<string, string>; handoff?: string } = {}) {
   const target = opts.handoff ?? join(scratch, `handoff-${Math.random().toString(16).slice(2)}.txt`);
-  const proc = Bun.spawnSync(["bash", "-c", `exec "$@" 9>"$HANDOFF"`, "bash", PYTHON, "-I", "-S", "-B", "-c", script, ...args], {
+  const proc = Bun.spawnSync(["bash", "-c", `exec "$@" >"$HANDOFF"`, "bash", PYTHON, "-I", "-S", "-B", "-c", script, ...args], {
     env: { PATH: "/usr/bin:/bin", HANDOFF: target, ...opts.env },
     stdin: opts.stdin ?? "ignore",
   });
-  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString(), handoff: target };
+  const out = existsSync(target) ? readFileSync(target, "utf8") : "";
+  return { code: proc.exitCode, out, err: proc.stderr.toString(), handoff: target };
 }
 
 /** Files (by path) whose bytes contain any needle; the scan is meaningless without a positive detector, see P8. */
@@ -10370,7 +10391,8 @@ server.serve_forever()
       `OK ${START} ${MANIFEST} ${PASSWORD.length}`,
       "REFUSE the warm-up handoff is not the framed q178-handoff/v1 line",
       "REFUSE the warm-up handoff start ID is not a 32-hex generation",
-      "REFUSE the warm-up handoff carries more than one line",
+      // Stdout handoff: the reader takes exactly ONE line and reads nothing after it.
+      `OK ${START} ${MANIFEST} ${PASSWORD.length}`,
       "REFUSE the warm-up handoff password is not a 64-hex credential",
       "REFUSE the warm-up handoff manifest digest differs from the launcher's measurement",
       "REFUSE the warm-up handoff exceeds 1024 bytes",
@@ -10410,12 +10432,17 @@ server.serve_forever()
       "ATTEMPT_HELD() {",
       ...attempt("HELD", "5", "1"),
       "}",
+      "ATTEMPT_OPEN() {",
+      ...attempt("OPEN", "6", "1"),
+      "}",
       `exec 3<${shq(nulPath)}; ATTEMPT_FILE`,
       // NO TERMINATOR, then EOF: the frame ends without its newline, so the reader sees EOF where a terminator belongs.
       `exec 4<${shq(join(root.home, "no-terminator"))}; ATTEMPT_TRUNC`,
       // NO TERMINATOR AND NO EOF: a FIFO opened READ-WRITE never reaches EOF (the reader holds the write end), so the ONE
       // absolute deadline is the only thing that can end this read — a per-read timeout restart would never fire.
       `exec 5<>${shq(bindingFifo(root))}; printf '%s' ${shq(`${prefix}aa`)} >&5; ATTEMPT_HELD`,
+      // A full line on a pipe whose write end stays OPEN (the nono supervisor case): accepted at once, no EOF needed.
+      `exec 6<>${shq(bindingFifo(root, "handoff-open.fifo"))}; printf '%s\\n' ${shq(`${prefix}${PASSWORD}`)} >&6; ATTEMPT_OPEN`,
     ].join("\n");
     writeFileSync(join(root.home, "no-terminator"), Buffer.concat([prefix, Buffer.from("aa")]));
     const started = Date.now();
@@ -10426,6 +10453,7 @@ server.serve_forever()
       "NUL: REFUSE the warm-up handoff contains a NUL byte",
       "TRUNC: REFUSE the warm-up handoff ended before its terminator",
       "HELD: REFUSE the warm-up handoff did not arrive before its deadline",
+      `OPEN: OK ${START} ${MANIFEST} ${PASSWORD.length}`,
     ]);
     // The deadline really elapsed: the read blocked for its budget instead of returning at once.
     expect(elapsed).toBeGreaterThanOrEqual(900);
@@ -10456,24 +10484,22 @@ server.serve_forever()
     expect(result.out).not.toContain("ended before its terminator");
   });
 
-  test("B2: a valid terminated frame shares ONE deadline with its EOF check", () => {
+  test("B2: a valid terminated frame is accepted at its terminator, without waiting for the writer to close", () => {
     const root = libraryRoot("handoff-shared-budget");
-    // DISCRIMINATING: the newline arrives only after a MEANINGFUL part of the budget is spent, and the writer's EOF is
-    // held until AFTER the original deadline — but INSIDE a fresh close budget from the terminator. A reader granting the
-    // close check its own budget would read that EOF as a clean close and ACCEPT; only a shared absolute deadline refuses.
-    //   budget 3s | newline at 2.0s | EOF at 4.0s | original deadline 3.0s | fresh close budget would end at 5.0s
+    // Stdout handoff: the nono supervisor keeps the pipe's write end open until the server exits, so the reader must
+    // accept the frame at its newline and never wait for EOF. The terminator lands at 2s (inside the 3s budget) and the
+    // writer stays open until 4s: a reader that still waited for EOF would refuse at the 3s deadline.
     const line = `q178-handoff/v1 ${START} ${MANIFEST} ${PASSWORD}`;
     const body = [
       "ATTEMPT() {",
       '  local start="" manifest="" password=""',
       `  if v2r_read_handoff "${PYTHON}" 3 ${shq(MANIFEST)} 3 start manifest password; then`,
-      '    printf "OK\\n"',
+      '    printf "OK %s %s %s\\n" "$start" "$manifest" "$password"',
       "  else",
       '    printf "REFUSE %s\\n" "$V2R_HANDOFF_ERROR"',
       "  fi",
       "}",
-      // A process-substitution pipe (never a read-write FIFO): the parent holds ONLY the read end, so the writer's exit is
-      // a REAL EOF. The frame goes out at once; the terminator lands at 2s and the writer exits at 4s.
+      // A process-substitution pipe: the frame goes out at once, the terminator at 2s, and the writer exits at 4s.
       `exec 3< <(printf '%s' ${shq(line)}; sleep 2; printf '\\n'; sleep 2)`,
       "ATTEMPT",
     ].join("\n");
@@ -10482,12 +10508,11 @@ server.serve_forever()
     const elapsed = Date.now() - started;
     expect(result.err).toBe("");
     expect(result.out.split("\n").filter((entry) => entry.length > 0)).toEqual([
-      "REFUSE the warm-up handoff did not close after its line",
+      `OK ${START} ${MANIFEST} ${PASSWORD}`,
     ]);
-    // It gave up at the ORIGINAL deadline (~3s), not at the fresh close budget (~5s), and the frame phase really consumed
-    // the sender's delay: a reader that rejected the frame early would have finished long before.
-    expect(elapsed).toBeGreaterThanOrEqual(2800);
-    expect(elapsed).toBeLessThan(4600);
+    // It returned at the terminator (~2s), before the original deadline (3s) and long before the writer closed (4s).
+    expect(elapsed).toBeGreaterThanOrEqual(1800);
+    expect(elapsed).toBeLessThan(2900);
   });
 
   test("B2: an oversized frame refuses at the bound with NO terminator in the stream", () => {
@@ -11396,13 +11421,13 @@ server.serve_forever()
     expect(serve).not.toContain("readiness-commit");
   });
 
-  test("the handoff is one inherited pipe on fd 9, made non-inheritable in the bootstrap before exec", () => {
+  test("the handoff is one pipe on the child stdout, dropped in the bootstrap before exec", () => {
     const source = readFileSync(LAUNCHER, "utf8");
     const bootstrap = markedBlock("q178-bootstrap-v1");
-    // The bootstrap WRITES the framed line on the fixed fd and CLOSES it before building the server environment, so the
-    // serving process inherits no handoff descriptor.
-    const write = bootstrap.indexOf("os.write(9,");
-    const close = bootstrap.indexOf("os.close(9)");
+    // The bootstrap WRITES the framed line on stdout and then dup2s stderr onto fd 1 before building the server
+    // environment, so the serving process holds no handoff descriptor (nono 0.74.0 passes only fds 0-2).
+    const write = bootstrap.indexOf("os.write(1, frame)");
+    const close = bootstrap.indexOf("os.dup2(2, 1)");
     const env = bootstrap.indexOf("env = dict(os.environb)");
     expect(write).toBeGreaterThan(0);
     expect(close).toBeGreaterThan(write);
@@ -11416,12 +11441,43 @@ server.serve_forever()
     const readCall = serve.indexOf('0<&"$V2R_HANDOFF_READ_FD"');
     expect(closeWrite).toBeGreaterThan(0);
     expect(readCall).toBeGreaterThan(closeWrite);
-    expect(serve).toContain("exec 9>&1");
+    expect(serve).not.toContain("exec 9>&1");
+    expect(bootstrap).not.toContain("os.write(9,");
+    // The nono supervisor keeps its own write end, so the launcher drains the pipe to the journal after the ONE line.
+    // Bash closes coproc descriptors in an asynchronous child, so the drain reads a plain duplicate, never the coproc fd.
+    expect(serve).not.toContain('cat 0<&"$V2R_HANDOFF_READ_FD"');
+    expect(serve).toContain('exec {V2R_DRAIN_FD}<&"$V2R_HANDOFF_READ_FD"');
+    // Codex r2: the drain closes the operation lock descriptor, so a stalled stderr can never hold the lock.
+    // The drain is the pinned interpreter running a FIXED literal, never `cat`: uutils cat 0.10.0 set O_NONBLOCK on the
+    // shared stderr description (measured: R4-B1 lost its backpressure), so the launcher's later writes could fail.
+    const drain = serve.indexOf('"$V2R_BOOTSTRAP_PYTHON_REAL" -I -S -B -c "$Q178_HANDOFF_DRAIN" 0<&"$V2R_DRAIN_FD" 1>&2 {V2R_LOCK_FD}>&- &');
+    expect(drain).toBeGreaterThan(readCall);
+    expect(serve).not.toMatch(/^cat 0<&/m);
+    const drainLiteral = source.slice(source.indexOf("Q178_HANDOFF_DRAIN='"), source.indexOf("V2R_DRAIN_PID=\"\" #"));
+    expect(drainLiteral).toContain("os.write(1, data)");
+    expect(drainLiteral).not.toMatch(/fcntl|set_blocking|O_NONBLOCK/);
+    // The drain is stopped once the server is reaped, and its PID never comes from the environment.
+    expect(source).toContain('V2R_DRAIN_PID="" # never inherited');
+    expect(serve.indexOf("V2R_DRAIN_PID=$!")).toBeGreaterThan(drain);
+    const reap = source.slice(source.indexOf("reap_server() {"), source.indexOf("stop_server() {"));
+    expect(reap).toContain('kill -TERM "$V2R_DRAIN_PID"');
     // B1: the descriptors are captured from the array, never re-read from it after the spawn.
     expect(serve).toContain('V2R_HANDOFF_READ_FD="${V2R_HANDOFF[0]:-}"');
     expect(serve).not.toContain('0<&"${V2R_HANDOFF[0]}"');
-    // S0e-b is OWNER evidence, never claimed here: the comment names the probe and disclaims it.
-    expect(serve).toContain("S0e-b (OWNER evidence, NOT claimed here)");
+    // S0e-b failed on the owner host (nono 0.74.0 passes only fds 0-2); the comment records it.
+    expect(source).toContain("S0e-b failed on the owner");
+  });
+
+  test("stdout handoff: output that reaches the pipe AFTER the frame is drained to the journal, and the run still publishes", () => {
+    // The nono supervisor keeps its own write end of the handoff pipe. Anything written there after the ONE frame must
+    // reach the launcher stderr (the journal) through the drain, never block the supervisor, and never change the result.
+    const f = fixture("serve-supervisor-late", { serveStubMode: "supervisor-late" });
+    const r = launch(f);
+    expectPublished(r);
+    expect(r.err).toContain("q178-test-supervisor-late");
+    expect(r.err).not.toContain("Bad file descriptor");
+    expect(r.out).not.toContain(STUB_PASSWORD);
+    expect(r.err).not.toContain(STUB_PASSWORD);
   });
 
   test("S2A-4c-2b: the serve path drives info -> create -> bind -> prompt and refuses at the 2b seam", () => {
@@ -13767,12 +13823,14 @@ describe("Z. S2A-4b-2b-3a prepare, admission and the commit boundary (sourced, u
     expect(text.match(/exec \{V2R_LOCK_FD\}>>/g) ?? []).toHaveLength(1); // ONE open, under open_reviewer_operation_lock
     expect(text).not.toMatch(/flock\s+(-u|--unlock)/); // no unlock anywhere
     expect(text).not.toMatch(/lock_fd\}<&-|V2R_LOCK_FD\}\s*<\&-/); // the trusted descriptor is never closed
-    // FIVE closes: the confined server's own copy on its way into nono, the wired completion terminal, and the three
-    // refusal-terminal outcomes (exit 6, recovered publication, ordinary refusal). Every one is after reap and before
-    // its own diagnostic write. No path unlocks the lock.
+    // SIX closes: the confined server's own copy on its way into nono, the stdout drain's copy (Codex r2: the drain never
+    // holds the lock), the wired completion terminal, and the three refusal-terminal outcomes (exit 6, recovered
+    // publication, ordinary refusal). Every terminal one is after reap and before its own diagnostic write. No path
+    // unlocks the lock.
     const closes = text.split("\n").filter((line) => line.includes("{V2R_LOCK_FD}>&-"));
-    expect(closes).toHaveLength(5);
+    expect(closes).toHaveLength(6);
     expect(closes.some((line) => line.includes("serve --hostname"))).toBe(true);
+    expect(closes.some((line) => line.includes('"$Q178_HANDOFF_DRAIN" 0<&"$V2R_DRAIN_FD"'))).toBe(true);
     const completeStart = text.indexOf("v2r_complete_warmup() {");
     const completeBody = text.slice(completeStart, text.indexOf("\n}\n", completeStart));
     expect(completeBody).toContain("exec {V2R_LOCK_FD}>&-");

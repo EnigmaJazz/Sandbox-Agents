@@ -970,17 +970,10 @@ def _main():
         if len(frame) > MAX:
             return refuse("oversize")
 
-    # The sender closes after its ONE line, so EOF must follow the terminator immediately. This read spends the SAME
-    # remaining budget: the frame and its EOF share ONE absolute deadline, never two.
-    byte = take(fd, end)
-    if byte is None:
-        return refuse("close")
-    if byte == "read-error":
-        return refuse("read-error")
-    if byte == b"\x00":
-        return refuse("nul")
-    if byte != b"":
-        return refuse("more-than-one-line")
+    # Handoff on stdout (owner decision 10/12/26, S0e-b failed on nono 0.74.0: nono passes only fds 0-2). The nono
+    # supervisor keeps its own copy of the pipe open for the serving lifetime, so no EOF follows the line. The reader
+    # takes exactly ONE framed line and reads nothing after it; the bootstrap drops its pipe end (dup2 of stderr onto
+    # stdout) before execve, so the serving process can never write a second frame here.
 
     if not frame.startswith(PREFIX):
         return refuse("frame")
@@ -3416,12 +3409,15 @@ try:
         raise ValueError("pool key")
     start_id = os.urandom(16).hex()
     password = q178_basic_password_v1(seed, start_id, manifest_sha256)
-    # S2A-4b-2a-2: the generation-credential handoff (plan r5 C1). The trusted launcher dups the write end of ONE
-    # anonymous pipe to fd 9 for this child; exactly one framed line goes there and the descriptor is CLOSED before
-    # execve, so the serving process inherits no handoff descriptor. fd 9 is REQUIRED: a closed or failing descriptor
-    # raises here and the hard exit below refuses with the fixed line (exit 6), which the launcher then propagates.
-    os.write(9, ("q178-handoff/v1 " + start_id + " " + manifest_sha256 + " " + password + "\n").encode("ascii"))
-    os.close(9)
+    # S2A-4b-2a-2: the generation-credential handoff (plan r5 C1), on STDOUT (owner decision 10/12/26: nono passes only
+    # fds 0-2, so the old fd 9 never arrived). Exactly one framed line goes to fd 1, which is the write end of the
+    # ONE anonymous pipe that the launcher reads. Then stderr is dup2-ed onto fd 1 BEFORE execve, so the serving process holds no
+    # handoff descriptor and its own stdout goes to the journal. A short or failing write raises here, and the hard exit
+    # below refuses with the fixed line (exit 6), which the launcher then propagates.
+    frame = ("q178-handoff/v1 " + start_id + " " + manifest_sha256 + " " + password + "\n").encode("ascii")
+    if os.write(1, frame) != len(frame):
+        raise ValueError("handoff write")
+    os.dup2(2, 1)
     env = dict(os.environb)
     env[b"OPENCODE_SERVER_PASSWORD"] = password.encode("ascii")
     env[b"POOL_PROXY_KEY"] = pool[:-1]
@@ -3468,11 +3464,11 @@ fi
 # refusal; exit 6 is preserved when the confined bootstrap itself refused (it closes the handoff pipe without a line
 # and exits 6, and that status is propagated instead of being folded into the warm-up failure).
 #
-# HANDOFF: ONE inherited anonymous pipe. The coproc's stdout is the write end; `exec 9>&1` dups it to the fixed fd 9
-# for the sandboxed child and `exec 1>&7` restores the server's own stdout (saved just below). The launcher holds only
-# the read end (fd 8), so closing fd 9 in the bootstrap is observable EOF — there is no parent-held write end to leak.
-# S0e-b (OWNER evidence, NOT claimed here): real nono passes fd 9 through and the serving process inherits none of it.
-# The harness proves only the fake-nono route; nothing here claims the owner probe.
+# HANDOFF: ONE anonymous pipe on the sandboxed child's STDOUT (owner decision 10/12/26). S0e-b failed on the owner
+# host: nono 0.74.0 passes only fds 0-2, so the earlier fd 9 route never reached the child. The coproc's stdout is the
+# write end; the bootstrap writes ONE framed line there and dup2s stderr onto fd 1 before execve, so the serving process
+# holds no handoff descriptor. The nono supervisor keeps its own copy of the write end, so no EOF follows the line: the
+# reader takes exactly one line, and the launcher then drains the pipe to the journal until nono exits.
 # S2A-4b-2b-1: the warm-up binding directory is installer-provisioned (0700, under control/) and validated by
 # `check_readiness_slot` above. The launcher never creates it: a missing one is an installer refusal, never a silent mkdir.
 v2r_wait_for_listen() { # host port deadlineAt -> 0 once a TCP connection is accepted
@@ -3519,6 +3515,9 @@ reap_server() {
     [[ "${V2R_WAITED:-}" == "$V2R_CHILD_PID" ]] && break
     (( V2R_SIGNALLED )) || break
   done
+  # The server is reaped, so nothing it wrote can still arrive. Stop the stdout drain: it must not keep the launcher's
+  # stderr open after the launcher exits (a writer that outlives the server would hold it until its own exit).
+  if [[ -n "${V2R_DRAIN_PID:-}" ]]; then kill -TERM "$V2R_DRAIN_PID" 2>/dev/null; V2R_DRAIN_PID=""; fi
   set -e
 }
 stop_server() { # stop and reap the sandboxed server under the lock, on EVERY outcome
@@ -3526,11 +3525,23 @@ stop_server() { # stop and reap the sandboxed server under the lock, on EVERY ou
   forward_signal TERM
   reap_server
 }
+# The stdout drain is a FIXED literal run by the pinned bootstrap interpreter. It copies bytes from fd 0 to fd 1 and never
+# changes a descriptor's flags: the drain's output is the launcher's OWN stderr description (shared with the journal), so
+# a copier that set O_NONBLOCK there would make the launcher's later diagnostics fail with EAGAIN instead of waiting.
+Q178_HANDOFF_DRAIN='import os, select
+while True:
+    data = os.read(0, 65536)
+    if not data:
+        break
+    while data:
+        try:
+            data = data[os.write(1, data):]
+        except BlockingIOError:
+            select.select([], [1], [])'
+V2R_DRAIN_PID="" # never inherited: reap_server signals only a drain this run started
 exec 7>&1
 # shellcheck disable=SC2046
 coproc V2R_HANDOFF {
-  exec 9>&1
-  exec 1>&7
   exec 7>&-
   exec "$NONO_BIN" run --profile "$PROFILE_FILE" -- env -i \
     PATH="$PATH" HOME="$V2R_XDG_CONFIG_HOME/home" \
@@ -3663,6 +3674,16 @@ if ! v2r_read_handoff "$V2R_BOOTSTRAP_PYTHON_REAL" 0 "$V2R_MANIFEST_SHA256" "$V2
     V2R_WARMUP_START V2R_WARMUP_MANIFEST V2R_WARMUP_PASSWORD 0<&"$V2R_HANDOFF_READ_FD"; then
   v2r_finish_warmup "the reviewer warm-up handoff failed: $V2R_HANDOFF_ERROR"
 fi
+# Stdout handoff: the nono supervisor still holds the pipe's write end. Copy anything that later arrives there to the
+# journal (stderr) until it closes, so nono never meets a broken pipe. The bootstrap no longer holds the pipe, so
+# nothing secret can arrive here. Bash closes a coproc's own descriptors in an asynchronous child before its redirections
+# run (measured: EBADF), so the read end is first duplicated onto a plain descriptor, and the drain reads that copy.
+# Then the launcher drops both of its own copies; the drain keeps the only remaining read end.
+exec {V2R_DRAIN_FD}<&"$V2R_HANDOFF_READ_FD" || v2r_finish_warmup "the reviewer warm-up handoff drain could not be set up"
+# The drain must never hold the operation lock: a stalled stderr would otherwise keep the lock after the launcher exits.
+"$V2R_BOOTSTRAP_PYTHON_REAL" -I -S -B -c "$Q178_HANDOFF_DRAIN" 0<&"$V2R_DRAIN_FD" 1>&2 {V2R_LOCK_FD}>&- &
+V2R_DRAIN_PID=$!
+exec {V2R_DRAIN_FD}<&- {V2R_HANDOFF_READ_FD}<&- || true
 if ! v2r_wait_for_listen "$V2R_HOSTNAME" "$V2R_PORT" "$((SECONDS + V2R_WARMUP_LISTEN_DEADLINE_SECONDS))"; then
   # The credential was accepted but never used on the wire: it is no longer needed from here on.
   v2r_finish_warmup "the reviewer warm-up failed: $V2R_WARMUP_ERROR"
