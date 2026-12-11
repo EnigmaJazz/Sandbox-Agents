@@ -893,9 +893,15 @@ const sha256Hex = (text: string): string => createHash("sha256").update(text, "u
 const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const keysExactly = (v: Record<string, unknown>, keys: readonly string[]): boolean =>
   Object.keys(v).length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
-const sameModel = (value: unknown, want: InvocationContext["model"]): boolean =>
-  plain(value) && keysExactly(value, want.variant === undefined ? ["id", "providerID"] : ["id", "providerID", "variant"])
-  && value.providerID === want.providerID && value.id === want.id && value.variant === want.variant;
+// OpenCode 2.5.1 reports variant "default" for a session created without one (measured 11/12/26). Owner decision B: when
+// the configured model has NO variant, an omitted key or exactly that label is absence; any other value still refuses.
+const RUNTIME_ABSENT_VARIANT_LABEL = "default";
+const sameModel = (value: unknown, want: InvocationContext["model"]): boolean => {
+  if (!plain(value) || value.providerID !== want.providerID || value.id !== want.id) return false;
+  if (want.variant !== undefined) return keysExactly(value, ["id", "providerID", "variant"]) && value.variant === want.variant;
+  return keysExactly(value, ["id", "providerID"])
+    || (keysExactly(value, ["id", "providerID", "variant"]) && value.variant === RUNTIME_ABSENT_VARIANT_LABEL);
+};
 const sameMetadata = (value: unknown, want: Record<string, string>): boolean =>
   plain(value) && keysExactly(value, METADATA_KEYS) && METADATA_KEYS.every((k) => value[k] === want[k]);
 const denyOnly = (value: unknown): boolean =>

@@ -488,7 +488,7 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
   // S2A-4c-2a: the bind double ECHOES the identity the launcher really sends, so the live rows prove the launcher's own
   // exact-value checks rather than the double's constants. The model line is the CONFIGURED binding (the `"high"`
   // overlay); the recorded `"medium"` value lives in the fixture document, never in this double.
-  const model = options.bindModel ?? `{"id":"minimax-m4","providerID":"opencode-go"}`;
+  const model = options.bindModel ?? `{"id":"minimax-m4","providerID":"opencode-go","variant":"default"}`;
   const location = join(home, ".local/share/opencode-v2-reviewer/location");
   const constants = [
     `STUB_START_ID = ${JSON.stringify(options.startID ?? STUB_START)}`,
@@ -1177,9 +1177,12 @@ describe("C. context hook binds the EVENT agent and effective model against the 
     const session = persisted({ agent: "asi-review-risk" });
     const ok = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4" } });
     expect((await guardFor(leaf, { config: synthetic, session }).context(ok)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
-    // ...and `default` is never substituted for an absent variant: it is a mismatch, not a wildcard.
+    // ...and the runtime label `default` (what OpenCode 2.5.1 reports for a variant-less session) reads as that absence.
     const defaulted = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4", variant: "default" } });
-    await expect(guardFor(leaf, { config: synthetic, session }).context(defaulted)).rejects.toThrow(/the effective model\/variant differs/);
+    expect((await guardFor(leaf, { config: synthetic, session }).context(defaulted)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
+    // It is NOT a wildcard: any other label against an absent binding is still a mismatch.
+    const other = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4", variant: "high" } });
+    await expect(guardFor(leaf, { config: synthetic, session }).context(other)).rejects.toThrow(/the effective model\/variant differs/);
   });
 
   test("C1-2: a null or wrong-type variant is refused, never read as absent", async () => {
@@ -8538,6 +8541,12 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     const nullConfigured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), variant: null, promptSha256: MANIFEST } };
     const { providerID: nullProvider, id: nullId } = measured(REVIEWER_AGENT);
     expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId }), nullConfigured)).toBe(true);
+    // The 2.5.1 runtime label "default" also matches a NULL expected variant; another label and the empty string do not.
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId, variant: "default" }), nullConfigured)).toBe(true);
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId, variant: "max" }), nullConfigured)).toBe(false);
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId, variant: "" }), nullConfigured)).toBe(false);
+    // "default" never matches a DECLARED variant.
+    expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId, variant: "default" }), configured)).toBe(false);
     // ...while an omitted variant does NOT match a nonempty expected one, and a nonempty one does not match null.
     expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, { providerID: nullProvider, id: nullId }), configured)).toBe(false);
     expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT)), nullConfigured)).toBe(false);
@@ -10050,7 +10059,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   const count = (requests: string[][], method: string, path: string) => requests.filter(([m, p]) => m === method && p === path).length;
 
   /** The recorded PRE-PROMPT bind body this fixture's own identities produce (S0e-w: ten keys, NO `parentID` key). */
-  const bindBody = (root: Root, model = `{"id":"minimax-m4","providerID":"opencode-go"}`, mutate?: (data: Record<string, unknown>) => void) => {
+  const bindBody = (root: Root, model = `{"id":"minimax-m4","providerID":"opencode-go","variant":"default"}`, mutate?: (data: Record<string, unknown>) => void) => {
     const data: Record<string, unknown> = {
       agent: "asi-review-risk",
       cost: 0,
@@ -10788,6 +10797,22 @@ server.serve_forever()
   // request key set, a binding state, or the exact refusal sentence naming that check), so a refusal for a different
   // reason cannot pass it.
 
+  test("decision B (11/12/26): the bind accepts an OMITTED variant key or the 2.5.1 label \"default\" for a variant-less binding, and nothing else", () => {
+    // Omitted-key control: the bind reports the model with NO variant key at all, as an earlier server did.
+    const omittedRoot = libraryRoot("b-omitted");
+    const omitted = scripted(omittedRoot, "b-omitted", answers(...wirePrefix(omittedRoot, undefined, bindBody(omittedRoot, `{"id":"minimax-m4","providerID":"opencode-go"}`))));
+    expectDriverSuccess(omitted);
+    // The measured 2.5.1 form (the fixture default): the bind reports variant "default".
+    const defaultedRoot = libraryRoot("b-default");
+    expectDriverSuccess(scripted(defaultedRoot, "b-default", answers(...wirePrefix(defaultedRoot))));
+    // A near-miss label is not the runtime label: it refuses at the bind and no prompt is sent.
+    const nearRoot = libraryRoot("b-near");
+    const near = scripted(nearRoot, "b-near", answers(...wirePrefix(nearRoot, undefined, bindBody(nearRoot, `{"id":"minimax-m4","providerID":"opencode-go","variant":"Default"}`))));
+    expect(near.rc).not.toBe("0");
+    expect(near.error).toBe("the warm-up session bind does not carry the recorded model");
+    expect(near.requests.some(([method, path]) => method === "POST" && path === `/api/session/${SESSION}/prompt`)).toBe(false);
+  });
+
   test("D1 (RED, method: base prefix — the base reads a top-level `id`, so `{\"data\":{\"id\":...}}` is \"no usable session ID\"): create positive at `data.id`, the bind GET follows, and the request carries no `parentID` key", () => {
     const root = libraryRoot("d1");
     const r = scripted(root, "d1", answers(...wirePrefix(root)));
@@ -10931,7 +10956,8 @@ server.serve_forever()
       ["a different agent", (data) => { data.agent = "asi-review-plan"; }, "the warm-up session bind reports a different agent"],
       ["a different provider", (data) => { data.model = { id: "minimax-m4", providerID: "anthropic" }; }, "the warm-up session bind reports a different model provider"],
       ["a different model id", (data) => { data.model = { id: "minimax-m3", providerID: "opencode-go" }; }, "the warm-up session bind reports a different model id"],
-      ["a PRESENT variant where the binding declares none", (data) => { data.model = { id: "minimax-m4", providerID: "opencode-go", variant: "high" }; }, "the warm-up session bind does not carry the recorded model"],
+      ["a PRESENT non-default variant where the binding declares none", (data) => { data.model = { id: "minimax-m4", providerID: "opencode-go", variant: "high" }; }, "the warm-up session bind does not carry the recorded model"],
+      ["an EMPTY variant where the binding declares none", (data) => { data.model = { id: "minimax-m4", providerID: "opencode-go", variant: "" }; }, "the warm-up session bind does not carry the recorded model"],
       ["a missing top-level key", (data) => { delete data.projectID; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
       ["an extra top-level key", (data) => { data.outcome = "failed"; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
       ["a location that is not an object", (data) => { data.location = "/home/owner/direct"; }, "the warm-up session bind reports a different location directory"],
