@@ -17,7 +17,7 @@ import {
   createFenceProof, createSettlement, latestByInvocation, readFence, recoverWithTermination, relayOwnerPaths, runInvocation, runSweep,
 } from "./reviewer-ownership.ts";
 import type {
-  FenceIO, FenceRecord, FenceState, InvocationApi, Lease, LeaseSeams, RecoverySeams, SessionApi, Slots,
+  FenceIO, FenceRecord, FenceState, InvocationApi, Lease, LeaseSeams, RecoverySeams, SessionApi, Slots, SweepStep,
 } from "./reviewer-ownership.ts";
 import { RELAY_DEADLINE_MS, RelayRefusal, createNodeTransportSpawn, startRelay } from "../../plugins/lib/reviewer-relay-core.ts";
 import type { Relay, TransportSpawn } from "../../plugins/lib/reviewer-relay-core.ts";
@@ -31,6 +31,8 @@ export const RELAY_HOME_ENV = "OPENCODE_V2_RELAY_HOME";
 export type AdmitReason =
   | "no_home" | "closing" | "lease" | "opening" | "attest" | "lease_changed" | "start_id_changed" | "sweep"
   | "slots" | "fence" | "retire" | "termination_latch" | "fence_not_clear" | "internal";
+/** Q178 S4-3f: a sweep step, or the fence read or lease proof that runs before it. */
+export type SweepBlockStep = SweepStep | "fence_read" | "lease";
 export type AdmitResult =
   | { ok: true; attested: Attested; mainGeneration: string }
   | { ok: false; code: Q178RefusalCode; reason: AdmitReason };
@@ -75,6 +77,8 @@ export interface ProductionDeps {
   setTimer?: (ms: number, fire: () => void) => () => void;
   /** Called with the fixed reason of each refusal (tests only). Never carries a path or id. */
   onRefuse?: (reason: AdmitReason) => void;
+  /** Q178 S4-3f: the fixed step that failed the startup sweep. Content-free; a hook never changes the decision. */
+  onSweepBlocked?: (step: SweepBlockStep) => void;
 }
 
 /** One in-flight invocation: S4-3a-2 fills the registry. `settled` resolves after the Go child has closed. */
@@ -222,23 +226,28 @@ class ProductionOwner {
     return this.sweep.promise;
   }
 
+  private sweepBlocked(step: SweepBlockStep): false {
+    try { this.deps.onSweepBlocked?.(step); } catch { /* a hook never changes the decision */ }
+    return false;
+  }
+
   private async runSweepOnce(attested: Attested, lease: Lease): Promise<boolean> {
     try {
       const paths = this.paths();
       const read = await readFence(paths.fence, this.deps.fenceIO, this.deps.expectedUid);
-      if (!read.ok) return false;
+      if (!read.ok) return this.sweepBlocked("fence_read");
       // Codex S4-3a-1 r2 B2: the LAST lease proof sits after the awaited fence read, with no await between it and
       // the sweep start, so a lease replaced during the fence read refuses before any sweep request or mutation.
-      if ((await lease.verify()) !== true) return false;
+      if ((await lease.verify()) !== true) return this.sweepBlocked("lease");
       const result = await runSweep({
         api: attested.api, location: this.deps.location, agents: this.deps.agents, currentGeneration: this.mainGeneration,
         liveInvocations: this.live(), fence: read.records, budgetMs: this.deps.sweepBudgetMs ?? STARTUP_SWEEP_BUDGET_MS,
         ...(this.deps.nowMs === undefined ? {} : { nowMs: this.deps.nowMs }),
         ...(this.deps.setTimer === undefined ? {} : { setTimer: this.deps.setTimer }),
       }, sessionCursorAnchor);
-      return result.ok;
+      return result.ok ? true : this.sweepBlocked(result.step);
     } catch {
-      return false;
+      return this.sweepBlocked("thrown");
     }
   }
 

@@ -23,7 +23,7 @@ import {
 import { createRelayV2Handlers, createOwnedRecords, installOwnedSubagent, type ReviewerDispatch } from "./lib/relay-v2.ts";
 import {
   acquireOwnerReference, createInvoker, RELAY_HOME_ENV,
-  type AdmitReason, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
+  type AdmitReason, type SweepBlockStep, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
 } from "./lib/reviewer-production.ts";
 import {
   ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
@@ -61,6 +61,13 @@ const CAUSE_TOKENS: Readonly<Record<ReviewerClientCause, true>> = Object.freeze(
   "authenticated-401": true, "authenticated-403": true, "version-mismatch": true, "redirect-refused": true,
   deadline: true, "stream-overflow": true, capability: true,
 });
+const SWEEP_TOKENS: Readonly<Record<SweepBlockStep, true>> = Object.freeze({
+  list: true, end: true, cursor: true, pages: true, duplicate: true, active: true, unexplained: true, recheck: true,
+  interrupt: true, running: true, remove: true, absent: true, budget: true, unstable: true, thrown: true, fence_read: true, lease: true,
+});
+export function sweepBlockedLine(step: unknown): string {
+  return `[reviewer-relay] owned sweep blocked at=${token(SWEEP_TOKENS, step)}`;
+}
 export type AttestStep = "override" | "anchor" | "roots" | "attestation" | "location" | "thrown";
 const ATTEST_STEPS: ReadonlySet<string> = new Set<AttestStep>(["override", "anchor", "roots", "attestation", "location", "thrown"]);
 const token = (table: Readonly<Record<string, true>>, value: unknown): string =>
@@ -212,6 +219,7 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
         // Q178 S4-3e: the admission check that refused, as one fixed token. Only the first reference's deps
         // reach the process-wide owner, and every reference passes this same hook.
         onRefuse: (reason) => { console.log(admitRefusalLine(reason)); },
+        onSweepBlocked: (step) => { console.log(sweepBlockedLine(step)); },
       });
       // The owner is process-wide: bind only repackages the shared attested value; it holds no accepted record.
       const bind = (attested: Attested): InvocationBinding | undefined => ({
