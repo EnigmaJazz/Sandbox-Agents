@@ -563,3 +563,449 @@ test("P18 (r2 N1): a retirement append that outlives the admission deadline comp
   expect(events.indexOf("append-closed")).toBeGreaterThan(-1);
   expect(events.indexOf("append-closed")).toBeLessThan(events.indexOf("lease-released"));
 });
+
+// ======================================================================================================
+// Q178 S4-3a-2 rows (opening plan r4 §0 B4/B5, §3.4, §4): the invocation runner, NOT wired. Fakes only.
+// ======================================================================================================
+import { realpathSync } from "node:fs";
+
+const clientMod = () => import("../../opencode/plugins-v2/lib/reviewer-server-client.ts");
+const coreMod = () => import("../../opencode/plugins/lib/reviewer-relay-core.ts");
+const WIRE = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/q178-s4-readback-wire-v1.json"), "utf8"));
+const AGENT = "asi-review-risk";
+const MODEL = { providerID: "q178stub", id: "stub-model", variant: "medium" };
+const HOST_PROMPT = "GENTLE_AI_REVIEW_PROVIDER_TASK host-authored task";
+const MATERIALISED = `GENTLE_AI_REVIEW_PROVIDER_MATERIALIZATION {"task_prompt":"x"}\nCANARY_PROMPT bytes é中  trailing  `;
+const REVIEW_TEXT = "q178 readback part-B";
+const msgCursor = (id: string) => Buffer.from(JSON.stringify({ id, order: "desc", direction: "next" })).toString("base64url");
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+/** One reviewer server that serves the sweep (empty list) and one scripted invocation per `create`. */
+async function invApi(opts: { text?: string; faults?: Record<string, (n: number) => unknown>; gateCreate?: Promise<unknown>; onWait?: () => void } = {}) {
+  const c = await clientMod();
+  const text = opts.text ?? MATERIALISED;
+  const records = (clone(WIRE.messagesOk.data) as Record<string, unknown>[]).map((r) => (r.type === "user" ? { ...r, text } : r));
+  const calls: string[] = [];
+  const counts: Record<string, number> = {};
+  const fault = (k: string) => { counts[k] = (counts[k] ?? 0) + 1; return opts.faults?.[k]?.(counts[k]); };
+  let session: Record<string, unknown> | null = null;
+  let running = false, ran = false, deleted = false;
+  const sid = "ses_" + "1".repeat(26);
+  const api = {
+    async listPage() { calls.push("list"); return { kind: "ok", value: { items: [], next: null, previous: null } }; },
+    async create(body: Record<string, unknown>) {
+      calls.push(`create:${JSON.stringify(body)}`);
+      if (opts.gateCreate) await opts.gateCreate;
+      const f = fault("create"); if (f !== undefined) return f;
+      deleted = false; ran = false; running = false;
+      session = { id: sid, agent: body.agent, model: body.model, title: body.title, metadata: body.metadata, location: body.location, permissions: body.permissions, time: { created: 1, updated: 1 } };
+      return { kind: "ok", value: c.parseSessionItem(session) };
+    },
+    async get(id: string) {
+      calls.push(`get:${id}`);
+      const f = fault("get"); if (f !== undefined) return f;
+      if (deleted || session === null) return { kind: "absent" };
+      return { kind: "ok", value: c.parseSessionItem(ran ? { ...session, outcome: "succeeded" } : session) };
+    },
+    async prompt(id: string, t: string) {
+      calls.push(`prompt:${id}:${t}`);
+      running = true;
+      const userID = records.find((r) => r.type === "user")?.id ?? WIRE.promptAck.body.data.id;
+      return { kind: "ok", value: c.parsePromptAck({ data: { ...clone(WIRE.promptAck.body.data), id: userID, sessionID: id, payload: { text: t } } }) };
+    },
+    async wait(id: string) { calls.push(`wait:${id}`); opts.onWait?.(); const f = fault("wait"); if (f !== undefined) return f; running = false; ran = true; return { kind: "ok", value: null }; },
+    async active() { calls.push("active"); return { kind: "ok", value: new Set(running ? [sid] : []) }; },
+    async interrupt(id: string) { calls.push(`interrupt:${id}`); running = false; return { kind: "ok", value: { interrupted: true } }; },
+    async remove(id: string) { calls.push(`remove:${id}`); const f = fault("remove"); if (f !== undefined) return f; deleted = true; return { kind: "ok", value: null }; },
+    async messages(_id: string, limit: number, cursor: string | null, _s?: AbortSignal, _max?: number) {
+      calls.push(`messages:${limit}`);
+      const start = cursor === null ? 0 : records.findIndex((r) => msgCursor(r.id as string) === cursor) + 1;
+      const slice = records.slice(start, start + limit);
+      const raw = slice.length === 0 ? { data: [], cursor: { previous: null, next: null } } : { data: slice, cursor: { previous: "p", next: msgCursor(slice[slice.length - 1]!.id as string) } };
+      const page = c.parseMessagePage(raw);
+      return page === undefined ? { kind: "failed" } : { kind: "ok", value: { ...page, bytes: JSON.stringify(raw).length } };
+    },
+  };
+  return { api, calls, creates: () => calls.filter((x) => x.startsWith("create:")).map((x) => JSON.parse(x.slice(7))), sid };
+}
+
+/** The Go transport child: sends the prompt frame on the start frame, a result on COMPLETE, then closes. */
+async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string | null }; closeGate?: Promise<unknown>; killGate?: Promise<unknown>; stderr?: string; resultOutput?: (o: string) => string; extraFrame?: boolean; noResult?: boolean; afterResult?: () => void; throwOnSpawn?: boolean; silent?: boolean } = {}) {
+  const core = await coreMod();
+  const spawns: Array<{ command: string; argv: readonly string[]; cwd: string; env: Record<string, string> }> = [];
+  const starts: Array<Record<string, unknown>> = [];
+  const completes: Array<Record<string, unknown>> = [];
+  const log = { kills: 0, closed: 0 };
+  const frame = (o: Record<string, unknown>) => Buffer.from(JSON.stringify({ schema: core.TRANSPORT_SCHEMA, ...o }) + "\n");
+  const spawn = (spec: (typeof spawns)[number], h: { stdout: (b: Buffer) => void; stderr: (b: Buffer) => void; error: (c: unknown) => void; close: (c: number | null, s: string | null) => void }) => {
+    if (opts.throwOnSpawn) throw new Error("CANARY_SPAWN_THROW /secret/path");
+    spawns.push(spec);
+    let done = false;
+    const close = (code: number | null, signal: string | null) => { if (done) return; done = true; log.closed += 1; h.close(code, signal); };
+    return {
+      write: (data: string) => {
+        starts.push(JSON.parse(data));
+        if (opts.silent) return; // never sends the prompt frame: only the core deadline ends it
+        queueMicrotask(() => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED })));
+      },
+      end: (data: string) => {
+        const f = JSON.parse(data); completes.push(f);
+        setTimeout(async () => {
+          if (opts.stderr) h.stderr(Buffer.from(opts.stderr));
+          if (opts.noResult) { if (opts.closeGate) await opts.closeGate; const e0 = opts.exit ?? { code: 0 }; close(e0.code, e0.signal ?? null); return; }
+          h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: (opts.resultOutput ?? ((o: string) => `GO:${o}`))(f.output as string) }));
+          if (opts.extraFrame) h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: "again" }));
+          opts.afterResult?.();
+          if (opts.closeGate) await opts.closeGate;
+          const e = opts.exit ?? { code: 0 };
+          close(e.code, e.signal ?? null);
+        }, 0);
+      },
+      kill: () => { log.kills += 1; setTimeout(async () => { if (opts.killGate) await opts.killGate; close(null, "SIGTERM"); }, 0); },
+    };
+  };
+  return { spawn: spawn as never, spawns, starts, completes, log };
+}
+
+async function invoker(over: { api?: Awaited<ReturnType<typeof invApi>>; spawn?: Awaited<ReturnType<typeof fakeSpawn>>; host?: Record<string, unknown>; slots?: unknown; agents?: unknown; readiness?: () => Promise<string>; deadlineMs?: number; inv?: Record<string, unknown> } = {}) {
+  const m = await own();
+  const p = await prod();
+  const h = mkHome();
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "q178-s43a2-cwd-")));
+  dirs.push(cwd);
+  const slots = (over.slots as ReturnType<typeof m.createSlots> | undefined) ?? m.createSlots(4);
+  const api = over.api ?? (await invApi());
+  const spawn = over.spawn ?? (await fakeSpawn());
+  const o = await open(h, { api: api.api, calls: [], store: new Map(), mutations: () => [] } as never, { live: () => slots.live() });
+  const seen = { permission: 0, rootDepth: 0, bind: 0, refusals: [] as string[] };
+  const invoker = p.createInvoker({
+    owner: o.ref, home: h.home, location: LOC_INV, slots, spawn: spawn.spawn, runtimeDirectory: "/usr/bin", env: {}, deadlineMs: over.deadlineMs,
+    host: { permission: async () => { seen.permission += 1; return true; }, rootDepth: async () => { seen.rootDepth += 1; return cwd; }, ...over.host },
+    bind: (att: { api: unknown }) => { seen.bind += 1; return { api: att.api as never, agents: (over.agents as never) ?? { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant } }, readiness: (over.readiness as never) ?? (async () => "ok") }; },
+    onRefuse: (r: string) => seen.refusals.push(r),
+    ...over.inv,
+  } as never);
+  const req = (n = 1, extra: Record<string, unknown> = {}) => ({ binding: { callerSessionID: "ses_caller", callID: `call_${n}`, agent: AGENT }, prompt: HOST_PROMPT, ...extra });
+  return { invoker, h, o, api, spawn, slots, seen, cwd, req };
+}
+const LOC_INV = "/fixture/location";
+
+test("P6: happy path sends the Go prompt bytes exactly; one create, prompt, readback, DELETE; fence retired; COMPLETE once; the result is Go's admitted value", async () => {
+  const x = await invoker();
+  const r = await x.invoker.invoke(x.req());
+  expect(r).toEqual({ ok: true, output: `GO:${REVIEW_TEXT}` });
+  // The Go child: fixed binary, fixed argv, host prompt in the start frame only, one COMPLETE with the exact bytes.
+  const core = await coreMod();
+  expect(x.spawn.spawns.length).toBe(1);
+  expect(x.spawn.spawns[0]!.command).toBe(core.TRANSPORT_BINARY);
+  expect([...x.spawn.spawns[0]!.argv]).toEqual([...core.TRANSPORT_ARGV]);
+  expect(x.spawn.starts[0]!.prompt).toBe(HOST_PROMPT);
+  expect(x.spawn.completes.length).toBe(1);
+  expect(x.spawn.completes[0]!.output).toBe(REVIEW_TEXT);
+  // The reviewer server: the materialised prompt byte for byte; one create, one prompt, one DELETE.
+  expect(x.api.calls.filter((c) => c === `prompt:${x.api.sid}:${MATERIALISED}`).length).toBe(1);
+  expect(x.api.calls.filter((c) => c.startsWith("create:")).length).toBe(1);
+  expect(x.api.calls.filter((c) => c.startsWith("remove:")).length).toBe(1);
+  expect(x.api.creates()[0].model).toEqual(MODEL); // from the attested record agents[agent]
+  const states = readRecords(x.h.fence).map((f: { state: string }) => f.state);
+  expect(states).toEqual(["creating", "created", "prompting", "prompted", "reading", "closed", "retired"]);
+  expect(readRecords(x.h.fence).every((f: { startID: string; mainGeneration: string }) => f.startID === START_A && f.mainGeneration === x.o.ref.mainGeneration)).toBe(true);
+  expect(x.slots.live().size).toBe(0);
+  // A second sequential call on the same fence appends (fence exists) and succeeds.
+  const again = await x.invoker.invoke(x.req(2));
+  expect(again.ok).toBe(true);
+  expect(readRecords(x.h.fence).length).toBe(14);
+  // Control (a new owner scenario): with variant null the key is omitted from the create body.
+  const y = await invoker({ agents: { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: null } } });
+  await y.invoker.invoke(y.req());
+  expect(Object.keys(y.api.creates()[0].model).sort()).toEqual(["id", "providerID"]);
+});
+
+test("P6b (B5): a child that exits nonzero after the result, or by signal, is a refusal with no output; control: status 0 returns it", async () => {
+  for (const exit of [{ code: 1 }, { code: null, signal: "SIGKILL" }]) {
+    const x = await invoker({ spawn: await fakeSpawn({ exit }) });
+    const r = await x.invoker.invoke(x.req());
+    expect(r).toEqual({ ok: false, code: "reviewer_unavailable", reason: "exit" });
+    expect(JSON.stringify(r).includes("GO:")).toBe(false);
+    expect(x.slots.live().size).toBe(0);
+  }
+  const ok = await invoker({ spawn: await fakeSpawn({ exit: { code: 0 } }) });
+  expect((await ok.invoker.invoke(ok.req())).ok).toBe(true);
+});
+
+test("P6c (B5): a delayed stdout EOF holds the slot until the child closes; control: the slot frees at closure", async () => {
+  let open!: () => void;
+  const closeGate = new Promise<void>((r) => { open = r; });
+  const x = await invoker({ spawn: await fakeSpawn({ closeGate }) });
+  let done = false;
+  const p = x.invoker.invoke(x.req()).then((r) => { done = true; return r; });
+  await new Promise((r) => setTimeout(r, 80));
+  expect(done).toBe(false);
+  expect(x.slots.live().size).toBe(1); // held: the child has not closed
+  open();
+  expect((await p).ok).toBe(true);
+  expect(x.slots.live().size).toBe(0);
+  // A REFUSAL (closure unproved: DELETE fails) kills the child; the slot stays held until the child has closed.
+  let openKill!: () => void;
+  const killGate = new Promise<void>((r) => { openKill = r; });
+  const y = await invoker({ api: await invApi({ faults: { remove: () => ({ kind: "failed" }) } }), spawn: await fakeSpawn({ killGate, closeGate: new Promise(() => {}) }) });
+  let refused = false;
+  const q = y.invoker.invoke(y.req()).then((r) => { refused = true; return r; });
+  await new Promise((r) => setTimeout(r, 120));
+  expect(y.spawn.log.kills).toBeGreaterThan(0);
+  expect(refused).toBe(false);
+  expect(y.slots.live().size).toBe(1);
+  openKill();
+  expect((await q).ok).toBe(false);
+  expect(y.spawn.log.closed).toBe(1);
+  expect(y.slots.live().size).toBe(0);
+});
+
+test("P6d (B5): a COMPLETE the relay refuses (extra frame) or an empty admitted result is a refusal; every refusal waits for closure before the slot frees", async () => {
+  const x = await invoker({ spawn: await fakeSpawn({ extraFrame: true }) });
+  const r = await x.invoker.invoke(x.req());
+  expect(r.ok).toBe(false);
+  expect(x.spawn.log.closed).toBe(1);
+  expect(x.slots.live().size).toBe(0);
+  const y = await invoker({ spawn: await fakeSpawn({ resultOutput: () => "" }) });
+  expect((await y.invoker.invoke(y.req())).ok).toBe(false);
+  // Control: a refusal before the child exists (no call id) never spawns.
+  const z = await invoker();
+  expect((await z.invoker.invoke({ binding: { callerSessionID: "s", agent: AGENT }, prompt: HOST_PROMPT })).ok).toBe(false);
+  expect(z.spawn.spawns.length).toBe(0);
+});
+
+test("P7: an unproved closure (withheld DELETE) leaves the fence unretired and the next admit refuses; control: abort after an acknowledged prompt with proved cleanup retires", async () => {
+  const x = await invoker({ api: await invApi({ faults: { remove: () => ({ kind: "failed" }) } }) });
+  const r = await x.invoker.invoke(x.req());
+  expect(r).toEqual({ ok: false, code: "cleanup_blocked", reason: "invocation" });
+  const states = readRecords(x.h.fence).map((f: { state: string }) => f.state);
+  expect(states).not.toContain("retired");
+  expect(states).not.toContain("closed");
+  expect(x.slots.live().size).toBe(0); // the slot is free, the FENCE blocks
+  const next = await x.invoker.invoke(x.req(2));
+  expect(next).toEqual({ ok: false, code: "cleanup_blocked", reason: "admit" });
+  expect(x.api.calls.filter((c) => c.startsWith("create:")).length).toBe(1); // the next call created nothing
+  // Control: abort during wait, DELETE succeeds: cleanup proved, record retired, the next call is admitted.
+  const ctl = new AbortController();
+  const api = await invApi({ onWait: () => ctl.abort() });
+  const y = await invoker({ api });
+  const aborted = await y.invoker.invoke(y.req(1, { signal: ctl.signal }));
+  expect(aborted.ok).toBe(false);
+  expect(readRecords(y.h.fence).map((f: { state: string }) => f.state)).toContain("retired");
+  expect((await y.invoker.invoke(y.req(2))).ok).toBe(true);
+});
+
+test("P8: the fifth concurrent call refuses reviewer_unavailable with no create and no spawn; control: four admit", async () => {
+  let release!: () => void;
+  const gateCreate = new Promise<void>((r) => { release = r; });
+  const api = await invApi({ gateCreate });
+  const x = await invoker({ api });
+  const aborts = [1, 2, 3, 4].map(() => new AbortController());
+  const four = aborts.map((a, i) => x.invoker.invoke(x.req(i + 1, { signal: a.signal })));
+  for (let i = 0; i < 200 && api.calls.filter((c) => c.startsWith("create:")).length < 4; i += 1) await new Promise((r) => setTimeout(r, 10));
+  expect(api.calls.filter((c) => c.startsWith("create:")).length).toBe(4); // control: four admitted
+  expect(x.spawn.spawns.length).toBe(4);
+  const fifth = await x.invoker.invoke(x.req(5));
+  expect(fifth).toEqual({ ok: false, code: "reviewer_unavailable", reason: "slots" });
+  expect(api.calls.filter((c) => c.startsWith("create:")).length).toBe(4);
+  expect(x.spawn.spawns.length).toBe(4);
+  aborts.forEach((a) => a.abort());
+  release();
+  await Promise.all(four);
+  expect(x.slots.live().size).toBe(0);
+});
+
+test("P9: no log line carries prompt, output, path or credential; control: the prompt canary reaches the fake server and a probe sees a planted canary", async () => {
+  const lines: string[] = [];
+  const keep = { log: console.log, error: console.error, warn: console.warn, info: console.info, debug: console.debug, out: process.stdout.write, err: process.stderr.write };
+  const grab = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  console.log = console.error = console.warn = console.info = console.debug = grab as never;
+  process.stdout.write = ((s: unknown) => { lines.push(String(s)); return true; }) as never;
+  process.stderr.write = ((s: unknown) => { lines.push(String(s)); return true; }) as never;
+  const results: unknown[] = [];
+  let eofRefusal: unknown;
+  let x!: Awaited<ReturnType<typeof invoker>>;
+  try {
+    x = await invoker({ spawn: await fakeSpawn({ stderr: "CANARY_STDERR /secret/path TOKEN=CANARY_CRED" }) });
+    results.push(await x.invoker.invoke(x.req()));
+    // Production error paths: nonzero exit with stderr canary, aborted, permission denied, unbound.
+    const bad = await invoker({ spawn: await fakeSpawn({ exit: { code: 2 }, stderr: "CANARY_STDERR /secret/path TOKEN=CANARY_CRED" }) });
+    results.push(await bad.invoker.invoke(bad.req()));
+    const denied = await invoker({ host: { permission: async () => { throw new Error("CANARY_THROWN /secret/path"); } } });
+    results.push(await denied.invoker.invoke(denied.req()));
+    results.push(await denied.invoker.invoke({ binding: {}, prompt: "CANARY_PROMPT" }));
+    // EOF with stderr and no result frame: a content-free refusal.
+    const eof = await invoker({ spawn: await fakeSpawn({ noResult: true, stderr: "Error: CANARY_STDERR /secret/path TOKEN=CANARY_CRED" }) });
+    const eofResult = await eof.invoker.invoke(eof.req());
+    results.push(eofResult);
+    eofRefusal = eofResult;
+  } finally {
+    Object.assign(console, { log: keep.log, error: keep.error, warn: keep.warn, info: keep.info, debug: keep.debug });
+    process.stdout.write = keep.out; process.stderr.write = keep.err;
+  }
+  const seen = lines.join("\n") + JSON.stringify(results.map((r) => (r as { ok: boolean }).ok ? { ok: true } : r));
+  for (const canary of ["CANARY_PROMPT", "host-authored task", "CANARY_STDERR", "CANARY_CRED", "CANARY_THROWN", "/secret/path", x.h.home, x.cwd, REVIEW_TEXT, "GO:"]) expect(seen.includes(canary)).toBe(false);
+  expect(eofRefusal).toEqual({ ok: false, code: "reviewer_unavailable", reason: "delivery" });
+  // Control: the prompt canary reached the fake server, and the probe does see a planted canary.
+  expect(x.api.calls.some((c) => c.includes("CANARY_PROMPT"))).toBe(true);
+  expect(`${seen}\nCANARY_PROMPT`.includes("CANARY_PROMPT")).toBe(true);
+});
+
+test("P13: a denied permission, a failed root/depth check or a missing host field refuses with no spawn, no HTTP and no slot taken; control: an allowed call proceeds", async () => {
+  const cases: Array<[string, Record<string, unknown>, Record<string, unknown> | undefined, string, string]> = [
+    ["denied", { permission: async () => false }, undefined, "permission", "permission_denied"],
+    ["permission throws", { permission: async () => { throw new Error("x"); } }, undefined, "permission", "permission_denied"],
+    ["root/depth fails", { rootDepth: async () => undefined }, undefined, "root_depth", "permission_denied"],
+    ["root/depth throws", { rootDepth: async () => { throw new Error("x"); } }, undefined, "root_depth", "permission_denied"],
+  ];
+  for (const [, host, , reason, code] of cases) {
+    const m = await own();
+    const slots = m.createSlots(1); // a taken slot would make the control below refuse
+    const x = await invoker({ host, slots });
+    expect(await x.invoker.invoke(x.req())).toEqual({ ok: false, code, reason });
+    expect(x.spawn.spawns.length).toBe(0);
+    expect(x.api.calls.length).toBe(0);
+    expect(x.slots.live().size).toBe(0);
+    expect(x.seen.bind).toBe(0);
+    expect(readFileExists(x.h.fence)).toBe(false);
+  }
+  // Missing call id (P20, Q7): refused before any seam runs; an `invocationID`-shaped field is no substitute.
+  const y = await invoker();
+  const noCall = await y.invoker.invoke({ binding: { callerSessionID: "s", agent: AGENT, invocationID: "a".repeat(32) } as never, prompt: HOST_PROMPT });
+  expect(noCall).toEqual({ ok: false, code: "local_reviewer_refused", reason: "binding" });
+  expect(y.seen.permission).toBe(0);
+  expect(y.spawn.spawns.length).toBe(0);
+  // Control: with the seams allowing, the same slot-limited setup proceeds to a spawn and a create.
+  const m = await own();
+  const z = await invoker({ slots: m.createSlots(1) });
+  expect((await z.invoker.invoke(z.req())).ok).toBe(true);
+  expect(z.seen.permission).toBe(1);
+  expect(z.spawn.spawns.length).toBe(1);
+});
+const readFileExists = (p: string) => existsSync(p);
+
+test("G2b: the invoker stays out of production; the transport contract constant matches", async () => {
+  const transport = readFileSync(join(ROOT, "opencode/plugins-v2/reviewer-relay-transport.ts"), "utf8");
+  expect(transport.includes("createInvoker")).toBe(false);
+  expect(transport.includes("reviewer-production")).toBe(false);
+  const p = await prod();
+  const m = /V2_RELAY_CONTRACT = "([^"]+)"/.exec(transport);
+  expect(m?.[1]).toBe(p.INVOKER_RELAY_CONTRACT);
+});
+
+// ---- Codex S4-3a-2 r1 fixes ----
+
+test("R1 (fence durability): a failed create refuses before any reviewer create, with no append fallback; an existing fence is trusted only after its directory fsync; control: an existing empty fence with a good directory fsync admits", async () => {
+  const { defaultFenceIO } = await own();
+  const dirSyncs = { n: 0 };
+  // The directory fsync opens with O_DIRECTORY (0o200000).
+  const failingIO = { open: async (path: string, flags: number, mode?: number) => { if ((flags & 0o200000) !== 0) throw new Error("fsync dir"); return defaultFenceIO.open(path, flags, mode); } };
+  const countingIO = { open: async (path: string, flags: number, mode?: number) => { if ((flags & 0o200000) !== 0) dirSyncs.n += 1; return defaultFenceIO.open(path, flags, mode); } };
+  const noCreate = (x: { api: { calls: string[] } }) => expect(x.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  // A: the create wrote the file but its directory fsync failed: refuse; the file it left is not trusted.
+  const a = await invoker({ inv: { fenceIO: failingIO } });
+  expect((await a.invoker.invoke(a.req())).ok).toBe(false);
+  noCreate(a);
+  expect(a.slots.live().size).toBe(0);
+  // B: a create that loses a race (the fence appeared after the existence check) refuses; it does not append.
+  let first = true;
+  const lstatPath = async (path: string) => { if (first) { first = false; throw Object.assign(new Error("x"), { code: "ENOENT" }); } return (await import("node:fs/promises")).lstat(path); };
+  const b = await invoker({ inv: { lstatPath } });
+  writeFileSync(b.h.fence, "", { mode: 0o600 });
+  expect((await b.invoker.invoke(b.req())).ok).toBe(false);
+  noCreate(b);
+  expect(readFileSync(b.h.fence, "utf8")).toBe("");
+  // C: an existing empty fence (left by an earlier failed create) whose directory fsync fails: refuse, no append.
+  const c = await invoker({ inv: { fenceIO: failingIO } });
+  writeFileSync(c.h.fence, "", { mode: 0o600 });
+  expect((await c.invoker.invoke(c.req())).ok).toBe(false);
+  noCreate(c);
+  expect(readFileSync(c.h.fence, "utf8")).toBe("");
+  // Control: the same empty fence with a good directory fsync: the append path fsyncs the directory, then admits.
+  const d = await invoker({ inv: { fenceIO: countingIO } });
+  writeFileSync(d.h.fence, "", { mode: 0o600 });
+  expect((await d.invoker.invoke(d.req())).ok).toBe(true);
+  expect(dirSyncs.n).toBeGreaterThan(0);
+  expect(readRecords(d.h.fence).length).toBe(7);
+});
+
+test("R2 (B2): slot reservation happens inside the owner admission mutex, after the previous admission finished; control: the first call completes", async () => {
+  const m = await own();
+  const slots = m.createSlots(4);
+  let releaseSweep!: () => void;
+  const gate = new Promise<void>((r) => { releaseSweep = r; });
+  const api = await invApi();
+  const origList = api.api.listPage;
+  api.api.listPage = (async () => { await gate; return origList(); }) as never; // the first admission stalls inside the sweep
+  const x = await invoker({ api, slots });
+  const a = x.invoker.invoke(x.req(1));
+  await new Promise((r) => setTimeout(r, 60));
+  expect(slots.live().size).toBe(1); // the first call reserved inside the mutex
+  const stop = new AbortController();
+  const b = x.invoker.invoke(x.req(2, { signal: stop.signal }));
+  await new Promise((r) => setTimeout(r, 60));
+  expect(slots.live().size).toBe(1); // the second call waits on the mutex: it has NOT reserved yet
+  stop.abort(); // so it refuses before any create once it is admitted
+  releaseSweep();
+  const [ra, rb] = await Promise.all([a, b]);
+  expect(ra.ok).toBe(true); // control: the first call completes
+  expect(rb).toEqual({ ok: false, code: "aborted", reason: "aborted" });
+  expect(x.api.calls.filter((c) => c.startsWith("create:")).length).toBe(1);
+  expect(slots.live().size).toBe(0);
+});
+
+test("R3 (deadline and cancel): a zero remaining deadline refuses before spawn; an abort or expiry after Go's result but before EOF refuses; control: a live call succeeds", async () => {
+  const pre = await invoker({ deadlineMs: 0 });
+  expect(await pre.invoker.invoke(pre.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  expect(pre.spawn.spawns.length).toBe(0);
+  expect(pre.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  expect(pre.slots.live().size).toBe(0);
+  // Abort after the result frame (the relay has already admitted it) but before the child closes.
+  const ctl = new AbortController();
+  const post = await invoker({ spawn: await fakeSpawn({ afterResult: () => ctl.abort() }) });
+  expect(await post.invoker.invoke(post.req(1, { signal: ctl.signal }))).toEqual({ ok: false, code: "aborted", reason: "aborted" });
+  // Expiry after the result frame.
+  let skew = 0;
+  const late = await invoker({ spawn: await fakeSpawn({ afterResult: () => { skew = 10_000_000; } }), inv: { nowMs: () => performance.now() + skew } });
+  expect(await late.invoker.invoke(late.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  // R3b: the deadline expires during core preflight (root realpath), after the runner's own check: no spawn.
+  let t = 0;
+  const pf = await invoker({ inv: { nowMs: () => t, realpath: (p: string) => { t += 10_000_000; return p; } } });
+  expect(await pf.invoker.invoke(pf.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  expect(pf.spawn.spawns.length).toBe(0);
+  noCreateR3(pf);
+  // R3c: the core relay deadline fires (Go never sends the prompt frame): the code is deadline, not reviewer_unavailable.
+  const silent = await invoker({ spawn: await fakeSpawn({ silent: true }), deadlineMs: 150 });
+  expect(await silent.invoker.invoke(silent.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  noCreateR3(silent);
+  expect(silent.slots.live().size).toBe(0);
+  // Control.
+  const ok = await invoker();
+  expect((await ok.invoker.invoke(ok.req())).ok).toBe(true);
+});
+const noCreateR3 = (x: { api: { calls: string[] } }) => expect(x.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+
+test("R4 (spawn throw): a synchronous spawn throw settles at once and frees the slot with a content-free refusal; control: a real child closes before release", async () => {
+  const x = await invoker({ spawn: await fakeSpawn({ throwOnSpawn: true }) });
+  const r = await Promise.race([x.invoker.invoke(x.req()), new Promise((res) => setTimeout(() => res("hung"), 1500))]);
+  expect(r).toEqual({ ok: false, code: "reviewer_unavailable", reason: "relay" });
+  expect(JSON.stringify(r).includes("CANARY")).toBe(false);
+  expect(x.slots.live().size).toBe(0);
+  expect(x.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  const ok = await invoker();
+  expect((await ok.invoker.invoke(ok.req())).ok).toBe(true);
+});
+
+test("R5 (codes): a root/depth failure is permission_denied; a missing host binding stays local_reviewer_refused", async () => {
+  const x = await invoker({ host: { rootDepth: async () => undefined } });
+  expect(await x.invoker.invoke(x.req())).toEqual({ ok: false, code: "permission_denied", reason: "root_depth" });
+  expect(await x.invoker.invoke({ binding: { callerSessionID: "s", agent: AGENT }, prompt: HOST_PROMPT })).toEqual({ ok: false, code: "local_reviewer_refused", reason: "binding" });
+  // R5b: the host seam passed, but the core root check rejects (the directory moved during admission): permission_denied.
+  const y = await invoker({ inv: { realpath: () => { throw new Error("ENOENT /moved/CANARY"); } } });
+  const r = await y.invoker.invoke(y.req());
+  expect(r).toEqual({ ok: false, code: "permission_denied", reason: "root_depth" });
+  expect(y.spawn.spawns.length).toBe(0);
+  expect(y.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  expect(y.slots.live().size).toBe(0);
+});

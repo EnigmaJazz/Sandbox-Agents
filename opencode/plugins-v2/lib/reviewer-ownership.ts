@@ -353,6 +353,16 @@ export function createFenceDurably(paths: { dir: string; fence: string }, first:
 }
 
 /**
+ * fsyncs the fence DIRECTORY, in the fence queue. An existing fence is trusted for an append only after this
+ * returns true: a file left by a failed or partial create has no proved durable directory entry until then.
+ */
+export function syncFenceDirectory(paths: { dir: string; fence: string }, io: FenceIO = defaultFenceIO): Promise<boolean> {
+  return serializeFence(paths.fence, async () => {
+    try { await syncDir(paths.dir, io); return true; } catch { return false; }
+  });
+}
+
+/**
  * Appends one validated record and fsyncs the file. Encoding happens before the open; the opened descriptor
  * must be the private fence (regular, owned, 0600, one link) before any byte is written.
  */
