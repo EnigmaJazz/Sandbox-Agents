@@ -20,7 +20,7 @@
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
 import { RELAY_AGENTS, RelayRefusal, localReviewerRefused, type ReviewerRelayHooks } from "../../plugins/lib/reviewer-relay-core.ts";
-import type { ClosedCode, DispatchDecision } from "./reviewer-ownership.ts";
+import { refusalMessage, type Q178RefusalCode } from "./reviewer-server-client.ts";
 
 export type RelayCore = Pick<
   ReviewerRelayHooks,
@@ -42,18 +42,6 @@ const isRelayAgent = (value: unknown): value is string => typeof value === "stri
  */
 const CLOSED_GATE_REASON = "the dedicated reviewer dispatch is closed until the ownership gate exists";
 const closedRefusal = () => localReviewerRefused(CLOSED_GATE_REASON);
-
-/**
- * Q178 S4: one fixed, content-free message per closed code. No path, agent name, session id or
- * upstream text may enter a refusal message.
- */
-const FIXED_REASON: Record<ClosedCode, string> = {
-  cleanup_blocked: "reviewer ownership or cleanup is not proved",
-  local_reviewer_refused: CLOSED_GATE_REASON,
-};
-// Emit the closed code itself so a caller can tell which latch fired; the reason stays fixed and
-// content-free. For `local_reviewer_refused` this is exactly `localReviewerRefused(CLOSED_GATE_REASON)`.
-const refusalFor = (code: ClosedCode) => new RelayRefusal(code, FIXED_REASON[code]);
 
 /**
  * Spec r9:424 — a reviewer Task must not supply its own caller session or override the reviewer's
@@ -92,12 +80,67 @@ export function hostCallerSessionID(ctx: any): string | undefined {
 }
 
 /**
- * Q178 S4: the ownership gate seam. `admit` reports whether the dedicated reviewer dispatch owns
- * one reviewer agent call. NO PRODUCTION INSTANCE ADMITS in this slice: `createOwnershipGate`
- * always refuses, and no caller field, environment variable or config key can supply one.
+ * Q178 S4-3b: the dedicated dispatch is the invoker, never an `admit` decision. `admit` was removed
+ * with the closing gate; only the invoker can open a reviewer call, and it does so inside the owner.
  */
+export interface ReviewerInvocationRequest {
+  agent: string;
+  callerSessionID: string;
+  callID: string;
+  prompt: string;
+  /** The host context for THIS call only. Never stored on a shared object. */
+  hostContext?: unknown;
+}
+export type ReviewerInvocationResult = { ok: true; output: string } | { ok: false; code: Q178RefusalCode };
 export interface ReviewerDispatch {
-  admit(request: { agent: string; sessionID?: string }): Promise<DispatchDecision>;
+  invoke(request: ReviewerInvocationRequest): Promise<ReviewerInvocationResult>;
+}
+
+/**
+ * The short-lived pending-call registry shared by the `before` hook and the owned executor. The host
+ * supplies the call id in the before event; no context field or `invocationID` can replace it. An
+ * ambiguous pair is dropped in full rather than paired arbitrarily.
+ */
+export interface PendingCall {
+  sessionID: string;
+  agent: string;
+  callID: string;
+  atMs: number;
+  /** Optional per-entry TTL supplied by the before hook when one is configured. */
+  ttlMs?: number;
+}
+export interface OwnedRecords {
+  add(key: string): void;
+  has(key: string): boolean;
+  rememberPending(entry: PendingCall): void;
+  consumePending(sessionID: string, agent: string, atMs: number, ttlMs?: number): string | undefined;
+}
+export const DEFAULT_PENDING_TTL_MS = 30_000;
+
+export function ownedKey(callerSessionID: string, callID: string, agent: string): string {
+  return `${callerSessionID}\u0000${callID}\u0000${agent}`;
+}
+
+export function createOwnedRecords(ttlMs: number = DEFAULT_PENDING_TTL_MS): OwnedRecords {
+  const owned = new Set<string>();
+  const pending: PendingCall[] = [];
+  return {
+    add: (key) => { owned.add(key); },
+    has: (key) => owned.has(key),
+    rememberPending: (entry) => { pending.push(entry); },
+    consumePending: (sessionID, agent, atMs, limitMs = ttlMs) => {
+      const matched: string[] = [];
+      const kept: PendingCall[] = [];
+      for (const entry of pending) {
+        if (atMs - entry.atMs > (entry.ttlMs ?? limitMs)) continue;
+        if (entry.sessionID === sessionID && entry.agent === agent) matched.push(entry.callID);
+        else kept.push(entry);
+      }
+      pending.length = 0;
+      pending.push(...kept);
+      return matched.length === 1 ? matched[0]! : undefined;
+    },
+  };
 }
 
 /**
@@ -106,15 +149,18 @@ export interface ReviewerDispatch {
  * check, the host-derived caller, then the asynchronous gate — and then still refuses, because the
  * owned invocation path is not present in this slice.
  */
-export function createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute, callerFromContext }: {
+export function createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute, owned, now, ttlMs }: {
   original: any;
   dispatch?: ReviewerDispatch;
   currentExecutor?: () => any;
   expectsExecute?: () => any;
-  /** Q178 S4: derives the caller from the host context. Defaults to `hostCallerSessionID`. */
-  callerFromContext?: (ctx: any) => string | undefined;
+  /** The shared owned/pending records. Absent means no pending call can be consumed. */
+  owned?: OwnedRecords;
+  now?: () => number;
+  ttlMs?: number;
 }): any {
-  const deriveCaller = callerFromContext ?? hostCallerSessionID;
+  const deriveCaller = hostCallerSessionID;
+  const currentMs = now ?? (() => Date.now());
   const execute = async (input: any, ...rest: any[]): Promise<any> => {
     if (isRelayAgent(input?.agent)) {
       // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
@@ -128,18 +174,20 @@ export function createOwnedSubagent({ original, dispatch, currentExecutor, expec
         throw closedRefusal();
       }
       // Spec r9:422 — derive the caller from the HOST execution context (the first extra positional
-      // argument), never from `input`. The exact host field is confirmed by the installed-host proof
-      // (spec r9:425); an unknown shape refuses rather than guesses.
+      // argument), never from `input`. An unknown shape refuses rather than guesses.
       const sessionID = deriveCaller(rest[0]);
       if (sessionID === undefined) throw closedRefusal();
-      // Latch 2 last, because it is asynchronous: the ownership gate must admit.
+      // Tier 2: the call id comes from the before event's pending registry, not from any context
+      // field. Zero or several live matches refuse; there is no `invocationID` substitute (Q7).
+      const callID = owned?.consumePending(sessionID, input.agent, currentMs(), ttlMs);
+      if (callID === undefined) throw closedRefusal();
       if (dispatch === undefined) throw closedRefusal();
-      const decision = await dispatch.admit({ agent: input.agent, sessionID });
-      if (!decision.ok) throw refusalFor(decision.code);
-      // THE GOVERNING RULE FOR THIS SLICE: no owned reviewer execution exists. The owned
-      // invocation (HTTP create, prompt, readback) is S4-1b-2, so a granted decision still
-      // refuses. A later slice replaces EXACTLY this throw.
-      throw closedRefusal();
+      const result = await dispatch.invoke({
+        agent: input.agent, callerSessionID: sessionID, callID, prompt: input.prompt, hostContext: rest[0],
+      });
+      if (!result.ok) throw new RelayRefusal(result.code, refusalMessage(result.code));
+      owned?.add(ownedKey(sessionID, callID, input.agent));
+      return result.output;
     }
     if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
       // A missing or failed `editor.get` must never select the built-in executor: with no original
@@ -170,7 +218,13 @@ export interface InstalledOwnedSubagent {
   installedExecute?: (...args: any[]) => Promise<any>;
 }
 
-export function installOwnedSubagent({ editor, dispatch }: { editor: any; dispatch?: ReviewerDispatch }): InstalledOwnedSubagent {
+export function installOwnedSubagent({ editor, dispatch, owned, now, ttlMs }: {
+  editor: any;
+  dispatch?: ReviewerDispatch;
+  owned?: OwnedRecords;
+  now?: () => number;
+  ttlMs?: number;
+}): InstalledOwnedSubagent {
   let original: any;
   try {
     original = editor?.get?.("subagent");
@@ -190,9 +244,9 @@ export function installOwnedSubagent({ editor, dispatch }: { editor: any; dispat
     }
   };
   const expectsExecute = () => box.execute;
-  const owned = createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute });
+  const ownedExec = createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute, owned, now, ttlMs });
   try {
-    editor.add(owned);
+    editor.add(ownedExec);
   } catch {
     return { installed: false, foundBy: null, reason: "editor.add threw" };
   }
@@ -202,24 +256,26 @@ export function installOwnedSubagent({ editor, dispatch }: { editor: any; dispat
   } catch {
     return { installed: false, foundBy: null, reason: 'the re-read of "subagent" threw' };
   }
-  if (replacement === null || typeof replacement !== "object" || replacement.execute !== owned.execute) {
+  if (replacement === null || typeof replacement !== "object" || replacement.execute !== ownedExec.execute) {
     return { installed: false, foundBy: null, reason: "the replacement is not the owned executor on re-read" };
   }
-  box.execute = owned.execute;
-  return { installed: true, foundBy: 'editor.get("subagent")', installedExecute: owned.execute };
+  box.execute = ownedExec.execute;
+  return { installed: true, foundBy: 'editor.get("subagent")', installedExecute: ownedExec.execute };
 }
 
 export interface RelayV2Options {
   /** How long a child's context hook waits for its session.created event before binding without the parent id. */
   childBindWaitMs?: number;
-  /**
-   * Q178 S4: the ownership gate the `before` hook must consult. Absent means the gate is closed.
-   */
+  /** Q178 S4-3b: the invoker. The before hook never consults it; only the owned executor does. */
   dispatch?: ReviewerDispatch;
   /** Q178 S4: reads the currently registered `subagent` executor on every check. */
   currentExecutor?: () => any;
   /** Q178 S4: the executor this plugin installed, or `undefined` until the install is verified. */
   expectsExecute?: () => any;
+  /** The owned/pending records shared with the owned executor. */
+  owned?: OwnedRecords;
+  now?: () => number;
+  pendingTtlMs?: number;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -238,7 +294,9 @@ function reviewerText(result: any): string | undefined {
 
 export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options = {}) {
   const waitMs = options.childBindWaitMs ?? 1000;
-  const { dispatch, currentExecutor, expectsExecute } = options;
+  const { dispatch, currentExecutor, expectsExecute, owned } = options;
+  const currentMs = options.now ?? (() => Date.now());
+  const pendingTtlMs = options.pendingTtlMs;
   const known = new Set<string>();
 
   async function created(sessionID: string, agent: unknown, parentID: unknown, title: unknown) {
@@ -256,11 +314,8 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       if (event.tool !== "subagent") return;
       const input = event.input;
       if (input === null || typeof input !== "object") return;
-      // Closed gate (Q178 S3b-1, latched in Q178 S4). A dedicated reviewer name takes this order:
-      // refused caller fields -> executor-identity latch -> host caller -> ownership gate -> closed
-      // refusal. No reviewer call reaches the core, a broker request, a permission assert, a spawn,
-      // a fetch or a file open. Only the throw stops the call: the host forwards a returned
-      // `Promise<void>` unchanged.
+      // Q178 S4-3b: the before hook LATCHES AND REMEMBERS ONLY. The executor holds the sole
+      // authoritative admission; no gate, permission, fetch, spawn or file open happens here.
       if (isRelayAgent(input.agent)) {
         // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
         // latch, any await and any `dispatch` call. Ignoring the field is not rejecting it.
@@ -274,13 +329,14 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
         // Spec r9:422 — the caller comes from the HOST event, never from tool input.
         const sessionID = typeof event.sessionID === "string" && event.sessionID.length > 0 ? event.sessionID : undefined;
         if (sessionID === undefined) throw closedRefusal();
-        // Latch 2 (asynchronous) LAST: the ownership gate must admit.
-        if (dispatch === undefined) throw closedRefusal();
-        const decision = await dispatch.admit({ agent: input.agent, sessionID });
-        if (!decision.ok) throw refusalFor(decision.code);
-        // THE GOVERNING RULE FOR THIS SLICE: the owned reviewer invocation (HTTP create, prompt,
-        // readback) is S4-1b-2, so a granted decision still refuses. A later slice replaces this.
-        throw closedRefusal();
+        // Tier 2: the host supplies the call id as `event.id`, ahead of the owned execute. An
+        // absent id refuses here; there is no context field or `invocationID` substitute (Q7).
+        if (typeof event.id !== "string" || event.id.length === 0) throw closedRefusal();
+        owned?.rememberPending({
+          sessionID, agent: input.agent, callID: event.id, atMs: currentMs(),
+          ...(pendingTtlMs === undefined ? {} : { ttlMs: pendingTtlMs }),
+        });
+        return;
       }
     },
 
@@ -288,6 +344,9 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       if (event.tool !== "subagent") return;
       const agent = event.input?.agent;
       if (!isRelayAgent(agent)) return;
+      // The owned executor already delivered and recorded this result: the host result must come
+      // back unchanged (P14). An unmatched reviewer completion still reaches core and fails closed.
+      if (owned?.has(ownedKey(event.sessionID, event.id, agent))) return;
       const args = { subagent_type: agent };
       const hookInput = { tool: "task", sessionID: event.sessionID, callID: event.id, args };
       if (event.status !== "completed") {

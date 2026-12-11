@@ -393,7 +393,8 @@ export function selectCanonicalSessionRoot(input: RootSelectionInput): string {
   }
   // Deliberately removed inequality guard: allowlisted server-root equality is permitted; allowlist validation and fail-closed lookup refusal replace it.
   const serverRoot = requireCanonicalAbsoluteRoot(input.serverRoot, input.realpath);
-  console.log(`[reviewer-relay] root check sessionRoot=${sessionRoot} serverRoot=${serverRoot}`);
+  // Q178 S4-3b: no path log. The owned reviewer path calls this selector, and no path may reach a log.
+  void serverRoot;
   return sessionRoot;
 }
 

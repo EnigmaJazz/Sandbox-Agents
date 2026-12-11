@@ -12,10 +12,25 @@
  *
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
 import { brokerSocketPath, createBrokerClient, type BrokerClient } from "../plugins/lib/broker-client.ts";
-import { createReviewerRelayHooks, type SessionLookupClient } from "../plugins/lib/reviewer-relay-core.ts";
-import { createRelayV2Handlers, installOwnedSubagent } from "./lib/relay-v2.ts";
-import { createOwnershipGate, UNAVAILABLE_SWEEP } from "./lib/reviewer-ownership.ts";
+import {
+  RELAY_AGENTS, createAllowlistedRootLoader, createReviewerRelayHooks, selectCanonicalSessionRoot,
+  type SessionLookupClient, type TransportSpawn,
+} from "../plugins/lib/reviewer-relay-core.ts";
+import { createRelayV2Handlers, createOwnedRecords, installOwnedSubagent, type ReviewerDispatch } from "./lib/relay-v2.ts";
+import {
+  acquireOwnerReference, createInvoker, RELAY_HOME_ENV,
+  type AttestOutcome, type Attested, type InvocationBinding, type Invoker, type OwnerReference,
+} from "./lib/reviewer-production.ts";
+import {
+  ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
+  readAttestation, recheckAttestation, reviewerTree,
+} from "./lib/reviewer-server-client.ts";
+import { readAnchorBytesAtUse, validateAnchorBytes } from "./lib/reviewer-server-client.ts";
+import { hostPermission, hostRootDirectory } from "./lib/reviewer-host.ts";
 
 /** The provider admits a 2.x OpenCode runtime only under this declaration (gentle-ai 4 managed V2 relay). */
 export const V2_RELAY_CONTRACT = "gentle-ai.opencode-relay/v2-staged";
@@ -33,6 +48,10 @@ function brokerClient(): Promise<BrokerClient> {
   return brokerClientPromise;
 }
 
+/** The one broker request function: shared by the core hooks and the owned root authorization. */
+const brokerRequest = async (operation: string, sessionID: string, payload?: unknown): Promise<unknown> =>
+  (await brokerClient()).request(operation, sessionID, payload);
+
 interface V2Context {
   location: { directory: string };
   session: {
@@ -46,10 +65,24 @@ interface V2Context {
   event: { subscribe(): AsyncIterable<{ type: string; data?: unknown }> };
 }
 
-export default {
+/**
+ * Production defaults only. Each seam replaces exactly one external boundary so the entry can be driven
+ * without module mocking; no default changes behaviour. `env` defaults to `process.env`.
+ */
+export interface TransportSeams {
+  brokerRequest?: (operation: string, sessionID: string, payload: unknown) => Promise<any>;
+  fetchImpl?: (url: string, init: any) => Promise<any>;
+  spawn?: TransportSpawn;
+  env?: Record<string, string | undefined>;
+}
+
+export function createReviewerRelayTransport(seams: TransportSeams = {}) {
+  const env = seams.env ?? process.env;
+  const request = seams.brokerRequest ?? brokerRequest;
+  return {
   id: "reviewer-relay-transport",
   async setup(ctx: V2Context) {
-    console.log(`[reviewer-relay] plugin loaded directory=${ctx.location.directory}`);
+    console.log("[reviewer-relay] plugin loaded; reason=setup");
     // The core reads a session's directory through a V1-shaped client; answer it from the V2 session record.
     const client: SessionLookupClient = {
       session: {
@@ -62,16 +95,108 @@ export default {
       relayContract: V2_RELAY_CONTRACT,
       // The launcher exports the directory holding the V2 `opencode`; the running binary's own directory has only opencode.exe.
       // The server's HOME is an overlay; the provider keeps review authority under the caller's real home.
-      ...(process.env.OPENCODE_V2_RELAY_HOME ? { home: process.env.OPENCODE_V2_RELAY_HOME } : {}),
-      ...(process.env.OPENCODE_V2_RUNTIME_BIN_DIR ? { runtimeDirectory: process.env.OPENCODE_V2_RUNTIME_BIN_DIR } : {}),
+      ...(env.OPENCODE_V2_RELAY_HOME ? { home: env.OPENCODE_V2_RELAY_HOME } : {}),
+      ...(env.OPENCODE_V2_RUNTIME_BIN_DIR ? { runtimeDirectory: env.OPENCODE_V2_RUNTIME_BIN_DIR } : {}),
       worktree: ctx.location.directory,
       // The boot workspace is the process cwd, which is stable for the process lifetime.
       serverRoot: process.cwd(),
-      brokerRequest: async (operation, sessionID, payload) => (await brokerClient()).request(operation, sessionID, payload),
+      brokerRequest: request,
     });
-    // Q178 S4: one ownership gate per plugin instance. Production supplies ONLY the frozen
-    // UNAVAILABLE_SWEEP ("the sweep could not be proved"), so `admit` never grants in this slice.
-    const gate = createOwnershipGate({ sweep: UNAVAILABLE_SWEEP });
+    // Q178 S4-3b: ONE composition per plugin instance. No fallback to process HOME: an absent
+    // relay home composes nothing, and the owned executor refuses before any permission, spawn or
+    // HTTP. Dispatch opens only when the owner admits inside `invoker.invoke`.
+    const home = env[RELAY_HOME_ENV];
+    const owned = createOwnedRecords();
+    let owner: OwnerReference | undefined;
+    let invoker: Invoker | undefined;
+    if (typeof home === "string" && home.length > 0) {
+      const tree = reviewerTree(home);
+      // The launcher serves V2R_LOCATION from V2R_ROOT, which OPENCODE_V2_REVIEWER_ROOT may override.
+      // This is the measured-anchor-location check: an override that disagrees with the home-derived
+      // reviewer tree root refuses before any anchor or record read, so location and anchor cannot diverge.
+      const override = env.OPENCODE_V2_REVIEWER_ROOT;
+      const launcherRoot = typeof override === "string" && override.length > 0
+        ? override : join(home, ".local/share/opencode-v2-reviewer");
+      const location = join(launcherRoot, "location");
+      const agents = new Set(RELAY_AGENTS);
+      // One fetch seam reaches both attestation (probe/info) and session HTTP; default stays the real pinned transport.
+      const clientSeams = makeSeams(
+        seams.fetchImpl === undefined ? {} : { fetch: seams.fetchImpl as never, fetchImpl: seams.fetchImpl as never },
+      );
+      const attest = async (): Promise<AttestOutcome> => {
+        try {
+          if (override !== undefined && launcherRoot !== tree.root) return { ok: false, cause: "capability" };
+          const anchor = readAnchorBytesAtUse(tree.anchorRoot, clientSeams);
+          if (!anchor.ok) return { ok: false, cause: anchor.cause };
+          const digest = createHash("sha256").update(anchor.value).digest("hex");
+          // Strict roots validation on the very bytes whose digest readAttestation checks; never a second read.
+          const parsedAnchor = validateAnchorBytes(anchor.value, digest, true);
+          if (!parsedAnchor.ok) return { ok: false, cause: "capability" };
+          const answer = await readAttestation(tree.anchorRoot, tree.root, digest, REVIEWER_ORIGIN, clientSeams);
+          if (!answer.ok) return { ok: false, cause: answer.cause }; // detail never crosses
+          const accepted = answer.value;
+          // The invocation location must be the one anchored by the measured bytes, not a derived guess.
+          if (accepted.anchor.roots.location !== location) return { ok: false, cause: "capability" };
+          const readiness = async (): Promise<"ok" | "mismatch" | "invalid"> => {
+            const again = recheckAttestation(accepted, tree.root, clientSeams);
+            return again.ok ? "ok" : again.cause === "record-changed" ? "mismatch" : "invalid";
+          };
+          return {
+            ok: true,
+            value: {
+              startID: accepted.startID,
+              api: createReviewerSessionHttp(accepted.authorization, clientSeams),
+              agents: accepted.record.agents,
+              readiness,
+            },
+          };
+        } catch {
+          return { ok: false, cause: "transport" };
+        }
+      };
+      // Re-read the record at sweep entry through the shared attested readiness; no instance state.
+      const currentStartID = async (attested: Attested): Promise<string | undefined> => {
+        const status = await attested.readiness(new AbortController().signal);
+        return status === "ok" ? attested.startID : undefined;
+      };
+      owner = await acquireOwnerReference({ home, attest, currentStartID, location, agents });
+      // The owner is process-wide: bind only repackages the shared attested value; it holds no accepted record.
+      const bind = (attested: Attested): InvocationBinding | undefined => ({
+        api: attested.api, agents: attested.agents, readiness: attested.readiness,
+      });
+      invoker = createInvoker({
+        owner, home, location, bind,
+        host: {
+          permission: (b, ctx) => hostPermission(ctx, b),
+          rootDepth: async (b, ctx) => {
+            try {
+              const root = await hostRootDirectory(ctx, b);
+              if (typeof root !== "string" || root.length === 0) return undefined;
+              const projectPaths = await createAllowlistedRootLoader(request)();
+              return selectCanonicalSessionRoot({
+                sessionDirectory: root,
+                projectPaths,
+                realpath: (path: string) => realpathSync.native(path) as string,
+                serverRoot: process.cwd(),
+              });
+            } catch {
+              return undefined;
+            }
+          },
+        },
+        ...(seams.spawn === undefined ? {} : { spawn: seams.spawn }),
+        ...(env.OPENCODE_V2_RUNTIME_BIN_DIR ? { runtimeDirectory: env.OPENCODE_V2_RUNTIME_BIN_DIR } : {}),
+      });
+    } else {
+      console.warn("[reviewer-relay] no relay home; reviewer dispatch stays closed");
+    }
+    const gate: ReviewerDispatch | undefined = invoker === undefined ? undefined : {
+      invoke: (request) => invoker!.invoke({
+        binding: { callerSessionID: request.callerSessionID, callID: request.callID, agent: request.agent },
+        prompt: request.prompt,
+        hostContext: request.hostContext,
+      }),
+    };
     // Latch 1 inputs. The install fills them only after its re-read confirms the owned executor,
     // so a hook can never latch onto a writer that raced the install.
     const latches: { currentExecutor?: () => any; expectsExecute?: () => any } = {};
@@ -79,29 +204,26 @@ export default {
       dispatch: gate,
       currentExecutor: () => latches.currentExecutor?.(),
       expectsExecute: () => latches.expectsExecute?.(),
+      owned,
     });
 
-    // Q178 S3b-1 / S4: the reviewer dispatch is CLOSED at the hook layer. The `before` hook takes
-    // the r5 latches and consults the gate, which never admits in this slice; the `context` hook
-    // stays an unconditional refusal. No reviewer Task reaches the relay core. Both registered
-    // hooks throw the typed `local_reviewer_refused` (or the gate's closed code) before any relay
-    // work; `handlers.context` returns `Promise<void>` and is forwarded unchanged, so the throw
-    // propagates here and stops the call.
+    // Q178 S4-3b: the `before` hook latches and remembers the pending call; it never admits. The
+    // `context` hook stays an unconditional refusal. Reviewer work reaches the core only through
+    // the owned executor, whose invoker admits via the owner. `handlers.context` is forwarded
+    // unchanged, so its throw propagates here and stops a direct reviewer context.
     await ctx.tool.hook("execute.before", (event) => handlers.before(event));
     await ctx.tool.hook("execute.after", (event) => handlers.after(event));
     await ctx.session.hook("context", (event) => handlers.context(event));
 
-    // Q178 S3b-2 / S4: replace the built-in `subagent` executor with the owned definition, so a
-    // reviewer name is refused before the built-in executor can run it locally. PP-1 is PROVEN:
-    // `editor.get` is the reader (`sandbox-tools.ts:64-66` is the same transform shape). The owned
-    // definition receives the gate, which never admits in this slice, and latch 1 binds to the
-    // verified owned executor only. A missing transform or a failed install throws nothing and
-    // registers nothing: the hooks still close the gate. The log names only the outcome fields —
-    // never a path, prompt or credential.
+    // Q178 S4-3b: replace the built-in `subagent` executor with the owned definition, so a reviewer
+    // name is refused before the built-in executor can run it locally. PP-1 is PROVEN: `editor.get`
+    // is the reader (`sandbox-tools.ts:64-66` is the same transform shape). Latch 1 binds only to
+    // the verified owned executor. A missing transform or a failed install throws nothing and
+    // registers nothing: the hooks still refuse. The log names only fixed outcome fields.
     if (typeof ctx.tool.transform === "function") {
       try {
         await ctx.tool.transform((editor) => {
-          const outcome = installOwnedSubagent({ editor, dispatch: gate });
+          const outcome = installOwnedSubagent({ editor, dispatch: gate, owned });
           if (outcome.installed && typeof outcome.installedExecute === "function") {
             const installedExecute = outcome.installedExecute;
             latches.expectsExecute = () => installedExecute;
@@ -133,14 +255,18 @@ export default {
           if (stopped) break;
           if (event.type === "session.created" || event.type === "session.deleted") await handlers.event(event as any);
         }
-      } catch (error) {
-        console.warn(`[reviewer-relay] event stream ended: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        console.warn("[reviewer-relay] event stream ended; reason=stream");
       }
     })();
 
     return async () => {
       stopped = true;
+      await owner?.dispose();
       await handlers.dispose();
     };
   },
-};
+  };
+}
+
+export default createReviewerRelayTransport();

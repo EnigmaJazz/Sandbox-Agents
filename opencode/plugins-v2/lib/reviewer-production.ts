@@ -35,8 +35,16 @@ export type AdmitResult =
   | { ok: true; attested: Attested; mainGeneration: string }
   | { ok: false; code: Q178RefusalCode; reason: AdmitReason };
 
-/** The listener as attested by the injected seam: its generation and a session API bound to it. */
-export interface Attested { readonly startID: string; readonly api: SessionApi; }
+/**
+ * The one process-wide attested value. It carries everything `bind` needs, so every plugin instance binds from
+ * the FIRST reference's attestation instead of keeping its own accepted record (which may never have attested).
+ */
+export interface Attested {
+  readonly startID: string;
+  readonly api: InvocationApi;
+  readonly agents: InvocationBinding["agents"];
+  readonly readiness: InvocationBinding["readiness"];
+}
 export type AttestOutcome = { ok: true; value: Attested } | { ok: false; cause: ReviewerClientCause };
 
 export interface OpeningStat { key: string; regular: boolean; }
@@ -352,9 +360,9 @@ export interface HostBinding { callerSessionID: string; callID: string; agent: s
 /** The host seams. Their real wiring (permission ask, parent chain) is proved on the pin by S4-3b. */
 export interface HostSeams {
   /** The original `subagent` permission ask from the host execute context. Only `true` allows. */
-  permission(binding: HostBinding): Promise<boolean>;
+  permission(binding: HostBinding, hostContext?: unknown): Promise<boolean>;
   /** Root and depth check from the host session parent chain: the canonical root directory, or undefined to refuse. */
-  rootDepth(binding: HostBinding): Promise<string | undefined>;
+  rootDepth(binding: HostBinding, hostContext?: unknown): Promise<string | undefined>;
 }
 /** What the attested listener supplies for one invocation: the HTTP API, the readiness `agents` map and its re-check. */
 export interface InvocationBinding {
@@ -400,6 +408,8 @@ export interface InvokeRequest {
   binding: { callerSessionID?: unknown; callID?: unknown; agent?: unknown };
   /** The host-authored Task prompt (the start frame). The materialised prompt comes back from Go. */
   prompt: string;
+  /** The context of THIS call, passed to both host seams. Never stored on a shared object. */
+  hostContext?: unknown;
   signal?: AbortSignal;
 }
 export interface Invoker { invoke(request: InvokeRequest): Promise<InvokeResult>; }
@@ -424,10 +434,10 @@ export function createInvoker(deps: InvokerDeps): Invoker {
     const home = rawHome;
     // Step 2: the host permission, then root and depth. No slot, no spawn, no HTTP before both pass.
     let permitted = false;
-    try { permitted = (await deps.host.permission(binding)) === true; } catch { permitted = false; }
+    try { permitted = (await deps.host.permission(binding, request.hostContext)) === true; } catch { permitted = false; }
     if (!permitted) return deny("permission", "permission_denied");
     let cwd: string | undefined;
-    try { cwd = await deps.host.rootDepth(binding); } catch { cwd = undefined; }
+    try { cwd = await deps.host.rootDepth(binding, request.hostContext); } catch { cwd = undefined; }
     if (!nonEmpty(cwd)) return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
     // Step 3: reserve, INSIDE the owner's admission mutex (B2). The deadline is fixed at the reservation and never reset.
     // The fifth live call refuses before any create or spawn.
