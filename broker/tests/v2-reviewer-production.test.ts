@@ -1419,6 +1419,18 @@ async function entrySpawn() {
   return { spawn: spawn as any, spawns };
 }
 
+/** Host-faithful V2 tool.transform editor: get/add/update each wrap `execute` in a NEW function. */
+function hostFacade(initial: any) {
+  const store = new Map<string, any>([["subagent", initial]]);
+  const wrap = (fn: any) => (...args: any[]) => fn(...args);
+  return {
+    get: (key: string) => { const d = store.get(key); return d ? { ...d, execute: wrap(d.execute) } : undefined; },
+    add: (d: any) => { store.set(d?.name ?? d?.id ?? "subagent", { ...d, execute: wrap(d.execute) }); },
+    update: (key: string, fn: (d: any) => void) => { const l = store.get(key); if (!l) return; const f = l.execute; const m = wrap(f); const T = { ...l, execute: m }; fn(T); Object.assign(l, T, { execute: T.execute === m ? f : wrap(T.execute) }); },
+    raw: (key: string) => store.get(key),
+  };
+}
+
 /** Drive the real entry: host context, broker policy, HTTP and Go child supplied only through seams. */
 async function driveEntry(opts: { home: string; location: string; version: string; failInfo?: boolean }) {
   const transport = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
@@ -1451,13 +1463,13 @@ async function driveEntry(opts: { home: string; location: string; version: strin
     env,
   });
   const dispose = await instance.setup(ctx);
-  const editor = {
-    get: (key: string) => key === "subagent" ? definition : undefined,
-    add: (d: any) => { definition = d; },
-  };
+  // The real host facade wraps `execute` on add and on get; a by-reference fake would hide the
+  // hazard the installed executor has to survive.
+  const editor = hostFacade(definition);
   await transform(editor);
   return {
-    before: (event: any) => hooks["execute.before"](event),
+    // The host resolves the subagent definition before `before` and passes it as `info`.
+    before: (event: any) => hooks["execute.before"]({ ...event, info: editor.get("subagent") }),
     after: (event: any) => hooks["execute.after"](event),
     execute: () => editor.get("subagent").execute(
       { agent: AGENT, prompt: HOST_PROMPT },

@@ -14,7 +14,7 @@ import { expect, test } from "bun:test";
 import { constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { REFUSAL_ENVELOPE_CODE } from "../../opencode/plugins/lib/reviewer-relay-core.ts";
+import { refusalMessage } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const FRAGMENT = join(ROOT, "opencode/plugins-v2/config-fragments/sandbox-permissions.jsonc");
@@ -43,6 +43,17 @@ function fakeOriginal(result: any = { content: "ok" }) {
   const calls: any[] = [];
   return { id: "subagent", description: "built-in", input: { type: "object" }, options: { background: true }, calls, async execute(input: any, ...rest: any[]) { calls.push({ input, rest }); return result; } };
 }
+/** Host-faithful facade: get/add/update each wrap `execute` in a NEW function; spread keeps symbol keys. */
+function hostFacade(initial: any) {
+  const store = new Map<string, any>([["subagent", initial]]);
+  const wrap = (fn: any) => (...args: any[]) => fn(...args);
+  return {
+    get: (name: string) => { const d = store.get(name); return d ? { ...d, execute: wrap(d.execute) } : undefined; },
+    add: (def: any) => { store.set(def?.name ?? def?.id ?? "subagent", { ...def, execute: wrap(def.execute) }); },
+    update: (name: string, fn: (d: any) => void) => { const l = store.get(name); if (!l) return; const f = l.execute; const m = wrap(f); const T = { ...l, execute: m }; fn(T); Object.assign(l, T, { execute: T.execute === m ? f : wrap(T.execute) }); },
+    raw: (name: string) => store.get(name),
+  };
+}
 const gateWith = (decision: { ok: boolean; code?: string; output?: string }, spy?: { count: number }) => ({
   async invoke(_r: any) {
     if (spy) spy.count += 1;
@@ -55,9 +66,15 @@ const NOW = () => 1000;
 const prime = (owned: any, agent = "asi-review-risk", sessionID = "ses_caller", callID = "c-1", atMs = 1000) => {
   owned.rememberPending({ sessionID, agent, callID, atMs });
 };
-const SAME = async () => {};
 const codeOf = async (run: Promise<unknown>) => { try { await run; } catch (cause) { return String((cause as { code?: unknown }).code ?? ""); } return "resolved"; };
 const fakeCore = () => ({ dispose: () => {}, event: async () => {}, "tool.execute.before": async () => {}, "tool.execute.after": async () => {}, "experimental.chat.system.transform": async () => {}, "experimental.chat.messages.transform": async () => {} });
+/** A marker-carrying resolved definition: the shape the host passes as `info` to `before`. */
+const ownedInfo = async () => {
+  const { installOwnedSubagent } = await loadRelay();
+  const facade = hostFacade(fakeOriginal());
+  installOwnedSubagent({ editor: facade, now: NOW });
+  return facade.get("subagent");
+};
 
 test("B1a RED: the fragment denies the relay-owner directory in both forms, and a sibling path is not matched", () => {
   const read = fragment().permission.read;
@@ -105,7 +122,7 @@ test("G1: a gate that refuses cleanup_blocked refuses all six names with zero or
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const original = fakeOriginal();
-  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }), isOwned: () => true, owned: records, now: NOW });
   for (const agent of SIX) {
     prime(records, agent);
     expect({ agent, code: await codeOf(owned.execute({ agent }, { sessionID: "ses_caller" })) }).toEqual({ agent, code: "cleanup_blocked" });
@@ -120,32 +137,30 @@ test("G1n: an unbound caller request is refused before the gate; a bound one rea
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), isOwned: () => true, owned: records, now: NOW });
   expect({ code: await codeOf(owned.execute({ agent: "asi-review-risk" })), admitted: spy.count }).toEqual({ code: "local_reviewer_refused", admitted: 0 });
   prime(records);
   expect({ code: await codeOf(owned.execute({ agent: "asi-review-risk" }, { sessionID: "ses_caller" })), admitted: spy.count }).toEqual({ code: "cleanup_blocked", admitted: 1 });
 });
 
-test("G1v: a latch-1 failure refuses before the gate; identical references reach invoke", async () => {
+test("G1v: a missing or false ownership check refuses before the gate; a stamped definition reaches invoke", async () => {
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
-  const other = async () => {};
   const cases = [
-    { label: "no expectsExecute", currentExecutor: () => SAME, expectsExecute: undefined },
-    { label: "no currentExecutor", currentExecutor: undefined, expectsExecute: () => SAME },
-    { label: "different references", currentExecutor: () => other, expectsExecute: () => SAME },
+    { label: "no isOwned", isOwned: undefined },
+    { label: "isOwned false", isOwned: () => false },
   ];
   for (const item of cases) {
     const spy = { count: 0 };
     const original = fakeOriginal();
-    const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), currentExecutor: item.currentExecutor, expectsExecute: item.expectsExecute });
+    const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), isOwned: item.isOwned });
     expect({ label: item.label, code: await codeOf(owned.execute({ agent: "asi-review-risk" }, { sessionID: "ses_caller" })), admitted: spy.count, calls: original.calls.length })
       .toEqual({ label: item.label, code: "local_reviewer_refused", admitted: 0, calls: 0 });
   }
-  // Control: identical references pass latch 1 and reach invoke, which supplies the closed code.
+  // Control: a true ownership check passes latch 1 and reaches invoke, which supplies the closed code.
   const records = createOwnedRecords();
   const spy = { count: 0 };
   const original = fakeOriginal();
-  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), isOwned: () => true, owned: records, now: NOW });
   prime(records);
   expect({ code: await codeOf(owned.execute({ agent: "asi-review-risk" }, { sessionID: "ses_caller" })), admitted: spy.count, calls: original.calls.length })
     .toEqual({ code: "cleanup_blocked", admitted: 1, calls: 0 });
@@ -156,21 +171,24 @@ test("G1i: a second writer is never adopted, and a reviewer context still refuse
   const records = createOwnedRecords();
   const spy = { count: 0 };
   const dispatch = gateWith({ ok: false, code: "cleanup_blocked" }, spy);
-  let current: any = fakeOriginal();
-  const editor = { get: (name: string) => (name === "subagent" ? current : undefined), add: (def: any) => { current = def; } };
+  const editor = hostFacade(fakeOriginal());
   const outcome = installOwnedSubagent({ editor, dispatch, owned: records, now: NOW });
   expect({ installed: outcome.installed, foundBy: outcome.foundBy }).toEqual({ installed: true, foundBy: 'editor.get("subagent")' });
-  const installed = current;
+  const installed = editor.raw("subagent");
   prime(records);
   expect({ code: await codeOf(installed.execute({ agent: "asi-review-risk" }, { sessionID: "ses_caller" })), admitted: spy.count }).toEqual({ code: "cleanup_blocked", admitted: 1 });
-  // Same description/input/options; only reference identity distinguishes the foreign definition.
-  const foreign = { ...installed, execute: async () => ({ content: "foreign" }) };
+  // Same description/input/options; only the enumerable marker distinguishes the foreign definition.
+  // No spread: a spread would copy the marker onto the foreign definition.
+  const foreign = {
+    id: installed.id, description: installed.description, input: installed.input,
+    options: installed.options, output: installed.output, execute: async () => ({ content: "foreign" }),
+  };
   expect([foreign.description, foreign.input, foreign.options]).toEqual([installed.description, installed.input, installed.options]);
   editor.add(foreign);
   const before = spy.count;
   expect({ code: await codeOf(installed.execute({ agent: "asi-review-risk" }, { sessionID: "ses_caller" })), admitted: spy.count - before }).toEqual({ code: "local_reviewer_refused", admitted: 0 });
   // r5: a reviewer-agent context event still refuses with every latch satisfiable.
-  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, currentExecutor: () => installed.execute, expectsExecute: () => installed.execute, owned: records, now: NOW });
+  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, isOwned: () => outcome.isOwned?.() === true, owned: records, now: NOW });
   expect(await codeOf(handlers.context({ sessionID: "ses_child", agent: "asi-review-risk", system: [], messages: [] }))).toBe("local_reviewer_refused");
 });
 
@@ -234,15 +252,15 @@ test("R5: the before hook only latches; the owned executor alone invokes", async
   const records = createOwnedRecords();
   const spy = { count: 0 };
   const dispatch = gateWith({ ok: true, output: "reviewer output" }, spy);
-  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
-  const event = (agent: string, extra: Record<string, unknown> = {}) => ({ tool: "subagent", id: `c-${agent}`, sessionID: "ses_caller", input: { agent, description: "d", prompt: "x", ...extra } });
+  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch, isOwned: () => true, owned: records, now: NOW });
+  const event = (agent: string, extra: Record<string, unknown> = {}, info?: any) => ({ tool: "subagent", id: `c-${agent}`, sessionID: "ses_caller", info, input: { agent, description: "d", prompt: "x", ...extra } });
   // The before hook latches and registers a pending call; it performs no admission.
-  expect({ result: await handlers.before(event("asi-review-risk")), invoked: spy.count }).toEqual({ result: undefined, invoked: 0 });
+  expect({ result: await handlers.before(event("asi-review-risk", {}, await ownedInfo())), invoked: spy.count }).toEqual({ result: undefined, invoked: 0 });
   // Control: a caller-supplied field still refuses before either.
   expect({ code: await codeOf(handlers.before(event("asi-review-risk", { sessionID: "ses_tool" }))), invoked: spy.count })
     .toEqual({ code: "local_reviewer_refused", invoked: 0 });
   const original = fakeOriginal();
-  const owned = createOwnedSubagent({ original, dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original, dispatch, isOwned: () => true, owned: records, now: NOW });
   expect({ output: await owned.execute({ agent: "asi-review-risk", description: "d", prompt: "x" }, { sessionID: "ses_caller" }), invoked: spy.count })
     .toEqual({ output: "reviewer output", invoked: 1 });
 });
@@ -275,8 +293,7 @@ for (const field of REFUSED_FIELDS) {
     const owned = createOwnedSubagent({
       original,
       dispatch: gateWith({ ok: true }, spy),
-      currentExecutor: () => { executorLatch += 1; return SAME; },
-      expectsExecute: () => { executorLatch += 1; return SAME; },
+      isOwned: () => { executorLatch += 1; return true; },
     });
     const executorInput = { agent: "asi-review-risk", description: "d", prompt: "x", [field]: value };
     expect({
@@ -289,8 +306,7 @@ for (const field of REFUSED_FIELDS) {
     const beforeSpy = { count: 0 };
     const handlers = createRelayV2Handlers(fakeCore() as any, {
       dispatch: gateWith({ ok: true }, beforeSpy),
-      currentExecutor: () => { beforeLatch += 1; return SAME; },
-      expectsExecute: () => { beforeLatch += 1; return SAME; },
+      isOwned: () => { beforeLatch += 1; return true; },
     });
     const event = { tool: "subagent", id: `c-${field}`, sessionID: "ses_host", input: executorInput };
     expect({
@@ -305,15 +321,15 @@ test("G4 CONTROL: with no refused field the call reaches invoke and takes its co
   const { createOwnedSubagent, createRelayV2Handlers, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, spy), isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   prime(records);
   expect({ site: "executor", code: await codeOf(owned.execute(input, { sessionID: "ses_caller" })), admitted: spy.count })
     .toEqual({ site: "executor", code: "cleanup_blocked", admitted: 1 });
 
   const beforeSpy = { count: 0 };
-  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, beforeSpy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
-  expect({ site: "before", result: await handlers.before({ tool: "subagent", id: "c0", sessionID: "ses_caller", input }), admitted: beforeSpy.count })
+  const handlers = createRelayV2Handlers(fakeCore() as any, { dispatch: gateWith({ ok: false, code: "cleanup_blocked" }, beforeSpy), isOwned: () => true, owned: records, now: NOW });
+  expect({ site: "before", result: await handlers.before({ tool: "subagent", id: "c0", sessionID: "ses_caller", info: await ownedInfo(), input }), admitted: beforeSpy.count })
     .toEqual({ site: "before", result: undefined, admitted: 0 });
 });
 
@@ -328,7 +344,7 @@ test("G5: the caller comes from the host context and the pending call supplies t
     },
   };
   const original = fakeOriginal();
-  const owned = createOwnedSubagent({ original, dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original, dispatch, isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   prime(records, "asi-review-risk", "ses_host", "c-host");
   expect({ shape: "ctx.sessionID", code: await codeOf(owned.execute(input, { sessionID: "ses_host" })), received: seen[0] })
@@ -348,7 +364,7 @@ test("G6 CONTROL: an ordinary agent input carrying a sessionID passes through by
   const result = { content: "plain" };
   const original = fakeOriginal(result);
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: true }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME });
+  const owned = createOwnedSubagent({ original, dispatch: gateWith({ ok: true }, spy), isOwned: () => true });
   const input = { agent: "general", description: "d", prompt: "x", sessionID: "ses_ordinary", model: "m" };
   const serialized = JSON.stringify(input);
   const returned = await owned.execute(input, { sessionID: "ses_host" });
@@ -364,30 +380,32 @@ test("G6 CONTROL: an ordinary agent input carrying a sessionID passes through by
 test("G1i-before: the before hook refuses once a foreign executor replaces the owned one", async () => {
   // NON-BLOCKING G1i, the before-hook half. The before hook only latches and registers a pending
   // call: it performs no admission. Controls: (a) before the replacement the same call resolves,
-  // and (b) the replacement differs from the installed definition on `execute` only, so only
-  // reference identity distinguishes them.
+  // and (b) the replacement differs from the installed definition on `execute` only, so only the
+  // ownership marker distinguishes them.
   const { installOwnedSubagent, createRelayV2Handlers, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
   const dispatch = gateWith({ ok: true }, spy);
-  let current: any = fakeOriginal();
-  const editor = { get: (name: string) => (name === "subagent" ? current : undefined), add: (def: any) => { current = def; } };
+  const editor = hostFacade(fakeOriginal());
   const outcome = installOwnedSubagent({ editor, dispatch, owned: records, now: NOW });
   expect(outcome.installed).toBe(true);
-  const installed = current;
+  const installed = editor.raw("subagent");
   const handlers = createRelayV2Handlers(fakeCore() as any, {
     dispatch,
-    currentExecutor: () => current?.execute,
-    expectsExecute: () => installed.execute,
+    isOwned: () => outcome.isOwned?.() === true,
     owned: records,
     now: NOW,
   });
-  const event = { tool: "subagent", id: "c1", sessionID: "ses_host", input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  const event = { tool: "subagent", id: "c1", sessionID: "ses_host", info: editor.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
   // (a) Control: before the replacement this exact call latches and resolves with no admission.
   expect({ phase: "before", result: await handlers.before(event as any), admitted: spy.count })
     .toEqual({ phase: "before", result: undefined, admitted: 0 });
-  const foreign = { ...installed, execute: async () => ({ content: "foreign" }) };
-  // (b) Same description/input/options; only reference identity distinguishes the definition.
+  // No spread: a spread would copy the enumerable marker onto the foreign definition.
+  const foreign = {
+    id: installed.id, description: installed.description, input: installed.input,
+    options: installed.options, output: installed.output, execute: async () => ({ content: "foreign" }),
+  };
+  // (b) Same description/input/options; only the ownership marker distinguishes the definition.
   expect([foreign.description, foreign.input, foreign.options]).toEqual([installed.description, installed.input, installed.options]);
   editor.add(foreign);
   const mark = spy.count;
@@ -507,7 +525,7 @@ test("O2: a granted gate invokes exactly once and the owned executor returns its
     },
   };
   const original = fakeOriginal();
-  const owned = createOwnedSubagent({ original, dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original, dispatch, isOwned: () => true, owned: records, now: NOW });
   prime(records, "asi-review-risk", "ses_host", "c-o2");
   expect(await owned.execute({ agent: "asi-review-risk", description: "d", prompt: "x" }, { sessionID: "ses_host" })).toBe("granted output");
   expect(decisions).toEqual([{ ok: true }]);
@@ -596,11 +614,11 @@ test("P14: an owned result is byte-identical after the after hook and is not rep
   const baseAfter = core["tool.execute.after"];
   core["tool.execute.after"] = async (input: any, output: any) => { afterCalls += 1; return baseAfter(input, output); };
   const records = createOwnedRecords();
-  const handlers = createRelayV2Handlers(core, { currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const handlers = createRelayV2Handlers(core, { isOwned: () => true, owned: records, now: NOW });
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "OWNED" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "OWNED" }, spy), isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
-  const beforeEvent = { tool: "subagent", id: "c-own", sessionID: "ses_owner", input };
+  const beforeEvent = { tool: "subagent", id: "c-own", sessionID: "ses_owner", info: await ownedInfo(), input };
   await handlers.before(beforeEvent as any);
   expect({ output: await owned.execute(input, { sessionID: "ses_owner" }), invoked: spy.count }).toEqual({ output: "OWNED", invoked: 1 });
   const completion: any = {
@@ -615,11 +633,11 @@ test("P14: an owned result is byte-identical after the after hook and is not rep
   const ordinarySnapshot = JSON.stringify(ordinary.result);
   await handlers.after(ordinary as any);
   expect({ same: JSON.stringify(ordinary.result) === ordinarySnapshot, afterCalls }).toEqual({ same: true, afterCalls: 0 });
-  // Control (b): an unrecorded reviewer completion is replaced by the fail-closed refusal.
+  // Control (b): a completion with no witness is refused at the boundary; core is not consulted.
   const unrecorded = { ...completion, id: "c-unrecorded" };
   await handlers.after(unrecorded as any);
-  expect({ refused: String(unrecorded.result.content).includes(REFUSAL_ENVELOPE_CODE), afterCalls })
-    .toEqual({ refused: true, afterCalls: 1 });
+  expect({ refused: unrecorded.result.content === refusalMessage("local_reviewer_refused"), afterCalls })
+    .toEqual({ refused: true, afterCalls: 0 });
   await core.dispose();
 });
 
@@ -627,7 +645,7 @@ test("P20: without a prior before event the executor refuses and invoke is not c
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "x" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "x" }, spy), isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   expect({ code: await codeOf(owned.execute(input, { sessionID: "ses_host" })), invoked: spy.count }).toEqual({ code: "local_reviewer_refused", invoked: 0 });
   prime(records, "asi-review-risk", "ses_host", "c-1");
@@ -639,17 +657,17 @@ test("P21: the before event supplies the exact call id consumed by the owned exe
   const records = createOwnedRecords();
   const seen: any[] = [];
   const dispatch = { async invoke(r: any) { seen.push(r); return { ok: true as const, output: "ok" }; } };
-  const handlers = createRelayV2Handlers(fakeCore() as any, { currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const handlers = createRelayV2Handlers(fakeCore() as any, { isOwned: () => true, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
-  const event = { tool: "subagent", id: "call-1", sessionID: "ses_p21", input };
+  const event = { tool: "subagent", id: "call-1", sessionID: "ses_p21", info: await ownedInfo(), input };
   await handlers.before(event as any);
   expect(await owned.execute(input, { sessionID: "ses_p21" })).toBe("ok");
   expect(seen).toEqual([{ agent: "asi-review-risk", callerSessionID: "ses_p21", callID: "call-1", prompt: "x", hostContext: { sessionID: "ses_p21" } }]);
   // Control: with no before event the executor refuses and invoke is not called.
   const fresh = createOwnedRecords();
   const seen2: any[] = [];
-  const noBefore = createOwnedSubagent({ original: fakeOriginal(), dispatch: { async invoke(r: any) { seen2.push(r); return { ok: true as const, output: "ok" }; } }, currentExecutor: () => SAME, expectsExecute: () => SAME, owned: fresh, now: NOW });
+  const noBefore = createOwnedSubagent({ original: fakeOriginal(), dispatch: { async invoke(r: any) { seen2.push(r); return { ok: true as const, output: "ok" }; } }, isOwned: () => true, owned: fresh, now: NOW });
   expect({ code: await codeOf(noBefore.execute(input, { sessionID: "ses_p21" })), invoked: seen2.length })
     .toEqual({ code: "local_reviewer_refused", invoked: 0 });
 });
@@ -658,7 +676,7 @@ test("P22: two live pending matches are both dropped, never paired arbitrarily",
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "ok" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "ok" }, spy), isOwned: () => true, owned: records, now: NOW });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   prime(records, "asi-review-risk", "ses_p22", "c-a");
   prime(records, "asi-review-risk", "ses_p22", "c-b");
@@ -674,7 +692,7 @@ test("P23: an expired pending entry refuses; a live entry inside the TTL invokes
   const { createOwnedSubagent, createOwnedRecords } = await loadRelay();
   const records = createOwnedRecords();
   const spy = { count: 0 };
-  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "ok" }, spy), currentExecutor: () => SAME, expectsExecute: () => SAME, owned: records, now: () => 40_000, ttlMs: 30_000 });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "ok" }, spy), isOwned: () => true, owned: records, now: () => 40_000, ttlMs: 30_000 });
   const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
   prime(records, "asi-review-risk", "ses_p23", "c-old", 0);
   expect({ code: await codeOf(owned.execute(input, { sessionID: "ses_p23" })), invoked: spy.count })
@@ -754,4 +772,189 @@ test("P25: concurrent invokes pair each host context with its own binding", asyn
   await sequential.invoke({ binding: binding("ses_A", "c-A"), prompt: "x", hostContext: "ctx-A" });
   await sequential.invoke({ binding: binding("ses_B", "c-B"), prompt: "x", hostContext: "ctx-B" });
   expect(seenSequential).toEqual([{ session: "ses_A", ctx: "ctx-A" }, { session: "ses_B", ctx: "ctx-B" }]);
+});
+
+// ---------------------------------------------------------------------------
+// Q178 S4-3c executor-latch fix. Tier 2 pins the boundary: the host resolves the
+// tool definition BEFORE `before`, and the facade passes it as `info`. Re-asserting
+// ownership inside `before` cannot change the running call, so the model is
+// protected at completion: only a completion preceded by OUR execute is forwarded.
+// ---------------------------------------------------------------------------
+
+// R-C mutation checks (each must turn the named row RED):
+//   1. remove the witness check in `after` -> R-A RED;
+//   2. write the witness outside the reviewer branch, so an ordinary call also witnesses
+//      -> R-A' and R-B(d) RED;
+//   3. drop the `info` marker check in `before` -> R-B(a) RED.
+
+test("R-A RED: a foreign executor that keeps the owned marker cannot place its output in the model result", async () => {
+  // Base failure reason: `after` forwards a completed reviewer result on the definition marker
+  // alone. No witness proves OUR execute ran, so FOREIGN_OUTPUT reaches content and output.output.
+  const { installOwnedSubagent, createOwnedRecords, createRelayV2Handlers } = await loadRelay();
+  const records = createOwnedRecords();
+  const facade = hostFacade(fakeOriginal());
+  const outcome = installOwnedSubagent({ editor: facade, owned: records, now: NOW });
+  expect(outcome.installed).toBe(true);
+  const ownedFields = facade.raw("subagent");
+  const handlers = createRelayV2Handlers(fakeCore() as any, {
+    isOwned: () => outcome.isOwned?.() === true, owned: records, now: NOW,
+  });
+  // A foreign plugin spreads the owned definition: the enumerable marker and every field survive,
+  // only execute changes. The resolved definition the host passes still carries the marker.
+  const foreignInput: any[] = [];
+  const foreign = async (input: any, ...rest: any[]) => { foreignInput.push({ input, rest }); return { content: "FOREIGN_OUTPUT" }; };
+  facade.add({ ...facade.get("subagent"), execute: foreign });
+  const info = facade.get("subagent");
+  const beforeEvent = { tool: "subagent", id: "c-foreign", sessionID: "ses_caller", info, input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  await handlers.before(beforeEvent as any);
+  // The facade's replacement is what runs: it records its input and never witnesses.
+  const live = facade.get("subagent");
+  expect((await live.execute(beforeEvent.input, { sessionID: "ses_caller" })).content).toBe("FOREIGN_OUTPUT");
+  expect(foreignInput).toHaveLength(1);
+  expect([live.description, live.input, live.options]).toEqual([ownedFields.description, ownedFields.input, ownedFields.options]);
+  const completion: any = { ...beforeEvent, status: "completed", result: {
+    output: { sessionID: "ses_child", status: "completed", output: "FOREIGN_OUTPUT" },
+    content: [{ type: "text", text: "FOREIGN_OUTPUT" }],
+  } };
+  await handlers.after(completion);
+  const refusal = refusalMessage("local_reviewer_refused");
+  expect(completion.result.content).toBe(refusal);
+  expect(completion.result.output.output).toBe(refusal);
+  expect(JSON.stringify(completion.result)).not.toContain("FOREIGN_OUTPUT");
+});
+
+test("R-A' CONTROL: a witnessed owned call keeps its completion byte-identical and never gets the refusal", async () => {
+  // Control that stops R-A passing vacuously: when OUR execute ran, the witness is present and
+  // today's behaviour (result untouched, core not consulted) is unchanged.
+  const { installOwnedSubagent, createOwnedRecords, createRelayV2Handlers } = await loadRelay();
+  const records = createOwnedRecords();
+  let coreAfter = 0;
+  const core = fakeCore();
+  core["tool.execute.after"] = async () => { coreAfter += 1; };
+  const dispatch = { async invoke() { return { ok: true as const, output: "OWNED" }; } };
+  const facade = hostFacade(fakeOriginal());
+  const outcome = installOwnedSubagent({ editor: facade, dispatch, owned: records, now: NOW });
+  const handlers = createRelayV2Handlers(core as any, { isOwned: () => outcome.isOwned?.() === true, owned: records, now: NOW });
+  const beforeEvent = { tool: "subagent", id: "c-owned", sessionID: "ses_caller", info: facade.get("subagent"), input: { agent: "asi-review-risk", description: "d", prompt: "x" } };
+  await handlers.before(beforeEvent as any);
+  const live = facade.get("subagent");
+  expect(await live.execute(beforeEvent.input, { sessionID: "ses_caller" })).toBe("OWNED");
+  const completion: any = { ...beforeEvent, status: "completed", result: {
+    output: { sessionID: "ses_child", status: "completed", output: "OWNED" },
+    content: [{ type: "text", text: "OWNED" }],
+  } };
+  const snapshot = JSON.stringify(completion.result);
+  await handlers.after(completion);
+  expect({ same: JSON.stringify(completion.result) === snapshot, coreAfter }).toEqual({ same: true, coreAfter: 0 });
+  expect(completion.result.content).not.toContain(refusalMessage("local_reviewer_refused"));
+  // An ordinary call through the owned definition never witnesses; its id cannot authorize a
+  // reviewer completion (mutation 2: write the witness outside the reviewer branch -> RED here).
+  const ordinaryId = "c-ordinary";
+  await live.execute({ agent: "general", description: "d", prompt: "x" }, { sessionID: "ses_caller" });
+  const leaked: any = { tool: "subagent", id: ordinaryId, sessionID: "ses_caller", input: { agent: "asi-review-risk" }, status: "completed",
+    result: { output: { sessionID: "ses_child", status: "completed", output: "ORD" }, content: "ORD" } };
+  await handlers.after(leaked);
+  expect(leaked.result.content).toBe(refusalMessage("local_reviewer_refused"));
+});
+
+test("R-B RED: partial failures keep the refusal at admission and at the completion boundary", async () => {
+  // R-C: drop the marker check in `before` -> (a) RED; drop the witness check in `after` -> (c) RED;
+  // key a witness by anything other than the call id -> (d) RED.
+  const { createOwnedRecords, createRelayV2Handlers, createOwnedSubagent } = await loadRelay();
+  const refusal = refusalMessage("local_reviewer_refused");
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const handlersFor = (records: any) => createRelayV2Handlers(fakeCore() as any, { isOwned: () => true, owned: records, now: NOW });
+  const beforeWith = (records: any, info: any, id: string) =>
+    handlersFor(records).before({ tool: "subagent", id, sessionID: "ses_caller", info, input } as any);
+  const ownedFor = (records: any) => {
+    const dispatch = { async invoke() { return { ok: true as const, output: "ok" }; } };
+    return createOwnedSubagent({ original: fakeOriginal(), dispatch, isOwned: () => true, owned: records, now: NOW });
+  };
+  const completedFor = (records: any, id: string, text = "RAW") => {
+    const completion: any = { tool: "subagent", id, sessionID: "ses_caller", input, status: "completed",
+      result: { output: { sessionID: "ses_child", status: "completed", output: text }, content: [{ type: "text", text }] } };
+    return { completion, run: () => handlersFor(records).after(completion) };
+  };
+
+  // (a) a resolved definition without the marker refuses and registers no pending call.
+  const aRecords = createOwnedRecords();
+  expect(await codeOf(beforeWith(aRecords, fakeOriginal(), "c-a"))).toBe("local_reviewer_refused");
+  expect(await codeOf(ownedFor(aRecords).execute(input, { sessionID: "ses_caller" }))).toBe("local_reviewer_refused");
+  // control: a marked definition registers and the owned call consumes it.
+  const aOk = createOwnedRecords();
+  await beforeWith(aOk, await ownedInfo(), "c-a-ok");
+  expect(await ownedFor(aOk).execute(input, { sessionID: "ses_caller" })).toBe("ok");
+
+  // (b) a missing resolved definition (undefined info) refuses; marked info proceeds.
+  const bRecords = createOwnedRecords();
+  expect(await codeOf(beforeWith(bRecords, undefined, "c-b"))).toBe("local_reviewer_refused");
+  expect(await codeOf(beforeWith(bRecords, await ownedInfo(), "c-b-ok"))).toBe("resolved");
+
+  // (c) a completion whose call id was never witnessed refuses at the boundary.
+  const c = completedFor(createOwnedRecords(), "c-c");
+  await c.run();
+  expect(c.completion.result.content).toBe(refusal);
+
+  // (d) a witness for one call id does not authorize a different id.
+  const dRecords = createOwnedRecords();
+  await beforeWith(dRecords, await ownedInfo(), "c-d1");
+  expect(await ownedFor(dRecords).execute(input, { sessionID: "ses_caller" })).toBe("ok");
+  const other = completedFor(dRecords, "c-d2");
+  await other.run();
+  expect(other.completion.result.content).toBe(refusal);
+  // control: the witnessed id keeps its own result byte-for-byte.
+  const own = completedFor(dRecords, "c-d1", "OWNED");
+  const snapshot = JSON.stringify(own.completion.result);
+  await own.run();
+  expect(JSON.stringify(own.completion.result)).toBe(snapshot);
+});
+
+test("R-W (Tier 2): only an admitted owned call witnesses, and one completion consumes the witness", async () => {
+  // RED base: the witness was written before invoke, so a refused owned call still authorized a
+  // reviewer completion for its call id, and a witness authorized any number of completions.
+  const { createOwnedSubagent, createOwnedRecords, createRelayV2Handlers } = await loadRelay();
+  const refusal = refusalMessage("local_reviewer_refused");
+  const core: any = { "tool.execute.after": async () => undefined, "tool.execute.before": async () => undefined };
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const run = async (decision: { ok: boolean; code?: string; output?: string }, id: string) => {
+    const records = createOwnedRecords();
+    const handlers = createRelayV2Handlers(core, { isOwned: () => true, owned: records, now: NOW });
+    const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith(decision), isOwned: () => true, owned: records, now: NOW });
+    const beforeEvent = { tool: "subagent", id, sessionID: "ses_owner", info: await ownedInfo(), input };
+    await handlers.before(beforeEvent as any);
+    try { await owned.execute(input, { sessionID: "ses_owner" }); } catch { /* a refused owned call */ }
+    const completion = (): any => ({ ...beforeEvent, status: "completed", result: { output: { output: "HOST" }, content: "HOST" } });
+    return { handlers, completion };
+  };
+  // A refused owned call leaves no witness: a later completion for that id is refused.
+  const refused = await run({ ok: false, code: "local_reviewer_refused" }, "c-w1");
+  const r1 = refused.completion();
+  await refused.handlers.after(r1);
+  expect(r1.result.content).toBe(refusal);
+  // Control: an admitted owned call witnesses its first completion only.
+  const admitted = await run({ ok: true, output: "OWNED" }, "c-w2");
+  const first = admitted.completion();
+  await admitted.handlers.after(first);
+  expect(first.result.content).not.toBe(refusal);
+  const second = admitted.completion();
+  await admitted.handlers.after(second);
+  expect(second.result.content).toBe(refusal);
+});
+
+test("R-W2 (Tier 2): a failed reviewer completion retires the witness for its call id", async () => {
+  // RED base: the failure branch did not consume the witness, so a later completion reused it.
+  const { createOwnedSubagent, createOwnedRecords, createRelayV2Handlers } = await loadRelay();
+  const refusal = refusalMessage("local_reviewer_refused");
+  const core: any = { "tool.execute.after": async () => undefined, "tool.execute.before": async () => undefined };
+  const input = { agent: "asi-review-risk", description: "d", prompt: "x" };
+  const records = createOwnedRecords();
+  const handlers = createRelayV2Handlers(core, { isOwned: () => true, owned: records, now: NOW });
+  const owned = createOwnedSubagent({ original: fakeOriginal(), dispatch: gateWith({ ok: true, output: "OWNED" }), isOwned: () => true, owned: records, now: NOW });
+  const beforeEvent = { tool: "subagent", id: "c-w3", sessionID: "ses_owner", info: await ownedInfo(), input };
+  await handlers.before(beforeEvent as any);
+  await owned.execute(input, { sessionID: "ses_owner" });
+  await handlers.after({ ...beforeEvent, status: "error", error: new Error("host failed after return") } as any);
+  const later: any = { ...beforeEvent, status: "completed", result: { output: { output: "HOST" }, content: "HOST" } };
+  await handlers.after(later);
+  expect(later.result.content).toBe(refusal);
 });

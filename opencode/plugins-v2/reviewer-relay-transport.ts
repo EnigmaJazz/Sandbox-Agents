@@ -197,13 +197,13 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
         hostContext: request.hostContext,
       }),
     };
-    // Latch 1 inputs. The install fills them only after its re-read confirms the owned executor,
-    // so a hook can never latch onto a writer that raced the install.
-    const latches: { currentExecutor?: () => any; expectsExecute?: () => any } = {};
+    // Latch 1 input. The install fills it only after its re-read confirms the owned marker, so a
+    // hook can never latch onto a writer that raced the install. The check reads the registered
+    // definition live on every call; the transport never duplicates that read.
+    const latches: { isOwned?: () => boolean } = {};
     const handlers = createRelayV2Handlers(core, {
       dispatch: gate,
-      currentExecutor: () => latches.currentExecutor?.(),
-      expectsExecute: () => latches.expectsExecute?.(),
+      isOwned: () => latches.isOwned?.() === true,
       owned,
     });
 
@@ -218,23 +218,14 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
     // Q178 S4-3b: replace the built-in `subagent` executor with the owned definition, so a reviewer
     // name is refused before the built-in executor can run it locally. PP-1 is PROVEN: `editor.get`
     // is the reader (`sandbox-tools.ts:64-66` is the same transform shape). Latch 1 binds only to
-    // the verified owned executor. A missing transform or a failed install throws nothing and
+    // the verified owned marker. A missing transform or a failed install throws nothing and
     // registers nothing: the hooks still refuse. The log names only fixed outcome fields.
     if (typeof ctx.tool.transform === "function") {
       try {
         await ctx.tool.transform((editor) => {
           const outcome = installOwnedSubagent({ editor, dispatch: gate, owned });
           if (outcome.installed && typeof outcome.installedExecute === "function") {
-            const installedExecute = outcome.installedExecute;
-            latches.expectsExecute = () => installedExecute;
-            // The reader runs on every check, so a later writer is detected rather than adopted.
-            latches.currentExecutor = () => {
-              try {
-                return editor?.get?.("subagent")?.execute;
-              } catch {
-                return undefined;
-              }
-            };
+            latches.isOwned = outcome.isOwned;
           }
           console.log(
             `[reviewer-relay] owned subagent installed=${outcome.installed} foundBy=${outcome.foundBy ?? "none"} reason=${outcome.reason ?? "none"}`,

@@ -44,6 +44,24 @@ const CLOSED_GATE_REASON = "the dedicated reviewer dispatch is closed until the 
 const closedRefusal = () => localReviewerRefused(CLOSED_GATE_REASON);
 
 /**
+ * Q178 S4-3c: a process-unique, ENUMERABLE marker on the owned `subagent` definition. The host
+ * facade copies enumerable own properties on every `get` and `add` while wrapping `execute`, so a
+ * function reference cannot survive the round trip. A spread copies an enumerable symbol key;
+ * `Symbol.for` would let another module forge the token, so this is a private `Symbol(...)`.
+ */
+const OWNED_TAG: unique symbol = Symbol("q178-owned-subagent");
+const OWNED_TOKEN = Object.freeze({});
+
+/** True only for a definition stamped by this process; never throws. */
+export function isOwnedDefinition(def: unknown): boolean {
+  try {
+    return (def as any)?.[OWNED_TAG] === OWNED_TOKEN;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Spec r9:424 — a reviewer Task must not supply its own caller session or override the reviewer's
  * configured identity. `agent` is excluded because it names the reviewer; `description`/`prompt`
  * are the Task's own fields. Any OTHER listed field, present with a non-undefined value, is
@@ -114,6 +132,10 @@ export interface OwnedRecords {
   has(key: string): boolean;
   rememberPending(entry: PendingCall): void;
   consumePending(sessionID: string, agent: string, atMs: number, ttlMs?: number): string | undefined;
+  /** Record that OUR execute ran for this call id. Only the owned reviewer branch may call it. */
+  witnessRan(callID: string): void;
+  /** True once, for the first completion after OUR execute delivered an admitted result for this call id; it consumes the witness. */
+  witnessPresent(callID: string): boolean;
 }
 export const DEFAULT_PENDING_TTL_MS = 30_000;
 
@@ -124,9 +146,15 @@ export function ownedKey(callerSessionID: string, callID: string, agent: string)
 export function createOwnedRecords(ttlMs: number = DEFAULT_PENDING_TTL_MS): OwnedRecords {
   const owned = new Set<string>();
   const pending: PendingCall[] = [];
+  // Module-private witness state: keyed by call id alone, because the host's after event carries
+  // the same `id`. The set is captured here and never exported; only the two methods reach it.
+  const witnessed = new Set<string>();
   return {
     add: (key) => { owned.add(key); },
     has: (key) => owned.has(key),
+    witnessRan: (callID) => { witnessed.add(callID); },
+    // One completion consumes the witness, so the set does not grow and a call id never authorizes twice.
+    witnessPresent: (callID) => witnessed.delete(callID),
     rememberPending: (entry) => { pending.push(entry); },
     consumePending: (sessionID, agent, atMs, limitMs = ttlMs) => {
       const matched: string[] = [];
@@ -145,15 +173,15 @@ export function createOwnedRecords(ttlMs: number = DEFAULT_PENDING_TTL_MS): Owne
 
 /**
  * Q178 S4: the owned `subagent` definition. Pure: it reads nothing, logs nothing and keeps no
- * state. A reviewer name takes this order — refused caller fields, the no-I/O executor-identity
+ * state. A reviewer name takes this order — refused caller fields, the no-I/O ownership-marker
  * check, the host-derived caller, then the asynchronous gate — and then still refuses, because the
  * owned invocation path is not present in this slice.
  */
-export function createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute, owned, now, ttlMs }: {
+export function createOwnedSubagent({ original, dispatch, isOwned, owned, now, ttlMs }: {
   original: any;
   dispatch?: ReviewerDispatch;
-  currentExecutor?: () => any;
-  expectsExecute?: () => any;
+  /** Live ownership check: true only while the registered definition still carries this process's marker. */
+  isOwned?: () => boolean;
   /** The shared owned/pending records. Absent means no pending call can be consumed. */
   owned?: OwnedRecords;
   now?: () => number;
@@ -166,13 +194,10 @@ export function createOwnedSubagent({ original, dispatch, currentExecutor, expec
       // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
       // latch: the caller identity comes only from the host below, never from tool input.
       if (callerFieldRefusal(input)) throw closedRefusal();
-      // Latch 1 next, with no I/O: the currently registered executor MUST be the exact function
-      // this plugin installed, compared by reference. A missing or different function fails.
-      const expected = expectsExecute?.();
-      const current = currentExecutor?.();
-      if (typeof expected !== "function" || typeof current !== "function" || current !== expected) {
-        throw closedRefusal();
-      }
+      // Latch 1 next, with no I/O: identity across the host facade is impossible because it wraps
+      // `execute` on every get and add. The enumerable marker is what survives those spreads, so
+      // this compares ownership, not a function reference. A missing or false check fails closed.
+      if (isOwned?.() !== true) throw closedRefusal();
       // Spec r9:422 — derive the caller from the HOST execution context (the first extra positional
       // argument), never from `input`. An unknown shape refuses rather than guesses.
       const sessionID = deriveCaller(rest[0]);
@@ -186,6 +211,10 @@ export function createOwnedSubagent({ original, dispatch, currentExecutor, expec
         agent: input.agent, callerSessionID: sessionID, callID, prompt: input.prompt, hostContext: rest[0],
       });
       if (!result.ok) throw new RelayRefusal(result.code, refusalMessage(result.code));
+      // This witness proves OUR execute produced an admitted result for this call id. It is written
+      // only here, after a successful invoke, so a refused or failed owned call never witnesses. It
+      // proves nothing about which definition the host resolved; only that this code path delivered.
+      owned?.witnessRan(callID);
       owned?.add(ownedKey(sessionID, callID, input.agent));
       return result.output;
     }
@@ -205,10 +234,10 @@ export function createOwnedSubagent({ original, dispatch, currentExecutor, expec
  * proven `editor.get("subagent")` path (PP-1); there is no `editor.add` fallback that builds a
  * partial definition.
  *
- * Latch 1 binds to the OWNED executor, never to "not the original": the re-read must return
- * `owned.execute` by reference, and only then does the `expectsExecute` box learn that value. A
- * foreign writer that races the install is therefore never adopted. The function is total: it
- * returns a content-free outcome and never throws.
+ * Latch 1 binds to the OWNED definition, never to "not the original": the re-read must still carry
+ * the private marker, and only then does the outcome expose a live ownership check. A foreign
+ * writer that races the install is therefore never adopted. The function is total: it returns a
+ * content-free outcome and never throws.
  */
 export interface InstalledOwnedSubagent {
   installed: boolean;
@@ -216,6 +245,8 @@ export interface InstalledOwnedSubagent {
   reason?: string;
   /** The `owned.execute` the plugin installed; present only when `installed` is true. */
   installedExecute?: (...args: any[]) => Promise<any>;
+  /** Live ownership check over the same editor; reads the registered definition on every call. */
+  isOwned?: () => boolean;
 }
 
 export function installOwnedSubagent({ editor, dispatch, owned, now, ttlMs }: {
@@ -234,17 +265,17 @@ export function installOwnedSubagent({ editor, dispatch, owned, now, ttlMs }: {
   if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
     return { installed: false, foundBy: null, reason: 'editor.get("subagent") returned no owned definition' };
   }
-  // Filled ONLY after the re-read confirms the owned executor.
-  const box: { execute?: (...args: any[]) => Promise<any> } = {};
-  const currentExecutor = () => {
+  const isOwned = () => {
     try {
-      return editor?.get?.("subagent")?.execute;
+      return isOwnedDefinition(editor?.get?.("subagent"));
     } catch {
-      return undefined;
+      return false;
     }
   };
-  const expectsExecute = () => box.execute;
-  const ownedExec = createOwnedSubagent({ original, dispatch, currentExecutor, expectsExecute, owned, now, ttlMs });
+  const ownedExec = createOwnedSubagent({ original, dispatch, isOwned, owned, now, ttlMs });
+  // Enumerable on purpose: the host facade copies own enumerable keys (symbol keys included) on
+  // every get and add, but replaces `execute`. The marker must survive both spreads.
+  ownedExec[OWNED_TAG] = OWNED_TOKEN;
   try {
     editor.add(ownedExec);
   } catch {
@@ -256,11 +287,10 @@ export function installOwnedSubagent({ editor, dispatch, owned, now, ttlMs }: {
   } catch {
     return { installed: false, foundBy: null, reason: 'the re-read of "subagent" threw' };
   }
-  if (replacement === null || typeof replacement !== "object" || replacement.execute !== ownedExec.execute) {
-    return { installed: false, foundBy: null, reason: "the replacement is not the owned executor on re-read" };
+  if (replacement === null || typeof replacement !== "object" || !isOwnedDefinition(replacement)) {
+    return { installed: false, foundBy: null, reason: "the re-read of subagent carries no owned marker" };
   }
-  box.execute = ownedExec.execute;
-  return { installed: true, foundBy: 'editor.get("subagent")', installedExecute: ownedExec.execute };
+  return { installed: true, foundBy: 'editor.get("subagent")', installedExecute: ownedExec.execute, isOwned };
 }
 
 export interface RelayV2Options {
@@ -268,10 +298,8 @@ export interface RelayV2Options {
   childBindWaitMs?: number;
   /** Q178 S4-3b: the invoker. The before hook never consults it; only the owned executor does. */
   dispatch?: ReviewerDispatch;
-  /** Q178 S4: reads the currently registered `subagent` executor on every check. */
-  currentExecutor?: () => any;
-  /** Q178 S4: the executor this plugin installed, or `undefined` until the install is verified. */
-  expectsExecute?: () => any;
+  /** Q178 S4-3c: reads the registered `subagent` definition on every check and compares its marker. */
+  isOwned?: () => boolean;
   /** The owned/pending records shared with the owned executor. */
   owned?: OwnedRecords;
   now?: () => number;
@@ -294,7 +322,7 @@ function reviewerText(result: any): string | undefined {
 
 export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options = {}) {
   const waitMs = options.childBindWaitMs ?? 1000;
-  const { dispatch, currentExecutor, expectsExecute, owned } = options;
+  const { dispatch, owned } = options;
   const currentMs = options.now ?? (() => Date.now());
   const pendingTtlMs = options.pendingTtlMs;
   const known = new Set<string>();
@@ -310,7 +338,7 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
   }
 
   return {
-    async before(event: { tool: string; id: string; sessionID: string; input?: any }): Promise<void> {
+    async before(event: { tool: string; id: string; sessionID: string; info?: any; input?: any }): Promise<void> {
       if (event.tool !== "subagent") return;
       const input = event.input;
       if (input === null || typeof input !== "object") return;
@@ -320,12 +348,13 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
         // Spec r9:424 — REJECT a caller-supplied session or identity override FIRST, before any
         // latch, any await and any `dispatch` call. Ignoring the field is not rejecting it.
         if (callerFieldRefusal(input)) throw closedRefusal();
-        // Latch 1 (no I/O): the registered executor must be the exact function this plugin installed.
-        const expected = expectsExecute?.();
-        const current = currentExecutor?.();
-        if (typeof expected !== "function" || typeof current !== "function" || current !== expected) {
-          throw closedRefusal();
-        }
+        // Tier 2: the host resolves the tool definition before this hook and passes it as `info`.
+        // The marker on that resolved definition proves definition origin only, never executor
+        // identity; re-asserting ownership here could not change the call already being run.
+        if (!isOwnedDefinition(event.info)) throw closedRefusal();
+        // Latch 1 (no I/O): an early refusal when the registered definition lost the marker. It is
+        // not proof of executor identity (S4-3c S1): that proof is the witness checked in `after`.
+        if (options.isOwned?.() !== true) throw closedRefusal();
         // Spec r9:422 — the caller comes from the HOST event, never from tool input.
         const sessionID = typeof event.sessionID === "string" && event.sessionID.length > 0 ? event.sessionID : undefined;
         if (sessionID === undefined) throw closedRefusal();
@@ -344,6 +373,19 @@ export function createRelayV2Handlers(core: RelayCore, options: RelayV2Options =
       if (event.tool !== "subagent") return;
       const agent = event.input?.agent;
       if (!isRelayAgent(agent)) return;
+      // The boundary protecting the model is this completion check, not the admission: the marker
+      // proves a definition's origin and `isOwned` proves a latch, but only the witness proves OUR
+      // execute ran for this call id. A completion without it is refused with fixed text and never
+      // reaches core, whatever result the host carries.
+      // The witness is consumed here for every reviewer completion, failed or not, so no witness
+      // outlives its call and a retried call id never inherits an earlier approval.
+      const witnessed = owned?.witnessPresent(event.id) === true;
+      if (event.status === "completed" && !witnessed) {
+        const text = refusalMessage("local_reviewer_refused");
+        event.result.content = text;
+        if (event.result.output && typeof event.result.output === "object") event.result.output.output = text;
+        return;
+      }
       // The owned executor already delivered and recorded this result: the host result must come
       // back unchanged (P14). An unmatched reviewer completion still reaches core and fails closed.
       if (owned?.has(ownedKey(event.sessionID, event.id, agent))) return;
