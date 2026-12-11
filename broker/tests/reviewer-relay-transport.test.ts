@@ -1981,13 +1981,13 @@ function stripJsoncComments(source: string): string {
     .join("\n");
 }
 
-const COUNTERPART_MODELS: Record<string, readonly [string, string]> = {
-  "asi-review-risk": ["openai/gpt-5.6-sol", "high"],
-  "asi-review-resilience": ["openai/gpt-5.6-luna", "high"],
-  "asi-review-readability": ["openai/gpt-5.6-luna", "high"],
-  "asi-review-reliability": ["opencode-go/glm-5.3-flash", "high"],
-  "asi-review-refuter": ["opencode-go/qwen3.7-plus", "high"],
-  "asi-review-validator": ["opencode-go/glm-5.3-flash", "max"],
+const COUNTERPART_MODELS: Record<string, readonly [string, string | undefined]> = {
+  "asi-review-risk": ["opencode-go/minimax-m4", undefined],
+  "asi-review-resilience": ["opencode-go/glm-5.3", "high"],
+  "asi-review-readability": ["opencode-go/muse-spark-1.3-contributor", "high"],
+  "asi-review-reliability": ["opencode-go/qwen3.7-plus", "high"],
+  "asi-review-refuter": ["opencode-go/grok-4.7", "high"],
+  "asi-review-validator": ["opencode-go/hy4", undefined],
 };
 
 const LENS_TASK_NAMES: Record<string, string> = {

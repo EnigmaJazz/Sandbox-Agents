@@ -488,7 +488,7 @@ function writeServeStub(home: string, options: { expectFixedCredential?: boolean
   // S2A-4c-2a: the bind double ECHOES the identity the launcher really sends, so the live rows prove the launcher's own
   // exact-value checks rather than the double's constants. The model line is the CONFIGURED binding (the `"high"`
   // overlay); the recorded `"medium"` value lives in the fixture document, never in this double.
-  const model = options.bindModel ?? `{"id":"gpt-5.6-sol","providerID":"openai","variant":"high"}`;
+  const model = options.bindModel ?? `{"id":"minimax-m4","providerID":"opencode-go"}`;
   const location = join(home, ".local/share/opencode-v2-reviewer/location");
   const constants = [
     `STUB_START_ID = ${JSON.stringify(options.startID ?? STUB_START)}`,
@@ -997,9 +997,9 @@ describe("C. context hook binds the EVENT agent and effective model against the 
     // S0c C-b: a create with a mismatched model shows the mismatch in the context event.
     { label: "the C-b model mismatch (asi-review-risk + opencode-go/glm-5.3:default)", target: "event", over: { model: { providerID: "opencode-go", id: "glm-5.3:default" } }, cause: eventModel },
     { label: "the same mismatch in split form", target: "event", over: { model: { providerID: "opencode-go", id: "glm-5.3", variant: "default" } }, cause: eventModel },
-    { label: "a provider that differs from the configured one", target: "event", over: { model: { providerID: "google", id: "gpt-5.6-sol", variant: "high" } }, cause: eventModel },
-    { label: "a model id that differs from the configured one", target: "event", over: { model: { providerID: "openai", id: "gpt-4.1", variant: "high" } }, cause: eventModel },
-    { label: "a promoted variant where the config declares one", target: "event", over: { model: { providerID: "openai", id: "gpt-5.6-sol", variant: "max" } }, cause: eventModel },
+    { label: "a provider that differs from the configured one", target: "event", over: { model: { providerID: "google", id: "minimax-m4" } }, cause: eventModel },
+    { label: "a model id that differs from the configured one", target: "event", over: { model: { providerID: "opencode-go", id: "minimax-m3" } }, cause: eventModel },
+    { label: "a promoted variant where the config declares none", target: "event", over: { model: { providerID: "opencode-go", id: "minimax-m4", variant: "high" } }, cause: eventModel },
     { label: "an absent effective model", target: "event", over: { model: undefined }, cause: unreadableModel },
     { label: "a malformed effective model", target: "event", over: { model: { providerID: "openai" } }, cause: unreadableModel },
     { label: "a wrong fixed location", target: "session", over: { location: { directory: "/home/owner/project" } }, cause: /the persisted location is not the fixed reviewer location/ },
@@ -1138,10 +1138,10 @@ describe("C. context hook binds the EVENT agent and effective model against the 
     // SYNTHETIC: no real agent is absent-variant, so the omission is built here rather than claimed of a live agent.
     const config = JSON.stringify({ agent: absentVariantAgents() });
     const session = persisted({ agent: "asi-review-risk" });
-    const ok = contextEvent({ agent: "asi-review-risk", model: { providerID: "openai", id: "gpt-5.6-sol" } });
+    const ok = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4" } });
     expect((await guardFor(leaf, { config, session }).context(ok)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
     // A variant the config does not declare is a mismatch, not a wildcard.
-    const promoted = contextEvent({ agent: "asi-review-risk", model: { providerID: "openai", id: "gpt-5.6-sol", variant: "high" } });
+    const promoted = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4", variant: "high" } });
     await expect(guardFor(leaf, { config, session }).context(promoted)).rejects.toThrow(/the effective model\/variant differs/);
   });
 
@@ -1175,10 +1175,10 @@ describe("C. context hook binds the EVENT agent and effective model against the 
     expect(loaded.identities.get("asi-review-risk").variant).toBeNull();
     // An event whose effective model also omits the variant binds, with the absence preserved as null.
     const session = persisted({ agent: "asi-review-risk" });
-    const ok = contextEvent({ agent: "asi-review-risk", model: { providerID: "openai", id: "gpt-5.6-sol" } });
+    const ok = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4" } });
     expect((await guardFor(leaf, { config: synthetic, session }).context(ok)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
     // ...and `default` is never substituted for an absent variant: it is a mismatch, not a wildcard.
-    const defaulted = contextEvent({ agent: "asi-review-risk", model: { providerID: "openai", id: "gpt-5.6-sol", variant: "default" } });
+    const defaulted = contextEvent({ agent: "asi-review-risk", model: { providerID: "opencode-go", id: "minimax-m4", variant: "default" } });
     await expect(guardFor(leaf, { config: synthetic, session }).context(defaulted)).rejects.toThrow(/the effective model\/variant differs/);
   });
 
@@ -1190,42 +1190,43 @@ describe("C. context hook binds the EVENT agent and effective model against the 
     const numericConfig = JSON.stringify({ agent: { ...allAgents(), "asi-review-risk": { model: "openai/gpt-5.6-sol", variant: 7 } } });
     expect(leaf.loadReviewerConfig(numericConfig)).toBe("the reviewer config variant for asi-review-risk is not a string");
     // EVENT side: a null variant makes the effective model unreadable rather than absent.
-    expect(leaf.parseEffectiveModel({ providerID: "openai", id: "gpt-5.6-sol", variant: null })).toBeNull();
-    expect(leaf.parseEffectiveModel({ providerID: "openai", id: "gpt-5.6-sol", variant: 7 })).toBeNull();
+    expect(leaf.parseEffectiveModel({ providerID: "opencode-go", id: "minimax-m4", variant: null })).toBeNull();
+    expect(leaf.parseEffectiveModel({ providerID: "opencode-go", id: "minimax-m4", variant: 7 })).toBeNull();
     // Positive control: a numeric variant on an allowed reviewer refuses rather than binding as absent.
     await expect(
-      guardFor(leaf, { config: numericConfig }).context(contextEvent({ model: { providerID: "openai", id: "gpt-5.6-sol", variant: 7 } })),
+      guardFor(leaf, { config: numericConfig }).context(contextEvent({ model: { providerID: "opencode-go", id: "minimax-m4", variant: 7 } })),
     ).rejects.toThrow(/the reviewer config variant for asi-review-risk is not a string/);
   });
 
-  test("C1-2: the repo fragment declares a NONEMPTY variant for all six agents (readability included)", async () => {
+  test("C1-2: the repo fragment never declares an EMPTY variant; risk and validator declare none (readability included)", async () => {
     // The fragment feeds the loader directly, so an explicit empty there would make the projection unusable.
     for (const [name, entry] of Object.entries(FRAGMENT_AGENTS)) {
       if (entry.variant !== undefined) expect([name, entry.variant === ""]).toEqual([name, false]);
     }
-    // Positive control: the scan is not vacuous — every one of the six carries a nonempty variant.
-    expect(Object.values(FRAGMENT_AGENTS).every((entry) => typeof entry.variant === "string" && entry.variant.length > 0)).toBe(true);
+    // Positive control (owner, 11/12/26: the main V2 config bindings): exactly risk and validator are ABSENT-variant.
+    const absent = Object.entries(FRAGMENT_AGENTS).filter(([, entry]) => entry.variant === undefined).map(([name]) => name).sort();
+    expect(absent).toEqual(["asi-review-risk", "asi-review-validator"]);
     // And the fragment's own readability entry is "high" (owner decision), never "" and never absent.
     expect(FRAGMENT_AGENTS["asi-review-readability"]!.variant).toBe("high");
   });
 
   test("C1-2: readability binds at variant high, and empty is refused on both sides", async () => {
     const leaf = await loadLeaf();
-    // The fragment declares readability as openai/gpt-5.6-luna:high, so the event must carry exactly that.
+    // The fragment declares readability as opencode-go/muse-spark-1.3-contributor:high, so the event must carry exactly that.
     const session = persisted({ agent: "asi-review-readability" });
-    const ok = contextEvent({ agent: "asi-review-readability", model: { providerID: "openai", id: "gpt-5.6-luna", variant: "high" } });
+    const ok = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "high" } });
     expect((await guardFor(leaf, { session }).context(ok)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
     // An explicit EMPTY variant on either side is refused, and never treated as the declared high one.
-    const emptyConfig = reviewerConfig({ agent: { ...allAgents(), "asi-review-readability": { model: "openai/gpt-5.6-luna", variant: "" } } });
+    const emptyConfig = reviewerConfig({ agent: { ...allAgents(), "asi-review-readability": { model: "opencode-go/muse-spark-1.3-contributor", variant: "" } } });
     await expect(guardFor(leaf, { config: emptyConfig, session }).context(ok)).rejects.toThrow(
       /the reviewer config variant for asi-review-readability is empty/,
     );
-    const emptyEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "openai", id: "gpt-5.6-luna", variant: "" } });
+    const emptyEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "" } });
     await expect(guardFor(leaf, { session }).context(emptyEvent)).rejects.toThrow(/the event reports no readable effective model/);
     // An ABSENT variant is a mismatch against a declared high, not a wildcard, and so is a promoted one.
-    const absentEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "openai", id: "gpt-5.6-luna" } });
+    const absentEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor" } });
     await expect(guardFor(leaf, { session }).context(absentEvent)).rejects.toThrow(/the effective model\/variant differs/);
-    const promoted = contextEvent({ agent: "asi-review-readability", model: { providerID: "openai", id: "gpt-5.6-luna", variant: "max" } });
+    const promoted = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "max" } });
     await expect(guardFor(leaf, { session }).context(promoted)).rejects.toThrow(/the effective model\/variant differs from the configured identity/);
   });
 
@@ -8208,9 +8209,10 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     schemaVersion: 1, startID: START, manifestSha256: MANIFEST, sessionID: "ses_warmup-1", ...over,
   });
   /** One of the six measured identities, as the manifest binds it. */
-  const measured = (agent: string): { providerID: string; id: string; variant: string } => {
+  const measured = (agent: string): { providerID: string; id: string; variant: string | null } => {
     const [providerID, id] = FRAGMENT_AGENTS[agent]!.model.split("/");
-    return { providerID: providerID!, id: id!, variant: FRAGMENT_AGENTS[agent]!.variant! };
+    // An ABSENT fragment variant is the explicit `null` of the record schema, never a missing key.
+    return { providerID: providerID!, id: id!, variant: FRAGMENT_AGENTS[agent]!.variant ?? null };
   };
   /** One COMPLETE agent entry: the fragment's measured identity plus the declarative prompt digest. */
   const entry = (agent: string): Record<string, unknown> => ({ ...measured(agent), promptSha256: MANIFEST });
@@ -8387,7 +8389,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     expect(typeof accepted).not.toBe("string");
     expect(accepted.agents[REVIEWER_AGENT].variant).toBeNull();
     // Every OTHER agent keeps a real variant, so the null is scoped to the one row that declares it.
-    expect(accepted.agents["asi-review-validator"].variant).toBe("max");
+    expect(accepted.agents["asi-review-resilience"].variant).toBe("high");
     // Empty is not a variant, and a missing key is not absence either: absence has exactly ONE encoding.
     expect(typeof leaf.validateReadinessRecord(readiness({ agents: agentsWith(REVIEWER_AGENT, { variant: "" }) }), CONTRACT)).toBe("string");
     const missing = entry(REVIEWER_AGENT);
@@ -8522,6 +8524,8 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
 
   test("R9: the warm-up identity predicate matches ONLY the configured agent and ITS measured binding", async () => {
     const leaf = await loadLeaf();
+    // The risk binding declares no variant (owner, 11/12/26), so this row uses a variant-bearing identity.
+    const REVIEWER_AGENT = "asi-review-resilience";
     const configured = { agent: REVIEWER_AGENT, binding: { ...measured(REVIEWER_AGENT), promptSha256: MANIFEST } };    const eventFor = (agent: string, model: unknown) => contextEvent({ agent, model });
     expect(leaf.matchesWarmupIdentity(eventFor(REVIEWER_AGENT, measured(REVIEWER_AGENT)), configured)).toBe(true);
     // R9 fix-1: the `provider/model:variant` suffix rendering of the SAME identity also matches, because the parser
@@ -8540,7 +8544,7 @@ describe("R. S2A-4 warm-up and readiness helpers", () => {
     // Each identity component differs in turn: provider, model id, another variant, an ABSENT variant, an empty one.
     const { providerID, id, variant } = measured(REVIEWER_AGENT);
     const models: Array<[string, Record<string, unknown>]> = [
-      ["a different providerID", { providerID: "opencode-go", id, variant }],
+      ["a different providerID", { providerID: "openai", id, variant }],
       ["a different model id", { providerID, id: "gpt-4.1", variant }],
       ["a different variant", { providerID, id, variant: variant === "max" ? "high" : "max" }],
       ["an absent variant", { providerID, id }],
@@ -9986,7 +9990,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   /** The driver's constants exactly as S2A-4b-2a-2 will pass them from the conf. */
   const driverCall = (root: Root) => [
     "v2r_warmup_driver", `"${PYTHON}"`, `"${ORIGIN}"`, '"asi-review-risk"',
-    '"$(v2r_warmup_model_json "openai" "gpt-5.6-sol" "high")"',
+    '"$(v2r_warmup_model_json "opencode-go" "minimax-m4" "")"',
     '"q178-reviewer-warm-up"', `"${MARKER}"`, `"${STOP}"`,
     shq(root.warmupDir), '"30"', shq(root.location), `"${START}"`, `"${PASSWORD}"`, `"${MANIFEST}"`, `"${VERSION}"`,
     `"${USERNAME}"`,
@@ -10046,7 +10050,7 @@ describe("X. S2A-4b-2a-1 warm-up library, sourced and unwired", () => {
   const count = (requests: string[][], method: string, path: string) => requests.filter(([m, p]) => m === method && p === path).length;
 
   /** The recorded PRE-PROMPT bind body this fixture's own identities produce (S0e-w: ten keys, NO `parentID` key). */
-  const bindBody = (root: Root, model = `{"id":"gpt-5.6-sol","providerID":"openai","variant":"high"}`, mutate?: (data: Record<string, unknown>) => void) => {
+  const bindBody = (root: Root, model = `{"id":"minimax-m4","providerID":"opencode-go"}`, mutate?: (data: Record<string, unknown>) => void) => {
     const data: Record<string, unknown> = {
       agent: "asi-review-risk",
       cost: 0,
@@ -10721,7 +10725,7 @@ server.serve_forever()
     // omits exactly ONE input, so the refusal comes from that check. The credential is never printed.
     const call = (warmupDir: string, location: string, username: string) => [
       "v2r_warmup_driver", `"${PYTHON}"`, `"${ORIGIN}"`, '"asi-review-risk"',
-      '"$(v2r_warmup_model_json "openai" "gpt-5.6-sol" "high")"',
+      '"$(v2r_warmup_model_json "opencode-go" "minimax-m4" "")"',
       '"q178-reviewer-warm-up"', `"${MARKER}"`, `"${STOP}"`,
       shq(warmupDir), '"30"', shq(location), `"${START}"`, `"${PASSWORD}"`, `"${MANIFEST}"`, `"${VERSION}"`,
       shq(username),
@@ -10828,7 +10832,7 @@ server.serve_forever()
     expect(Object.keys((permissions as Array<Record<string, unknown>>)[0]!).sort()).toEqual(["action", "effect", "resource"]);
     expect(permissions).toEqual([{ action: "*", effect: "deny", resource: "*" }]);
     // The model carries the CONFIGURED variant and the exact provider/id pair.
-    expect(create.model).toEqual({ id: "gpt-5.6-sol", providerID: "openai", variant: "high" });
+    expect(create.model).toEqual({ id: "minimax-m4", providerID: "opencode-go" });
     expect(create.agent).toBe("asi-review-risk");
     expect(create.title).toBe("q178-reviewer-warm-up");
     expect(create.location).toEqual({ directory: root.location });
@@ -10925,10 +10929,9 @@ server.serve_forever()
       ["a different location", (data) => { data.location = { directory: "/home/owner/somewhere-else" }; }, "the warm-up session bind reports a different location directory"],
       ["a different title", (data) => { data.title = "a-user-conversation"; }, "the warm-up session bind does not carry the warm-up title"],
       ["a different agent", (data) => { data.agent = "asi-review-plan"; }, "the warm-up session bind reports a different agent"],
-      ["a different provider", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "anthropic", variant: "high" }; }, "the warm-up session bind reports a different model provider"],
-      ["a different model id", (data) => { data.model = { id: "gpt-5.5", providerID: "openai", variant: "high" }; }, "the warm-up session bind reports a different model id"],
-      ["a different variant", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "openai", variant: "low" }; }, "the warm-up session bind does not carry the configured model variant"],
-      ["an ABSENT variant (the recorded POST-prompt form drops it)", (data) => { data.model = { id: "gpt-5.6-sol", providerID: "openai" }; }, "the warm-up session bind does not carry the recorded model"],
+      ["a different provider", (data) => { data.model = { id: "minimax-m4", providerID: "anthropic" }; }, "the warm-up session bind reports a different model provider"],
+      ["a different model id", (data) => { data.model = { id: "minimax-m3", providerID: "opencode-go" }; }, "the warm-up session bind reports a different model id"],
+      ["a PRESENT variant where the binding declares none", (data) => { data.model = { id: "minimax-m4", providerID: "opencode-go", variant: "high" }; }, "the warm-up session bind does not carry the recorded model"],
       ["a missing top-level key", (data) => { delete data.projectID; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
       ["an extra top-level key", (data) => { data.outcome = "failed"; }, "the warm-up session bind does not carry the exact recorded pre-prompt key set"],
       ["a location that is not an object", (data) => { data.location = "/home/owner/direct"; }, "the warm-up session bind reports a different location directory"],
@@ -11357,7 +11360,11 @@ server.serve_forever()
     const [providerID, id] = binding.model.split("/");
     expect(value("V2R_WARMUP_PROVIDER_ID")).toBe(providerID);
     expect(value("V2R_WARMUP_MODEL_ID")).toBe(id);
-    expect(value("V2R_WARMUP_VARIANT")).toBe(binding.variant);
+    // The variant line MUST exist; an empty value is the ONE encoding of "the binding declares no variant".
+    const variantLine = /^V2R_WARMUP_VARIANT="([^"]*)"$/m.exec(conf);
+    expect(variantLine).not.toBeNull();
+    expect(binding.variant === undefined || binding.variant.length > 0).toBe(true);
+    expect(variantLine![1]).toBe(binding.variant ?? "");
     expect(value("V2R_WARMUP_TITLE")).toBe("q178-reviewer-warm-up");
     expect(value("V2R_WARMUP_TITLE")).not.toBe(leaf.WARMUP_AGENT); // never an agent name: not a user session
     expect(value("V2R_WARMUP_ORIGIN")).toBe(ORIGIN);
