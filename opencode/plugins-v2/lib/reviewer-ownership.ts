@@ -712,9 +712,21 @@ export interface SweepContext {
   nowMs?: () => number;
   setTimer?: (ms: number, fire: () => void) => () => void;
 }
+/**
+ * Q178 S4-3f: the fixed sweep step that blocked. A content-free token only: no session id, cursor or path.
+ * list/active/recheck/interrupt/remove: that read or request did not answer `ok`. end: a pinned empty end page
+ * carried a cursor. cursor: a short page, a cursor cycle or skip, or a `next` cursor that does not anchor on the
+ * last item. pages: too many pages. duplicate: one id twice. unexplained: reviewer activity or a relay-marked
+ * session the sweep cannot account for. running: an interrupted session still ran. absent: a removed session read
+ * back present. budget: the deadline expired. unstable: a second enumeration after the activity read differs from
+ * the first (no snapshot spans pages), or an item has no time.updated. thrown: an unexpected exception.
+ */
+export type SweepStep =
+  | "list" | "end" | "cursor" | "pages" | "duplicate" | "active" | "unexplained" | "recheck" | "interrupt"
+  | "running" | "remove" | "absent" | "budget" | "unstable" | "thrown";
 export type SweepResult =
   | { ok: true; removed: string[]; skipped: string[]; mutations: number }
-  | { ok: false; code: "cleanup_blocked"; mutations: number };
+  | { ok: false; code: "cleanup_blocked"; mutations: number; step: SweepStep };
 
 type Proof = { id: string; agent: string; expectedSha256: string; generation: string; invocationID: string };
 type Ownership = { owned: true; proof: Proof } | { owned: false; relayMarked: boolean };
@@ -745,7 +757,7 @@ const sameProof = (a: Proof, b: Ownership): boolean =>
   b.owned && a.id === b.proof.id && a.agent === b.proof.agent && a.expectedSha256 === b.proof.expectedSha256
   && a.generation === b.proof.generation && a.invocationID === b.proof.invocationID;
 
-class Blocked extends Error {}
+class Blocked extends Error { constructor(readonly step: SweepStep = "thrown") { super(step); } }
 const defaultTimer = (ms: number, fire: () => void): (() => void) => { const t = setTimeout(fire, ms); return () => clearTimeout(t); };
 const monotonic = (): number => performance.now();
 
@@ -767,45 +779,56 @@ export async function runSweep(ctx: SweepContext, anchorOf: (cursor: string) => 
   const disarm = (ctx.setTimer ?? defaultTimer)(ctx.budgetMs, () => { expired = true; controller.abort(); onExpire(); });
   let mutations = 0;
   const within = async <T>(op: (signal: AbortSignal) => Promise<ApiAnswer<T>>): Promise<ApiAnswer<T>> => {
-    if (expired || now() >= deadline) throw new Blocked();
+    if (expired || now() >= deadline) throw new Blocked("budget");
     const answer = await Promise.race([op(controller.signal).catch((): ApiAnswer<T> => ({ kind: "failed" })), expiry]);
-    if (answer === "expired" || expired || now() > deadline) throw new Blocked();
+    if (answer === "expired" || expired || now() > deadline) throw new Blocked("budget");
     return answer;
   };
-  const ok = <T>(a: ApiAnswer<T>): T => { if (a.kind !== "ok") throw new Blocked(); return a.value; };
+  const ok = <T>(a: ApiAnswer<T>, step: SweepStep): T => { if (a.kind !== "ok") throw new Blocked(step); return a.value; };
   try {
     // 1. Full enumeration. The pinned end is an empty page with both cursors null.
-    const items: ReviewerSessionItem[] = [];
-    const seenCursors = new Set<string>();
-    const seenIds = new Set<string>();
-    let cursor: string | null = null;
-    for (let pages = 0; ; pages += 1) {
-      if (pages >= SWEEP_MAX_PAGES) throw new Blocked();
-      const page = ok(await within((sig) => ctx.api.listPage(cursor, sig)));
-      if (page.items.length === 0) {
-        if (page.next !== null || page.previous !== null) throw new Blocked();
-        break;
+    const enumerate = async (): Promise<ReviewerSessionItem[]> => {
+      const items: ReviewerSessionItem[] = [];
+      const seenCursors = new Set<string>();
+      const seenIds = new Set<string>();
+      let cursor: string | null = null;
+      for (let pages = 0; ; pages += 1) {
+        if (pages >= SWEEP_MAX_PAGES) throw new Blocked("pages");
+        const page = ok(await within((sig) => ctx.api.listPage(cursor, sig)), "list");
+        if (page.items.length === 0) {
+          if (page.next !== null || page.previous !== null) throw new Blocked("end");
+          return items;
+        }
+        const last = page.items[page.items.length - 1];
+        const anchor = page.next === null ? undefined : anchorOf(page.next);
+        // The pinned host anchors a list cursor on the item's `time.updated` (Session.list, S4-3f), not `time.created`.
+        if (page.next === null || seenCursors.has(page.next) || anchor === undefined || last.updated === undefined
+          || anchor.id !== last.id || anchor.time !== last.updated) throw new Blocked("cursor"); // short, cycle or skip
+        for (const item of page.items) {
+          if (seenIds.has(item.id)) throw new Blocked("duplicate");
+          if (item.updated === undefined) throw new Blocked("unstable"); // the stable-view proof needs every time
+          seenIds.add(item.id);
+          items.push(item);
+        }
+        seenCursors.add(page.next);
+        cursor = page.next;
       }
-      const last = page.items[page.items.length - 1];
-      const anchor = page.next === null ? undefined : anchorOf(page.next);
-      if (page.next === null || seenCursors.has(page.next) || anchor === undefined || last.created === undefined
-        || anchor.id !== last.id || anchor.time !== last.created) throw new Blocked(); // short, cycle or skip
-      for (const item of page.items) {
-        if (seenIds.has(item.id)) throw new Blocked();
-        seenIds.add(item.id);
-        items.push(item);
-      }
-      seenCursors.add(page.next);
-      cursor = page.next;
-    }
+    };
+    const items = await enumerate();
     // 2. Classify. Relay-marked sessions that fail proof, and running sessions that are not owned, are unexplained.
-    const running = ok(await within((sig) => ctx.api.active(sig)));
+    const running = ok(await within((sig) => ctx.api.active(sig)), "active");
+    // Stable view (Codex S4-3f r1): the pinned list has no snapshot across pages, and every write moves a session to
+    // a newer time.updated. A second full enumeration AFTER the activity read must name the same (id, time.updated)
+    // sequence. A session that changed or appeared after the first page read, including one that stopped before the
+    // activity read, changes that sequence; a session still running at the activity read is in `running`.
+    const again = await enumerate();
+    if (again.length !== items.length || again.some((it, i) => it.id !== items[i].id || it.updated !== items[i].updated)) throw new Blocked("unstable");
     const stale: Proof[] = [];
     const skipped: string[] = [];
     for (const item of items) {
       const own = classifyOwnership(item, ctx.location, ctx.agents, ctx.fence);
       if (!own.owned) {
-        if (own.relayMarked || running.has(item.id)) throw new Blocked();
+        if (own.relayMarked || running.has(item.id)) throw new Blocked("unexplained");
         continue; // unrelated idle history: never touched
       }
       if (own.proof.generation === ctx.currentGeneration && ctx.liveInvocations.has(own.proof.invocationID)) { skipped.push(item.id); continue; }
@@ -813,35 +836,35 @@ export async function runSweep(ctx: SweepContext, anchorOf: (cursor: string) => 
     }
     const accounted = new Set([...skipped, ...stale.map((p) => p.id)]);
     const activeNow = async (): Promise<ReadonlySet<string>> => {
-      const ids = ok(await within((sig) => ctx.api.active(sig)));
-      for (const id of ids) if (!accounted.has(id)) throw new Blocked(); // activity this sweep does not explain
+      const ids = ok(await within((sig) => ctx.api.active(sig)), "active");
+      for (const id of ids) if (!accounted.has(id)) throw new Blocked("unexplained"); // activity this sweep does not explain
       return ids;
     };
-    for (const id of running) if (!accounted.has(id)) throw new Blocked();
+    for (const id of running) if (!accounted.has(id)) throw new Blocked("unexplained");
     // 3. Clean up each stale owned session.
     const recheck = async (proof: Proof): Promise<void> => {
-      const again = ok(await within((sig) => ctx.api.get(proof.id, sig)));
-      if (!sameProof(proof, classifyOwnership(again, ctx.location, ctx.agents, ctx.fence))) throw new Blocked();
+      const again = ok(await within((sig) => ctx.api.get(proof.id, sig)), "recheck");
+      if (!sameProof(proof, classifyOwnership(again, ctx.location, ctx.agents, ctx.fence))) throw new Blocked("recheck");
     };
     const removed: string[] = [];
     for (const proof of stale) {
       await recheck(proof);
       if ((await activeNow()).has(proof.id)) {
         mutations += 1;
-        ok(await within((sig) => ctx.api.interrupt(proof.id, sig)));
-        if ((await activeNow()).has(proof.id)) throw new Blocked(); // acknowledgement is not proof
+        ok(await within((sig) => ctx.api.interrupt(proof.id, sig)), "interrupt");
+        if ((await activeNow()).has(proof.id)) throw new Blocked("running"); // acknowledgement is not proof
         await recheck(proof);
       }
       mutations += 1;
-      ok(await within((sig) => ctx.api.remove(proof.id, sig)));
-      if ((await within((sig) => ctx.api.get(proof.id, sig))).kind !== "absent") throw new Blocked();
+      ok(await within((sig) => ctx.api.remove(proof.id, sig)), "remove");
+      if ((await within((sig) => ctx.api.get(proof.id, sig))).kind !== "absent") throw new Blocked("absent");
       accounted.delete(proof.id);
       removed.push(proof.id);
     }
-    if (expired || now() > deadline) throw new Blocked(); // local work after the last answer counts too
+    if (expired || now() > deadline) throw new Blocked("budget"); // local work after the last answer counts too
     return { ok: true, removed, skipped, mutations };
-  } catch {
-    return { ok: false, code: "cleanup_blocked", mutations };
+  } catch (e) {
+    return { ok: false, code: "cleanup_blocked", mutations, step: e instanceof Blocked ? e.step : "thrown" };
   } finally {
     disarm();
     controller.abort(); // no read of this sweep outlives it

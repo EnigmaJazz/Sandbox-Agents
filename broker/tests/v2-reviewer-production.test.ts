@@ -25,7 +25,7 @@ const OWNER_DIR = "/.local/share/opencode-v2/state/q178-relay-owner";
 const DENY = { permission: { read: { [`**${OWNER_DIR}`]: "deny", [`**${OWNER_DIR}/**`]: "deny" } } };
 
 const item = (n: number, state = GEN_OLD) => ({
-  id: sid(n), noParent: true, agent: "asi-review-risk", directory: LOC, created: n,
+  id: sid(n), noParent: true, agent: "asi-review-risk", directory: LOC, created: n, updated: n + 1000,
   metadata: { expectedSha256: "0".repeat(64), relayOwner: "q178-reviewer-relay/v1", relayGeneration: state, invocationID: inv(n) },
 });
 type Item = ReturnType<typeof item>;
@@ -47,7 +47,7 @@ function fakeApi(items: Item[], faults: { list?: () => unknown; get?: (id: strin
       const slice = all.slice(start, start + 2);
       if (slice.length === 0) return { kind: "ok", value: { items: [], next: null, previous: null } };
       const last = slice[slice.length - 1]!;
-      return { kind: "ok", value: { items: slice, next: `n:${last.id}:${last.created}`, previous: `p:${slice[0]!.id}` } };
+      return { kind: "ok", value: { items: slice, next: `n:${last.id}:${last.updated}`, previous: `p:${slice[0]!.id}` } };
     },
     async get(id: string) {
       calls.push(`get:${id}`);
@@ -330,6 +330,27 @@ test("P10: a lease or opening failure sends zero interrupt and zero DELETE even 
   const o3 = await open(h3, fakeApi([item(1)]));
   expect((await o3.ref.admit({ agent: "x" })).ok).toBe(true);
   expect(o3.mutations()).toEqual([`remove:${sid(1)}`]);
+});
+
+test("P10b (S4-3f): a blocked startup sweep reports one fixed step through onSweepBlocked; a healthy sweep reports none", async () => {
+  const steps: string[] = [];
+  const h1 = mkHome(); writeFence(h1.fence, [rec(1, "created")]);
+  const o1 = await open(h1, fakeApi([item(1)], { list: () => ({ kind: "failed" }) }), { onSweepBlocked: (s: string) => { steps.push(s); } } as never);
+  expect((await o1.ref.admit({ agent: "x" })).ok).toBe(false);
+  expect(o1.mutations()).toEqual([]);
+  await o1.ref.dispose();
+  expect(steps).toEqual(["list"]);
+  const h2 = mkHome(); writeFence(h2.fence, [rec(1, "created")]);
+  const o2 = await open(h2, fakeApi([item(1)]), { onSweepBlocked: (s: string) => { steps.push(s); } } as never);
+  expect((await o2.ref.admit({ agent: "x" })).ok).toBe(true);
+  await o2.ref.dispose();
+  expect(steps).toEqual(["list"]);
+  // The journal line carries only a closed token.
+  const t = (await import("../../opencode/plugins-v2/reviewer-relay-transport.ts")) as Record<string, any>;
+  expect(t.sweepBlockedLine("cursor")).toBe("[reviewer-relay] owned sweep blocked at=cursor");
+  expect(t.sweepBlockedLine("fence_read")).toBe("[reviewer-relay] owned sweep blocked at=fence_read");
+  expect(t.sweepBlockedLine("ses_1 /home/u")).toBe("[reviewer-relay] owned sweep blocked at=other");
+  expect(t.sweepBlockedLine("constructor")).toBe("[reviewer-relay] owned sweep blocked at=other");
 });
 
 test("P11: dispose aborts in-flight work and waits for its settlement before the lease is released", async () => {

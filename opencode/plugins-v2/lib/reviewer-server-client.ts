@@ -927,8 +927,10 @@ export interface ReviewerSessionItem {
   readonly noParent: boolean;
   readonly directory: unknown;
   readonly metadata: unknown;
-  /** `time.created` (ms); the list cursor anchors on it. */
+  /** `time.created` (ms). */
   readonly created: number | undefined;
+  /** `time.updated` (ms); the pinned list cursor anchors on it (S4-3f). */
+  readonly updated: number | undefined;
 }
 export interface ReviewerSessionPage { readonly items: readonly ReviewerSessionItem[]; readonly next: string | null; readonly previous: string | null; }
 const exactKeys = (v: Record<string, unknown>, keys: readonly string[]): boolean =>
@@ -951,6 +953,7 @@ export function parseSessionItem(value: unknown): ReviewerSessionItem | undefine
     directory: isObject(location) && exactKeys(location, ["directory"]) ? location.directory : undefined,
     metadata: value.metadata,
     created: isObject(value.time) && typeof value.time.created === "number" ? value.time.created : undefined,
+    updated: isObject(value.time) && typeof value.time.updated === "number" ? value.time.updated : undefined,
   };
 }
 
@@ -995,7 +998,7 @@ export function isSessionNotFound(status: number, value: unknown, sessionID: str
 
 /**
  * The anchor id of a pinned session-list cursor: base64url JSON exactly `{anchor:{id, time, direction}}`.
- * The sweep requires each `next` cursor to anchor on the last item of its page (same id AND same `time.created`),
+ * The sweep requires each `next` cursor to anchor on the last item of its page (same id AND same `time.updated`),
  * so no page can be skipped.
  */
 export function sessionCursorAnchor(cursor: string): { id: string; time: number } | undefined {
