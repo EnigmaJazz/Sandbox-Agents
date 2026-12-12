@@ -86,6 +86,18 @@ const ANSWER_TOKENS: Readonly<Record<InvokeAnswer, true>> = Object.freeze({
 const DETAIL_TOKENS: Readonly<Record<InvokeDetail, true>> = Object.freeze({
   none: true, unsent: true, overflow: true, decode: true, shape: true,
 });
+/** Q178 S4-3k: the closed `RelayRefusal` codes of the relay core, plus `thrown`. Anything else journals as `other`. */
+const RELAY_CODE_TOKENS: Readonly<Record<string, true>> = Object.freeze({
+  reviewer_relay_root_refused: true, reviewer_relay_policy_refused: true, reviewer_relay_session_lookup_failed: true,
+  reviewer_relay_environment_refused: true, reviewer_relay_frame_malformed: true, reviewer_relay_frame_oversized: true,
+  reviewer_relay_frame_refused: true, reviewer_relay_stderr_oversized: true, reviewer_relay_deadline_expired: true,
+  reviewer_relay_child_exited: true, reviewer_relay_spawn_failed: true, reviewer_relay_aborted: true,
+  reviewer_relay_disposed: true, reviewer_relay_completion_duplicate: true, reviewer_relay_concurrency_refused: true,
+  reviewer_relay_task_refused: true, local_reviewer_refused: true, thrown: true,
+});
+export function relayRefusedLine(code: unknown): string {
+  return `[reviewer-relay] owned relay refused code=${token(RELAY_CODE_TOKENS, code)}`;
+}
 export function invokeStopLine(at: unknown, code: unknown, answer: unknown, detail: unknown): string {
   return `[reviewer-relay] owned invoke stopped at=${token(STEP_TOKENS, at)} code=${token(CODE_TOKENS, code)}`
     + ` answer=${token(ANSWER_TOKENS, answer)} detail=${token(DETAIL_TOKENS, detail)}`;
@@ -256,6 +268,7 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
           console.log(invokeRefusalLine(reason));
         },
         onInvokeStop: (at, code, answer, detail) => { console.log(invokeStopLine(at, code, answer, detail)); },
+        onRelayRefused: (code) => { console.log(relayRefusedLine(code)); },
         host: {
           // Both seams close over the ONE immutable plugin setup context. The per-call tool execute
           // context carries neither permission.assert nor session.get, so it is never forwarded.

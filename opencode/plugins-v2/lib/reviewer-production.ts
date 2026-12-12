@@ -425,6 +425,11 @@ export interface InvokerDeps {
   onRefuse?: (reason: InvokeReason) => void;
   /** Q178 S4-3j: the reviewer step that latched the first cause, with its code and last answer kind. Content free. */
   onInvokeStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
+  /**
+   * Q178 S4-3k: the closed relay core code when `startRelay` refuses before materialisation, or `thrown` for an
+   * exception that is not a `RelayRefusal`. Only the code is passed: never the refusal text or child stderr.
+   */
+  onRelayRefused?: (code: string) => void;
 }
 export interface InvokeRequest {
   /** Fields come from the host only. A missing call id refuses; there is no `invocationID` substitute (Q7). */
@@ -546,6 +551,7 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         if (late === "aborted") return deny("aborted", "aborted");
         if (late === "deadline") return deny("deadline", "deadline");
         const code = e instanceof RelayRefusal ? e.code : undefined;
+        try { deps.onRelayRefused?.(code ?? "thrown"); } catch { /* a hook never changes the decision */ }
         if (code === "reviewer_relay_root_refused") return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
         if (code === "reviewer_relay_deadline_expired") return deny("deadline", "deadline");
         if (code === "reviewer_relay_aborted") return deny("aborted", "aborted");

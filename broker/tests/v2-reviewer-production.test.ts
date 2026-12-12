@@ -1754,3 +1754,39 @@ test("Q1 RED: the setup assert uses the reviewer target in resources and the cal
   expect(asserts).toEqual([{ action: "subagent", resources: [AGENT], sessionID: "ses_q1", agent: callerAgent, metadata: {} }]);
   expect(asserts.length).toBe(1);
 });
+
+test("S4-3k: a relay core refusal before materialisation reaches onRelayRefused as its closed code; control and a throwing hook change nothing", async () => {
+  const t = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
+  // Spawn throw: the fixture throws a plain Error from the wrapped spawn, so the hook sees `thrown`; the decision stays `relay`.
+  const codes: string[] = [];
+  const thrownSpawn = await invoker({ spawn: await fakeSpawn({ throwOnSpawn: true }), inv: { onRelayRefused: (c: string) => codes.push(c) } });
+  expect(await thrownSpawn.invoker.invoke(thrownSpawn.req())).toEqual({ ok: false, code: "reviewer_unavailable", reason: "relay" });
+  expect(codes).toEqual(["thrown"]);
+  // The core deadline: its code is passed, and the decision stays `deadline`.
+  const late: string[] = [];
+  const silent = await invoker({ spawn: await fakeSpawn({ silent: true }), deadlineMs: 150, inv: { onRelayRefused: (c: string) => late.push(c) } });
+  expect(await silent.invoker.invoke(silent.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  expect(late).toEqual(["reviewer_relay_deadline_expired"]);
+  // Control: a materialised prompt calls no relay hook.
+  const none: string[] = [];
+  const ok = await invoker({ inv: { onRelayRefused: (c: string) => none.push(c) } });
+  expect((await ok.invoker.invoke(ok.req())).ok).toBe(true);
+  expect(none).toEqual([]);
+  // A throwing hook never changes the decision or frees less.
+  const loud = await invoker({ spawn: await fakeSpawn({ throwOnSpawn: true }), inv: { onRelayRefused: () => { throw new Error("hook"); } } });
+  expect(await loud.invoker.invoke(loud.req())).toEqual({ ok: false, code: "reviewer_unavailable", reason: "relay" });
+  expect(loud.slots.live().size).toBe(0);
+  expect(loud.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  // The line carries only a closed code; foreign text, a non-string or an inherited key journals as `other`.
+  expect(t.relayRefusedLine("reviewer_relay_task_refused")).toBe("[reviewer-relay] owned relay refused code=reviewer_relay_task_refused");
+  expect(t.relayRefusedLine("thrown")).toBe("[reviewer-relay] owned relay refused code=thrown");
+  for (const bad of ["reviewer_relay_task_refused: /home/u ses_1", "toString", { code: "x" }, undefined]) {
+    expect(t.relayRefusedLine(bad)).toBe("[reviewer-relay] owned relay refused code=other");
+  }
+  // Every code the relay core can construct has its own token (no live code journals as `other`).
+  const { readFileSync } = await import("fs");
+  const core = readFileSync(new URL("../../opencode/plugins/lib/reviewer-relay-core.ts", import.meta.url), "utf8");
+  const literal = [...core.matchAll(/new RelayRefusal\("([a-z_]+)"/g)].map((m) => m[1]!);
+  expect(literal.length).toBeGreaterThan(15);
+  for (const c of literal) expect({ c, line: t.relayRefusedLine(c) }).toEqual({ c, line: `[reviewer-relay] owned relay refused code=${c}` });
+});
