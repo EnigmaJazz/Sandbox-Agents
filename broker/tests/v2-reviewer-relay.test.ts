@@ -36,7 +36,7 @@ import {
 } from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import * as relayCore from "../../opencode/plugins/lib/reviewer-relay-core.ts";
 import { V2_RELAY_CONTRACT } from "../../opencode/plugins-v2/reviewer-relay-transport.ts";
-import { createOwnedRecords, createOwnedSubagent, createRelayV2Handlers, installOwnedSubagent } from "../../opencode/plugins-v2/lib/relay-v2.ts";
+import { createOwnedRecords, createOwnedSubagent, createRelayV2Handlers, installOwnedSubagent, ownedSubagentResult } from "../../opencode/plugins-v2/lib/relay-v2.ts";
 import { refusalMessage } from "../../opencode/plugins-v2/lib/reviewer-server-client.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-v2-test-")));
@@ -722,7 +722,7 @@ describe("Q178 S4-3c: host facade ownership", () => {
   };
   const NOW = () => 1000;
   const facadeDispatch = (output: string, spy: { count: number }) => ({
-    async invoke(_r: any) { spy.count += 1; return { ok: true as const, output }; },
+    async invoke(_r: any) { spy.count += 1; return { ok: true as const, output, sessionID: "ses_rev1" }; },
   });
   const prime = (records: any, callID: string) =>
     records.rememberPending({ sessionID: "ses_caller", agent: "asi-review-risk", callID, atMs: 1000 });
@@ -759,7 +759,7 @@ describe("Q178 S4-3c: host facade ownership", () => {
     const live = facade.get("subagent")!;
     const settled = await settle(live.execute(reviewInput(), { sessionID: "ses_caller" }));
     expect({ ...settled, invoked: spy.count, hasOwned: typeof outcome.isOwned === "function" })
-      .toEqual({ ok: true, value: "FACADE_OUTPUT", invoked: 1, hasOwned: true });
+      .toEqual({ ok: true, value: ownedSubagentResult("ses_rev1", "FACADE_OUTPUT"), invoked: 1, hasOwned: true });
   });
 
   test("H3 RED: a foreign add with identical fields is refused and invoke is not called", async () => {
@@ -773,7 +773,7 @@ describe("Q178 S4-3c: host facade ownership", () => {
     const installed = facade.raw("subagent");
     prime(records, "c-h3a");
     const before = await settle(installed.execute(reviewInput(), { sessionID: "ses_caller" }));
-    expect({ ...before, invoked: spy.count }).toEqual({ ok: true, value: "OWNED", invoked: 1 });
+    expect({ ...before, invoked: spy.count }).toEqual({ ok: true, value: ownedSubagentResult("ses_rev1", "OWNED"), invoked: 1 });
     // No spread: a spread would copy the enumerable marker onto the foreign definition.
     const foreign = {
       id: installed.id, description: installed.description, input: installed.input,

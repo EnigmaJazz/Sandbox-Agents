@@ -14,6 +14,9 @@
  *    replaces V1's two transform hooks and removes that prefix, so the reviewer sees the provider bytes only;
  *  - the after-hook gets `result` = {output:{sessionID,status,output}, content, metadata}; writing `result.content`
  *    replaces what the parent model sees;
+ *  - S4-3n (pinned 2.5.1): an execute result must be an object; the host evaluates `"output" in result` and decodes
+ *    `output` against the subagent schema {sessionID: "ses…", status: "running", output: string}. The built-in
+ *    returns {output, content: output.output, metadata: {sessionID, status}}, so the owned executor does the same;
  *  - `session.created` carries data {sessionID, parentID, agent, title}, `session.deleted` data {sessionID};
  *  - a thrown before-hook error reaches the model with its text intact (V1 swallowed it, so V1 returned refusals).
  *
@@ -123,7 +126,19 @@ export interface ReviewerInvocationRequest {
   callID: string;
   prompt: string;
 }
-export type ReviewerInvocationResult = { ok: true; output: string } | { ok: false; code: Q178RefusalCode };
+/** S4-3n: `sessionID` is the reviewer session that produced `output`; the host result schema requires one. */
+export type ReviewerInvocationResult = { ok: true; output: string; sessionID: string } | { ok: false; code: Q178RefusalCode };
+
+/** S4-3n: the host SessionID check is a "ses" prefix; this is the stricter shape the reviewer server issues. */
+export const OWNED_RESULT_SESSION = /^ses_[A-Za-z0-9]{1,64}$/;
+
+/**
+ * S4-3n: the result object the pinned host accepts from a `subagent` execute (same shape as the built-in). The
+ * status is the schema literal "running"; the reviewer text is already final, so `content` carries it in full.
+ */
+export function ownedSubagentResult(sessionID: string, text: string) {
+  return { output: { sessionID, status: "running" as const, output: text }, content: text, metadata: { sessionID, status: "running" as const } };
+}
 export interface ReviewerDispatch {
   invoke(request: ReviewerInvocationRequest): Promise<ReviewerInvocationResult>;
 }
@@ -233,12 +248,16 @@ export function createOwnedSubagent({ original, dispatch, isOwned, owned, now, t
         callID: consumed.callID, prompt: input.prompt,
       });
       if (!result.ok) throw new RelayRefusal(result.code, refusalMessage(result.code));
+      // S4-3n: without a well-formed reviewer session id the host cannot accept the result; refuse before witnessing.
+      if (typeof result.sessionID !== "string" || !OWNED_RESULT_SESSION.test(result.sessionID)) {
+        throw new RelayRefusal("reviewer_unavailable", refusalMessage("reviewer_unavailable"));
+      }
       // This witness proves OUR execute produced an admitted result for this call id. It is written
       // only here, after a successful invoke, so a refused or failed owned call never witnesses. It
       // proves nothing about which definition the host resolved; only that this code path delivered.
       owned?.witnessRan(consumed.callID);
       owned?.add(ownedKey(sessionID, consumed.callID, input.agent));
-      return result.output;
+      return ownedSubagentResult(result.sessionID, result.output);
     }
     if (original === null || typeof original !== "object" || typeof original.execute !== "function") {
       // A missing or failed `editor.get` must never select the built-in executor: with no original

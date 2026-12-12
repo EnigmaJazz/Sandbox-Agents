@@ -672,6 +672,9 @@ const MODEL = { providerID: "q178stub", id: "stub-model", variant: "medium" };
 const HOST_PROMPT = "GENTLE_AI_REVIEW_PROVIDER_TASK host-authored task";
 const MATERIALISED = `GENTLE_AI_REVIEW_PROVIDER_MATERIALIZATION {"task_prompt":"x"}\nCANARY_PROMPT bytes é中  trailing  `;
 const REVIEW_TEXT = "q178 readback part-B";
+// S4-3n: the reviewer session the fake server creates, and the host-shaped result the owned executor returns.
+const REVIEWER_SID = "ses_" + "1".repeat(26);
+const HOST_RESULT = { output: { sessionID: REVIEWER_SID, status: "running", output: `GO:${REVIEW_TEXT}` }, content: `GO:${REVIEW_TEXT}`, metadata: { sessionID: REVIEWER_SID, status: "running" } };
 const msgCursor = (id: string) => Buffer.from(JSON.stringify({ id, order: "desc", direction: "next" })).toString("base64url");
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
@@ -790,7 +793,7 @@ const LOC_INV = "/fixture/location";
 test("P6: happy path sends the Go prompt bytes exactly; one create, prompt, readback, DELETE; fence retired; COMPLETE once; the result is Go's admitted value", async () => {
   const x = await invoker();
   const r = await x.invoker.invoke(x.req());
-  expect(r).toEqual({ ok: true, output: `GO:${REVIEW_TEXT}` });
+  expect(r).toEqual({ ok: true, output: `GO:${REVIEW_TEXT}`, sessionID: REVIEWER_SID }); // S4-3n: the bound reviewer session
   // The Go child: fixed binary, fixed argv, host prompt in the start frame only, one COMPLETE with the exact bytes.
   const core = await coreMod();
   expect(x.spawn.spawns.length).toBe(1);
@@ -1314,7 +1317,7 @@ test("TX6 (entry driven end to end): the real transport setup admits one call th
   await run.before({ tool: "subagent", id: "c-1", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
   try {
     const output = await run.execute();
-    expect(output).toBe(`GO:${REVIEW_TEXT}`); // the Go-admitted output, returned by the installed owned executor
+    expect(output).toEqual(HOST_RESULT); // the Go-admitted output, returned by the installed owned executor
     expect(run.fetch.calls.filter((x) => x === "POST /api/session").length).toBe(1);
     expect(run.fetch.calls.filter((x) => x.includes("/prompt")).length).toBe(1);
     expect(run.spawn.spawns.length).toBe(1);
@@ -1366,7 +1369,7 @@ test("TX7 (anchor roots location): a differing roots.location and an absent root
   const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version });
   await run.before({ tool: "subagent", id: "c-good", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
   try {
-    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`); // control: past the roots comparison
+    expect(await run.execute()).toEqual(HOST_RESULT); // control: past the roots comparison
   } finally {
     await run.dispose();
   }
@@ -1388,7 +1391,7 @@ test("TX8 (owned root check): a successful canonical root selection writes no co
   console.error = (...a: unknown[]) => { lines.push(a); };
   try {
     await run.before({ tool: "subagent", id: "c-console", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
-    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`);
+    expect(await run.execute()).toEqual(HOST_RESULT);
     expect(lines.length).toBe(0);
     console.log("PLANTED_CONSOLE_CANARY"); // control: a zero count is meaningful
     expect(lines.length).toBe(1);
@@ -1409,7 +1412,7 @@ test("N1 RED: the setup ctx reaches the subagent assert once with only bound fie
   });
   await run.before({ tool: "subagent", id: "c-n1", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
   try {
-    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`); // proceeds past the permission stage
+    expect(await run.execute()).toEqual(HOST_RESULT); // proceeds past the permission stage
     // Mutation check: adding save, source or message to the assert request breaks this exact equality.
     expect(asserts).toEqual([{ sessionID: "ses_caller", agent: "gentle-orchestrator", action: "subagent", resources: [AGENT], metadata: {} }]);
   } finally {
@@ -1450,7 +1453,7 @@ test("N2 RED: the root seam walks the setup session parent chain from the bound 
   });
   await run.before({ tool: "subagent", id: "c-n2", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
   try {
-    expect(await run.execute()).toBe(`GO:${REVIEW_TEXT}`);
+    expect(await run.execute()).toEqual(HOST_RESULT);
     // parentID === null ends the walk: only the bound caller and its parent are read.
     expect(gets.filter((id) => id === "ses_caller")).toEqual(["ses_caller"]);
     expect(gets.filter((id) => id === "ses_mid")).toEqual(["ses_mid"]);
