@@ -612,7 +612,10 @@ export function createInvoker(deps: InvokerDeps): Invoker {
       // always refuses (no fallback): a file it left behind is not proved durable. An existing fence is trusted only
       // after its directory entry is fsynced, so an empty or partial file from an earlier failed create cannot
       // authorize a reviewer create on its own.
+      // S4-3n: the reviewer session bound before the prompt; the owned executor returns it to the host.
+      let reviewerSessionID: string | undefined;
       const mark = async (state: FenceState, sessionID?: string): Promise<boolean> => {
+        if (state === "created" && sessionID !== undefined) reviewerSessionID = sessionID;
         const record: FenceRecord = { schema: FENCE_SCHEMA, mainGeneration, startID: attested.startID, invocationID, state, ...(sessionID === undefined ? {} : { sessionID }) };
         if (!(await fenceExists())) return createFenceDurably(paths, record, deps.fenceIO);
         if (!(await syncFenceDirectory(paths, deps.fenceIO))) return false;
@@ -664,7 +667,8 @@ export function createInvoker(deps: InvokerDeps): Invoker {
       if (controller.signal.aborted) return deny("aborted", "aborted");
       if (deadlineAt - now() <= 0) return deny("deadline", "deadline");
       if (!exit.seen || exit.code !== 0 || exit.signal !== null) return deny("exit", "reviewer_unavailable");
-      return { ok: true, output: sent.output };
+      if (reviewerSessionID === undefined) return deny("delivery", "reviewer_unavailable");
+      return { ok: true, output: sent.output, sessionID: reviewerSessionID };
       }
     }
   };
