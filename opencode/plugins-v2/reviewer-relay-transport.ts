@@ -24,6 +24,7 @@ import { createRelayV2Handlers, createOwnedRecords, installOwnedSubagent, type R
 import {
   acquireOwnerReference, createInvoker, RELAY_HOME_ENV,
   type AdmitReason, type SweepBlockStep, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
+  type InvokeAnswer, type InvokeDetail, type InvokeStep, type SettlementCode,
 } from "./lib/reviewer-production.ts";
 import {
   ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
@@ -67,6 +68,27 @@ const SWEEP_TOKENS: Readonly<Record<SweepBlockStep, true>> = Object.freeze({
 });
 export function sweepBlockedLine(step: unknown): string {
   return `[reviewer-relay] owned sweep blocked at=${token(SWEEP_TOKENS, step)}`;
+}
+/** Q178 S4-3j: closed token tables for the reviewer step line. A value outside a table journals as `other`. */
+const STEP_TOKENS: Readonly<Record<InvokeStep, true>> = Object.freeze({
+  mark: true, create: true, create_proof: true, bound_read: true, bound_proof: true, ready_before: true, prompt: true,
+  ack: true, wait: true, active: true, page_budget: true, page: true, page_bytes: true, chain_end: true, chain: true,
+  boundary_read: true, boundary: true, classify: true, terminal: true, terminal_proof: true, ready_after: true,
+  ready_final: true, thrown: true,
+});
+const CODE_TOKENS: Readonly<Record<SettlementCode, true>> = Object.freeze({
+  local_reviewer_refused: true, permission_denied: true, capability: true, auth: true, reviewer_unavailable: true,
+  model_failed: true, readback_invalid: true, deadline: true, aborted: true, cleanup_blocked: true,
+});
+const ANSWER_TOKENS: Readonly<Record<InvokeAnswer, true>> = Object.freeze({
+  none: true, ok: true, absent: true, invalid: true, auth: true, failed: true, stop: true, mismatch: true,
+});
+const DETAIL_TOKENS: Readonly<Record<InvokeDetail, true>> = Object.freeze({
+  none: true, unsent: true, overflow: true, decode: true, shape: true,
+});
+export function invokeStopLine(at: unknown, code: unknown, answer: unknown, detail: unknown): string {
+  return `[reviewer-relay] owned invoke stopped at=${token(STEP_TOKENS, at)} code=${token(CODE_TOKENS, code)}`
+    + ` answer=${token(ANSWER_TOKENS, answer)} detail=${token(DETAIL_TOKENS, detail)}`;
 }
 export type AttestStep = "override" | "anchor" | "roots" | "attestation" | "location" | "thrown";
 const ATTEST_STEPS: ReadonlySet<string> = new Set<AttestStep>(["override", "anchor", "roots", "attestation", "location", "thrown"]);
@@ -233,6 +255,7 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
           console.log(`[reviewer-relay] owned refusal stage=${transportRefusalStage(reason)}`);
           console.log(invokeRefusalLine(reason));
         },
+        onInvokeStop: (at, code, answer, detail) => { console.log(invokeStopLine(at, code, answer, detail)); },
         host: {
           // Both seams close over the ONE immutable plugin setup context. The per-call tool execute
           // context carries neither permission.assert nor session.get, so it is never forwarded.

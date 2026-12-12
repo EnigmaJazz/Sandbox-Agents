@@ -17,8 +17,10 @@ import {
   createFenceProof, createSettlement, latestByInvocation, readFence, recoverWithTermination, relayOwnerPaths, runInvocation, runSweep,
 } from "./reviewer-ownership.ts";
 import type {
-  FenceIO, FenceRecord, FenceState, InvocationApi, Lease, LeaseSeams, RecoverySeams, SessionApi, Slots, SweepStep,
+  FenceIO, FenceRecord, FenceState, InvocationApi, InvokeAnswer, InvokeDetail, InvokeStep, Lease, LeaseSeams, RecoverySeams, SessionApi,
+  SettlementCode, Slots, SweepStep,
 } from "./reviewer-ownership.ts";
+export type { InvokeAnswer, InvokeDetail, InvokeStep, SettlementCode } from "./reviewer-ownership.ts";
 import { RELAY_DEADLINE_MS, RelayRefusal, createNodeTransportSpawn, startRelay } from "../../plugins/lib/reviewer-relay-core.ts";
 import type { Relay, TransportSpawn } from "../../plugins/lib/reviewer-relay-core.ts";
 import { refusalCodeFor, reviewerTree, sessionCursorAnchor } from "./reviewer-server-client.ts";
@@ -421,6 +423,8 @@ export interface InvokerDeps {
   newInvocationID?: () => string;
   /** Called with the fixed reason of each refusal; the transport journals one content-free stage line from it. Never carries a path, id or prompt. */
   onRefuse?: (reason: InvokeReason) => void;
+  /** Q178 S4-3j: the reviewer step that latched the first cause, with its code and last answer kind. Content free. */
+  onInvokeStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
 }
 export interface InvokeRequest {
   /** Fields come from the host only. A missing call id refuses; there is no `invocationID` substitute (Q7). */
@@ -579,6 +583,7 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         },
         ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
         ...(deps.setTimer === undefined ? {} : { setTimer: deps.setTimer }),
+        ...(deps.onInvokeStop === undefined ? {} : { onStop: deps.onInvokeStop }),
       });
       if (outcome.settled.kind !== "complete") return deny("invocation", outcome.settled.code);
       if (!outcome.completeSent || !sent.ok || sent.output === undefined) return deny("delivery", "reviewer_unavailable");

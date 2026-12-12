@@ -1095,7 +1095,12 @@ export function parsePromptAck(value: unknown): { messageID: string; sessionID: 
  * (readback_invalid); `auth` is an authenticated 401 or 403 (spec r9 :511); `failed` is everything else (transport,
  * deadline, another status). Only the expected status, and a 404 for an id-bound route, have their body read.
  */
-export type SessionAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid" } | { kind: "auth" } | { kind: "failed" };
+/**
+ * Q178 S4-3j: why a session answer is `invalid`. `unsent`: the body was over its cap and never sent. `overflow`: the
+ * response passed its byte cap. `decode`: the bytes were not strict UTF-8 JSON. `shape`: valid JSON outside the pinned shape.
+ */
+export type SessionInvalidWhy = "unsent" | "overflow" | "decode" | "shape";
+export type SessionAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid"; why: SessionInvalidWhy } | { kind: "auth" } | { kind: "failed" };
 export interface CreateSessionBody {
   agent: string; title: string; location: { directory: string };
   model: { providerID: string; id: string; variant?: string };
@@ -1138,11 +1143,11 @@ export function createReviewerSessionHttp(authorization: string, seams: Reviewer
     let bytes: Uint8Array | undefined;
     if (body !== undefined) {
       bytes = new TextEncoder().encode(JSON.stringify(body));
-      if (bytes.byteLength > PROMPT_BODY_MAX_BYTES) return { kind: "invalid" }; // UTF-8 bytes after escaping; never sent
+      if (bytes.byteLength > PROMPT_BODY_MAX_BYTES) return { kind: "invalid", why: "unsent" }; // UTF-8 bytes after escaping; never sent
     }
     const readBody = (st: number): boolean => st === expected || (st === 404 && sessionID !== undefined);
     const answer = await wireRequest(`${REVIEWER_ORIGIN}${path}`, method, bytes, authorization, now() + SESSION_CALL_CEILING_MS, cap, seams, signal, readBody);
-    if (!answer.ok) return { kind: answer.cause === "stream-overflow" ? "invalid" : "failed" }; // overflow only on a read status
+    if (!answer.ok) return answer.cause === "stream-overflow" ? { kind: "invalid", why: "overflow" } : { kind: "failed" }; // overflow only on a read status
     const { status } = answer.value;
     if (status === 401 || status === 403) return { kind: "auth" };
     let json: unknown = null;
@@ -1154,8 +1159,9 @@ export function createReviewerSessionHttp(authorization: string, seams: Reviewer
     }
     if (parsed && sessionID !== undefined && isSessionNotFound(status, json, sessionID, true)) return { kind: "absent" };
     if (status !== expected) return { kind: "failed" };
-    const value = parsed ? accept(json, answer.value.bytes.byteLength) : undefined;
-    return value === undefined ? { kind: "invalid" } : { kind: "ok", value };
+    if (!parsed) return { kind: "invalid", why: "decode" };
+    const value = accept(json, answer.value.bytes.byteLength);
+    return value === undefined ? { kind: "invalid", why: "shape" } : { kind: "ok", value };
   };
   const dataItem = (json: unknown): ReviewerSessionItem | undefined => (isObject(json) && exactKeys(json, ["data"]) ? parseSessionItem(json.data) : undefined);
   const empty = (json: unknown, n: number): null | undefined => (n === 0 && json === null ? null : undefined);

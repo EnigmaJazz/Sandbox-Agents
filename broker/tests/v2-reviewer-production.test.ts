@@ -1548,6 +1548,10 @@ test("N5: a refused owned invocation journals the admission, attest and invoke r
   for (const l of diag) expect({ l, leak: /ses_|\/|stage=/.test(l) }).toEqual({ l, leak: false });
   // A value outside each closed table journals as `other`; no foreign text reaches a line.
   expect(t.invokeRefusalLine("x /home/u ses_1")).toBe("[reviewer-relay] owned refusal reason=other");
+  // S4-3j: the reviewer step line carries three closed tokens; anything else journals as `other`.
+  expect(t.invokeStopLine("create", "readback_invalid", "invalid", "shape")).toBe("[reviewer-relay] owned invoke stopped at=create code=readback_invalid answer=invalid detail=shape");
+  expect(t.invokeStopLine("page_budget", "cleanup_blocked", "mismatch", "none")).toBe("[reviewer-relay] owned invoke stopped at=page_budget code=cleanup_blocked answer=mismatch detail=none");
+  expect(t.invokeStopLine("ses_1 /home/u", "toString", { kind: "ok" }, "secret")).toBe("[reviewer-relay] owned invoke stopped at=other code=other answer=other detail=other");
   expect(t.admitRefusalLine({ toString: () => "lease" })).toBe("[reviewer-relay] owned admission refused reason=other");
   expect(t.admitRefusalLine("toString")).toBe("[reviewer-relay] owned admission refused reason=other");
   expect(t.attestRefusalLine("anchor\nX", "transport")).toBe("[reviewer-relay] owned attest refused at=other cause=transport");

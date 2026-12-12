@@ -28,7 +28,7 @@ function okRecords(source = WIRE.messagesOk) {
 }
 
 type Faults = Partial<Record<"create" | "get" | "prompt" | "wait" | "active" | "interrupt" | "remove" | "messages", (n: number) => unknown>>;
-async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; persistModel?: Record<string, unknown>; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown } = {}) {
+async function harness(opts: { records?: Record<string, unknown>[]; faults?: Faults; pageSize?: number; model?: typeof MODEL | { providerID: string; id: string }; persistModel?: Record<string, unknown>; markFail?: string; signal?: AbortSignal; deadlineMs?: number; markHook?: (state: string) => unknown; now?: () => number; readiness?: (n: number) => "ok" | "mismatch" | "invalid"; settlement?: unknown; stopThrows?: boolean } = {}) {
   const c = await client();
   const m = await own();
   const calls: string[] = [];
@@ -93,6 +93,7 @@ async function harness(opts: { records?: Record<string, unknown>[]; faults?: Fau
   };
   const settlement = (opts.settlement as ReturnType<typeof m.createSettlement> | undefined) ?? m.createSettlement();
   let readinessChecks = 0;
+  const stops: string[] = [];
   const result = await m.runInvocation({
     api: api as never, agent: AGENT, location: LOC, model, text: TEXT, generation: GEN, invocationID: INV,
     mark: async (state: string, id?: string) => { await opts.markHook?.(state); marks.push(id === undefined ? state : `${state}:${id}`); calls.push(`mark:${state}`); return state !== opts.markFail; },
@@ -100,8 +101,9 @@ async function harness(opts: { records?: Record<string, unknown>[]; faults?: Fau
     readiness: async () => { readinessChecks += 1; calls.push(`readiness:${readinessChecks}`); return opts.readiness?.(readinessChecks) ?? "ok"; },
     deadlineAt: (opts.now ?? (() => performance.now()))() + (opts.deadlineMs ?? 60_000), signal: opts.signal,
     ...(opts.now === undefined ? {} : { nowMs: opts.now }),
+    onStop: (at: string, code: string, answer: string, detail: string) => { stops.push(`${at}:${code}:${answer}:${detail}`); if (opts.stopThrows) throw new Error("hook"); },
   });
-  return { result, calls, marks, sent, counts, caps };
+  return { result, calls, marks, sent, counts, caps, stops };
 }
 
 test("C1 RED: one create with the exact body and metadata, bound before prompt, verified against persisted readback", async () => {
@@ -395,8 +397,8 @@ test("C7 RED (r1 B6, B7): the head re-read counts in the page budget; invalid sh
   };
   const http = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: fetchImpl as never }));
   const sig = new AbortController().signal;
-  expect(await http.messages(SID, 64, null, sig)).toEqual({ kind: "invalid" });
-  expect(await http.messages(SID, 1, null, sig)).toEqual({ kind: "invalid" });
+  expect(await http.messages(SID, 64, null, sig)).toEqual({ kind: "invalid", why: "overflow" });
+  expect(await http.messages(SID, 1, null, sig)).toEqual({ kind: "invalid", why: "shape" });
   expect(await http.messages(SID, 2, null, sig)).toEqual({ kind: "failed" });
   // the prompt acknowledgement cap admits a full-size prompt echo (1 MiB of text here, over the 1 MiB session cap)
   const textBig = "x".repeat(1024 * 1024 + 10);
@@ -407,7 +409,7 @@ test("C7 RED (r1 B6, B7): the head re-read counts in the page budget; invalid sh
   // an over-size prompt is never sent
   let calls = 0;
   const never = c.createReviewerSessionHttp("Basic x", c.makeSeams({ fetchImpl: (async () => { calls += 1; return { status: 200, body: null }; }) as never }));
-  expect(await never.prompt(SID, "y".repeat(16 * 1024 * 1024), sig)).toEqual({ kind: "invalid" });
+  expect(await never.prompt(SID, "y".repeat(16 * 1024 * 1024), sig)).toEqual({ kind: "invalid", why: "unsent" });
   expect(calls).toBe(0);
 });
 
@@ -466,7 +468,7 @@ test("C9 (r2 B6, B7, new): aggregate byte cap per request, auth cause, status ke
   expect(await http.messages(SID, 2, null, sig)).toEqual({ kind: "auth" });
   expect(read).toBe(0); // a status the caller does not read is never buffered
   expect((await http.messages(SID, 3, null, sig)).kind).toBe("ok");
-  expect(await http.messages(SID, 3, null, sig, small.byteLength - 1)).toEqual({ kind: "invalid" }); // over the remaining budget
+  expect(await http.messages(SID, 3, null, sig, small.byteLength - 1)).toEqual({ kind: "invalid", why: "overflow" }); // over the remaining budget
   // new: a head re-read with the same id but another outcome refuses
   const changed = (patch: Record<string, unknown>) => harness({ faults: { messages: (n) => {
     if (n !== 3) return undefined;
@@ -538,4 +540,65 @@ test("integrated review r2: the readiness check before prompt follows the last a
   expect(r.calls.some((x) => x.startsWith("prompt:"))).toBe(false);
   expect(r.result.settled).toEqual({ kind: "refused", code: "capability" });
   expect(r.marks.at(-1)).toBe(`retired:${SID}`);
+});
+
+test("S4-3j: the step that latched the first cause reaches onStop with its code, the answer read at that step and why it was invalid", async () => {
+  const c = await client();
+  expect((await harness()).stops).toEqual([]);
+  expect((await harness({ faults: { create: () => ({ kind: "invalid", why: "shape" }) } })).stops).toEqual(["create:readback_invalid:invalid:shape"]);
+  expect((await harness({ faults: { create: () => ({ kind: "invalid", why: "decode" }) } })).stops).toEqual(["create:readback_invalid:invalid:decode"]);
+  expect((await harness({ faults: { create: () => ({ kind: "failed" }) } })).stops).toEqual(["create:reviewer_unavailable:failed:none"]);
+  expect((await harness({ faults: { create: () => ({ kind: "auth" }) } })).stops).toEqual(["create:auth:auth:none"]);
+  // A local proof check reads no answer of its own: never the earlier step's answer.
+  const persisted = { kind: "ok", value: c.parseSessionItem({ ...WIRE.getBoundOk.data, id: SID, title: "q178-reviewer-relay", agent: "build" }) };
+  expect((await harness({ faults: { get: (n) => (n === 1 ? persisted : undefined) } })).stops).toEqual(["bound_proof:readback_invalid:none:none"]);
+  expect((await harness({ faults: { get: (n) => (n === 1 ? { kind: "invalid", why: "overflow" } : undefined) } })).stops).toEqual(["bound_read:readback_invalid:invalid:overflow"]);
+  expect((await harness({ markFail: "creating" })).stops).toEqual(["mark:cleanup_blocked:none:none"]);
+  expect((await harness({ readiness: (n) => (n === 1 ? "invalid" : "ok") })).stops).toEqual(["ready_before:readback_invalid:invalid:none"]);
+  expect((await harness({ readiness: (n) => (n === 1 ? "mismatch" : "ok") })).stops).toEqual(["ready_before:capability:mismatch:none"]);
+  expect((await harness({ faults: { prompt: () => ({ kind: "failed" }) } })).stops).toEqual(["prompt:reviewer_unavailable:failed:none"]);
+  expect((await harness({ faults: { active: () => ({ kind: "ok", value: new Set([SID]) }) } })).stops).toEqual(["active:readback_invalid:ok:none"]);
+  expect((await harness({ readiness: (n) => (n === 2 ? "mismatch" : "ok") })).stops).toEqual(["ready_after:capability:mismatch:none"]);
+  // Paging: the fetch, the page budget, the byte budget, the chain end, the chain and the boundary are separate sites.
+  expect((await harness({ faults: { messages: () => ({ kind: "invalid", why: "shape" }) } })).stops).toEqual(["page:readback_invalid:invalid:shape"]);
+  const reads = (await harness()).counts.messages; // the head re-read is the last messages call
+  expect((await harness({ faults: { messages: (n) => (n === reads ? { kind: "invalid", why: "overflow" } : undefined) } })).stops).toEqual(["boundary_read:readback_invalid:invalid:overflow"]);
+  let n = 0;
+  const budget = await harness({ faults: { messages: () => {
+    n += 1;
+    if (n === 32) return { kind: "ok", value: { records: [], next: null, previous: null, bytes: 10 } };
+    const id = `msg_${String(n).padStart(26, "0")}`;
+    return { kind: "ok", value: { records: [{ kind: "other", id }], next: msgCursor(id), previous: "p", bytes: 10 } };
+  } } });
+  expect(budget.stops).toEqual(["page_budget:readback_invalid:none:none"]);
+  const huge = await harness({ faults: { messages: () => ({ kind: "ok", value: { records: [], next: null, previous: null, bytes: 1024 * 1024 * 1024 } }) } });
+  expect(huge.stops).toEqual(["page_bytes:readback_invalid:none:none"]);
+  const end = await harness({ faults: { messages: () => ({ kind: "ok", value: { records: [], next: "x", previous: null, bytes: 10 } }) } });
+  expect(end.stops).toEqual(["chain_end:readback_invalid:none:none"]);
+  const id1 = "msg_" + "1".repeat(26);
+  const skip = await harness({ faults: { messages: () => ({ kind: "ok", value: { records: [{ kind: "other", id: id1 }], next: msgCursor("msg_" + "2".repeat(26)), previous: "p", bytes: 10 } }) } });
+  expect(skip.stops).toEqual(["chain:readback_invalid:none:none"]);
+  const moved = await harness({ faults: { messages: (k) => (k === reads ? { kind: "ok", value: { records: [{ kind: "other", id: id1 }], next: msgCursor(id1), previous: "p", bytes: 10 } } : undefined) } });
+  expect(moved.stops).toEqual(["boundary:readback_invalid:none:none"]);
+  // The readiness check before COMPLETE reports its own answer, never a stale main-sequence or closure answer.
+  expect((await harness({ readiness: (k) => (k === 3 ? "invalid" : "ok") })).stops).toEqual(["ready_final:readback_invalid:invalid:none"]);
+  expect((await harness({ readiness: (k) => (k === 3 ? "mismatch" : "ok") })).stops).toEqual(["ready_final:capability:mismatch:none"]);
+  // An exception that is not a Stop is `thrown`, and still settles as readback_invalid.
+  expect((await harness({ faults: { create: () => ({ kind: "ok", value: null }) } })).stops).toEqual(["thrown:readback_invalid:ok:none"]);
+  // The hook never changes the decision: settlement, server calls, fence writes and COMPLETE are identical when it throws.
+  const cases: Array<Parameters<typeof harness>[0]> = [
+    { faults: { create: () => ({ kind: "invalid", why: "shape" }) } },
+    { faults: { messages: () => ({ kind: "invalid", why: "shape" }) } },
+    { faults: { active: () => ({ kind: "ok", value: new Set([SID]) }) } },
+    { readiness: (k) => (k === 3 ? "invalid" : "ok") },
+  ];
+  for (const opts of cases) {
+    const quiet = await harness(opts);
+    const loud = await harness({ ...opts, stopThrows: true });
+    expect(loud.result).toEqual(quiet.result);
+    expect(loud.calls).toEqual(quiet.calls);
+    expect(loud.marks).toEqual(quiet.marks);
+    expect(loud.sent).toEqual(quiet.sent);
+    expect(loud.stops).toEqual(quiet.stops);
+  }
 });
