@@ -2559,9 +2559,16 @@ describe("Q167: the consented commit must survive the provider START", () => {
         execute: {
           operation: "review.start",
           arguments: [
+            { name: "cwd", value: "/negotiated/cwd" },
             { name: "target", value: TARGET_ID },
             { name: "target-evidence", value: evidence },
             { name: "base-ref", value: BASE_COMMIT },
+            { name: "contract", value: "gentle-ai.review-integration/v2" },
+            { name: "projection", value: "workspace" },
+            { name: "lineage", value: "review-0123456789abcdef" },
+            { name: "committed-only", value: "true" },
+            { name: "agent", value: "opencode" },
+            { name: "consent", value: "relay" },
           ],
         },
       },
