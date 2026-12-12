@@ -698,7 +698,7 @@ export function recoverWithTermination(paths: { dir: string; fence: string; term
  * `invalid`: the expected status with a body over its cap or outside the pinned shape (S4-1b-2: readback_invalid).
  * `auth`: an authenticated 401 or 403 (S4-1b-2: the `auth` cause, spec r9 :511).
  */
-export type ApiAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid" } | { kind: "auth" } | { kind: "failed" };
+export type ApiAnswer<T> = { kind: "ok"; value: T } | { kind: "absent" } | { kind: "invalid"; why?: InvokeDetail } | { kind: "auth" } | { kind: "failed" };
 export interface SessionApi {
   listPage(cursor: string | null, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionPage>>;
   get(sessionID: string, signal: AbortSignal): Promise<ApiAnswer<ReviewerSessionItem>>;
@@ -909,6 +909,18 @@ export const REVIEWER_SESSION_TITLE = "q178-reviewer-relay";
 export const DENY_ONLY_PERMISSIONS: ReadonlyArray<{ action: string; resource: string; effect: string }> = Object.freeze([Object.freeze({ action: "*", resource: "*", effect: "deny" })]);
 type MarkState = "creating" | "created" | "prompting" | "prompted" | "reading" | "closed" | "retired";
 
+/** Q178 S4-3j: the invocation step that latched the first cause. `thrown` is an exception that was not a Stop. */
+export type InvokeStep =
+  | "mark" | "create" | "create_proof" | "bound_read" | "bound_proof" | "ready_before" | "prompt" | "ack" | "wait"
+  | "active" | "page_budget" | "page" | "page_bytes" | "chain_end" | "chain" | "boundary_read" | "boundary" | "classify"
+  | "terminal" | "terminal_proof" | "ready_after" | "ready_final" | "thrown";
+/**
+ * Q178 S4-3j: the kind of the answer read AT the stopped step: a server answer, or a readiness answer at a `ready_*` step
+ * (`mismatch` there). `none` when the step read no answer (a local check, a fence write or a page budget).
+ */
+export type InvokeAnswer = "none" | "ok" | "absent" | "invalid" | "auth" | "failed" | "stop" | "mismatch";
+/** Q178 S4-3j: why the client answered `invalid` (see `SessionInvalidWhy`); `none` for any other answer. */
+export type InvokeDetail = "none" | "unsent" | "overflow" | "decode" | "shape";
 export interface InvocationContext {
   api: InvocationApi;
   agent: string;
@@ -935,6 +947,11 @@ export interface InvocationContext {
   deadlineAt: number;
   signal?: AbortSignal;
   nowMs?: () => number;
+  /**
+   * Q178 S4-3j: the step where the invocation stopped, the first latched code and the last server answer kind. Content
+   * free; a hook never changes the decision. Called when a cause is latched in the main sequence or by the readiness check before COMPLETE.
+   */
+  onStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
   setTimer?: (ms: number, fire: () => void) => () => void;
 }
 export interface InvocationResult { settled: SettledAs; completeSent: boolean; }
@@ -1040,6 +1057,8 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
   const call = async <T>(op: (signal: AbortSignal) => Promise<ApiAnswer<T>>, failCode: SettlementCode): Promise<T> => {
     check();
     const answer = await Promise.race([op(controller.signal).catch((): ApiAnswer<T> => ({ kind: "failed" })), stopped]);
+    lastAnswer = answer === "stop" ? "stop" : answer.kind;
+    lastDetail = answer !== "stop" && answer.kind === "invalid" ? (answer.why ?? "none") : "none";
     check();
     if (answer === "stop") throw new Stop(failCode);
     if (answer.kind === "invalid") throw new Stop("readback_invalid");
@@ -1065,12 +1084,19 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
   const ready = async (): Promise<void> => {
     check();
     const r = await Promise.race([ctx.readiness(controller.signal).catch(() => "mismatch" as const), stopped]);
+    lastAnswer = r === "stop" ? "stop" : r === "ok" ? "ok" : r === "invalid" ? "invalid" : "mismatch";
+    lastDetail = "none";
     check();
     if (r === "stop") throw new Stop("capability");
     if (r === "invalid") throw new Stop("readback_invalid");
     if (r !== "ok") throw new Stop("capability");
   };
 
+  let at: InvokeStep = "mark";
+  let lastAnswer: InvokeAnswer = "none";
+  let lastDetail: InvokeDetail = "none";
+  /** Each step starts with no answer read, so a stop at a local check never reports an earlier step's answer. */
+  const step = (next: InvokeStep): void => { at = next; lastAnswer = "none"; lastDetail = "none"; };
   let createSent = false;
   // A prompt POST without a valid acknowledgement may still wake the session (spec r9 :541-544, review A B1).
   let promptAmbiguous = false;
@@ -1078,49 +1104,67 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
   let owned = false;
   let output: string | undefined;
   try {
+    step("mark");
     await mark("creating");
     createSent = true;
+    step("create");
     const body: CreateSessionBody = {
       agent: ctx.agent, title: REVIEWER_SESSION_TITLE, location: { directory: ctx.location }, model: { ...ctx.model },
       parentID: null, permissions: DENY_ONLY_PERMISSIONS, metadata,
     };
     const made = await call((sig) => ctx.api.create(body, sig), "reviewer_unavailable"); // lost ack: orphan, no retry
     sessionID = made.id;
+    step("mark");
     await mark("created", sessionID); // bound BEFORE prompt
+    step("create_proof");
     if (!ours(made, sessionID) || made.outcome !== undefined) throw new Stop("readback_invalid");
+    step("bound_read");
     const bound = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
+    step("bound_proof");
     if (!ours(bound, sessionID) || bound.outcome !== undefined) throw new Stop("readback_invalid");
     owned = true; // positive proof on the create answer AND the persisted readback
+    step("mark");
     await mark("prompting", sessionID);
+    step("ready_before");
     await ready(); // before prompt, after the last awaited fence write: no await between this check and the send (r2)
     promptAmbiguous = true; // from the send until a valid acknowledgement
+    step("prompt");
     const ack = await call((sig) => ctx.api.prompt(sessionID as string, ctx.text, sig), "reviewer_unavailable");
+    step("ack");
     if (ack.sessionID !== sessionID || ack.text !== ctx.text) throw new Stop("readback_invalid");
     promptAmbiguous = false;
+    step("mark");
     await mark("prompted", sessionID);
+    step("wait");
     await call((sig) => ctx.api.wait(sessionID as string, sig), "reviewer_unavailable"); // a wake-up hint only
+    step("active");
     if ((await call((sig) => ctx.api.active(sig), "reviewer_unavailable")).has(sessionID)) throw new Stop("readback_invalid");
+    step("mark");
     await mark("reading", sessionID);
     const records: ReviewerMessage[] = [];
     const seenCursors = new Set<string>();
     const seenIds = new Set<string>();
     let pages = 0;
     let bytes = 0;
-    const page = async (limit: number, cursor: string | null): Promise<ReviewerMessagePage> => {
+    const page = async (limit: number, cursor: string | null, read: "page" | "boundary_read"): Promise<ReviewerMessagePage> => {
+      step("page_budget");
       if (pages >= READBACK_MAX_PAGES) throw new Stop("readback_invalid");
       pages += 1;
       const left = READBACK_MAX_BYTES - bytes;
+      step(read);
       const p = await call((sig) => ctx.api.messages(sessionID as string, limit, cursor, sig, left), "reviewer_unavailable");
       bytes += p.bytes;
-      if (bytes > READBACK_MAX_BYTES) throw new Stop("readback_invalid");
+      if (bytes > READBACK_MAX_BYTES) { step("page_bytes"); throw new Stop("readback_invalid"); }
       return p;
     };
     for (let cursor: string | null = null; ;) {
-      const p = await page(READBACK_PAGE_LIMIT, cursor);
+      const p = await page(READBACK_PAGE_LIMIT, cursor, "page");
       if (p.records.length === 0) {
+        step("chain_end");
         if (p.next !== null || p.previous !== null) throw new Stop("readback_invalid");
         break; // the pinned end: an empty page with both cursors null
       }
+      step("chain");
       const last = p.records[p.records.length - 1];
       if (p.next === null || seenCursors.has(p.next) || messageCursorAnchor(p.next) !== last.id) throw new Stop("readback_invalid");
       for (const r of p.records) {
@@ -1131,18 +1175,24 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
       seenCursors.add(p.next);
       cursor = p.next;
     }
-    const head = await page(1, null);
+    const head = await page(1, null, "boundary_read");
+    step("boundary");
     // Moving boundary: the re-read newest record must be the same record, byte for byte in its parsed form.
     if (records.length === 0 || head.records.length !== 1 || !sameRecord(head.records[0], records[0])) throw new Stop("readback_invalid");
+    step("classify");
     const run = classifyRun(records, ctx, ack.messageID);
     if (!run.ok) throw new Stop(run.code);
+    step("terminal");
     const terminal = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
+    step("terminal_proof");
     if (!ours(terminal, sessionID) || terminal.outcome !== "succeeded") throw new Stop("readback_invalid");
+    step("ready_after");
     await ready(); // after readback
     check(); // local work after the last answer counts against the deadline too
     output = run.output;
   } catch (e) {
-    ctx.settlement.latch(e instanceof Stop ? e.code : "readback_invalid");
+    const code = ctx.settlement.latch(e instanceof Stop ? e.code : "readback_invalid");
+    try { ctx.onStop?.(e instanceof Stop ? at : "thrown", code, lastAnswer, lastDetail); } catch { /* a hook never changes the decision */ }
   } finally {
     controller.abort();
   }
@@ -1159,7 +1209,11 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     off();
     final.abort();
     if (r === "stop") first ??= "deadline"; // latched below as the first cause
-    else if (r !== "ok") ctx.settlement.latch(r === "invalid" ? "readback_invalid" : "capability");
+    else if (r !== "ok") {
+      const code = ctx.settlement.latch(r === "invalid" ? "readback_invalid" : "capability");
+      // The answer is this readiness read itself, never a stale main-sequence or closure answer.
+      try { ctx.onStop?.("ready_final", code, r === "invalid" ? "invalid" : "mismatch", "none"); } catch { /* a hook never changes the decision */ }
+    }
   }
   const late = observe(); // the deadline timer and the abort listener stay armed through closure
   disarm();
