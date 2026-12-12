@@ -17,12 +17,14 @@ import {
   createFenceProof, createSettlement, latestByInvocation, readFence, recoverWithTermination, relayOwnerPaths, runInvocation, runSweep,
 } from "./reviewer-ownership.ts";
 import type {
-  FenceIO, FenceRecord, FenceState, InvocationApi, InvokeAnswer, InvokeDetail, InvokeStep, Lease, LeaseSeams, RecoverySeams, SessionApi,
+  ClassifyWhy, FenceIO, FenceRecord, FenceState, InvocationApi, InvokeAnswer, InvokeDetail, InvokeStep, Lease, LeaseSeams, RecoverySeams, SessionApi,
   SettlementCode, Slots, SweepStep,
 } from "./reviewer-ownership.ts";
-export type { InvokeAnswer, InvokeDetail, InvokeStep, SettlementCode } from "./reviewer-ownership.ts";
+export type { ClassifyWhy, InvokeAnswer, InvokeDetail, InvokeStep, SettlementCode } from "./reviewer-ownership.ts";
 import { RELAY_DEADLINE_MS, RelayRefusal, createNodeTransportSpawn, startRelay } from "../../plugins/lib/reviewer-relay-core.ts";
 import type { Relay, TransportSpawn } from "../../plugins/lib/reviewer-relay-core.ts";
+/** Q178 S4-3l: how long a refused invocation waits for the provider to settle the lens slot. */
+export const LENS_RELEASE_MS = 10_000;
 import { refusalCodeFor, reviewerTree, sessionCursorAnchor } from "./reviewer-server-client.ts";
 import type { Q178RefusalCode, ReviewerClientCause } from "./reviewer-server-client.ts";
 
@@ -430,6 +432,16 @@ export interface InvokerDeps {
    * exception that is not a `RelayRefusal`. Only the code is passed: never the refusal text or child stderr.
    */
   onRelayRefused?: (code: string) => void;
+  /** Q178 S4-3l: the closed reason of a refused `classify` step and its identifier field. Journal only. */
+  onClassify?: (why: ClassifyWhy, field: string) => void;
+  /**
+   * Q178 S4-3l: after the provider held the prompt and the invocation refused before any completion, the relay sends
+   * the explicit "output unavailable" completion so the provider can settle the lens slot. Called with `sent` when
+   * the provider answered, or with the closed relay core code (or `thrown`) when it refused. Never changes the result.
+   */
+  onLensRelease?: (outcome: string) => void;
+  /** Q178 S4-3l: test seam for the lens release bound; default `LENS_RELEASE_MS`. */
+  lensReleaseMs?: number;
 }
 export interface InvokeRequest {
   /** Fields come from the host only. A missing call id refuses; there is no `invocationID` substitute (Q7). */
@@ -537,16 +549,39 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         return child;
       };
       let materialised: string;
+      // S4-3l: the release grace applies only to a refusal after the prompt and before the normal completion.
+      // - The core relay gets its own abort. The invocation abort reaches it before the prompt is held and after the
+      //   normal completion was sent, exactly as before; between those points runInvocation settles the abort and
+      //   the release frame is written before the kill.
+      // - The core deadline is the invocation deadline plus the release bound, so the core timer cannot kill the child
+      //   before the release. A production timer at the invocation deadline keeps the old behaviour outside the
+      //   grace window: before the prompt it refuses `deadline`; after the normal completion it kills the child.
+      const releaseMs = deps.lensReleaseMs ?? LENS_RELEASE_MS;
+      const relayAbort = new AbortController();
+      let promptHeld = false;
+      let normalSent = false;
+      const forwardRelay = (): void => { if (!promptHeld || normalSent) relayAbort.abort(); };
+      controller.signal.addEventListener("abort", forwardRelay);
+      if (controller.signal.aborted) relayAbort.abort();
+      const armTimer = deps.setTimer ?? ((ms: number, fire: () => void) => { const h = setTimeout(fire, ms); return () => clearTimeout(h); });
+      let cancelDeadline: () => void = () => {};
       try {
         relay = startRelay({
           cwd, prompt: request.prompt, agent: binding.agent, relayContract: INVOKER_RELAY_CONTRACT, home, spawn,
-          signal: controller.signal, deadlineMs: Math.max(1, deadlineAt - now()),
+          signal: relayAbort.signal, deadlineMs: Math.max(1, deadlineAt - now()) + releaseMs,
           ...(deps.env === undefined ? {} : { env: deps.env }),
           ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
           ...(deps.runtimeDirectory === undefined ? {} : { runtimeDirectory: deps.runtimeDirectory }),
         });
+        // Armed after startRelay: on an equal delay (no release bound) the core timer fires first, as before.
+        const started = relay;
+        cancelDeadline = armTimer(Math.max(0, deadlineAt - now()), () => {
+          if (!promptHeld) { late = "deadline"; relayAbort.abort(); } else if (normalSent) started.close();
+        });
         materialised = (await relay.prompt).prompt; // the provider-materialised bytes: `text`, byte for byte
+        promptHeld = true;
       } catch (e) {
+        cancelDeadline();
         // Only the closed core code is read; core text and child stderr never cross into the refusal.
         if (late === "aborted") return deny("aborted", "aborted");
         if (late === "deadline") return deny("deadline", "deadline");
@@ -558,6 +593,16 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         return deny("relay", "reviewer_unavailable");
       }
       const live = relay;
+      try {
+        // A prompt that arrives after the invocation deadline is the old core deadline refusal, with no release.
+        if (deadlineAt - now() <= 0) return deny("deadline", "deadline");
+        return await afterPrompt();
+      } finally {
+        cancelDeadline();
+        controller.signal.removeEventListener("abort", forwardRelay);
+      }
+
+      async function afterPrompt(): Promise<InvokeResult> {
 
       const paths = relayOwnerPaths(home);
       const fenceExists = async (): Promise<boolean> => {
@@ -574,12 +619,31 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         return appendFenceRecord(paths, record, deps.fenceIO, deps.expectedUid);
       };
       // B5: the Go-admitted value counts only if the send returned it; a throw or a non-string is a failed send.
-      const sent: { ok: boolean; output?: string } = { ok: false };
+      const sent: { ok: boolean; output?: string; attempted: boolean } = { ok: false, attempted: false };
+      // S4-3l: a refusal after the prompt still completes the provider dispatch, with no output, exactly once.
+      const releaseLens = async (): Promise<void> => {
+        if (sent.attempted) return;
+        sent.attempted = true;
+        let outcome = "sent";
+        // Bounded: the provider gets LENS_RELEASE_MS to answer; the child is killed after this either way.
+        let cancel: (() => void) | undefined;
+        const bound = new Promise<"timeout">((resolve) => {
+          cancel = deps.setTimer !== undefined ? deps.setTimer(releaseMs, () => resolve("timeout"))
+            : ((t) => () => clearTimeout(t))(setTimeout(() => resolve("timeout"), releaseMs));
+        });
+        try { if ((await Promise.race([live.complete(undefined), bound])) === "timeout") outcome = "timeout"; }
+        catch (e) { outcome = e instanceof RelayRefusal ? e.code : "thrown"; }
+        finally { cancel?.(); }
+        try { deps.onLensRelease?.(outcome); } catch { /* a hook never changes the decision */ }
+      };
       const settlement = createSettlement();
       const outcome = await runInvocation({
         api: bound.api, agent: binding.agent, location: deps.location, model, text: materialised, generation: mainGeneration, invocationID,
         mark, settlement, deadlineAt, signal: controller.signal, readiness: (signal) => (bound as InvocationBinding).readiness(signal),
         sendComplete: async (output: string) => {
+          sent.attempted = true;
+          normalSent = true;
+          if (controller.signal.aborted) relayAbort.abort();
           try {
             const admittedOutput = await live.complete(output);
             sent.ok = typeof admittedOutput === "string" && admittedOutput.length > 0;
@@ -590,8 +654,9 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
         ...(deps.setTimer === undefined ? {} : { setTimer: deps.setTimer }),
         ...(deps.onInvokeStop === undefined ? {} : { onStop: deps.onInvokeStop }),
+        ...(deps.onClassify === undefined ? {} : { onClassify: deps.onClassify }),
       });
-      if (outcome.settled.kind !== "complete") return deny("invocation", outcome.settled.code);
+      if (outcome.settled.kind !== "complete") { await releaseLens(); return deny("invocation", outcome.settled.code); }
       if (!outcome.completeSent || !sent.ok || sent.output === undefined) return deny("delivery", "reviewer_unavailable");
       // The result counts only after the child exited with status 0 and stdout reached EOF (the `close` event).
       await childClosed;
@@ -600,6 +665,7 @@ export function createInvoker(deps: InvokerDeps): Invoker {
       if (deadlineAt - now() <= 0) return deny("deadline", "deadline");
       if (!exit.seen || exit.code !== 0 || exit.signal !== null) return deny("exit", "reviewer_unavailable");
       return { ok: true, output: sent.output };
+      }
     }
   };
   return { invoke };
