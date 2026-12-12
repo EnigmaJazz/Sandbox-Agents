@@ -244,6 +244,56 @@ test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a movi
   expect(moving.sent).toEqual([]);
 });
 
+test("S4-3l: classifyRunDetailed names the closed reason and a short identifier; the decision equals classifyRun", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const UID = okRecords()[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const base = okRecords();
+  const cases: Array<[Record<string, unknown>[], string, string, string]> = [];
+  const noRoute = clone(base); noRoute[0] = { ...noRoute[0], outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openai/x" } };
+  cases.push([noRoute, "readback_invalid", "terminal_error", "provider.no-route"]);
+  const bare = clone(base); bare[0] = { ...bare[0], outcome: "failed" };
+  cases.push([bare, "model_failed", "terminal_failed", "none"]);
+  const odd = clone(base); odd[0] = { ...odd[0], outcome: "interrupted" };
+  cases.push([odd, "readback_invalid", "terminal_outcome", "interrupted"]);
+  const tool = clone(base); (tool[1].content as unknown[]).push({ type: "tool", name: "bash" });
+  cases.push([tool, "readback_invalid", "part", "tool"]);
+  const extra = clone(base); extra[1].error = { name: "x" };
+  cases.push([extra, "readback_invalid", "assistant_keys", "extra.error"]);
+  const length = clone(base); length[1].finish = "length";
+  cases.push([length, "readback_invalid", "finish", "length"]);
+  const empty = clone(base); empty[1].content = [];
+  cases.push([empty, "readback_invalid", "output_empty", "none"]);
+  cases.push([base.slice(0, 2), "readback_invalid", "count", "n2"]);
+  const other = clone(base); other[1].agent = "build";
+  cases.push([other, "readback_invalid", "agent", "none"]);
+  for (const [raw, code, why, field] of cases) {
+    const recs = parse(raw);
+    expect({ why, r: m.classifyRunDetailed(recs, ctx, UID) }).toEqual({ why, r: { ok: false, code, why, field } });
+    expect(m.classifyRun(recs, ctx, UID)).toEqual({ ok: false, code });
+  }
+  // A provider error type that is not a short identifier never crosses.
+  const leak = clone(base); leak[0] = { ...leak[0], outcome: "failed", error: { type: "Model unavailable: /home/u", message: "x" } };
+  expect(m.classifyRunDetailed(parse(leak), ctx, UID)).toEqual({ ok: false, code: "readback_invalid", why: "terminal_error", field: "other" });
+  // r1 (C2): identifier-shaped provider or server values outside the closed tables never cross.
+  const shaped: Array<[Record<string, unknown>[], string]> = [];
+  const t1 = clone(base); t1[0] = { ...t1[0], outcome: "failed", error: { type: "sk-live-4f9a2b", message: "x" } }; shaped.push([t1, "other"]);
+  const t2 = clone(base); t2[0] = { ...t2[0], outcome: "failed", error: { type: "provider.sk123abc", message: "x" } }; shaped.push([t2, "provider.other"]);
+  const t3 = clone(base); (t3[1].content as unknown[]).push({ type: "secretToken42" }); shaped.push([t3, "other"]);
+  const t4 = clone(base); t4[1].apiKey_9f = 1; shaped.push([t4, "extra.other"]);
+  const t5 = clone(base); t5[1].finish = "abc123def"; shaped.push([t5, "other"]);
+  const t6 = clone(base); t6[0] = { ...t6[0], outcome: "ses_leak42" }; shaped.push([t6, "other"]);
+  for (const [raw, field] of shaped) {
+    const r = m.classifyRunDetailed(parse(raw), ctx, UID) as { field: string };
+    expect(r.field).toBe(field);
+    expect(m.CLASSIFY_FIELDS.has(r.field)).toBe(true);
+  }
+  // Success is unchanged.
+  expect(m.classifyRunDetailed(parse(base), ctx, UID)).toEqual(m.classifyRun(parse(base), ctx, UID));
+});
+
 test("C3 RED: a cursor that skips, cycles or never ends, or a duplicate record, refuses", async () => {
   const skip = await harness({ pageSize: 1, faults: { messages: (n) => (n === 1 ? { kind: "ok", value: { records: [{ kind: "idle", id: okRecords()[0].id, raw: okRecords()[0] }], next: msgCursor(okRecords()[2].id as string), previous: "p", bytes: 10 } } : undefined) } });
   expect(skip.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });

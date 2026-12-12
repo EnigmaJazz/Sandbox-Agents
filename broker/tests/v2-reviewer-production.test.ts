@@ -725,7 +725,7 @@ async function invApi(opts: { text?: string; faults?: Record<string, (n: number)
 }
 
 /** The Go transport child: sends the prompt frame on the start frame, a result on COMPLETE, then closes. */
-async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string | null }; closeGate?: Promise<unknown>; killGate?: Promise<unknown>; stderr?: string; resultOutput?: (o: string) => string; extraFrame?: boolean; noResult?: boolean; afterResult?: () => void; throwOnSpawn?: boolean; silent?: boolean } = {}) {
+async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string | null }; closeGate?: Promise<unknown>; killGate?: Promise<unknown>; stderr?: string; resultOutput?: (o: string) => string; extraFrame?: boolean; noResult?: boolean; afterResult?: () => void; throwOnSpawn?: boolean; silent?: boolean; promptDelayMs?: number } = {}) {
   const core = await coreMod();
   const spawns: Array<{ command: string; argv: readonly string[]; cwd: string; env: Record<string, string> }> = [];
   const starts: Array<Record<string, unknown>> = [];
@@ -741,7 +741,8 @@ async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string |
       write: (data: string) => {
         starts.push(JSON.parse(data));
         if (opts.silent) return; // never sends the prompt frame: only the core deadline ends it
-        queueMicrotask(() => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED })));
+        const send = () => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }));
+        if (opts.promptDelayMs !== undefined) setTimeout(send, opts.promptDelayMs); else queueMicrotask(send);
       },
       end: (data: string) => {
         const f = JSON.parse(data); completes.push(f);
@@ -778,6 +779,7 @@ async function invoker(over: { api?: Awaited<ReturnType<typeof invApi>>; spawn?:
     host: { permission: async () => { seen.permission += 1; return true; }, rootDepth: async () => { seen.rootDepth += 1; return cwd; }, ...over.host },
     bind: (att: { api: unknown }) => { seen.bind += 1; return { api: att.api as never, agents: (over.agents as never) ?? { [AGENT]: { providerID: MODEL.providerID, id: MODEL.id, variant: MODEL.variant } }, readiness: (over.readiness as never) ?? (async () => "ok") }; },
     onRefuse: (r: string) => seen.refusals.push(r),
+    lensReleaseMs: 0, // S4-3l: the release frame is still written; a fixture that never answers does not delay the kill
     ...over.inv,
   } as never);
   const req = (n = 1, extra: Record<string, unknown> = {}) => ({ binding: { callerSessionID: "ses_caller", callerAgent: "gentle-orchestrator", callID: `call_${n}`, agent: AGENT }, prompt: HOST_PROMPT, ...extra });
@@ -1789,4 +1791,126 @@ test("S4-3k: a relay core refusal before materialisation reaches onRelayRefused 
   const literal = [...core.matchAll(/new RelayRefusal\("([a-z_]+)"/g)].map((m) => m[1]!);
   expect(literal.length).toBeGreaterThan(15);
   for (const c of literal) expect({ c, line: t.relayRefusedLine(c) }).toEqual({ c, line: `[reviewer-relay] owned relay refused code=${c}` });
+});
+
+test("S4-3l: a refusal after the prompt sends one output-unavailable completion; success and pre-prompt refusals send none", async () => {
+  const t = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
+  // A classify refusal (the readback user text is not the materialised prompt) after the prompt was held.
+  const stops: string[] = [], why: string[] = [], released: string[] = [];
+  const spawn = await fakeSpawn();
+  const bad = await invoker({ spawn, api: await invApi({ text: "q178 other text" }), inv: {
+    onInvokeStop: (at: string, code: string) => stops.push(`${at}:${code}`),
+    onClassify: (w: string, f: string) => why.push(`${w}:${f}`),
+    onLensRelease: (o: string) => released.push(o), lensReleaseMs: 2_000,
+  } });
+  const r = await bad.invoker.invoke(bad.req());
+  expect(r).toEqual({ ok: false, code: "readback_invalid", reason: "invocation" });
+  expect(stops).toEqual(["classify:readback_invalid"]);
+  expect(why).toEqual(["user:none"]);
+  expect(spawn.completes).toHaveLength(1);
+  expect(spawn.completes[0]).toEqual({ schema: expect.any(String), operation: "complete", nonce: "n1", error: "opencode_task_host_output_unavailable" });
+  expect(released).toEqual(["sent"]);
+  expect(bad.slots.live().size).toBe(0);
+  // A provider that never answers the release: bounded, then the child is killed; the decision is unchanged.
+  const quiet = await fakeSpawn({ noResult: true, closeGate: new Promise(() => {}) });
+  const slow: string[] = [];
+  const hung = await invoker({ spawn: quiet, api: await invApi({ text: "q178 other text" }), inv: {
+    onLensRelease: (o: string) => slow.push(o),
+  } });
+  expect(await hung.invoker.invoke(hung.req())).toEqual({ ok: false, code: "readback_invalid", reason: "invocation" });
+  expect(slow).toEqual(["timeout"]);
+  expect(quiet.completes).toHaveLength(1); // written before the bound fired
+  expect(quiet.log.kills).toBeGreaterThan(0);
+  // Control: success sends exactly the one completion with output, and no release.
+  const okSpawn = await fakeSpawn();
+  const none: string[] = [];
+  const ok = await invoker({ spawn: okSpawn, inv: { onLensRelease: (o: string) => none.push(o), onClassify: (w: string) => none.push(w) } });
+  expect((await ok.invoker.invoke(ok.req())).ok).toBe(true);
+  expect(okSpawn.completes).toHaveLength(1);
+  expect(typeof okSpawn.completes[0]!.output).toBe("string");
+  expect(none).toEqual([]);
+  // A refusal before the prompt: no completion at all.
+  const early = await fakeSpawn({ silent: true });
+  const pre = await invoker({ spawn: early, deadlineMs: 150, inv: { onLensRelease: (o: string) => none.push(o) } });
+  expect((await pre.invoker.invoke(pre.req())).ok).toBe(false);
+  expect(early.completes).toHaveLength(0);
+  expect(none).toEqual([]);
+  // Throwing hooks never change the decision.
+  const loud = await invoker({ api: await invApi({ text: "q178 other text" }), inv: { onClassify: () => { throw new Error("h"); }, onLensRelease: () => { throw new Error("h"); } } });
+  expect(await loud.invoker.invoke(loud.req())).toEqual({ ok: false, code: "readback_invalid", reason: "invocation" });
+  expect(loud.slots.live().size).toBe(0);
+  // r1: an abort after the prompt no longer kills the core first: the release frame is written, then the child dies.
+  const ctl = new AbortController();
+  const abortSpawn = await fakeSpawn();
+  const ab: string[] = [];
+  const aborted = await invoker({ spawn: abortSpawn, api: await invApi({ onWait: () => ctl.abort() }), inv: { onLensRelease: (o: string) => ab.push(o), lensReleaseMs: 2_000 } });
+  const ra = await aborted.invoker.invoke(aborted.req(1, { signal: ctl.signal }));
+  expect(ra.ok).toBe(false);
+  expect(abortSpawn.completes).toEqual([{ schema: expect.any(String), operation: "complete", nonce: "n1", error: "opencode_task_host_output_unavailable" }]);
+  expect(ab).toEqual(["sent"]);
+  expect(aborted.slots.live().size).toBe(0);
+  // r1: the invocation deadline after the prompt (create never answers). The unproved create makes it `cleanup_blocked`
+  // (existing settlement), and the release frame is still written: the core deadline no longer kills the child first.
+  const lateSpawn = await fakeSpawn();
+  const dl: string[] = [];
+  const expired = await invoker({ spawn: lateSpawn, deadlineMs: 300, api: await invApi({ gateCreate: new Promise(() => {}) }), inv: { onLensRelease: (o: string) => dl.push(o), lensReleaseMs: 2_000 } });
+  const rd = await expired.invoker.invoke(expired.req());
+  expect(rd).toEqual({ ok: false, code: "cleanup_blocked", reason: "invocation" });
+  expect(lateSpawn.completes).toHaveLength(1);
+  expect(lateSpawn.completes[0]!.error).toBe("opencode_task_host_output_unavailable");
+  expect(dl).toEqual(["sent"]);
+  // r1: a normal completion the relay refuses (extra frame) is a refusal with exactly one frame and no release.
+  const twice = await fakeSpawn({ extraFrame: true });
+  const tw: string[] = [];
+  const refusedDelivery = await invoker({ spawn: twice, inv: { onLensRelease: (o: string) => tw.push(o), lensReleaseMs: 2_000 } });
+  expect((await refusedDelivery.invoker.invoke(refusedDelivery.req())).ok).toBe(false);
+  expect(twice.completes).toHaveLength(1);
+  expect(typeof twice.completes[0]!.output).toBe("string");
+  expect(tw).toEqual([]);
+  // r2: a prompt that arrives after the invocation deadline (inside the core grace) is the old `deadline` refusal, with no release.
+  const lateP = await fakeSpawn({ promptDelayMs: 250 });
+  const lp: string[] = [];
+  const latePrompt = await invoker({ spawn: lateP, deadlineMs: 150, inv: { onLensRelease: (o: string) => lp.push(o), lensReleaseMs: 2_000 } });
+  expect(await latePrompt.invoker.invoke(latePrompt.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  expect(lateP.completes).toHaveLength(0);
+  expect(lp).toEqual([]);
+  expect(latePrompt.api.calls.some((c) => c.startsWith("create:"))).toBe(false);
+  // r2: a silent provider still refuses at the invocation deadline, not at deadline plus the grace.
+  const mute = await fakeSpawn({ silent: true });
+  const quietly = await invoker({ spawn: mute, deadlineMs: 150, inv: { lensReleaseMs: 4_000 } });
+  const t0 = Date.now();
+  expect(await quietly.invoker.invoke(quietly.req())).toEqual({ ok: false, code: "deadline", reason: "deadline" });
+  expect(Date.now() - t0).toBeLessThan(1_500);
+  // r2: an abort after the normal completion was sent reaches the core at once (no grace): the child is killed.
+  const hang = await fakeSpawn({ noResult: true, closeGate: new Promise(() => {}) });
+  const ctl2 = new AbortController();
+  const cancelled = await invoker({ spawn: hang, deadlineMs: 3_000, inv: { lensReleaseMs: 4_000 } });
+  setTimeout(() => ctl2.abort(), 300);
+  const t1 = Date.now();
+  expect((await cancelled.invoker.invoke(cancelled.req(1, { signal: ctl2.signal }))).ok).toBe(false);
+  expect(Date.now() - t1).toBeLessThan(1_500);
+  expect(hang.completes).toHaveLength(1);
+  expect(typeof hang.completes[0]!.output).toBe("string");
+  expect(hang.log.kills).toBeGreaterThan(0);
+  // r2: the invocation deadline after the normal completion kills the child at the deadline, not deadline plus grace.
+  const hang2 = await fakeSpawn({ noResult: true, closeGate: new Promise(() => {}) });
+  const overdue = await invoker({ spawn: hang2, deadlineMs: 400, inv: { lensReleaseMs: 4_000 } });
+  const t2 = Date.now();
+  expect((await overdue.invoker.invoke(overdue.req())).ok).toBe(false);
+  expect(Date.now() - t2).toBeLessThan(1_500);
+  expect(hang2.completes).toHaveLength(1);
+  expect(hang2.log.kills).toBeGreaterThan(0);
+  // Lines: closed tokens; a field outside the closed field set, or an unknown outcome, journals as `other`.
+  expect(t.classifyRefusedLine("terminal_error", "provider.no-route")).toBe("[reviewer-relay] owned classify refused why=terminal_error field=provider.no-route");
+  expect(t.classifyRefusedLine("part", "tool")).toBe("[reviewer-relay] owned classify refused why=part field=tool");
+  expect(t.classifyRefusedLine("toString", "Model unavailable: openai/x")).toBe("[reviewer-relay] owned classify refused why=other field=other");
+  expect(t.classifyRefusedLine("user", { x: 1 })).toBe("[reviewer-relay] owned classify refused why=user field=other");
+  // r1 (C2): identifier-shaped values that are not table members never cross.
+  for (const leak of ["sk-live-4f9a2b", "provider.sk123abc", "ses_abc", "extra.apiKey", "home.james", "n12345"]) {
+    expect(t.classifyRefusedLine("part", leak)).toBe("[reviewer-relay] owned classify refused why=part field=other");
+  }
+  expect(t.lensReleaseLine("sent")).toBe("[reviewer-relay] owned lens release outcome=sent");
+  expect(t.lensReleaseLine("timeout")).toBe("[reviewer-relay] owned lens release outcome=timeout");
+  expect(t.lensReleaseLine("reviewer_relay_frame_refused")).toBe("[reviewer-relay] owned lens release outcome=reviewer_relay_frame_refused");
+  expect(t.lensReleaseLine("ses_1 /home/u")).toBe("[reviewer-relay] owned lens release outcome=other");
 });

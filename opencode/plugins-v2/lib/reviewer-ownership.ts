@@ -952,6 +952,8 @@ export interface InvocationContext {
    * free; a hook never changes the decision. Called when a cause is latched in the main sequence or by the readiness check before COMPLETE.
    */
   onStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
+  /** Q178 S4-3l: the closed reason and identifier field of a refused `classify` step. Journal only. */
+  onClassify?: (why: ClassifyWhy, field: string) => void;
   setTimer?: (ms: number, fire: () => void) => () => void;
 }
 export interface InvocationResult { settled: SettledAs; completeSent: boolean; }
@@ -986,31 +988,89 @@ const ASSISTANT_KEYS = ["id", "time", "type", "agent", "model", "content", "fini
  * assistant's text parts joined with no separator; reasoning is never included.
  */
 export function classifyRun(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string): { ok: true; output: string } | { ok: false; code: SettlementCode } {
+  const r = classifyRunDetailed(newestFirst, ctx, userID);
+  return r.ok ? { ok: true, output: r.output } : { ok: false, code: r.code };
+}
+
+/**
+ * Q178 S4-3l: the closed reason a readback failed `classifyRun`. Journal-only diagnostics: they never change the
+ * settlement code, and `field` is a member of a closed table chosen by `why` (a part type, a key name, a finish
+ * value, a provider error type), else `other`. Server or provider bytes never cross: only table members do.
+ */
+export type ClassifyWhy =
+  | "none" | "idle_time" | "terminal_shape" | "terminal_outcome" | "terminal_error" | "terminal_failed"
+  | "count" | "kinds" | "user" | "assistant_keys" | "agent" | "model" | "finish" | "cost" | "tokens" | "time"
+  | "content" | "part" | "output_empty" | "output_size";
+const ERROR_TYPES = ["unknown", "aborted", "provider.no-route", "provider.internal", "provider.auth", "provider.unauthorized",
+  "provider.rate-limit", "provider.overloaded", "provider.unavailable", "provider.timeout", "provider.invalid-request",
+  "provider.context-length", "provider.content-filter", "provider.network"] as const;
+const TERMINAL_SHAPES = ["retry", "attempt", "busy", "assistant", "user", "summary"] as const;
+const TERMINAL_OUTCOMES = ["interrupted", "aborted", "cancelled", "running", "pending", "busy"] as const;
+const FINISHES = ["stop", "length", "tool-calls", "content-filter", "error", "abort", "unknown", "other"] as const;
+const PART_TYPES = ["text", "reasoning", "tool", "step-start", "step-finish", "file", "patch", "agent", "retry", "snapshot",
+  "compaction", "subtask"] as const;
+const ASSISTANT_EXTRA = ["error", "retry", "attempt", "summary", "parentID", "mode", "path", "system", "providerID", "modelID",
+  "structured", "variant", "metadata"] as const;
+const KIND_NAMES = ["user", "assistant", "idle", "undefined"] as const;
+const COUNTS = ["n0", "n1", "n2", "n4", "n5", "n6", "n7", "n8", "n9", "n_many"] as const;
+const KINDS = KIND_NAMES.flatMap((a) => KIND_NAMES.flatMap((b) => KIND_NAMES.map((c) => `${a}.${b}.${c}`)));
+/** Every value `field` can take. The transport journals only members of this set. */
+export const CLASSIFY_FIELDS: ReadonlySet<string> = new Set<string>([
+  "none", "other", "provider.other", "extra.other", ...ERROR_TYPES, ...TERMINAL_SHAPES, ...TERMINAL_OUTCOMES, ...FINISHES,
+  ...PART_TYPES, ...COUNTS, ...KINDS, ...ASSISTANT_EXTRA.map((k) => `extra.${k}`), ...ASSISTANT_KEYS.map((k) => `missing.${k}`),
+]);
+const pick = (table: readonly string[], v: unknown, fallback = "other"): string =>
+  v === undefined ? "none" : typeof v === "string" && table.includes(v) ? v : fallback;
+const errorToken = (v: unknown): string =>
+  pick(ERROR_TYPES, v, typeof v === "string" && v.startsWith("provider.") ? "provider.other" : "other");
+
+/** `classifyRun` with the S4-3l reason. The decision is identical: `classifyRun` is this function without `why`. */
+export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string):
+  { ok: true; output: string } | { ok: false; code: SettlementCode; why: ClassifyWhy; field: string } {
+  const no = (why: ClassifyWhy, field = "none", code: SettlementCode = "readback_invalid") => ({ ok: false as const, code, why, field });
   const run = [...newestFirst].reverse();
   const idle = run[run.length - 1];
   if (idle?.kind === "idle") {
-    if (!nums(idle.raw.time, ["created"], ["created"])) return { ok: false, code: "readback_invalid" }; // malformed before any cause
-    const terminal = classifyTerminal(Object.fromEntries(Object.entries(idle.raw).filter(([k]) => k !== "id" && k !== "time")));
-    if (terminal !== "succeeded") return { ok: false, code: terminal };
+    if (!nums(idle.raw.time, ["created"], ["created"])) return no("idle_time"); // malformed before any cause
+    const rest = Object.fromEntries(Object.entries(idle.raw).filter(([k]) => k !== "id" && k !== "time"));
+    const terminal = classifyTerminal(rest);
+    if (terminal !== "succeeded") {
+      const extra = Object.keys(rest).find((k) => !TERMINAL_KEYS.has(k));
+      const err = plain(rest.error) ? rest.error : undefined;
+      if (terminal === "model_failed") return no("terminal_failed", errorToken(err?.name), terminal);
+      if (extra !== undefined || rest.type !== "idle") return no("terminal_shape", pick(TERMINAL_SHAPES, extra ?? rest.type));
+      if (rest.outcome !== "succeeded" && rest.outcome !== "failed") return no("terminal_outcome", pick(TERMINAL_OUTCOMES, rest.outcome));
+      return no("terminal_error", errorToken(err === undefined ? undefined : (err.name ?? err.type)));
+    }
   }
-  const bad = { ok: false as const, code: "readback_invalid" as SettlementCode };
+  if (run.length !== 3) return no("count", pick(COUNTS, `n${run.length}`, "n_many"));
   const [user, assistant] = run;
-  if (run.length !== 3 || user.kind !== "user" || assistant.kind !== "assistant" || idle?.kind !== "idle") return bad;
-  if (user.id !== userID || user.text !== ctx.text) return bad;
+  if (user.kind !== "user" || assistant.kind !== "assistant" || idle?.kind !== "idle") return no("kinds", pick(KINDS, `${user.kind}.${assistant.kind}.${idle?.kind}`));
+  if (user.id !== userID || user.text !== ctx.text) return no("user");
   const a = assistant.raw;
-  if (!keysExactly(a, ASSISTANT_KEYS) || a.agent !== ctx.agent || !sameModel(a.model, ctx.model) || a.finish !== "stop" || a.rawFinish !== "stop"
-    || typeof a.cost !== "number" || !plain(a.tokens) || !nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])
-    || !Array.isArray(a.content)) return bad;
+  if (!keysExactly(a, ASSISTANT_KEYS)) {
+    const extra = plain(a) ? Object.keys(a).find((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k)) : undefined;
+    const missing = plain(a) ? ASSISTANT_KEYS.find((k) => !Object.prototype.hasOwnProperty.call(a, k)) : undefined;
+    return no("assistant_keys", extra !== undefined ? `extra.${pick(ASSISTANT_EXTRA, extra)}` : missing !== undefined ? `missing.${missing}` : "none");
+  }
+  if (a.agent !== ctx.agent) return no("agent");
+  if (!sameModel(a.model, ctx.model)) return no("model");
+  if (a.finish !== "stop" || a.rawFinish !== "stop") return no("finish", pick(FINISHES, a.finish !== "stop" ? a.finish : a.rawFinish));
+  if (typeof a.cost !== "number") return no("cost");
+  if (!plain(a.tokens)) return no("tokens");
+  if (!nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])) return no("time");
+  if (!Array.isArray(a.content)) return no("content");
   const texts: string[] = [];
   for (const p of a.content as unknown[]) {
-    if (!plain(p)) return bad;
+    if (!plain(p)) return no("part");
     if (p.type === "text" && keysExactly(p, ["type", "text"]) && typeof p.text === "string") texts.push(p.text);
     else if (p.type === "reasoning" && keysExactly(p, ["type", "text", "native", "time"]) && typeof p.text === "string" && plain(p.native)
       && nums(p.time, ["created", "completed"], ["created", "completed"])) continue; // complete reasoning; never output
-    else return bad;
+    else return no("part", pick(PART_TYPES, p.type));
   }
   const output = texts.join("");
-  if (output.length === 0 || Buffer.byteLength(output, "utf8") > RESULT_MAX_BYTES) return bad;
+  if (output.length === 0) return no("output_empty");
+  if (Buffer.byteLength(output, "utf8") > RESULT_MAX_BYTES) return no("output_size");
   return { ok: true, output };
 }
 
@@ -1180,8 +1240,11 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     // Moving boundary: the re-read newest record must be the same record, byte for byte in its parsed form.
     if (records.length === 0 || head.records.length !== 1 || !sameRecord(head.records[0], records[0])) throw new Stop("readback_invalid");
     step("classify");
-    const run = classifyRun(records, ctx, ack.messageID);
-    if (!run.ok) throw new Stop(run.code);
+    const run = classifyRunDetailed(records, ctx, ack.messageID);
+    if (!run.ok) {
+      try { ctx.onClassify?.(run.why, run.field); } catch { /* a hook never changes the decision */ }
+      throw new Stop(run.code);
+    }
     step("terminal");
     const terminal = await call((sig) => ctx.api.get(sessionID as string, sig), "reviewer_unavailable");
     step("terminal_proof");

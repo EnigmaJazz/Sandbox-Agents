@@ -24,8 +24,9 @@ import { createRelayV2Handlers, createOwnedRecords, installOwnedSubagent, type R
 import {
   acquireOwnerReference, createInvoker, RELAY_HOME_ENV,
   type AdmitReason, type SweepBlockStep, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
-  type InvokeAnswer, type InvokeDetail, type InvokeStep, type SettlementCode,
+  type ClassifyWhy, type InvokeAnswer, type InvokeDetail, type InvokeStep, type SettlementCode,
 } from "./lib/reviewer-production.ts";
+import { CLASSIFY_FIELDS } from "./lib/reviewer-ownership.ts";
 import {
   ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
   readAttestation, recheckAttestation, reviewerTree,
@@ -97,6 +98,21 @@ const RELAY_CODE_TOKENS: Readonly<Record<string, true>> = Object.freeze({
 });
 export function relayRefusedLine(code: unknown): string {
   return `[reviewer-relay] owned relay refused code=${token(RELAY_CODE_TOKENS, code)}`;
+}
+/** Q178 S4-3l: closed `classify` reasons; `field` is re-checked here against the closed `CLASSIFY_FIELDS`, else `other`. */
+const CLASSIFY_TOKENS: Readonly<Record<ClassifyWhy, true>> = Object.freeze({
+  none: true, idle_time: true, terminal_shape: true, terminal_outcome: true, terminal_error: true, terminal_failed: true,
+  count: true, kinds: true, user: true, assistant_keys: true, agent: true, model: true, finish: true, cost: true,
+  tokens: true, time: true, content: true, part: true, output_empty: true, output_size: true,
+});
+export function classifyRefusedLine(why: unknown, field: unknown): string {
+  const f = typeof field === "string" && CLASSIFY_FIELDS.has(field) ? field : "other";
+  return `[reviewer-relay] owned classify refused why=${token(CLASSIFY_TOKENS, why)} field=${f}`;
+}
+/** Q178 S4-3l: the lens release after a post-prompt refusal: `sent`, `timeout`, a relay core code, or `thrown`. */
+export function lensReleaseLine(outcome: unknown): string {
+  const known = outcome === "sent" || outcome === "timeout";
+  return `[reviewer-relay] owned lens release outcome=${known ? outcome : token(RELAY_CODE_TOKENS, outcome)}`;
 }
 export function invokeStopLine(at: unknown, code: unknown, answer: unknown, detail: unknown): string {
   return `[reviewer-relay] owned invoke stopped at=${token(STEP_TOKENS, at)} code=${token(CODE_TOKENS, code)}`
@@ -269,6 +285,8 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
         },
         onInvokeStop: (at, code, answer, detail) => { console.log(invokeStopLine(at, code, answer, detail)); },
         onRelayRefused: (code) => { console.log(relayRefusedLine(code)); },
+        onClassify: (why, field) => { console.log(classifyRefusedLine(why, field)); },
+        onLensRelease: (outcome) => { console.log(lensReleaseLine(outcome)); },
         host: {
           // Both seams close over the ONE immutable plugin setup context. The per-call tool execute
           // context carries neither permission.assert nor session.get, so it is never forwarded.
