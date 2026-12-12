@@ -230,10 +230,24 @@ test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a movi
   // r1 B3: incomplete reasoning, a missing or extra assistant field, another raw finish refuse
   const halfReason = clone(okRecords(WIRE.messagesReason)); delete ((halfReason[1].content as Record<string, Record<string, unknown>>[])[0].time).completed;
   expect(m.classifyRun(parse(halfReason), { ...ctx, text: TEXT }, halfReason[2].id as string)).toEqual({ ok: false, code: "readback_invalid" });
-  for (const patch of [{ rawFinish: "length" }, { extra: 1 }, { tokens: null }]) {
+  for (const patch of [{ rawFinish: null }, { rawFinish: "" }, { rawFinish: "x".repeat(65) }, { rawFinish: 1 }, { finish: "length" }, { extra: 1 }, { tokens: null }]) {
     const r = clone(base); Object.assign(r[1], patch);
     expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
   }
+  // S4-3m: finish "stop" with a provider-native raw reason is accepted; a missing rawFinish key still refuses.
+  for (const raw of ["end_turn", "STOP", "eos", "x".repeat(64)]) {
+    const r = clone(base); r[1].rawFinish = raw;
+    expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: true, output: "q178 readback part-B" });
+  }
+  // S4-3m r1: finish "stop" with a native reason that contradicts it (truncation, filter, tool, error) refuses.
+  for (const raw of ["length", "MAX_TOKENS", "max-output-tokens", "content_filter", "SAFETY", "tool_calls", "tool_use", "error", "unknown"]) {
+    const r = clone(base); r[1].rawFinish = raw;
+    expect({ raw, r: m.classifyRunDetailed(parse(r), { ...ctx, text: TEXT }, UID) }).toEqual({ raw, r: { ok: false, code: "readback_invalid", why: "finish", field: "raw_conflict" } });
+  }
+  const noRaw = clone(base); delete noRaw[1].rawFinish;
+  expect(m.classifyRun(parse(noRaw), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  const badRaw = clone(base); badRaw[1].rawFinish = null;
+  expect(m.classifyRunDetailed(parse(badRaw), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid", why: "finish", field: "raw" });
   const noCost = clone(base); delete noCost[1].cost;
   expect(m.classifyRun(parse(noCost), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
   expect(m.classifyRun(parse(base), { ...ctx, text: TEXT }, UID)).toEqual({ ok: true, output: "q178 readback part-B" }); // control
