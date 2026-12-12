@@ -160,9 +160,15 @@ user (subscription terms of service), so they cannot run unattended.
   they happen when the user is present and never block agents between bursts.
 - A missing pre-stage or post-stage advisor record blocks that stage from being offered for
   approval. It is not enough for the agent to say advice was taken.
-- **Formal native review (gentle-ai RAR):** needs per-candidate human consent for medium and
-  high risk changes, so it **cannot run unattended**. It runs in the user's burst, against the
-  slice the user is about to approve. We do not fake or pre-grant consent.
+- **Formal native review (gentle-ai RAR):** needs owner consent for medium and high risk
+  changes. The owner gives it in advance, so the review can run unattended: `sandboxctl
+  consent-record <projectDir> <label[,label]> <note>` records consent for the named changes
+  until the end of the local day (P1e t2). A label names a planned change, so the owner can
+  approve the day's work before any commit exists. With no selector the record funds the
+  staging chain whose stored label matches; `--commit <sha>` or `--branch <name>` pins it to one commit for an
+  ordinary `host_review_start` (Q162). Without a record, `host_review_start` asks the owner at
+  the host prompt (Q173). Agents never supply consent; a `consent` value from an agent has no
+  authority. `sandboxctl consent-list` and `consent-revoke` read and withdraw records.
 - **Review slices follow stages.** The native review candidate is a work-unit commit or a PR
   slice, so a stage is normally one candidate. Low-risk stages (`passive`, or under budget) may
   be grouped and reviewed together; `review assess` on the stage decides, as it does today.
@@ -194,7 +200,8 @@ in order:
 
 1. The review agent presents the stage: diff, size, S17 flag, the continuous checker's verdict.
 2. The agent runs `review assess` on the stage and says whether a native review is due.
-3. If due, the consent prompt appears and you grant or decline it. The four lenses run in the
+3. If due, a consent record you made earlier funds it; with no record, the consent prompt
+   appears and you grant or decline it. The four lenses run in the
    background while you talk through the diff with the agent; findings are relayed when they
    land.
 4. You approve (then apply), or reject with a revision note.
@@ -307,7 +314,10 @@ New or extended items to write before any code:
 - **Stale or reordered apply:** applying stage n without n-1, or after the host moved.
   Mitigated: in-order rule plus the existing divergence check.
 - **Chain growth as a denial of service:** mitigated by the stage and line limits.
-- **Review-consent bypass:** mitigated by never pre-granting consent.
+- **Review-consent bypass:** mitigated by owner-only advance consent. Records are written only
+  through `sandboxctl` with an owner proof the confined agent cannot make, are scoped to named
+  labels (and optionally one commit), and expire at the end of the local day. Agent-supplied
+  consent is ignored. Residual: a captured proof replays within its 120 s window.
 - **Retention:** unapproved stages hold refs and bundles. Extend the artifact GC so it never
   removes an unapplied stage's only copy (the durability rule in `artifacts.ts`).
 
