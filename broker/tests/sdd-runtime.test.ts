@@ -1601,7 +1601,9 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
   const PINNED = "b".repeat(40);
   const TARGET = `sha256:${"d".repeat(64)}`;
   const BASE = "a".repeat(40);
-  const EVIDENCE = `v1:base-diff:workspace:${BASE}:${PINNED}:sha256:${"e".repeat(64)}`;
+  // S4-3h: gentle-ai 5.2.0 evidence carries the BASE TREE in field 3, not the base-ref commit.
+  const BASE_TREE = "f".repeat(40);
+  const EVIDENCE = `v1:base-diff:workspace:${BASE_TREE}:${PINNED}:sha256:${"e".repeat(64)}`;
   const preflight = {
     target_identity: TARGET,
     projection: { current_candidate_tree: PINNED },
@@ -1618,10 +1620,19 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     },
   };
 
+  /** S4-3h: base revisions whose `^{tree}` resolves to BASE_TREE. */
+  const BASE_REVS = new Set([`${BASE}^{tree}`, "main^{tree}"]);
+  /** S4-3h: the requested base resolves to BASE once, as a commit, before any tree read. */
+  const baseAnswer = (rev: string): string | undefined =>
+    BASE_REVS.has(rev) ? BASE_TREE : rev === `${BASE}^{commit}` || rev === "main^{commit}" ? BASE : undefined;
+
   /** Routes each spawn by argv so the pin probe and the start are distinguishable. */
   function pinningSpawn(head: string | null, calls: SpawnCall[]): SpawnFn {
     return async (argv, opts) => {
       calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git" && head !== null && baseAnswer(argv.at(-1)!) !== undefined) {
+        return { status: 0, stdout: `${baseAnswer(argv.at(-1)!)}\n`, stderr: "", timedOut: false };
+      }
       if (argv[0] === "git") {
         return head === null
           ? { status: 128, stdout: "", stderr: "fatal: ambiguous argument", timedOut: false }
@@ -1659,20 +1670,162 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       baseRef: BASE,
     });
     expect(result.status).toBe(0);
-    // HEAD probe, immutable tree resolution, preflight, bound START, then the
-    // Q167 post-START probe that confirms the consented commit is still HEAD.
+    // HEAD probe, immutable tree resolution, preflight, S4-3h base-tree
+    // resolution, bound START, then the Q167 post-START probe that confirms the
+    // consented commit is still HEAD.
     expect(calls[0]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
     expect(calls[0]!.cwd).toBe(projectRoot);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(7);
     expect(calls[1]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", `${PINNED}^{tree}`]);
-    expect(calls[3]!.argv).toEqual([
+    expect(calls[3]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", `${BASE}^{commit}`]);
+    expect(calls[4]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", `${BASE}^{tree}`]);
+    expect(calls[4]!.cwd).toBe(projectRoot);
+    expect(calls[5]!.argv).toEqual([
       "gentle-ai", "review", "start", "--cwd", projectRoot,
       "--target", TARGET, "--target-evidence", EVIDENCE,
       "--base-ref", BASE, "--committed-only", "--consent", "granted",
     ]);
-    expect(calls[3]!.argv).not.toContain("--pinned-head");
-    expect(calls[4]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
-    expect(calls[4]!.cwd).toBe(projectRoot);
+    expect(calls[5]!.argv).not.toContain("--pinned-head");
+    expect(calls[6]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+    expect(calls[6]!.cwd).toBe(projectRoot);
+  });
+
+  /** S4-3h: the pinning spawn with a replaced evidence base field and base-tree answer. */
+  function evidenceSpawn(baseField: string, baseTree: string | "fail", calls: SpawnCall[]): SpawnFn {
+    const evidence = `v1:base-diff:workspace:${baseField}:${PINNED}:sha256:${"e".repeat(64)}`;
+    const shaped = {
+      ...preflight,
+      next_transition: {
+        kind: "execute",
+        execute: {
+          operation: "review.start",
+          arguments: [
+            { name: "target", value: TARGET },
+            { name: "target-evidence", value: evidence },
+            { name: "base-ref", value: BASE },
+          ],
+        },
+      },
+    };
+    return async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git") {
+        if (argv.at(-1) === `${BASE}^{commit}`) return { status: 0, stdout: `${BASE}\n`, stderr: "", timedOut: false };
+        if (argv.at(-1) === `${BASE}^{tree}`) {
+          return baseTree === "fail"
+            ? { status: 128, stdout: "", stderr: "fatal: bad revision", timedOut: false }
+            : { status: 0, stdout: `${baseTree}\n`, stderr: "", timedOut: false };
+        }
+        return { status: 0, stdout: `${PINNED}\n`, stderr: "", timedOut: false };
+      }
+      if (argv[2] === "status") return { status: 0, stdout: JSON.stringify(shaped), stderr: "", timedOut: false };
+      return { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false };
+    };
+  }
+
+  const pinnedPayload = { projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef: BASE };
+  const starts = (calls: SpawnCall[]) => calls.filter((call) => call.argv[2] === "start");
+
+  test("S4-3h: the 5.2.0 evidence shape (base tree in field 3) starts once", async () => {
+    const calls: SpawnCall[] = [];
+    const result = await pinExecutor(evidenceSpawn(BASE_TREE, BASE_TREE, calls)).reviewStart(pinnedPayload);
+    expect(result.status).toBe(0);
+    expect(starts(calls)).toHaveLength(1);
+  });
+
+  test("S4-3h: a base field that names the base commit, not its tree, refuses before START", async () => {
+    const calls: SpawnCall[] = [];
+    await expect(pinExecutor(evidenceSpawn(BASE, BASE_TREE, calls)).reviewStart(pinnedPayload))
+      .rejects.toThrow("negotiated START evidence does not bind the requested base tree");
+    expect(starts(calls)).toHaveLength(0);
+  });
+
+  test("S4-3h: a base field naming a different tree refuses before START", async () => {
+    const calls: SpawnCall[] = [];
+    await expect(pinExecutor(evidenceSpawn("1".repeat(40), BASE_TREE, calls)).reviewStart(pinnedPayload))
+      .rejects.toThrow("negotiated START evidence does not bind the requested base tree");
+    expect(starts(calls)).toHaveLength(0);
+  });
+
+  test("S4-3h: a non-raw base field refuses with no base-tree resolution and no START", async () => {
+    for (const field of [BASE_TREE.toUpperCase(), BASE_TREE.slice(1), "main", ""]) {
+      const calls: SpawnCall[] = [];
+      await expect(pinExecutor(evidenceSpawn(field, BASE_TREE, calls)).reviewStart(pinnedPayload))
+        .rejects.toThrow("negotiated START evidence does not bind the pinned tree");
+      expect(calls.some((call) => call.argv.at(-1) === `${BASE}^{tree}`)).toBe(false);
+      expect(starts(calls)).toHaveLength(0);
+    }
+  });
+
+  test("S4-3h: an unresolvable requested base tree refuses fail-closed before START", async () => {
+    const calls: SpawnCall[] = [];
+    await expect(pinExecutor(evidenceSpawn(BASE_TREE, "fail", calls)).reviewStart(pinnedPayload))
+      .rejects.toThrow("cannot resolve review base");
+    expect(starts(calls)).toHaveLength(0);
+  });
+
+  /**
+   * S4-3h r1: a selector spawn. The negotiated base-ref is `negotiated`; `main`
+   * resolves to BASE as a commit, but its `^{tree}` answers MOVED_TREE (a ref
+   * update between reads). `^{commit}` on `treeOnly` fails (a non-commit base).
+   */
+  function selectorSpawn(negotiated: string, calls: SpawnCall[]): SpawnFn {
+    const MOVED_TREE = "2".repeat(40);
+    const shaped = {
+      ...preflight,
+      next_transition: {
+        kind: "execute",
+        execute: {
+          operation: "review.start",
+          arguments: [
+            { name: "target", value: TARGET },
+            { name: "target-evidence", value: EVIDENCE },
+            { name: "base-ref", value: negotiated },
+          ],
+        },
+      },
+    };
+    return async (argv, opts) => {
+      calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+      if (argv[0] === "git") {
+        const rev = argv.at(-1)!;
+        const ok = (out: string) => ({ status: 0, stdout: `${out}\n`, stderr: "", timedOut: false });
+        if (rev === "main^{commit}" || rev === `${BASE}^{commit}`) return ok(BASE);
+        if (rev === "main^{tree}") return ok(MOVED_TREE);
+        if (rev === `${BASE}^{tree}`) return ok(BASE_TREE);
+        if (rev === "treeOnly^{commit}") return { status: 128, stdout: "", stderr: "fatal: not a commit", timedOut: false };
+        if (rev === "treeOnly^{tree}") return ok(BASE_TREE);
+        return ok(PINNED);
+      }
+      if (argv[2] === "status") return { status: 0, stdout: JSON.stringify(shaped), stderr: "", timedOut: false };
+      return { status: 0, stdout: JSON.stringify({ lineage_id: "review-lineage1" }), stderr: "", timedOut: false };
+    };
+  }
+
+  test("S4-3h r1: the base tree is read from the validated commit id, never the moving selector", async () => {
+    // Differing selectors (Q168 branch) and equal selectors (no Q168 branch) both
+    // read the tree of BASE, the commit `main` named when it was first resolved.
+    for (const negotiated of [BASE, "main"]) {
+      const calls: SpawnCall[] = [];
+      const result = await pinExecutor(selectorSpawn(negotiated, calls)).reviewStart({ ...pinnedPayload, baseRef: "main" });
+      expect(result.status).toBe(0);
+      expect(calls.some((call) => call.argv.at(-1) === "main^{tree}")).toBe(false);
+      expect(calls.filter((call) => call.argv.at(-1) === `${BASE}^{tree}`)).toHaveLength(1);
+      expect(calls.filter((call) => call.argv.at(-1) === "main^{commit}").length).toBeGreaterThanOrEqual(1);
+      expect(starts(calls)).toHaveLength(1);
+    }
+  });
+
+  test("S4-3h r1: a non-commit requested base refuses before any tree read and before START", async () => {
+    // Equal selectors skip the Q168 comparison; the single commit resolution still refuses.
+    for (const negotiated of ["treeOnly", BASE]) {
+      const calls: SpawnCall[] = [];
+      await expect(
+        pinExecutor(selectorSpawn(negotiated, calls)).reviewStart({ ...pinnedPayload, baseRef: "treeOnly" }),
+      ).rejects.toThrow("cannot resolve review base");
+      expect(calls.some((call) => call.argv.at(-1)!.endsWith("^{tree}") && call.argv.at(-1) !== `${PINNED}^{tree}`)).toBe(false);
+      expect(starts(calls)).toHaveLength(0);
+    }
   });
 
   test("Q172: reviewStart refuses an omitted baseRef before any spawn", async () => {
@@ -1887,7 +2040,8 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       expect(start[start.indexOf("--base-ref") + 1]).toBe(BASE);
       // Identical strings need no resolution; differing forms are resolved at the pinned root.
       const resolutions = calls.filter((call) => call.argv.at(-1)!.endsWith("^{commit}") && call.argv.at(-1) !== "HEAD^{commit}");
-      expect(resolutions.length).toBe(baseRef === BASE ? 0 : 2);
+      // S4-3h: the requested base always resolves once; a differing selector adds the negotiated one.
+      expect(resolutions.length).toBe(baseRef === BASE ? 1 : 2);
       for (const call of resolutions) expect(call.cwd).toBe(projectRoot);
     }
   });
@@ -1943,7 +2097,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
   }
 
   const Q167_TREE = "d".repeat(40);
-  const Q167_EVIDENCE = `v1:base-diff:workspace:${BASE}:${Q167_TREE}:sha256:${"e".repeat(64)}`;
+  const Q167_EVIDENCE = `v1:base-diff:workspace:${BASE_TREE}:${Q167_TREE}:sha256:${"e".repeat(64)}`;
   const Q167_HEAD = ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"];
   const Q167_PREFLIGHT = {
     target_identity: TARGET,
@@ -1996,6 +2150,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         if (rev === `${preHead}^{tree}`) {
           return { status: 0, stdout: `${Q167_TREE}\n`, stderr: "", timedOut: false };
         }
+        if (baseAnswer(rev) !== undefined) return { status: 0, stdout: `${baseAnswer(rev)}\n`, stderr: "", timedOut: false };
         return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
       }
       if (argv[2] === "status") {
@@ -2094,6 +2249,7 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         if (argv.at(-1) === `${commitA}^{tree}`) {
           return { status: 0, stdout: `${Q167_TREE}\n`, stderr: "", timedOut: false };
         }
+        if (baseAnswer(argv.at(-1)!) !== undefined) return { status: 0, stdout: `${baseAnswer(argv.at(-1)!)}\n`, stderr: "", timedOut: false };
         return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
       }
       if (argv[2] === "status") {
