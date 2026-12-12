@@ -421,25 +421,25 @@ Unit gates only (not installed proof): `cd broker && bun test`, which includes
 - [x] 2. The **effective merged** permission set in the installed V2 `opencode.json` (manual
       merge, `secure-launcher-v2.conf:67`) contains both deny patterns, and a read attempt from
       the installed main agent is refused.
-- [ ] 3. A real `flock` is held on `lease` for the serving lifetime and is **not inherited** by
+- [x] 3. A real `flock` is held on `lease` for the serving lifetime and is **not inherited** by
       the confined child (`/proc/<pid>/fd`).
-- [ ] 4. Lease and fence are provisioned, a detector positive is seen, and a fence record
+- [x] 4. Lease and fence are provisioned, a detector positive is seen, and a fence record
       survives a hard kill.
-- [ ] 5. A second owner is refused, and a replaced lease inode is detected.
-- [ ] 6. A dirty fence refuses dispatch, and the real fd shows `O_CLOEXEC` and `O_NOFOLLOW`.
-- [ ] 7. Restart recovery with `owner-confirmed-termination` works, and its `startID` is
+- [x] 5. A second owner is refused, and a replaced lease inode is detected.
+- [x] 6. A dirty fence refuses dispatch, and the real fd shows `O_CLOEXEC` and `O_NOFOLLOW`.
+- [x] 7. Restart recovery with `owner-confirmed-termination` works, and its `startID` is
       bound against the **fence** record.
-- [ ] 8. Magic Context ingests nothing: canaries in prompt and result do not appear in the main
+- [x] 8. Magic Context ingests nothing: canaries in prompt and result do not appear in the main
       Magic Context store or history, and a positive-control canary that passed through normal
       main ingestion is found.
-- [ ] 9. A real sweep closes active and unprompted orphans; only content-free counts are logged.
+- [x] 9. A real sweep closes active and unprompted orphans; only content-free counts are logged.
 - [x] 10. An orderly stop returns launcher status 0.
-- [ ] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
+- [x] 11. On the pinned host, a refusing gate stops dispatch and inference, and a replaced
       executor (row G1i) cannot open the context hook.
-- [ ] 11a. **Pin 2.5.1.** The Gate 13 pin item passed on the installed 2.5.1 binary: S0b/S0c
+- [x] 11a. **Pin 2.5.1.** The Gate 13 pin item passed on the installed 2.5.1 binary: S0b/S0c
       isolation and S0d lazy plugin init are observed again, and the session wire matches the
       fixtures `q178-s4-session-wire-v1.json` and `q178-s4-readback-wire-v1.json`.
-- [ ] 11b. An unanswered prompt (a stopped listener after the prompt POST) leaves the fence
+- [x] 11b. An unanswered prompt (a stopped listener after the prompt POST) leaves the fence
       unretired and settles `cleanup_blocked`; only owner-confirmed termination, a new attested
       generation and a full sweep clear it.
 - [x] 12. **Owner acceptance:** the owner records here that item 2 passed and that opening
