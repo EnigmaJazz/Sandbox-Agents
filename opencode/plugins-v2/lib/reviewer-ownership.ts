@@ -23,6 +23,24 @@ import { createHash } from "node:crypto";
 import type { CreateSessionBody, ReviewerMessage, ReviewerMessagePage, ReviewerSessionItem, ReviewerSessionPage } from "./reviewer-server-client.ts";
 import { messageCursorAnchor } from "./reviewer-server-client.ts";
 
+/**
+ * Q178 S4-3g: process-wide state. The pinned host loads the relay plugin more than once in ONE main process, and a
+ * load may carry its own copy of this module. State that must be one per process (the slot registry, the fence
+ * queue, the owner registry) therefore lives in one object on globalThis under a registered symbol, created on
+ * first use and shared by every module copy. A hostile plugin in the same process is out of scope (D41).
+ */
+const PROCESS_STATE_KEY = Symbol.for("q178.reviewer-relay.process-state/v1");
+export function processShared<T>(name: string, make: () => T): T {
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  let state = g[PROCESS_STATE_KEY] as Record<string, unknown> | undefined;
+  if (state === null || typeof state !== "object") {
+    state = Object.create(null) as Record<string, unknown>;
+    Object.defineProperty(g, PROCESS_STATE_KEY, { value: state, writable: false, enumerable: false, configurable: false });
+  }
+  if (!Object.prototype.hasOwnProperty.call(state, name)) state[name] = make();
+  return state[name] as T;
+}
+
 /** The closed set of refusal codes this slice can emit. No free strings. */
 export type ClosedCode = "cleanup_blocked" | "local_reviewer_refused";
 
@@ -308,7 +326,7 @@ export const FENCE_COMPACT_FLAGS = fsConstants.O_RDWR | O_NOFOLLOW | fsConstants
  * excludes overlapping operations inside the owner process, so an append cannot land between compaction's
  * check and its truncate.
  */
-const fenceQueues = new Map<string, Promise<unknown>>();
+const fenceQueues = processShared("fenceQueues/v1", () => new Map<string, Promise<unknown>>());
 export function serializeFence<T>(path: string, op: () => Promise<T>): Promise<T> {
   const prior = fenceQueues.get(path) ?? Promise.resolve();
   const next = prior.then(op, op);
@@ -527,7 +545,7 @@ export function createSlots(limit = 4): Slots {
   };
 }
 /** The one registry of this process (spec r9 :426). */
-export const PROCESS_SLOTS: Slots = createSlots();
+export const PROCESS_SLOTS: Slots = processShared("slots/v1", createSlots);
 
 /**
  * Provider error names recognized as `model_failed`. Empty until the owner evidence pins them (spec :466):

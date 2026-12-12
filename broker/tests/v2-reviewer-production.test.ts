@@ -353,6 +353,60 @@ test("P10b (S4-3f): a blocked startup sweep reports one fixed step through onSwe
   expect(t.sweepBlockedLine("constructor")).toBe("[reviewer-relay] owned sweep blocked at=other");
 });
 
+test("P30 RED (S4-3g): two copies of the owner module in one process share one owner and one lease", async () => {
+  // Base failure: the singleton was module-level, so a second module copy (the pinned host loads the plugin twice in
+  // one main process) built its own owner, lost the flock and refused every admission at `lease` (Gate 14 run 5).
+  const spec = "../../opencode/plugins-v2/lib/reviewer-production.ts";
+  const a = (await import(`${spec}?copy=p30a`)) as Record<string, any>;
+  const b = (await import(`${spec}?copy=p30b`)) as Record<string, any>;
+  expect(a === b).toBe(false);
+  const h = mkHome();
+  let leases = 0;
+  const reasons: string[] = [];
+  const lease = { identity: () => ({ dev: 1, ino: 1 }), verify: async () => true, release: async () => {} };
+  const deps = () => ({
+    home: h.home, location: "/reviewer/location", agents: new Set(["asi-review-risk"]),
+    attest: async () => ({ ok: false, cause: "transport" }), currentStartID: async () => undefined,
+    acquireLease: async () => { leases += 1; return leases === 1 ? lease : undefined; },
+    onRefuse: (r: string) => { reasons.push(r); },
+  });
+  const ra = await a.acquireOwnerReference(deps());
+  const rb = await b.acquireOwnerReference(deps());
+  expect(leases).toBe(1);
+  expect(ra.mainGeneration).toBe(rb.mainGeneration);
+  expect((await ra.admit({ agent: "asi-review-risk" })).ok).toBe(false);
+  expect((await rb.admit({ agent: "asi-review-risk" })).ok).toBe(false);
+  expect(reasons).toEqual(["attest", "attest"]); // both copies pass the lease; the fake attest refuses
+  await ra.dispose();
+  await rb.dispose();
+  // Control: after the last reference is released, a new first reference acquires a fresh lease.
+  leases = 0;
+  const rc = await a.acquireOwnerReference(deps());
+  expect(leases).toBe(1);
+  await rc.dispose();
+});
+
+test("P31 RED (S4-3g r1): two copies of the ownership module share one slot registry and one fence queue", async () => {
+  // Base failure: PROCESS_SLOTS and the fence queue were module-level, so a second module copy kept its own live set
+  // (the shared owner could miss the other copy's live calls) and its own fence queue (overlapping fence operations).
+  const spec = "../../opencode/plugins-v2/lib/reviewer-ownership.ts";
+  const a = (await import(`${spec}?copy=p31a`)) as Record<string, any>;
+  const b = (await import(`${spec}?copy=p31b`)) as Record<string, any>;
+  expect(a === b).toBe(false);
+  expect(a.PROCESS_SLOTS === b.PROCESS_SLOTS).toBe(true);
+  const order: string[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  const path = join(mkdtempSync(join(tmpdir(), "q178-p31-")), "fence");
+  const first = a.serializeFence(path, async () => { order.push("a:start"); await gate; order.push("a:end"); });
+  const second = b.serializeFence(path, async () => { order.push("b:run"); });
+  await new Promise((r) => setTimeout(r, 10));
+  expect(order).toEqual(["a:start"]); // the other copy waits on the same queue
+  release();
+  await Promise.all([first, second]);
+  expect(order).toEqual(["a:start", "a:end", "b:run"]);
+});
+
 test("P11: dispose aborts in-flight work and waits for its settlement before the lease is released", async () => {
   const events: string[] = [];
   let finish: () => void = () => {};

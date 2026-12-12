@@ -13,7 +13,7 @@
 import { lstat as fsLstat, stat as fsStat, readFile as fsReadFile } from "fs/promises";
 import { join } from "path";
 import {
-  CLEANUP_BUDGET_MS, FENCE_SCHEMA, PROCESS_SLOTS, STARTUP_SWEEP_BUDGET_MS, acquireLease, appendFenceRecord, createFenceDurably, syncFenceDirectory,
+  CLEANUP_BUDGET_MS, FENCE_SCHEMA, PROCESS_SLOTS, STARTUP_SWEEP_BUDGET_MS, processShared, acquireLease, appendFenceRecord, createFenceDurably, syncFenceDirectory,
   createFenceProof, createSettlement, latestByInvocation, readFence, recoverWithTermination, relayOwnerPaths, runInvocation, runSweep,
 } from "./reviewer-ownership.ts";
 import type {
@@ -310,9 +310,19 @@ function denyPresent(text: string): boolean {
 }
 
 // ---- The process singleton ----
-let current: ProductionOwner | undefined;
-/** The ONE pending first-reference initialisation, published before its first await (Codex S4-3a-1 r1 B1). */
-let pending: Promise<ProductionOwner> | undefined;
+/**
+ * Q178 S4-3g: the pinned host loads this plugin more than once in ONE main process (one module copy per load; the
+ * live journal shows two `plugin loaded` lines per start). A module-level singleton then gives each copy its own
+ * owner, and only the first copy wins the flock: run 5 of Gate 14 check 1 refused `reason=lease` from the other
+ * copy. The registry therefore lives in the process-wide state (processShared), so every copy of this module in the
+ * process shares ONE owner and ONE lease, with the slot registry and fence queue it reads.
+ */
+interface OwnerRegistry {
+  current: ProductionOwner | undefined;
+  /** The ONE pending first-reference initialisation, published before its first await (Codex S4-3a-1 r1 B1). */
+  pending: Promise<ProductionOwner> | undefined;
+}
+const registry: OwnerRegistry = processShared<OwnerRegistry>("ownerRegistry/v1", () => ({ current: undefined, pending: undefined }));
 
 /**
  * Takes one reference. The first reference acquires the lease and draws the generation; later references share
@@ -321,10 +331,10 @@ let pending: Promise<ProductionOwner> | undefined;
  */
 export async function acquireOwnerReference(deps: ProductionDeps): Promise<OwnerReference> {
   for (;;) {
-    while (current?.isDisposing()) await current.disposed(); // a reload waits for the old owner to release the lease
-    if (current !== undefined) break;
+    while (registry.current?.isDisposing()) await registry.current.disposed(); // a reload waits for the old owner to release the lease
+    if (registry.current !== undefined) break;
     // Concurrent first references share ONE acquisition: the promise is published synchronously, before any await.
-    pending ??= (async () => {
+    registry.pending ??= (async () => {
       const raw = deps.home ?? process.env[RELAY_HOME_ENV];
       const home = typeof raw === "string" && raw.length > 0 ? raw : undefined;
       let lease: Lease | undefined;
@@ -332,12 +342,12 @@ export async function acquireOwnerReference(deps: ProductionDeps): Promise<Owner
         try { lease = await (deps.acquireLease ?? acquireLease)(relayOwnerPaths(home).lease, deps.leaseSeams); } catch { lease = undefined; }
       }
       const owner = new ProductionOwner(deps, home, lease);
-      current = owner;
+      registry.current = owner;
       return owner;
-    })().finally(() => { pending = undefined; });
-    await pending;
+    })().finally(() => { registry.pending = undefined; });
+    await registry.pending;
   }
-  const owner = current;
+  const owner = registry.current as ProductionOwner; // set by the loop above before its break
   owner.refs += 1;
   let done: Promise<void> | undefined;
   return {
@@ -350,7 +360,7 @@ export async function acquireOwnerReference(deps: ProductionDeps): Promise<Owner
         if (owner.refs > 0) return;
         const finish = owner.dispose();
         await finish;
-        if (current === owner) current = undefined;
+        if (registry.current === owner) registry.current = undefined;
       })();
       return done;
     },
