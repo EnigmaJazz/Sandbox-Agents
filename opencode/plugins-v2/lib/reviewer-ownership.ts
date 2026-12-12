@@ -979,11 +979,24 @@ const denyOnly = (value: unknown): boolean =>
   && value[0].action === "*" && value[0].resource === "*" && value[0].effect === "deny";
 const nums = (v: unknown, required: readonly string[], allowed: readonly string[]): boolean =>
   plain(v) && required.every((k) => typeof v[k] === "number") && Object.keys(v).every((k) => allowed.includes(k) && typeof v[k] === "number");
+/** Q178 S4-3m: the longest provider-native finish reason accepted. */
+const RAW_FINISH_MAX = 64;
+/**
+ * Q178 S4-3m r1: native finish reasons (lower case, `-` read as `_`) that are not a normal end of answer. OpenAI,
+ * OpenAI-compatible, Anthropic, Gemini and MiniMax spellings; OpenCode's own non-stop enum values are included too.
+ */
+const RAW_FINISH_CONFLICT: ReadonlySet<string> = new Set([
+  "length", "max_tokens", "max_output_tokens", "model_context_window_exceeded", "model_length", "token_limit",
+  "content_filter", "sensitive", "safety", "recitation", "blocklist", "prohibited_content", "spii", "refusal",
+  "tool_calls", "function_call", "tool_use", "malformed_function_call", "unexpected_tool_call",
+  "error", "network_error", "abort", "aborted", "cancelled", "canceled", "incomplete", "pause_turn", "unknown", "other",
+  "finish_reason_unspecified", "language", "image_safety",
+]);
 const ASSISTANT_KEYS = ["id", "time", "type", "agent", "model", "content", "finish", "rawFinish", "cost", "tokens"] as const;
 
 /**
  * Chronological run check: exactly the acknowledged user record with the submitted text, one completed assistant
- * for this agent and model, then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
+ * for this agent and model with `finish` "stop" (a short provider `rawFinish` that is not a known conflict, S4-3m), then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
  * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
  * assistant's text parts joined with no separator; reasoning is never included.
  */
@@ -1016,7 +1029,7 @@ const COUNTS = ["n0", "n1", "n2", "n4", "n5", "n6", "n7", "n8", "n9", "n_many"] 
 const KINDS = KIND_NAMES.flatMap((a) => KIND_NAMES.flatMap((b) => KIND_NAMES.map((c) => `${a}.${b}.${c}`)));
 /** Every value `field` can take. The transport journals only members of this set. */
 export const CLASSIFY_FIELDS: ReadonlySet<string> = new Set<string>([
-  "none", "other", "provider.other", "extra.other", ...ERROR_TYPES, ...TERMINAL_SHAPES, ...TERMINAL_OUTCOMES, ...FINISHES,
+  "none", "other", "raw", "raw_conflict", "provider.other", "extra.other", ...ERROR_TYPES, ...TERMINAL_SHAPES, ...TERMINAL_OUTCOMES, ...FINISHES,
   ...PART_TYPES, ...COUNTS, ...KINDS, ...ASSISTANT_EXTRA.map((k) => `extra.${k}`), ...ASSISTANT_KEYS.map((k) => `missing.${k}`),
 ]);
 const pick = (table: readonly string[], v: unknown, fallback = "other"): string =>
@@ -1055,7 +1068,12 @@ export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx
   }
   if (a.agent !== ctx.agent) return no("agent");
   if (!sameModel(a.model, ctx.model)) return no("model");
-  if (a.finish !== "stop" || a.rawFinish !== "stop") return no("finish", pick(FINISHES, a.finish !== "stop" ? a.finish : a.rawFinish));
+  // S4-3m: `finish` is OpenCode's normalised enum and decides; `rawFinish` is the provider's native reason (for an
+  // OpenAI-compatible route `native_finish_reason ?? finish_reason`), so a short non-empty string is accepted unless RAW_FINISH_CONFLICT names it.
+  if (a.finish !== "stop") return no("finish", pick(FINISHES, a.finish));
+  if (typeof a.rawFinish !== "string" || a.rawFinish.length === 0 || a.rawFinish.length > RAW_FINISH_MAX) return no("finish", "raw");
+  // r1: a native reason that names truncation, filtering, a tool step, an error or an abort contradicts "stop".
+  if (RAW_FINISH_CONFLICT.has(a.rawFinish.toLowerCase().replace(/-/g, "_"))) return no("finish", "raw_conflict");
   if (typeof a.cost !== "number") return no("cost");
   if (!plain(a.tokens)) return no("tokens");
   if (!nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])) return no("time");
