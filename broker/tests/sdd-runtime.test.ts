@@ -1612,9 +1612,16 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       execute: {
         operation: "review.start",
         arguments: [
+          { name: "cwd", value: "/negotiated/cwd" },
           { name: "target", value: TARGET },
           { name: "target-evidence", value: EVIDENCE },
           { name: "base-ref", value: BASE },
+          { name: "contract", value: "gentle-ai.review-integration/v2" },
+          { name: "projection", value: "workspace" },
+          { name: "lineage", value: "review-0123456789abcdef" },
+          { name: "committed-only", value: "true" },
+          { name: "agent", value: "opencode" },
+          { name: "consent", value: "relay" },
         ],
       },
     },
@@ -1682,8 +1689,9 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     expect(calls[4]!.cwd).toBe(projectRoot);
     expect(calls[5]!.argv).toEqual([
       "gentle-ai", "review", "start", "--cwd", projectRoot,
-      "--target", TARGET, "--target-evidence", EVIDENCE,
-      "--base-ref", BASE, "--committed-only", "--consent", "granted",
+      "--contract", "gentle-ai.review-integration/v2",
+      "--target", TARGET, "--target-evidence", EVIDENCE, "--projection", "workspace",
+      "--base-ref", BASE, "--committed-only", "--lineage", "review-0123456789abcdef", "--consent", "granted",
     ]);
     expect(calls[5]!.argv).not.toContain("--pinned-head");
     expect(calls[6]!.argv).toEqual(["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
@@ -1700,9 +1708,16 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         execute: {
           operation: "review.start",
           arguments: [
+            { name: "cwd", value: "/negotiated/cwd" },
             { name: "target", value: TARGET },
             { name: "target-evidence", value: evidence },
             { name: "base-ref", value: BASE },
+            { name: "contract", value: "gentle-ai.review-integration/v2" },
+            { name: "projection", value: "workspace" },
+            { name: "lineage", value: "review-0123456789abcdef" },
+            { name: "committed-only", value: "true" },
+            { name: "agent", value: "opencode" },
+            { name: "consent", value: "relay" },
           ],
         },
       },
@@ -1769,6 +1784,72 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
    * resolves to BASE as a commit, but its `^{tree}` answers MOVED_TREE (a ref
    * update between reads). `^{commit}` on `treeOnly` fails (a non-commit base).
    */
+  /** S4-3i: the base fixture with the negotiated START arguments replaced by `edit`. */
+  function argsSpawn(edit: (args: Array<{ name: string; value: string }>) => Array<{ name: string; value: string }>, calls: SpawnCall[]): SpawnFn {
+    const base = preflight.next_transition.execute.arguments as Array<{ name: string; value: string }>;
+    const shaped = { ...preflight, next_transition: { kind: "execute", execute: { operation: "review.start", arguments: edit(base.map((a) => ({ ...a }))) } } };
+    const inner = pinningSpawn(PINNED, calls);
+    return async (argv, opts) => {
+      if (argv[0] !== "git" && argv[2] === "status") {
+        calls.push({ argv, ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }) });
+        return { status: 0, stdout: JSON.stringify(shaped), stderr: "", timedOut: false };
+      }
+      return inner(argv, opts);
+    };
+  }
+  const without = (name: string) => (args: Array<{ name: string; value: string }>) => args.filter((a) => a.name !== name);
+  const withValue = (name: string, value: string) => (args: Array<{ name: string; value: string }>) =>
+    args.map((a) => (a.name === name ? { ...a, value } : a));
+  const pinnedStart = (spawn: SpawnFn, extra: Record<string, unknown> = {}) => pinExecutor(spawn).reviewStart({
+    projectDir: configuredProjectRoot, committedOnly: true, consent: "granted", pinnedHead: PINNED, baseRef: BASE, ...extra,
+  });
+
+  test("S4-3i: START carries the negotiated contract, projection and lineage (5.2.0 rejects --target without --contract)", async () => {
+    for (const contract of ["gentle-ai.review-integration/v1", "gentle-ai.review-integration/v2"]) {
+      const calls: SpawnCall[] = [];
+      const result = await pinnedStart(argsSpawn(withValue("contract", contract), calls));
+      expect(result.status).toBe(0);
+      const argv = startArgv(calls);
+      expect(argv.slice(argv.indexOf("--contract"), argv.indexOf("--contract") + 2)).toEqual(["--contract", contract]);
+      expect(argv.slice(argv.indexOf("--projection"), argv.indexOf("--projection") + 2)).toEqual(["--projection", "workspace"]);
+      expect(argv.slice(argv.indexOf("--lineage"), argv.indexOf("--lineage") + 2)).toEqual(["--lineage", "review-0123456789abcdef"]);
+      expect(argv.filter((x) => x === "--contract" || x === "--projection" || x === "--lineage")).toHaveLength(3);
+    }
+    // Caller values equal to the negotiated ones are accepted and not duplicated.
+    const calls: SpawnCall[] = [];
+    const same = await pinnedStart(argsSpawn((a) => a, calls), {
+      contract: "gentle-ai.review-integration/v2", projection: "workspace", lineage: "review-0123456789abcdef",
+    });
+    expect(same.status).toBe(0);
+    expect(startArgv(calls).filter((x) => x === "--contract" || x === "--projection" || x === "--lineage")).toHaveLength(3);
+  });
+
+  test("S4-3i: a missing, duplicate, unknown or contradicted contract, projection or lineage refuses before START", async () => {
+    const cases: Array<[string, (args: Array<{ name: string; value: string }>) => Array<{ name: string; value: string }>, Record<string, unknown>, string]> = [
+      ["no contract", without("contract"), {}, "missing or duplicate negotiated contract"],
+      ["two contracts", (a) => [...a, { name: "contract", value: "gentle-ai.review-integration/v2" }], {}, "missing or duplicate negotiated contract"],
+      ["unknown contract", withValue("contract", "gentle-ai.review-integration/v9"), {}, "not a supported review integration contract"],
+      ["caller contract differs", (a) => a, { contract: "gentle-ai.review-integration/v1" }, "not a supported review integration contract"],
+      ["no projection", without("projection"), {}, "missing or duplicate negotiated projection"],
+      ["staged projection", withValue("projection", "staged"), {}, "not the committed workspace projection"],
+      ["caller projection differs", (a) => a, { projection: "staged" }, "not the committed workspace projection"],
+      ["no lineage", without("lineage"), {}, "missing or duplicate negotiated lineage"],
+      ["caller lineage differs", (a) => a, { lineage: "review-ffffffffffffffff" }, "lineage does not match the requested lineage"],
+      ["two projections", (a) => [...a, { name: "projection", value: "workspace" }], {}, "missing or duplicate negotiated projection"],
+      ["two lineages", (a) => [...a, { name: "lineage", value: "review-0123456789abcdef" }], {}, "missing or duplicate negotiated lineage"],
+      ["lineage without prefix", withValue("lineage", "0123456789abcdef"), {}, "not a canonical review lineage"],
+      ["lineage with a path", withValue("lineage", "review-a/b"), {}, "not a canonical review lineage"],
+      ["lineage too long", withValue("lineage", "review-" + "a".repeat(65)), {}, "not a canonical review lineage"],
+    ];
+    for (const [label, edit, extra, message] of cases) {
+      const calls: SpawnCall[] = [];
+      let error: unknown;
+      try { await pinnedStart(argsSpawn(edit, calls), extra); } catch (e) { error = e; }
+      expect({ label, message: (error as Error | undefined)?.message?.includes(message) }).toEqual({ label, message: true });
+      expect({ label, started: calls.some((c) => c.argv[2] === "start") }).toEqual({ label, started: false });
+    }
+  });
+
   function selectorSpawn(negotiated: string, calls: SpawnCall[]): SpawnFn {
     const MOVED_TREE = "2".repeat(40);
     const shaped = {
@@ -1778,9 +1859,16 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
         execute: {
           operation: "review.start",
           arguments: [
+            { name: "cwd", value: "/negotiated/cwd" },
             { name: "target", value: TARGET },
             { name: "target-evidence", value: EVIDENCE },
             { name: "base-ref", value: negotiated },
+            { name: "contract", value: "gentle-ai.review-integration/v2" },
+            { name: "projection", value: "workspace" },
+            { name: "lineage", value: "review-0123456789abcdef" },
+            { name: "committed-only", value: "true" },
+            { name: "agent", value: "opencode" },
+            { name: "consent", value: "relay" },
           ],
         },
       },
@@ -2107,9 +2195,16 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
       execute: {
         operation: "review.start",
         arguments: [
+          { name: "cwd", value: "/negotiated/cwd" },
           { name: "target", value: TARGET },
           { name: "target-evidence", value: Q167_EVIDENCE },
           { name: "base-ref", value: BASE },
+          { name: "contract", value: "gentle-ai.review-integration/v2" },
+          { name: "projection", value: "workspace" },
+          { name: "lineage", value: "review-0123456789abcdef" },
+          { name: "committed-only", value: "true" },
+          { name: "agent", value: "opencode" },
+          { name: "consent", value: "relay" },
         ],
       },
     },
@@ -2202,8 +2297,9 @@ describe("Q162 AC3: reviewStart pins the committed review head", () => {
     expect(startCalls(calls)).toHaveLength(1);
     expect(startCalls(calls)[0]!.argv).toEqual([
       "gentle-ai", "review", "start", "--cwd", projectRoot,
-      "--target", TARGET, "--target-evidence", Q167_EVIDENCE,
-      "--base-ref", BASE, "--committed-only", "--consent", "granted",
+      "--contract", "gentle-ai.review-integration/v2",
+      "--target", TARGET, "--target-evidence", Q167_EVIDENCE, "--projection", "workspace",
+      "--base-ref", BASE, "--committed-only", "--lineage", "review-0123456789abcdef", "--consent", "granted",
     ]);
     expect(headReads(calls)).toHaveLength(2);
     expect(headReads(calls)[1]!.cwd).toBe(projectRoot);

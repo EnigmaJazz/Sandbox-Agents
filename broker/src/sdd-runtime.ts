@@ -1302,7 +1302,25 @@ export class SddRuntimeExecutor {
     if (fields[3] !== (await resolveAt(baseCommit, "tree"))) {
       throw new SddRuntimeError("negotiated START evidence does not bind the requested base tree");
     }
-    return { ...payload, target, targetEvidence: evidence, baseRef };
+    // S4-3i: gentle-ai 5.2.0 accepts `--target` only in the negotiated form, so START carries the provider's own
+    // contract, projection and lineage. Each must be a known value and agree with any value the caller sent.
+    const contract = token(execute.arguments, "contract");
+    if (!PINNED_START_CONTRACTS.has(contract) || (payload.contract !== undefined && payload.contract !== contract)) {
+      throw new SddRuntimeError("negotiated START contract is not a supported review integration contract");
+    }
+    const projection = token(execute.arguments, "projection");
+    if (projection !== "workspace" || (payload.projection !== undefined && payload.projection !== projection)) {
+      throw new SddRuntimeError("negotiated START projection is not the committed workspace projection");
+    }
+    const lineage = token(execute.arguments, "lineage");
+    // The lineage START creates must be one the broker's capture and recovery paths can name later.
+    if (!PINNED_START_LINEAGE_RE.test(lineage)) {
+      throw new SddRuntimeError("negotiated START lineage is not a canonical review lineage");
+    }
+    if (payload.lineage !== undefined && payload.lineage !== lineage) {
+      throw new SddRuntimeError("negotiated START lineage does not match the requested lineage");
+    }
+    return { ...payload, contract, target, targetEvidence: evidence, projection, baseRef, lineage };
   }
 
   /**
@@ -1560,6 +1578,11 @@ interface ReviewCommandSpec {
   untracked?: boolean;
   fields: readonly ReviewFlagSpec[];
 }
+
+/** S4-3i: the negotiated review integration contracts a pinned START may carry. */
+const PINNED_START_CONTRACTS: ReadonlySet<string> = new Set(["gentle-ai.review-integration/v1", "gentle-ai.review-integration/v2"]);
+/** S4-3i: the canonical review lineage shape, the same as the broker's capture lineage check (sdd-service.ts). */
+const PINNED_START_LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
 
 const REVIEW_COMMANDS: Record<string, ReviewCommandSpec> = {
   reviewStart: {
