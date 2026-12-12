@@ -1260,35 +1260,47 @@ export class SddRuntimeExecutor {
     const evidence = token(execute.arguments, "target-evidence");
     const baseRef = token(execute.arguments, "base-ref");
     // Check evidence against the immutable pinned tree, not mutable HEAD.
+    // S4-3h (Q177 parity): field 3 is the BASE TREE, a raw lowercase 40-hex id,
+    // never the base-ref token. It is bound to the requested base below.
     const fields = evidence.split(":");
     if (target !== json.target_identity || (payload.target !== undefined && payload.target !== target) ||
         fields.length !== 7 || fields[0] !== "v1" || fields[1] !== "base-diff" ||
-        fields[2] !== "workspace" || fields[3] !== baseRef || fields[4] !== tree.stdout.trim() ||
+        fields[2] !== "workspace" || !/^[0-9a-f]{40}$/.test(fields[3]!) || fields[4] !== tree.stdout.trim() ||
         fields[5] !== "sha256" || !/^[0-9a-f]{64}$/.test(fields[6]!)) {
       throw new SddRuntimeError("negotiated START evidence does not bind the pinned tree");
     }
+    const resolveAt = async (rev: string, kind: "commit" | "tree"): Promise<string> => {
+      let resolved: Awaited<ReturnType<SpawnFn>>;
+      try {
+        resolved = await this.options.spawn(
+          ["git", "rev-parse", "--verify", "--end-of-options", `${rev}^{${kind}}`],
+          { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
+        );
+      } catch {
+        throw new SddRuntimeError("cannot resolve review base");
+      }
+      const sha = resolved.stdout.trim();
+      if (resolved.status !== 0 || resolved.timedOut || resolved.outputTruncated || !/^[0-9a-f]{40}$/.test(sha)) {
+        throw new SddRuntimeError("cannot resolve review base");
+      }
+      return sha;
+    };
     // Q168: the provider may not substitute the caller's base. Differing forms
     // (ref name vs commit id) are compared as commits at the pinned root.
+    // S4-3h: the requested base is resolved to a commit ONCE; that commit id is
+    // the only object later reads use, so a ref update between reads cannot
+    // split the base check from the tree check, and a non-commit base refuses.
+    const requestedBase = payload.baseRef !== undefined ? (payload.baseRef as string) : baseRef;
+    const baseCommit = await resolveAt(requestedBase, "commit");
     if (payload.baseRef !== undefined && payload.baseRef !== baseRef) {
-      const commitOf = async (rev: string): Promise<string> => {
-        let resolved: Awaited<ReturnType<SpawnFn>>;
-        try {
-          resolved = await this.options.spawn(
-            ["git", "rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`],
-            { cwd: projectRoot, timeoutMs: 30_000, maxOutputBytes: 4096 },
-          );
-        } catch {
-          throw new SddRuntimeError("cannot resolve review base");
-        }
-        const sha = resolved.stdout.trim();
-        if (resolved.status !== 0 || resolved.timedOut || resolved.outputTruncated || !/^[0-9a-f]{40}$/.test(sha)) {
-          throw new SddRuntimeError("cannot resolve review base");
-        }
-        return sha;
-      };
-      if ((await commitOf(payload.baseRef as string)) !== (await commitOf(baseRef))) {
+      if (baseCommit !== (await resolveAt(baseRef, "commit"))) {
         throw new SddRuntimeError("negotiated START base does not match the requested base");
       }
+    }
+    // The broker derives the base tree from the validated commit id itself; the
+    // provider's evidence base field must equal it byte for byte.
+    if (fields[3] !== (await resolveAt(baseCommit, "tree"))) {
+      throw new SddRuntimeError("negotiated START evidence does not bind the requested base tree");
     }
     return { ...payload, target, targetEvidence: evidence, baseRef };
   }

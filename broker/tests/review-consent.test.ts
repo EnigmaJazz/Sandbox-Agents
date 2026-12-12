@@ -2548,7 +2548,9 @@ describe("Q167: the consented commit must survive the provider START", () => {
     expect(commitB).not.toBe(commitA);
     expect(gitIn(repo, ["reset", "--hard", "--quiet", commitA]).status).toBe(0);
 
-    const evidence = `v1:base-diff:workspace:${BASE_COMMIT}:${tree}:sha256:${TREE_NAME}`;
+    // S4-3h: gentle-ai 5.2.0 evidence carries the base TREE in field 3.
+    const baseTree = "f".repeat(40);
+    const evidence = `v1:base-diff:workspace:${baseTree}:${tree}:sha256:${TREE_NAME}`;
     const preflight = {
       target_identity: TARGET_ID,
       projection: { current_candidate_tree: tree },
@@ -2577,6 +2579,12 @@ describe("Q167: the consented commit must survive the provider START", () => {
         }
         if (rev === `${commitA}^{tree}`) {
           return { status: 0, stdout: `${tree}\n`, stderr: "", timedOut: false };
+        }
+        if (rev === `${BASE_COMMIT}^{commit}`) {
+          return { status: 0, stdout: `${BASE_COMMIT}\n`, stderr: "", timedOut: false };
+        }
+        if (rev === `${BASE_COMMIT}^{tree}`) {
+          return { status: 0, stdout: `${baseTree}\n`, stderr: "", timedOut: false };
         }
         return { status: 128, stdout: "", stderr: "unexpected git call", timedOut: false };
       }
