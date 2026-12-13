@@ -111,3 +111,21 @@ If a review refuses because the session is not the owner:
 Do not edit or copy a `.owner` file to move a review to a new session.
 If the owner session does not exist any more, stop and ask the owner.
 There is no supported rebind path (owner decision 13/12/26, option A).
+
+## 9. Review start failed: consent used up
+
+The broker marks an advance consent as used (`RESERVED`) before the review
+starts. If the start then fails, the broker adds `CONSUME_FAILED` and the
+consent stays used. This is fail-closed by design (`recordConsentConsumptionFailure`
+in `broker/src/review-consent.ts`).
+
+To retry a review after a failed start:
+
+1. Find the cause of the failure in the broker journal and correct it.
+2. Record the consent again with `sandboxctl consent-record`, with the same
+   label, `--commit` or `--branch` as before.
+3. Start the review again.
+
+If you do not record the consent again, `host_review_start` asks the owner
+through the host prompt. There is no automatic release of a used consent
+(owner decision 13/12/26, option A).
