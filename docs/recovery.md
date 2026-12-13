@@ -90,3 +90,24 @@ first).
 Nothing is installed at Gate 1 — rolling back Gate 1 is `git clean` of this
 repository only. Later gates each have their own rollback path (manual
 checklists in manual-verification.md) plus the scripts above.
+
+## 8. External review stopped: lineage owner session
+
+The broker binds each external-lens review lineage to one OpenCode session.
+The binding is in
+`~/.local/state/opencode-sandbox/advisor/worktrees/external-lineages/<lineage>.owner`
+(schema `advisor-lineage-owner/v1`, fields `sessionID`, `agent`, `projectId`).
+`assertOwnership` refuses review actions from any other session. A recovered
+review copies the owner of its predecessor to the successor lineage.
+
+If a review refuses because the session is not the owner:
+
+1. Read the owner session id:
+   `jq -r .sessionID ~/.local/state/opencode-sandbox/advisor/worktrees/external-lineages/<lineage>.owner`
+2. Go to the worktree of the review.
+3. Attach to that session: `opencode2 --session <sessionID>`.
+4. Continue the review in that session.
+
+Do not edit or copy a `.owner` file to move a review to a new session.
+If the owner session does not exist any more, stop and ask the owner.
+There is no supported rebind path (owner decision 13/12/26, option A).
