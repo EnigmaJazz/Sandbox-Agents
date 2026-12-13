@@ -30,11 +30,13 @@ import {
   CAPTURE_REVISION_MISMATCH,
   CAPTURE_REVISION_MISSING,
   CaptureBindingError,
+  inspectLineageOwner,
   markExternalLensLineage,
   readLineageOwner,
   recordLineageOwner,
   type CaptureBindingCode,
   type LineageCloneRecord,
+  type LineageOwnerRecord,
 } from "./advisor-lineages.ts";
 import { readRelayableLensResponse } from "./advisor-records.ts";
 import { guardExternalLensCapture, relayAdvisorResponse } from "./advisor-relay.ts";
@@ -573,6 +575,45 @@ async function gateCapture(
 }
 
 /**
+ * Resolve the broker-owned project id for a lineage whose ownership the broker
+ * records. Shared by the start and recover paths so the clone-namespace checks
+ * and their typed refusals stay identical.
+ */
+function resolveOwnerProject(
+  ctx: SddOpContext,
+  projectDir: string,
+  operation: string,
+  lineage: string | undefined,
+  clone?: LineageCloneRecord,
+): { projectId: string; clone?: LineageCloneRecord } {
+  if (classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
+    // A namespace path NEVER falls back to ordinary-project recording. Its
+    // owner record is keyed by the BASE project id and must carry the verified
+    // clone that the gate already checked.
+    const parsed = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
+    if (clone === undefined || parsed === undefined || parsed.path !== projectDir || parsed.projectID !== clone.projectID) {
+      throw bindingRefusal(
+        operation,
+        lineage,
+        CAPTURE_LINEAGE_UNKNOWN,
+        "the review clone is not a derived review clone identity",
+      );
+    }
+    return { projectId: baseProjectID(parsed.projectID), clone };
+  }
+  try {
+    return { projectId: baseProjectID(resolveProjectID(projectDir, ctx.config.projects)) };
+  } catch {
+    throw bindingRefusal(
+      operation,
+      lineage,
+      CAPTURE_LINEAGE_UNKNOWN,
+      "the project does not resolve in the trusted allowlist",
+    );
+  }
+}
+
+/**
  * Record ownership for a lineage the broker itself just established. Called
  * for EVERY supported start/materialize success that yields a lineage_id; the
  * external-lens marker is applied separately and only for that start kind.
@@ -590,37 +631,16 @@ function recordEstablishedLineage(
   if (!CAPTURE_LINEAGE_RE.test(lineage)) {
     throw bindingRefusal(operation, undefined, CAPTURE_LINEAGE_UNKNOWN, "the established lineage is unreadable");
   }
-  let projectId: string;
-  let attached: LineageCloneRecord | undefined;
-  if (classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
-    // A namespace path NEVER falls back to ordinary-project recording. Its
-    // owner record is keyed by the BASE project id and must carry the verified
-    // clone that the gate already checked.
-    const parsed = parseReviewClonePath(reviewCloneRoot(ctx.config.stateDir), projectDir);
-    if (clone === undefined || parsed === undefined || parsed.path !== projectDir || parsed.projectID !== clone.projectID) {
-      throw bindingRefusal(
-        operation,
-        lineage,
-        CAPTURE_LINEAGE_UNKNOWN,
-        "the review clone is not a derived review clone identity",
-      );
-    }
-    projectId = baseProjectID(parsed.projectID);
-    attached = clone;
-  } else {
-    try {
-      projectId = baseProjectID(resolveProjectID(projectDir, ctx.config.projects));
-    } catch {
-      throw bindingRefusal(
-        operation,
-        lineage,
-        CAPTURE_LINEAGE_UNKNOWN,
-        "the project does not resolve in the trusted allowlist",
-      );
-    }
-  }
-  recordLineageOwner(ctx, projectId, lineage, req.sessionID, ctx.store.get(req.sessionID)?.agent, attached);
-  return projectId;
+  const resolved = resolveOwnerProject(ctx, projectDir, operation, lineage, clone);
+  recordLineageOwner(
+    ctx,
+    resolved.projectId,
+    lineage,
+    req.sessionID,
+    ctx.store.get(req.sessionID)?.agent,
+    resolved.clone,
+  );
+  return resolved.projectId;
 }
 
 const REVIEW_TRACE_REFUSAL =
@@ -1935,13 +1955,146 @@ export function buildReviewValidateOp(ctx: SddOpContext) {
   };
 }
 
+/**
+ * The successor lineage a recover actually produced. Only the result is
+ * trusted: a client-supplied successor is checked against it, never recorded
+ * on its own. A contradictory result is refused before any binding is written.
+ */
+function successorLineageOf(result: SddRuntimeResult, requested: unknown): string | undefined {
+  const json: unknown = result.json;
+  const record: Record<string, unknown> =
+    json !== null && typeof json === "object" ? json as Record<string, unknown> : {};
+  const found: string[] = [];
+  for (const key of ["lineage_id", "successor_lineage", "successorLineage"] as const) {
+    const value = record[key];
+    if (typeof value === "string" && CAPTURE_LINEAGE_RE.test(value) && !found.includes(value)) {
+      found.push(value);
+    }
+  }
+  if (found.length === 0) return undefined;
+  const lineage = found[0]!;
+  if (found.length > 1) {
+    throw appliedRefusal(
+      CAPTURE_LINEAGE_UNKNOWN,
+      successorSubject(lineage),
+      result,
+      "the recover result carries contradictory successor lineages",
+    );
+  }
+  if (requested !== undefined && requested !== lineage) {
+    throw appliedRefusal(
+      CAPTURE_LINEAGE_UNKNOWN,
+      successorSubject(lineage),
+      result,
+      "the recover result disagrees with the requested successor lineage",
+    );
+  }
+  return lineage;
+}
+
+/** The provider's successor id from the result, with no contradiction checks. */
+function providerSuccessorId(result: SddRuntimeResult): string | undefined {
+  const json: unknown = result.json;
+  if (json === null || typeof json !== "object") return undefined;
+  const record = json as Record<string, unknown>;
+  for (const key of ["lineage_id", "successor_lineage", "successorLineage"] as const) {
+    const value = record[key];
+    if (typeof value === "string" && CAPTURE_LINEAGE_RE.test(value)) return value;
+  }
+  return undefined;
+}
+
+/** Applied-refusal subject: the provider successor when known. */
+function successorSubject(successor: string | undefined): string {
+  return successor === undefined ? "the successor lineage" : `lineage ${successor}`;
+}
+
+/** Maximum provider-result characters embedded in an applied-without-owner error. */
+const PROVIDER_EXCERPT_MAX = 2048;
+
+/**
+ * `toBrokerError` forwards only `code` and `message`, so the excerpt inside
+ * the message is the sole channel through which the caller can see the
+ * provider result of a recover that cannot be rolled back.
+ */
+function providerResultExcerpt(result: SddRuntimeResult): string {
+  const text = JSON.stringify({ status: result.status, json: result.json, stderr: result.stderr }) ?? "";
+  return text.length > PROVIDER_EXCERPT_MAX ? `${text.slice(0, PROVIDER_EXCERPT_MAX)}…(truncated)` : text;
+}
+
+/** The predecessor the provider reports it recovered from, if any. */
+function recoveredPredecessor(result: SddRuntimeResult): string | undefined {
+  const json: unknown = result.json;
+  if (json === null || typeof json !== "object") return undefined;
+  const recovery = (json as Record<string, unknown>).recovery;
+  if (recovery === null || typeof recovery !== "object") return undefined;
+  const value = (recovery as Record<string, unknown>).predecessor_lineage_id;
+  return typeof value === "string" ? value : undefined;
+}
+
+/** The recover landed but no successor owner record was established. */
+function appliedWithoutOwner(
+  successor: string | undefined,
+  result: SddRuntimeResult,
+  reason: string,
+): CaptureBindingError {
+  const subject = successor === undefined ? "the successor lineage" : `lineage ${successor}`;
+  return new CaptureBindingError(
+    CAPTURE_LINEAGE_UNKNOWN,
+    `review recover applied but ${subject} has no owner record: ${reason}; provider result: ${providerResultExcerpt(result)}`,
+  );
+}
+
+/** A post-dispatch refusal: the recover landed, so carry the provider result. */
+function appliedRefusal(
+  code: CaptureBindingCode,
+  subject: string,
+  result: SddRuntimeResult,
+  reason: string,
+): CaptureBindingError {
+  return new CaptureBindingError(
+    code,
+    `review recover applied but ${subject} has no owner record: ${reason}; provider result: ${providerResultExcerpt(result)}`,
+  );
+}
+
+/** Preserve a typed write failure's class and code, but mark the recover applied. */
+function appliedWriteFailure(successor: string, result: SddRuntimeResult, original: string): string {
+  return `review recover applied but lineage ${successor} has no owner record for this session: ${original}; provider result: ${providerResultExcerpt(result)}`;
+}
+
 /** Review recover: maintainer authorization JSON is forwarded byte-for-byte. */
 export function buildReviewRecoverOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const payload = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewRecover", req.sessionID, req.agent);
-    return ctx.sddRuntime.reviewRecover({
-      projectDir: requireProjectDir(payload),
+    const projectDir = requireProjectDir(payload);
+    const predecessor =
+      typeof payload.predecessorLineage === "string" && CAPTURE_LINEAGE_RE.test(payload.predecessorLineage)
+        ? payload.predecessorLineage
+        : undefined;
+    let resolvedProject: { projectId: string; clone?: LineageCloneRecord } | undefined;
+    let boundPrevious: LineageOwnerRecord | undefined;
+    if (predecessor !== undefined) {
+      // A named predecessor is guarded BEFORE dispatch: only an absent record
+      // is the legacy case. Unreadable or wrong-project records fail closed.
+      resolvedProject = resolveOwnerProject(ctx, projectDir, "reviewRecover", predecessor);
+      const lookup = inspectLineageOwner(ctx, resolvedProject.projectId, predecessor);
+      if (lookup.state === "unreadable") {
+        throw bindingRefusal(
+          "reviewRecover",
+          predecessor,
+          CAPTURE_LINEAGE_UNKNOWN,
+          "the predecessor ownership record is unreadable",
+        );
+      }
+      if (lookup.state === "record") {
+        assertOwnership(ctx, resolvedProject.projectId, req.sessionID, "reviewRecover", predecessor);
+        boundPrevious = lookup.record;
+      }
+    }
+    const result = await ctx.sddRuntime.reviewRecover({
+      projectDir,
       ...reviewOptional(payload, [
         "actor",
         "disposition",
@@ -1962,6 +2115,101 @@ export function buildReviewRecoverOp(ctx: SddOpContext) {
         "policy",
       ]),
     });
+    if (result.status !== 0) return result;
+
+    const providerSuccessor = providerSuccessorId(result);
+
+    // The recover already landed: the returned predecessor must be usable
+    // before any owner work, and every refusal below is an applied refusal.
+    const returnedPredecessor = recoveredPredecessor(result);
+    if (returnedPredecessor === undefined || !CAPTURE_LINEAGE_RE.test(returnedPredecessor)) {
+      throw appliedRefusal(
+        CAPTURE_LINEAGE_UNKNOWN,
+        successorSubject(providerSuccessor),
+        result,
+        "the recover result carries no usable predecessor lineage",
+      );
+    }
+    if (predecessor !== undefined) {
+      if (returnedPredecessor !== predecessor) {
+        throw appliedRefusal(
+          CAPTURE_LINEAGE_UNKNOWN,
+          successorSubject(providerSuccessor),
+          result,
+          "the recover result reports a different or missing predecessor lineage",
+        );
+      }
+    } else {
+      // No predecessor was named: check the returned one before recording.
+      let target: { projectId: string; clone?: LineageCloneRecord };
+      try {
+        target = resolveOwnerProject(ctx, projectDir, "reviewRecover", returnedPredecessor);
+      } catch {
+        throw appliedWithoutOwner(
+          providerSuccessor,
+          result,
+          "the returned predecessor's project does not resolve in the trusted allowlist",
+        );
+      }
+      const lookup = inspectLineageOwner(ctx, target.projectId, returnedPredecessor);
+      if (lookup.state === "unreadable") {
+        throw appliedRefusal(
+          CAPTURE_LINEAGE_UNKNOWN,
+          successorSubject(providerSuccessor),
+          result,
+          "the returned predecessor's ownership record is unreadable",
+        );
+      }
+      if (lookup.state === "record") {
+        if (lookup.record.sessionID !== req.sessionID) {
+          throw appliedRefusal(
+            CAPTURE_LINEAGE_NON_OWNER,
+            successorSubject(providerSuccessor),
+            result,
+            "the requesting session is not the predecessor's owner",
+          );
+        }
+        resolvedProject = target;
+        boundPrevious = lookup.record;
+      }
+    }
+
+    // Only a usable result successor may carry ownership; the provider recover
+    // already happened, so every later failure is applied-without-owner.
+    const successor = successorLineageOf(result, payload.successorLineage);
+    if (successor === undefined) {
+      throw appliedWithoutOwner(undefined, result, "the result carries no usable successor lineage id");
+    }
+    let target = resolvedProject;
+    if (target === undefined) {
+      try {
+        target = resolveOwnerProject(ctx, projectDir, "reviewRecover", successor);
+      } catch {
+        throw appliedWithoutOwner(successor, result, "the project does not resolve in the trusted allowlist");
+      }
+    }
+    try {
+      recordLineageOwner(
+        ctx,
+        boundPrevious?.projectId ?? target.projectId,
+        successor,
+        req.sessionID,
+        ctx.store.get(req.sessionID)?.agent,
+        boundPrevious?.clone,
+      );
+    } catch (error) {
+      if (error instanceof CaptureBindingError) {
+        throw new CaptureBindingError(error.code, appliedWriteFailure(successor, result, error.message));
+      }
+      if (error instanceof PolicyError) {
+        throw new PolicyError(appliedWriteFailure(successor, result, error.message));
+      }
+      if (error instanceof ValidationError) {
+        throw new ValidationError(appliedWriteFailure(successor, result, error.message));
+      }
+      throw appliedWithoutOwner(successor, result, "the lineage ownership record could not be written");
+    }
+    return result;
   };
 }
 
