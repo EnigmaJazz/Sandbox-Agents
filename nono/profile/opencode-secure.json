@@ -84,7 +84,10 @@
       "$HOME/.nanobot/workspace/.codegraph",
       "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.git",
       "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.atl",
-      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.codegraph"
+      "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.codegraph",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.git",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.atl",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.codegraph"
     ],
     "allow_file": [
       "$HOME/.auto-update-history.json",
@@ -97,7 +100,8 @@
       "/home/james/.config/openchamber/.auto-update-history.json",
       "/home/james/ai-workspace/tasker/.auto-update-history.json",
       "/home/james/.nanobot/.auto-update-history.json",
-      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/.auto-update-history.json"
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/.auto-update-history.json",
+      "/home/james/ai-workspace/worktrees/workflow_optimisation/.auto-update-history.json"
     ],
     "read": [
       "$HOME/.agents/skills",
@@ -114,7 +118,8 @@
       "/home/james/agent-sandbox-integration",
       "/home/james/.nanobot/workspace",
       "/home/james/ai-workspace/worktrees",
-      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b"
+      "/home/james/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b",
+      "/home/james/ai-workspace/worktrees/workflow_optimisation/q73-review"
     ],
     "deny": [
       "$HOME/.ssh",
