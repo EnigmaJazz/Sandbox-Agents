@@ -167,6 +167,33 @@ function readOwnerRecord(path: string): LineageOwnerRecord | undefined {
 }
 
 /**
+ * Three-way owner lookup for the recover guard. `absent` is the legacy case
+ * (no record at all); `record` is a readable record for `projectId`; every
+ * other stat, read, shape or project mismatch is `unreadable` and must fail
+ * closed. Unlike `readLineageOwner`, absence is never confused with corruption.
+ */
+export type LineageOwnerLookup =
+  | { state: "absent" }
+  | { state: "record"; record: LineageOwnerRecord }
+  | { state: "unreadable" };
+
+export function inspectLineageOwner(
+  ctx: Pick<OpContext, "config">,
+  projectId: string,
+  lineage: string,
+): LineageOwnerLookup {
+  const path = join(lineagesDir(ctx, projectId), assertLineage(lineage) + OWNER_SUFFIX);
+  try {
+    lstatSync(path);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "absent" } : { state: "unreadable" };
+  }
+  const record = readOwnerRecord(path);
+  if (!record || record.projectId !== projectId) return { state: "unreadable" };
+  return { state: "record", record };
+}
+
+/**
  * Record the owning session for a lineage the broker established. It covers
  * EVERY supported start/materialize route that yields a lineage id, not only
  * external-lens starts: the marker is an advisor-flow selector, never an
