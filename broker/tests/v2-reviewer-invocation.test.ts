@@ -234,7 +234,7 @@ test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a movi
     const r = clone(base); Object.assign(r[1], patch);
     expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
   }
-  // S4-3m: finish "stop" with a provider-native raw reason is accepted; a missing rawFinish key still refuses.
+  // S4-3m: finish "stop" with a provider-native raw reason is accepted. S4-3r: an absent rawFinish key is accepted (2.5.1 optional).
   for (const raw of ["end_turn", "STOP", "eos", "x".repeat(64)]) {
     const r = clone(base); r[1].rawFinish = raw;
     expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: true, output: "q178 readback part-B" });
@@ -245,7 +245,21 @@ test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a movi
     expect({ raw, r: m.classifyRunDetailed(parse(r), { ...ctx, text: TEXT }, UID) }).toEqual({ raw, r: { ok: false, code: "readback_invalid", why: "finish", field: "raw_conflict" } });
   }
   const noRaw = clone(base); delete noRaw[1].rawFinish;
-  expect(m.classifyRun(parse(noRaw), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  expect(m.classifyRun(parse(noRaw), { ...ctx, text: TEXT }, UID)).toEqual({ ok: true, output: "q178 readback part-B" });
+  // S4-3r: an absent rawFinish never relaxes finish: a non-stop finish without rawFinish still refuses.
+  for (const fin of ["length", "error", undefined]) {
+    const r = clone(base); delete r[1].rawFinish; if (fin === undefined) delete r[1].finish; else r[1].finish = fin;
+    expect(m.classifyRun(parse(r), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid" });
+  }
+  // S4-3r: the other required keys still refuse when absent.
+  for (const k of ["id", "time", "type", "agent", "model", "content", "finish", "cost", "tokens"]) {
+    const r = clone(base); delete r[1][k];
+    // The page parser already refuses some (id, type); every other key refuses at classify.
+    const page = c.parseMessagePage({ data: r, cursor: { previous: null, next: null } });
+    const out = page === undefined ? "parse_refused" : m.classifyRun(page.records, { ...ctx, text: TEXT }, UID);
+    expect({ k, out }).not.toEqual({ k, out: { ok: true, output: "q178 readback part-B" } });
+    if (page !== undefined) expect({ k, out }).toEqual({ k, out: { ok: false, code: "readback_invalid" } });
+  }
   const badRaw = clone(base); badRaw[1].rawFinish = null;
   expect(m.classifyRunDetailed(parse(badRaw), { ...ctx, text: TEXT }, UID)).toEqual({ ok: false, code: "readback_invalid", why: "finish", field: "raw" });
   const noCost = clone(base); delete noCost[1].cost;

@@ -1014,7 +1014,7 @@ const extraToken = (k: string): string =>
 
 /**
  * Chronological run check: exactly the acknowledged user record with the submitted text, one completed assistant
- * for this agent and model with `finish` "stop" (a short provider `rawFinish` that is not a known conflict, S4-3m), then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
+ * for this agent and model with `finish` "stop" (when present, a short provider `rawFinish` that is not a known conflict, S4-3m; absent is allowed, S4-3r), then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
  * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
  * assistant's text parts joined with no separator; reasoning is never included.
  */
@@ -1081,19 +1081,23 @@ export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx
   const a = assistant.raw;
   if (!plain(a)) return no("assistant_keys");
   const aExtra = Object.keys(a).filter((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k));
-  // S4-3o: `native` and `snapshot` are allowed in a valid shape only; every other extra key and every missing key refuses.
+  // S4-3o: `native` and `snapshot` are allowed in a valid shape only; every other extra key and every missing key except `rawFinish` (S4-3r) refuses.
   const aBad = aExtra.find((k) => !optionalShape(k, a[k]));
   if (aBad !== undefined) return no("assistant_keys", extraToken(aBad));
-  const aMissing = ASSISTANT_KEYS.find((k) => !Object.prototype.hasOwnProperty.call(a, k));
+  // Q178 S4-3r: OpenCode 2.5.1 sets `rawFinish` only when the provider gives a native reason (schema: optional), so
+  // its absence is allowed; when present it is checked below exactly as before.
+  const aMissing = ASSISTANT_KEYS.find((k) => k !== "rawFinish" && !Object.prototype.hasOwnProperty.call(a, k));
   if (aMissing !== undefined) return no("assistant_keys", `missing.${aMissing}`);
   if (a.agent !== ctx.agent) return no("agent");
   if (!sameModel(a.model, ctx.model)) return no("model");
   // S4-3m: `finish` is OpenCode's normalised enum and decides; `rawFinish` is the provider's native reason (for an
   // OpenAI-compatible route `native_finish_reason ?? finish_reason`), so a short non-empty string is accepted unless RAW_FINISH_CONFLICT names it.
   if (a.finish !== "stop") return no("finish", pick(FINISHES, a.finish));
-  if (typeof a.rawFinish !== "string" || a.rawFinish.length === 0 || a.rawFinish.length > RAW_FINISH_MAX) return no("finish", "raw");
-  // r1: a native reason that names truncation, filtering, a tool step, an error or an abort contradicts "stop".
-  if (RAW_FINISH_CONFLICT.has(a.rawFinish.toLowerCase().replace(/-/g, "_"))) return no("finish", "raw_conflict");
+  if (Object.prototype.hasOwnProperty.call(a, "rawFinish")) {
+    if (typeof a.rawFinish !== "string" || a.rawFinish.length === 0 || a.rawFinish.length > RAW_FINISH_MAX) return no("finish", "raw");
+    // r1: a native reason that names truncation, filtering, a tool step, an error or an abort contradicts "stop".
+    if (RAW_FINISH_CONFLICT.has(a.rawFinish.toLowerCase().replace(/-/g, "_"))) return no("finish", "raw_conflict");
+  }
   if (typeof a.cost !== "number") return no("cost");
   if (!plain(a.tokens)) return no("tokens");
   if (!nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])) return no("time");
