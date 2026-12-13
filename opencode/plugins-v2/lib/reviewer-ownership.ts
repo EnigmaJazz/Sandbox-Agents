@@ -995,6 +995,24 @@ const RAW_FINISH_CONFLICT: ReadonlySet<string> = new Set([
 const ASSISTANT_KEYS = ["id", "time", "type", "agent", "model", "content", "finish", "rawFinish", "cost", "tokens"] as const;
 
 /**
+ * Q178 S4-3o: OpenCode 2.5.1 also sets `native` (the provider's native data, absent for providers that give none) and
+ * `snapshot` ({ start?, end?, files? }) on a completed assistant record. Both are accepted only as validated opaque
+ * shapes and are never read into the output, a fence record, a log line or the result.
+ */
+const ASSISTANT_OPTIONAL = ["native", "snapshot"] as const;
+const SNAPSHOT_KEYS = ["start", "end", "files"] as const;
+const snapshotShape = (v: unknown): boolean =>
+  plain(v) && Object.keys(v).every((k) => (SNAPSHOT_KEYS as readonly string[]).includes(k))
+  && (v.start === undefined || typeof v.start === "string")
+  && (v.end === undefined || typeof v.end === "string")
+  && (v.files === undefined || (Array.isArray(v.files) && v.files.every((f) => typeof f === "string")));
+/** `native` must be a plain object (as the reasoning part already requires); `snapshot` must satisfy `snapshotShape`. */
+const optionalShape = (k: string, v: unknown): boolean => (k === "native" ? plain(v) : k === "snapshot" ? snapshotShape(v) : false);
+/** The closed journal token for a refused extra assistant key: an optional key names itself, else the S4-3l table. */
+const extraToken = (k: string): string =>
+  (ASSISTANT_OPTIONAL as readonly string[]).includes(k) ? `extra.${k}` : `extra.${pick(ASSISTANT_EXTRA, k)}`;
+
+/**
  * Chronological run check: exactly the acknowledged user record with the submitted text, one completed assistant
  * for this agent and model with `finish` "stop" (a short provider `rawFinish` that is not a known conflict, S4-3m), then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
  * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
@@ -1030,7 +1048,7 @@ const KINDS = KIND_NAMES.flatMap((a) => KIND_NAMES.flatMap((b) => KIND_NAMES.map
 /** Every value `field` can take. The transport journals only members of this set. */
 export const CLASSIFY_FIELDS: ReadonlySet<string> = new Set<string>([
   "none", "other", "raw", "raw_conflict", "provider.other", "extra.other", ...ERROR_TYPES, ...TERMINAL_SHAPES, ...TERMINAL_OUTCOMES, ...FINISHES,
-  ...PART_TYPES, ...COUNTS, ...KINDS, ...ASSISTANT_EXTRA.map((k) => `extra.${k}`), ...ASSISTANT_KEYS.map((k) => `missing.${k}`),
+  ...PART_TYPES, ...COUNTS, ...KINDS, ...ASSISTANT_EXTRA.map((k) => `extra.${k}`), ...ASSISTANT_OPTIONAL.map((k) => `extra.${k}`), ...ASSISTANT_KEYS.map((k) => `missing.${k}`),
 ]);
 const pick = (table: readonly string[], v: unknown, fallback = "other"): string =>
   v === undefined ? "none" : typeof v === "string" && table.includes(v) ? v : fallback;
@@ -1061,11 +1079,13 @@ export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx
   if (user.kind !== "user" || assistant.kind !== "assistant" || idle?.kind !== "idle") return no("kinds", pick(KINDS, `${user.kind}.${assistant.kind}.${idle?.kind}`));
   if (user.id !== userID || user.text !== ctx.text) return no("user");
   const a = assistant.raw;
-  if (!keysExactly(a, ASSISTANT_KEYS)) {
-    const extra = plain(a) ? Object.keys(a).find((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k)) : undefined;
-    const missing = plain(a) ? ASSISTANT_KEYS.find((k) => !Object.prototype.hasOwnProperty.call(a, k)) : undefined;
-    return no("assistant_keys", extra !== undefined ? `extra.${pick(ASSISTANT_EXTRA, extra)}` : missing !== undefined ? `missing.${missing}` : "none");
-  }
+  if (!plain(a)) return no("assistant_keys");
+  const aExtra = Object.keys(a).filter((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k));
+  // S4-3o: `native` and `snapshot` are allowed in a valid shape only; every other extra key and every missing key refuses.
+  const aBad = aExtra.find((k) => !optionalShape(k, a[k]));
+  if (aBad !== undefined) return no("assistant_keys", extraToken(aBad));
+  const aMissing = ASSISTANT_KEYS.find((k) => !Object.prototype.hasOwnProperty.call(a, k));
+  if (aMissing !== undefined) return no("assistant_keys", `missing.${aMissing}`);
   if (a.agent !== ctx.agent) return no("agent");
   if (!sameModel(a.model, ctx.model)) return no("model");
   // S4-3m: `finish` is OpenCode's normalised enum and decides; `rawFinish` is the provider's native reason (for an

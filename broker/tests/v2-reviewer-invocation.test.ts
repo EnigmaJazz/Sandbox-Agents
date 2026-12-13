@@ -308,6 +308,50 @@ test("S4-3l: classifyRunDetailed names the closed reason and a short identifier;
   expect(m.classifyRunDetailed(parse(base), ctx, UID)).toEqual(m.classifyRun(parse(base), ctx, UID));
 });
 
+test("S4-3o: a completed assistant record with native and/or snapshot is accepted; their values never reach the output", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const UID = okRecords()[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const base = okRecords();
+  const CANARY = "Q178CANARY-NATIVE-4b1e9c";
+  const SNAP = "Q178CANARY-SNAPSHOT-7d2f05";
+  const withNative = clone(base); withNative[1].native = { canary: CANARY, nested: { deeper: [1, 2] } };
+  const withSnapshot = clone(base); withSnapshot[1].snapshot = { start: SNAP, end: "e", files: [SNAP] };
+  const withBoth = clone(base); withBoth[1].native = { canary: CANARY }; withBoth[1].snapshot = { start: SNAP };
+  // RED at base: each accepted record was refused with why "assistant_keys".
+  for (const [raw, label] of [[withNative, "native"], [withSnapshot, "snapshot"], [withBoth, "both"]] as const) {
+    const r = m.classifyRunDetailed(parse(raw as Record<string, unknown>[]), ctx, UID);
+    expect({ label, r }).toEqual({ label, r: { ok: true, output: "q178 readback part-B" } });
+    // Positive control: the same matcher finds a canary that is present in the record but must never be in the result.
+    expect({ label, leaked: JSON.stringify(r).includes(CANARY) || JSON.stringify(r).includes(SNAP) }).toEqual({ label, leaked: false });
+    expect({ label, control: JSON.stringify(raw).includes(CANARY) || JSON.stringify(raw).includes(SNAP) }).toEqual({ label, control: true });
+  }
+  // A bad shape refuses with a closed token and never names the value.
+  const bad: Array<[string, unknown, string]> = [
+    ["native", "string", "extra.native"], ["native", [1], "extra.native"], ["native", null, "extra.native"],
+    ["snapshot", "string", "extra.snapshot"], ["snapshot", { start: 1 }, "extra.snapshot"],
+    ["snapshot", { extra: "x" }, "extra.snapshot"], ["snapshot", { files: [1] }, "extra.snapshot"],
+  ];
+  for (const [key, value, field] of bad) {
+    const r = clone(base); r[1][key] = value;
+    const d = m.classifyRunDetailed(parse(r), ctx, UID);
+    expect({ key, value: String(value), d }).toEqual({ key, value: String(value), d: { ok: false, code: "readback_invalid", why: "assistant_keys", field } });
+    expect(m.CLASSIFY_FIELDS.has(field)).toBe(true);
+  }
+  // Every other extra key still refuses, exactly as before.
+  for (const [key, value, field] of [["metadata", {}, "extra.metadata"], ["error", { name: "x" }, "extra.error"], ["retry", 1, "extra.retry"], ["apiKey_9f", 1, "extra.other"]] as const) {
+    const r = clone(base); r[1][key] = value;
+    expect(m.classifyRunDetailed(parse(r), ctx, UID)).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field });
+  }
+  // A missing required key still refuses, even with a valid native present.
+  const noCost = clone(base); noCost[1].native = {}; delete noCost[1].cost;
+  expect(m.classifyRunDetailed(parse(noCost), ctx, UID)).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field: "missing.cost" });
+  // Control: the record without native or snapshot still succeeds.
+  expect(m.classifyRun(parse(base), ctx, UID)).toEqual({ ok: true, output: "q178 readback part-B" });
+});
+
 test("C3 RED: a cursor that skips, cycles or never ends, or a duplicate record, refuses", async () => {
   const skip = await harness({ pageSize: 1, faults: { messages: (n) => (n === 1 ? { kind: "ok", value: { records: [{ kind: "idle", id: okRecords()[0].id, raw: okRecords()[0] }], next: msgCursor(okRecords()[2].id as string), previous: "p", bytes: 10 } } : undefined) } });
   expect(skip.result.settled).toEqual({ kind: "refused", code: "readback_invalid" });
