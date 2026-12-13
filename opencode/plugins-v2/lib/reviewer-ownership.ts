@@ -999,7 +999,8 @@ const ASSISTANT_KEYS = ["id", "time", "type", "agent", "model", "content", "fini
  * `snapshot` ({ start?, end?, files? }) on a completed assistant record. Both are accepted only as validated opaque
  * shapes and are never read into the output, a fence record, a log line or the result.
  */
-const ASSISTANT_OPTIONAL = ["native", "snapshot"] as const;
+// Q178 S4-3s: `metadata` is the optional message base field (Record<string, unknown>) of the 2.5.1 schema. It is never read.
+const ASSISTANT_OPTIONAL = ["native", "snapshot", "metadata"] as const;
 const SNAPSHOT_KEYS = ["start", "end", "files"] as const;
 const snapshotShape = (v: unknown): boolean =>
   plain(v) && Object.keys(v).every((k) => (SNAPSHOT_KEYS as readonly string[]).includes(k))
@@ -1007,7 +1008,7 @@ const snapshotShape = (v: unknown): boolean =>
   && (v.end === undefined || typeof v.end === "string")
   && (v.files === undefined || (Array.isArray(v.files) && v.files.every((f) => typeof f === "string")));
 /** `native` must be a plain object (as the reasoning part already requires); `snapshot` must satisfy `snapshotShape`. */
-const optionalShape = (k: string, v: unknown): boolean => (k === "native" ? plain(v) : k === "snapshot" ? snapshotShape(v) : false);
+const optionalShape = (k: string, v: unknown): boolean => (k === "native" || k === "metadata" ? plain(v) : k === "snapshot" ? snapshotShape(v) : false);
 /** The closed journal token for a refused extra assistant key: an optional key names itself, else the S4-3l table. */
 const extraToken = (k: string): string =>
   (ASSISTANT_OPTIONAL as readonly string[]).includes(k) ? `extra.${k}` : `extra.${pick(ASSISTANT_EXTRA, k)}`;
@@ -1018,6 +1019,10 @@ const extraToken = (k: string): string =>
  * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
  * assistant's text parts joined with no separator; reasoning is never included.
  */
+/** Own keys of `o`: every `required` key present, and nothing outside `required` and `optional`. */
+const keysWithin = (o: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean =>
+  required.every((k) => Object.prototype.hasOwnProperty.call(o, k)) && Object.keys(o).every((k) => required.includes(k) || optional.includes(k));
+
 export function classifyRun(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string): { ok: true; output: string } | { ok: false; code: SettlementCode } {
   const r = classifyRunDetailed(newestFirst, ctx, userID);
   return r.ok ? { ok: true, output: r.output } : { ok: false, code: r.code };
@@ -1041,7 +1046,7 @@ const FINISHES = ["stop", "length", "tool-calls", "content-filter", "error", "ab
 const PART_TYPES = ["text", "reasoning", "tool", "step-start", "step-finish", "file", "patch", "agent", "retry", "snapshot",
   "compaction", "subtask"] as const;
 const ASSISTANT_EXTRA = ["error", "retry", "attempt", "summary", "parentID", "mode", "path", "system", "providerID", "modelID",
-  "structured", "variant", "metadata"] as const;
+  "structured", "variant"] as const;
 const KIND_NAMES = ["user", "assistant", "idle", "undefined"] as const;
 const COUNTS = ["n0", "n1", "n2", "n4", "n5", "n6", "n7", "n8", "n9", "n_many"] as const;
 const KINDS = KIND_NAMES.flatMap((a) => KIND_NAMES.flatMap((b) => KIND_NAMES.map((c) => `${a}.${b}.${c}`)));
@@ -1105,9 +1110,14 @@ export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx
   const texts: string[] = [];
   for (const p of a.content as unknown[]) {
     if (!plain(p)) return no("part");
-    if (p.type === "text" && keysExactly(p, ["type", "text"]) && typeof p.text === "string") texts.push(p.text);
-    else if (p.type === "reasoning" && keysExactly(p, ["type", "text", "native", "time"]) && typeof p.text === "string" && plain(p.native)
-      && nums(p.time, ["created", "completed"], ["created", "completed"])) continue; // complete reasoning; never output
+    // Q178 S4-3s: the 2.5.1 part schemas are Text { type, text, native? } and Reasoning { type, text, native?, time? }
+    // (time { created, completed? }). `native` is opaque provider data and never read. A reasoning part that carries
+    // `time` must be complete; one without `time` is accepted, because the assistant record's own time.completed decides.
+    if (p.type === "text" && keysWithin(p, ["type", "text"], ["native"]) && typeof p.text === "string"
+      && (p.native === undefined || plain(p.native))) texts.push(p.text);
+    else if (p.type === "reasoning" && keysWithin(p, ["type", "text"], ["native", "time"]) && typeof p.text === "string"
+      && (p.native === undefined || plain(p.native))
+      && (p.time === undefined || nums(p.time, ["created", "completed"], ["created", "completed"]))) continue; // reasoning; never output
     else return no("part", pick(PART_TYPES, p.type));
   }
   const output = texts.join("");

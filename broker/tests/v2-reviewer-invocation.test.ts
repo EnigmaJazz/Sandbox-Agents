@@ -355,7 +355,7 @@ test("S4-3o: a completed assistant record with native and/or snapshot is accepte
     expect(m.CLASSIFY_FIELDS.has(field)).toBe(true);
   }
   // Every other extra key still refuses, exactly as before.
-  for (const [key, value, field] of [["metadata", {}, "extra.metadata"], ["error", { name: "x" }, "extra.error"], ["retry", 1, "extra.retry"], ["apiKey_9f", 1, "extra.other"]] as const) {
+  for (const [key, value, field] of [["metadata", 1, "extra.metadata"], ["summary", "s", "extra.summary"], ["error", { name: "x" }, "extra.error"], ["retry", 1, "extra.retry"], ["apiKey_9f", 1, "extra.other"]] as const) {
     const r = clone(base); r[1][key] = value;
     expect(m.classifyRunDetailed(parse(r), ctx, UID)).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field });
   }
@@ -723,4 +723,49 @@ test("S4-3j: the step that latched the first cause reaches onStop with its code,
     expect(loud.sent).toEqual(quiet.sent);
     expect(loud.stops).toEqual(quiet.stops);
   }
+});
+
+test("S4-3s: assistant records and parts follow the full OpenCode 2.5.1 schema; opaque values never reach the output", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const UID = okRecords()[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const CANARY = "Q178CANARY-S43S-5c7a21";
+  const base = okRecords();
+  const reasonBase = okRecords(WIRE.messagesReason).map((r) => (r.type === "user" ? { ...r, text: TEXT } : r));
+  const RUID = reasonBase[2].id as string;
+  const parts = (r: Record<string, unknown>[]) => r[1].content as Record<string, unknown>[];
+  const ok = (r: Record<string, unknown>[], uid: string) => {
+    const out = m.classifyRun(parse(r), ctx, uid);
+    expect(out.ok).toBe(true);
+    expect(JSON.stringify(out)).not.toContain(CANARY);
+  };
+  const refused = (r: Record<string, unknown>[], uid: string) => expect(m.classifyRun(parse(r), ctx, uid)).toEqual({ ok: false, code: "readback_invalid" });
+  // Accepted: text part with native; reasoning part without native; reasoning without time; assistant metadata.
+  const textNative = clone(base); for (const p of parts(textNative)) if (p.type === "text") p.native = { canary: CANARY };
+  ok(textNative, UID);
+  const reasonNoNative = clone(reasonBase); for (const p of parts(reasonNoNative)) if (p.type === "reasoning") delete p.native;
+  ok(reasonNoNative, RUID);
+  const reasonNoTime = clone(reasonBase); for (const p of parts(reasonNoTime)) if (p.type === "reasoning") delete p.time;
+  ok(reasonNoTime, RUID);
+  const withMeta = clone(base); withMeta[1].metadata = { canary: CANARY };
+  ok(withMeta, UID);
+  // Still refused: a non-object native on a text part, an unknown key on a text or reasoning part, incomplete reasoning
+  // time, a reasoning part without text, and a non-object metadata.
+  const textBadNative = clone(base); for (const p of parts(textBadNative)) if (p.type === "text") p.native = "x";
+  refused(textBadNative, UID);
+  const textExtra = clone(base); for (const p of parts(textExtra)) if (p.type === "text") p.id = "x";
+  refused(textExtra, UID);
+  const reasonExtra = clone(reasonBase); for (const p of parts(reasonExtra)) if (p.type === "reasoning") p.extra = 1;
+  refused(reasonExtra, RUID);
+  const reasonHalf = clone(reasonBase); for (const p of parts(reasonHalf)) if (p.type === "reasoning") delete (p.time as Record<string, unknown>).completed;
+  refused(reasonHalf, RUID);
+  const reasonNoText = clone(reasonBase); for (const p of parts(reasonNoText)) if (p.type === "reasoning") delete p.text;
+  refused(reasonNoText, RUID);
+  const badMeta = clone(base); badMeta[1].metadata = [CANARY];
+  refused(badMeta, UID);
+  // A tool part still refuses.
+  const tool = clone(base); parts(tool).push({ type: "tool", id: "t", name: "bash", state: { status: "completed" }, time: { created: 1 } });
+  refused(tool, UID);
 });
