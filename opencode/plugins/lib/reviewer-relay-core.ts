@@ -49,7 +49,7 @@ import {
   readSync,
   realpathSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Provider transport constants
@@ -220,6 +220,9 @@ export const localReviewerRefused = (reason: string): RelayRefusal =>
  * text, and control characters all refuse, so a caller can never smuggle a
  * `git -C`-like value or a noncanonical alias into a child spawn.
  */
+/** The one refusal reason that means "well-formed, but absent on this host". */
+const ROOT_UNRESOLVED = "root does not resolve on the host";
+
 export function requireCanonicalAbsoluteRoot(value: unknown, realpath: (path: string) => string): string {
   if (typeof value !== "string" || value.length === 0) {
     throw rootRefused("root must be a non-empty absolute path");
@@ -233,11 +236,16 @@ export function requireCanonicalAbsoluteRoot(value: unknown, realpath: (path: st
   if (!isAbsolute(value)) {
     throw rootRefused("root must be an absolute path");
   }
+  // Q178 S4-3p: refuse a lexical alias before realpath, so a malformed entry that is also
+  // absent on the host refuses as noncanonical and is never skipped as unresolved.
+  if (normalize(value) !== value || (value.length > 1 && value.endsWith(sep))) {
+    throw rootRefused("root is not the canonical path");
+  }
   let canonical: string;
   try {
     canonical = realpath(value);
   } catch {
-    throw rootRefused("root does not resolve on the host");
+    throw rootRefused(ROOT_UNRESOLVED);
   }
   if (canonical !== value) {
     throw rootRefused("root is not the canonical path");
@@ -370,7 +378,18 @@ export function selectCanonicalSessionRoot(input: RootSelectionInput): string {
       entry !== null && typeof entry === "object" && !Array.isArray(entry)
         ? (entry as { path?: unknown }).path
         : entry;
-    allowlist.push(requireCanonicalAbsoluteRoot(candidate, input.realpath));
+    try {
+      allowlist.push(requireCanonicalAbsoluteRoot(candidate, input.realpath));
+    } catch (error) {
+      // Q178 S4-3p: a well-formed registered root that is absent on the host (a removed
+      // worktree) is skipped, so one stale entry cannot refuse every review. Every other
+      // malformed entry still refuses the whole selection.
+      if (error instanceof RelayRefusal && error.message.endsWith(`: ${ROOT_UNRESOLVED}`)) continue;
+      throw error;
+    }
+  }
+  if (allowlist.length === 0) {
+    throw rootRefused("no allowlisted project root resolves on the host");
   }
   if (!allowlist.includes(sessionRoot)) {
     const probe =

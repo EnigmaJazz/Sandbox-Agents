@@ -468,6 +468,52 @@ describe("reviewer relay session root selection", () => {
     }
   });
 
+  test("S4-3p: skips an allowlist entry that does not resolve, and keeps the others", () => {
+    const absent = projectPath(`${canonicalOther}/absent-worktree`);
+    expect(
+      selectCanonicalSessionRoot({
+        sessionDirectory: canonicalRepo,
+        serverRoot: canonicalOther,
+        projectPaths: [absent, projectPath(canonicalRepo)],
+        realpath: realpathSync,
+      }),
+    ).toBe(canonicalRepo);
+    for (const paths of [[absent], [absent, projectPath(`${canonicalRepo}/absent`)]]) {
+      const refusal = () =>
+        selectCanonicalSessionRoot({
+          sessionDirectory: canonicalRepo,
+          serverRoot: canonicalOther,
+          projectPaths: paths,
+          realpath: realpathSync,
+        });
+      expect(refusal).toThrow("reviewer_relay_root_refused");
+      expect(refusal).toThrow("no allowlisted project root resolves");
+    }
+  });
+
+  test("S4-3p: a malformed allowlist entry still refuses even when another entry is valid", () => {
+    const missing = `${canonicalOther}/absent-worktree`;
+    for (const bad of [
+      "repo",
+      `${canonicalRepo}\u0000`,
+      projectPath(symlinkRoot),
+      { id: "p" },
+      projectPath(`${missing}/`),
+      projectPath(`${canonicalOther}//absent-worktree`),
+      projectPath(`${canonicalOther}/x/../absent-worktree`),
+      projectPath(`${canonicalOther}/./absent-worktree`),
+    ]) {
+      expect(() =>
+        selectCanonicalSessionRoot({
+          sessionDirectory: canonicalRepo,
+          serverRoot: canonicalOther,
+          projectPaths: [bad, projectPath(canonicalRepo)] as readonly unknown[],
+          realpath: realpathSync,
+        }),
+      ).toThrow("reviewer_relay_root_refused");
+    }
+  });
+
   test("resolver queries the session and the broker once, then serves the immutable cache", async () => {
     const cache = new Map<string, string>();
     let sessionLookups = 0;
