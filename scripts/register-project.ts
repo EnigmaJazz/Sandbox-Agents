@@ -25,7 +25,7 @@
  *   - gh repo create (private by default, --public overrides) followed by
  *     git push -u origin main when the repo has commits
  *
- * Dependency-free (node stdlib only: node:fs, node:path, node:child_process),
+ * Dependency-free (node stdlib only: node:fs, node:os, node:path, node:child_process, node:crypto),
  * so it runs offline with bun; git and gh must exist at runtime for the git
  * steps. Credentials are never printed: gh is used only to derive the login
  * and numeric id, and only the login appears in the summary line.
@@ -34,17 +34,24 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const HOME = process.env.HOME ?? "";
@@ -69,6 +76,37 @@ const LAUNCHER_PATH = join(
   "secure-launcher.conf",
 );
 const BROKER_ENV_PATH = join(HOME, ".config", "opencode-sandbox", "broker.env");
+const REPO_ROOT = join(import.meta.dir, "..");
+/** S4-3q: the tracked repository files a registration writes, relative to REPO_ROOT. */
+export const REGISTRATION_TRACKED_FILES = [
+  "nono/profile/opencode-secure.json",
+  "nono/profile/opencode-v2-secure.json",
+  "scripts/secure-launcher.conf",
+] as const;
+
+export interface RecordedWrite {
+  readonly sha256: string;
+  readonly bytes: Buffer;
+}
+export type RecordedWrites = ReadonlyMap<string, RecordedWrite>;
+
+/** S4-3q r4: the exact bytes of each tracked file at the moment this process wrote it. */
+const writtenTracked = new Map<string, RecordedWrite>();
+
+/** Record the bytes a tracked write is about to put on disk. The last write of a shared file wins. */
+function noteTrackedWrite(file: string, content: string): void {
+  const absolute = resolve(file);
+  for (const f of REGISTRATION_TRACKED_FILES) {
+    if (absolute === join(REPO_ROOT, f)) {
+      const bytes = Buffer.from(content, "utf8");
+      writtenTracked.set(f, {
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        bytes,
+      });
+      return;
+    }
+  }
+}
 
 const FLAGS = new Set(["--dry-run", "--create-remote", "--public", "--worktree-root"]);
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -283,6 +321,7 @@ function deriveProjectId(path: string, used: Set<string>): string {
 }
 
 function atomicWrite(file: string, content: string, mode?: number): void {
+  noteTrackedWrite(file, content);
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, content, mode === undefined ? undefined : { mode });
   if (mode !== undefined) chmodSync(tmp, mode);
@@ -603,18 +642,200 @@ interface ExecResult {
 /** Run a command as an argv vector (never a shell string). Non-zero exit or a
  *  missing binary is a soft failure; stderr is captured and never echoed, so
  *  credentials can never leak into the terminal. */
+/** S4-3q r1: the lock that serializes a whole registration, from the pre-state read through the commit. */
+export const REGISTRATION_LOCK_PATH = join(HOME, ".local", "state", "opencode-sandbox", "register-project.lock");
+
+/**
+ * Take the registration lock with O_EXCL; never wait. Returns a release function, or an error string when another
+ * registration holds it (or a crashed one left it: the owner removes the file after checking no registration runs).
+ */
+export function acquireRegistrationLock(lockPath: string = REGISTRATION_LOCK_PATH): (() => void) | string {
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+    const fd = openSync(lockPath, "wx", 0o600);
+    closeSync(fd);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === "EEXIST"
+      ? `another registration holds ${lockPath}; if none is running, remove that file and run again`
+      : `cannot create the registration lock ${lockPath} (${code ?? "error"})`;
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try { unlinkSync(lockPath); } catch { /* already gone */ }
+  };
+}
+
+/** S4-3q: the tracked registration files that differ from HEAD (porcelain status), or null when git fails. */
+export function dirtyRegistrationFiles(repo: string, files: readonly string[] = REGISTRATION_TRACKED_FILES): string[] | null {
+  const r = execOk("git", ["-C", repo, "status", "--porcelain", "--", ...files], repo);
+  if (!r.ok) return null;
+  return r.stdout.split("\n").filter((l) => l.length > 3).map((l) => l.slice(3));
+}
+
+/** S4-3q r4: snapshot each tracked file's current bytes. For tests only; production records bytes at write time. */
+export function recordTrackedContent(
+  repo: string,
+  files: readonly string[] = REGISTRATION_TRACKED_FILES,
+): Map<string, RecordedWrite> {
+  const recorded = new Map<string, RecordedWrite>();
+  for (const file of files) {
+    try {
+      const bytes = readFileSync(join(repo, file));
+      recorded.set(file, {
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        bytes,
+      });
+    } catch {
+      // An unreadable file has no record, so commitRegistration will refuse to commit it.
+    }
+  }
+  return recorded;
+}
+
+/**
+ * S4-3q r4: build the commit from recorded bytes with git plumbing only. No working-tree
+ * content is read for a blob, so a later owner edit cannot enter this commit.
+ */
+export function commitRecordedWrites(
+  repo: string,
+  recorded: RecordedWrites,
+  names: readonly string[],
+  files: readonly string[] = REGISTRATION_TRACKED_FILES,
+): string {
+  const changed = dirtyRegistrationFiles(repo, files);
+  if (changed === null) return "not committed (git status failed after registration)";
+  if (changed.length === 0) return "nothing to commit";
+
+  const old = execOk("git", ["-C", repo, "rev-parse", "HEAD"], repo);
+  if (!old.ok) return "not committed (git rev-parse HEAD failed)";
+  const oldOid = old.stdout.trim();
+
+  const blobs = new Map<string, string>();
+  for (const path of changed) {
+    const entry = recorded.get(path);
+    if (entry === undefined) return `not committed (no recorded content for ${path})`;
+    const blob = execOk(
+      "git",
+      ["-C", repo, "hash-object", "-w", "--stdin", "--no-filters"],
+      repo,
+      60_000,
+      { input: entry.bytes },
+    );
+    if (!blob.ok) return `not committed (git hash-object failed for ${path})`;
+    blobs.set(path, blob.stdout.trim());
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), "s43q-index-"));
+  try {
+    const indexFile = join(tmp, "index");
+    const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+
+    const readTree = execOk("git", ["-C", repo, "read-tree", oldOid], repo, 60_000, { env });
+    if (!readTree.ok) return "not committed (git read-tree failed)";
+
+    for (const [path, oid] of blobs) {
+      const updated = execOk(
+        "git",
+        ["-C", repo, "update-index", "--add", "--cacheinfo", "100644", oid, path],
+        repo,
+        60_000,
+        { env },
+      );
+      if (!updated.ok) return `not committed (git update-index failed for ${path})`;
+    }
+
+    const written = execOk("git", ["-C", repo, "write-tree"], repo, 60_000, { env });
+    if (!written.ok) return "not committed (git write-tree failed)";
+    const treeOid = written.stdout.trim();
+
+    const message = `chore(nono): register ${names.join(", ")}`;
+    const created = execOk(
+      "git",
+      ["-C", repo, "commit-tree", treeOid, "-p", oldOid, "-m", message],
+      repo,
+    );
+    if (!created.ok) return "not committed (git commit-tree failed)";
+    const newOid = created.stdout.trim();
+
+    // Compare-and-swap: refuse when another writer moved HEAD since the read.
+    const moved = execOk("git", ["-C", repo, "update-ref", "HEAD", newOid, oldOid], repo);
+    if (!moved.ok) return "not committed (HEAD moved during the commit)";
+
+    // Bring only the committed paths in line in the owner's real index. The commit has
+    // already landed, so a failed index sync is reported, not treated as a refusal.
+    const reset = execOk("git", ["-C", repo, "reset", "-q", "HEAD", "--", ...changed], repo);
+    const head = execOk("git", ["-C", repo, "rev-parse", "--short", "HEAD"], repo);
+    return `committed ${head.ok ? head.stdout.trim() : "?"}: ${changed.join(", ")}${reset.ok ? "" : " (index not synced)"}`;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * S4-3q (owner decision 13/12/26): commit the tracked registration files, so a registration never leaves the
+ * repository dirty and the reviewer manifest drift is visible in history. Only these files are committed,
+ * never other staged work. A file that was already dirty before the registration is not committed.
+ */
+export function commitRegistration(
+  repo: string,
+  preDirty: readonly string[] | null,
+  recorded: RecordedWrites,
+  names: readonly string[],
+  files: readonly string[] = REGISTRATION_TRACKED_FILES,
+): string {
+  if (preDirty === null) return "not committed (git status failed before registration)";
+  if (preDirty.length > 0) return `not committed (already uncommitted before registration: ${preDirty.join(", ")})`;
+  const changed = dirtyRegistrationFiles(repo, files);
+  if (changed === null) return "not committed (git status failed after registration)";
+  if (changed.length === 0) return "nothing to commit";
+  const drifted: string[] = [];
+  for (const [file, entry] of recorded) {
+    try {
+      const now = createHash("sha256").update(readFileSync(join(repo, file))).digest("hex");
+      if (now !== entry.sha256) drifted.push(file);
+    } catch {
+      drifted.push(file);
+    }
+  }
+  if (drifted.length > 0)
+    return `not committed (changed by another writer during registration: ${drifted.join(", ")})`;
+  return commitRecordedWrites(repo, recorded, names, files);
+}
+
+/** S4-3q r2: quote a path for a POSIX shell copy/paste line. This text is never executed by this script. */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** S4-3q r4: operator-facing line that rebuilds the reviewer manifest after a launcher change. */
+export function reviewerInstallStep(repoRoot: string): string {
+  const installer = shellQuote(join(resolve(repoRoot), "scripts", "install-user-files-v2"));
+  const notice =
+    "reviewer installer failed; the reviewer manifest is stale, so " +
+    "secure-opencode-v2-reviewer.service stays stopped; fix the cause above, " +
+    "then rerun the install command on this line before the || echo fallback, " +
+    "then run the reviewer start command printed below";
+  return `systemctl --user stop secure-opencode-v2-reviewer.service; ${installer} --mode reviewer --apply || echo "${notice}"`;
+}
+
 function execOk(
   cmd: string,
   args: string[],
   cwd: string,
   timeoutMs = 60_000,
+  options: { input?: Buffer; env?: NodeJS.ProcessEnv } = {},
 ): ExecResult {
   try {
     const stdout = execFileSync(cmd, args, {
       cwd,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       timeout: timeoutMs,
+      input: options.input,
+      env: options.env,
     });
     return { ok: true, stdout };
   } catch {
@@ -822,6 +1043,19 @@ if (import.meta.main) {
   const reports: Report[] = [];
   let failed = false;
 
+  // S4-3q r1: serialize the whole registration through the commit, so a concurrent registration can never write
+  // into, or commit, files that this run owns. A dry run writes nothing and takes no lock.
+  let releaseLock: () => void = () => {};
+  if (!DRY_RUN) {
+    const lock = acquireRegistrationLock();
+    if (typeof lock === "string") {
+      console.error(`error: ${lock}`);
+      process.exit(1);
+    }
+    releaseLock = lock;
+    process.on("exit", releaseLock);
+  }
+  const preDirty = DRY_RUN ? [] : dirtyRegistrationFiles(REPO_ROOT);
   const registeredRoots = new Set<string>();
   for (const target of TARGETS) {
     let path = target;
@@ -935,10 +1169,28 @@ if (import.meta.main) {
     }
   }
 
+  const launcherChanged = reports.some((r) => r.launcher === "added");
+  if (!DRY_RUN) {
+    // The record is taken as the files are written, so the commit uses the exact bytes this run wrote.
+    const recorded = new Map(writtenTracked);
+    console.log(`\nrepository commit: ${commitRegistration(REPO_ROOT, preDirty, recorded, reports.map((r) => basename(r.path)))}`);
+  }
+  releaseLock();
+
   console.log("\nNext steps:");
+  if (launcherChanged) {
+    // The reviewer manifest pins the digest of scripts/secure-launcher.conf, so the reviewer refuses to start until
+    // the manifest is rebuilt. The running reviewer holds the apply lock, so it is stopped first.
+    console.log(`  ${reviewerInstallStep(REPO_ROOT)}`);
+  }
   console.log(
     "  systemctl --user daemon-reload && systemctl --user restart sandbox-broker.service secure-opencode.service secure-opencode-v2.service",
   );
+  if (launcherChanged) {
+    // Start after the broker/opencode restart above, and unconditionally: this also restarts the
+    // reviewer when the installer failed (the `|| echo` in the install step does not stop this line).
+    console.log("  systemctl --user reset-failed secure-opencode-v2-reviewer.service; systemctl --user start secure-opencode-v2-reviewer.service");
+  }
   console.log(
     "  Note: openchamber-secure.service needs no restart for project registration.",
   );
