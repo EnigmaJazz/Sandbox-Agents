@@ -12,17 +12,18 @@
  *   sandboxctl stop <session>
  *   sandboxctl inspect-unexported <session>   (read-only report, Q145)
  *   sandboxctl force-release <session>        (owner only: TTY + typed session ID, Q145)
- *   sandboxctl consent-record <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]
- *                                             (owner only, P1e t2 + Q162)
- *   sandboxctl consent-list <projectDir>      (owner only, P1e t2)
+ *   sandboxctl consent-record <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>]
+ *                                             (owner only, P1e t2 + Q162 + S1; N per label, 1..20)
+ *   sandboxctl consent-list <projectDir>      (owner only, P1e t2 + S1)
  *   sandboxctl consent-revoke <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]
- *                                             (owner only, P1e t2 + Q162)
+ *                                             (owner only, P1e t2 + Q162; --max-reviews is not accepted)
  *   sandboxctl cleanup
  *   sandboxctl apply <session>     (requires deliberate interactive confirmation)
  *
  * Apply, discard, keep and cleanup always require interactive confirmation.
- * A consent statement's note comes BEFORE its optional selector; only the exact
- * tokens --commit and --branch are selectors, any other token is note text.
+ * A consent statement's note comes BEFORE its optional final flag; the exact
+ * tokens --commit, --branch and --max-reviews are flags, and any other token is
+ * note text. --max-reviews is accepted only by consent-record.
  * All requests go through the same NDJSON protocol and fail closed when the
  * broker is unreachable.
  *
@@ -118,7 +119,17 @@ const COMMIT_SELECTOR_RE = /^[0-9a-f]{40}$/;
  */
 const BRANCH_SELECTOR_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
 
-const CONSENT_STATEMENT_USAGE = "<projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]";
+const CONSENT_STATEMENT_USAGE =
+  "<projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>]";
+
+/**
+ * S1: strict decimal 1..20. `Number.parseInt` is never used: it would coerce
+ * fractions, exponents, signs, leading zeros and overflow into an integer.
+ */
+const MAX_REVIEWS_RE = /^(?:[1-9]|1[0-9]|20)$/;
+/** One typed message for every missing or malformed budget value. */
+const MAX_REVIEWS_INVALID_MESSAGE =
+  "--max-reviews requires a decimal integer from 1 to 20, with no sign, leading zero, fraction or exponent (CONSENT_MAX_REVIEWS_INVALID)";
 
 function assertCommitSelector(value: string): ConsentCandidate {
   if (!COMMIT_SELECTOR_RE.test(value)) {
@@ -143,22 +154,24 @@ function assertBranchSelector(value: string): ConsentCandidate {
 }
 
 /**
- * Q162 Q4 deterministic grammar: the tokens are the arguments AFTER
- * `<projectDir>` — `token[0]` is the label list, then note tokens, then at most
- * one selector. A `--commit`/`--branch` token consumes exactly the NEXT token as
- * its value; the note is every token BEFORE the first selector. Anything that
- * follows a selector value, a second selector, an unknown `--` option and a
- * selector without a value are typed refusals. This runs BEFORE any broker
- * contact, so a malformed statement never opens a socket.
+ * Q162 Q4 + S1 deterministic grammar: the tokens are the arguments AFTER
+ * `<projectDir>` — `token[0]` is the label list, then note tokens, then AT MOST
+ * ONE final flag. A `--commit`/`--branch` selector or the `--max-reviews` budget
+ * consumes exactly the NEXT token as its value; the note is every token BEFORE
+ * that flag. Anything after a flag value, a second flag, a flag without a value
+ * and a budget on a command other than consent-record are typed refusals. The
+ * budget is a strict decimal 1..20 and can never be combined with a selector.
+ * This runs BEFORE any broker contact, so a malformed statement never opens a
+ * socket and the flag/value never enter the note stream.
  */
 export function parseConsentStatementArgs(
   tokens: readonly string[],
   command: string,
-): { labels: string[]; note: string; candidate?: ConsentCandidate } {
+): { labels: string[]; note: string; candidate?: ConsentCandidate; maxReviews?: number } {
   const labelToken = tokens[0];
   // Baseline (P1e t2): a missing label list is the parseLabels refusal.
   if (labelToken === undefined) return { labels: parseLabels(undefined), note: "" };
-  if (labelToken === "--commit" || labelToken === "--branch") {
+  if (labelToken === "--commit" || labelToken === "--branch" || labelToken === "--max-reviews") {
     throw new Error(
       `${command} requires <projectDir> <label[,label]> <note...> before "${labelToken}": ${CONSENT_STATEMENT_USAGE}`,
     );
@@ -166,45 +179,87 @@ export function parseConsentStatementArgs(
   const labels = parseLabels(labelToken);
   const noteTokens: string[] = [];
   let candidate: ConsentCandidate | undefined;
+  let maxReviews: number | undefined;
+  const seenFlag = (): string =>
+    maxReviews !== undefined
+      ? "--max-reviews"
+      : candidate === undefined
+        ? ""
+        : candidate.kind === "commit"
+          ? "--commit"
+          : "--branch";
+  const candidateConflict = (): Error =>
+    new Error(
+      "a consent statement cannot combine --max-reviews with --commit or --branch (CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED)",
+    );
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) break;
-    // Baseline (P1e t2) joined every trailing token into the note, so only the
-    // two exact selector tokens are options; any other token stays note text.
-    if (token !== "--commit" && token !== "--branch") {
+    const isFlag = token === "--commit" || token === "--branch" || token === "--max-reviews";
+    if (!isFlag) {
+      // The flag is final: a token after its value is never note text.
+      const seen = seenFlag();
+      if (seen !== "") {
+        throw new Error(`unexpected token "${token}" after the ${seen} flag: the note comes before the flag`);
+      }
       noteTokens.push(token);
       continue;
     }
-    if (candidate !== undefined) {
+    if (token === "--max-reviews" && command !== "consent-record") {
+      throw new Error(`--max-reviews is not accepted by ${command} (CONSENT_MAX_REVIEWS_UNSUPPORTED)`);
+    }
+    const seen = seenFlag();
+    if (seen !== "") {
+      if (token === "--max-reviews" && maxReviews !== undefined) {
+        throw new Error("a consent statement accepts only one --max-reviews flag (CONSENT_MAX_REVIEWS_DUPLICATE)");
+      }
+      if (token === "--max-reviews" || maxReviews !== undefined) throw candidateConflict();
       throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
     }
     const value = tokens[index + 1];
     if (value === undefined || value.startsWith("--")) {
+      // A missing budget is a typed budget refusal, never a generic usage error.
+      if (token === "--max-reviews") throw new Error(`${MAX_REVIEWS_INVALID_MESSAGE}: no value`);
       throw new Error(`${token} requires a value: ${CONSENT_STATEMENT_USAGE}`);
     }
-    candidate = token === "--commit" ? assertCommitSelector(value) : assertBranchSelector(value);
+    if (token === "--max-reviews") {
+      if (!MAX_REVIEWS_RE.test(value)) {
+        throw new Error(`${MAX_REVIEWS_INVALID_MESSAGE}: "${value}"`);
+      }
+      maxReviews = Number(value);
+    } else {
+      candidate = token === "--commit" ? assertCommitSelector(value) : assertBranchSelector(value);
+    }
     index += 1;
     const extra = tokens[index + 1];
-    if (extra === "--commit" || extra === "--branch") {
-      throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
-    }
     if (extra !== undefined) {
-      throw new Error(
-        `unexpected token "${extra}" after the ${token} selector: the note comes before the selector`,
-      );
+      if (extra === "--max-reviews" && token === "--max-reviews") {
+        throw new Error("a consent statement accepts only one --max-reviews flag (CONSENT_MAX_REVIEWS_DUPLICATE)");
+      }
+      if (extra === "--max-reviews") throw candidateConflict();
+      if (extra === "--commit" || extra === "--branch") {
+        if (token === "--max-reviews") throw candidateConflict();
+        throw new Error("a consent statement accepts exactly one of --commit or --branch, not both");
+      }
+      throw new Error(`unexpected token "${extra}" after the ${token} selector: the note comes before the selector`);
     }
   }
   const note = noteTokens.join(" ").trim();
   if (note.length === 0) {
-    // Baseline (P1e t2) wording is kept verbatim when no selector is involved.
+    // Baseline (P1e t2) wording is kept verbatim when no flag is involved.
     const what = command === "consent-revoke" ? "a reason" : "an owner note";
     const usage =
-      candidate === undefined
+      candidate === undefined && maxReviews === undefined
         ? `sandboxctl ${command} <projectDir> <label[,label]> <note>`
         : `sandboxctl ${command} ${CONSENT_STATEMENT_USAGE}`;
     throw new Error(`${command} requires ${what}: ${usage}`);
   }
-  return candidate === undefined ? { labels, note } : { labels, note, candidate };
+  return {
+    labels,
+    note,
+    ...(candidate === undefined ? {} : { candidate }),
+    ...(maxReviews === undefined ? {} : { maxReviews }),
+  };
 }
 
 /** A prompt-safe name for what the owner is about to authorize. */
@@ -216,6 +271,29 @@ function describeConsentTarget(candidate: ConsentCandidate | undefined, action: 
     : `branch ${candidate.name} (resolved to its current tip)`;
 }
 
+/** A stage audit echoed on a spend, when the staged START supplied one. */
+interface ConsentStageView {
+  n: number;
+  attempt: number;
+  ref: string;
+  commit: string;
+  baseline: string;
+}
+
+/** The subset of a broker consent event the list renders; the broker returns more. */
+interface ConsentEventView {
+  event: string;
+  at: string;
+  arm?: number;
+  slot?: number;
+  maxReviews?: number;
+  chainID?: string;
+  candidate?: ConsentCandidate;
+  lineage?: string;
+  reason?: string;
+  stage?: ConsentStageView;
+}
+
 /** The subset of a broker consent record this CLI renders; the broker returns more. */
 interface ConsentRecordView {
   label: string;
@@ -225,20 +303,58 @@ interface ConsentRecordView {
   validUntil: string;
   revokedAt?: string;
   consumedAt?: string;
+  /** S1: the append-only audit; legacy list responses omit it. */
+  events?: readonly ConsentEventView[];
+  /** Fix 2: status, expiry and spendable count computed by the BROKER. */
+  armStatus?: readonly ConsentArmStatusView[];
 }
 
 /**
- * Q162 Q4: the owner must be able to tell two records apart before revoking,
- * so every record prints its identity and status in one line. The full JSON
- * dump still follows this summary.
+ * Fix 2: the broker-computed view of one arm. The broker owns the clock, the
+ * time zone, the expiry and the spendable count; the CLI only renders these.
+ */
+interface ConsentArmStatusView {
+  arm: number;
+  capacity: number;
+  used: number;
+  remaining: number;
+  spendable: boolean;
+  status: "active" | "revoked" | "expired";
+  until: string;
+  revokedAt?: string;
+}
+
+/** The arm an armless legacy event belongs to (same rule as the broker). */
+function armAtPosition(events: readonly ConsentEventView[], target: ConsentEventView): number {
+  let opened = 0;
+  for (const event of events) {
+    if (event.event === "RECORDED") opened += 1;
+    if (event === target) return Math.max(1, opened);
+  }
+  return Math.max(1, opened);
+}
+
+/**
+ * Q162 Q4 + S1: the owner must tell records apart before revoking, so each
+ * record prints its identity and status, then every arm's capacity, reserved
+ * slots (pending and failed included), remaining count and expiry, and every
+ * spend's slot, chain, time, terminal outcome and stage audit. Expired or
+ * revoked capacity reads as NOT spendABLE even when unused slots remain.
+ * Rendering grants no new privilege: the broker still gates the list by proof.
+ * The full JSON dump follows this summary.
  */
 export function formatConsentList(result: {
   projectID: string;
   records: readonly ConsentRecordView[];
+  /** Broker-computed summaries, aligned with `records`. */
+  armStatus?: readonly (readonly ConsentArmStatusView[])[];
 }): string[] {
   if (result.records.length === 0) return [`project ${result.projectID}`, "(no consent records)"];
   const lines = [`project ${result.projectID}`];
-  for (const record of result.records) {
+  for (const [recordIndex, record] of result.records.entries()) {
+    // The paired broker sends one summary array per record at top level; a
+    // hand-built view may carry it on the record. No clock is involved here.
+    const armStatus = record.armStatus ?? result.armStatus?.[recordIndex] ?? [];
     const candidate =
       record.candidate === undefined
         ? "chain consent (no candidate)"
@@ -256,6 +372,56 @@ export function formatConsentList(result: {
           ? `consumed ${record.consumedAt}`
           : `active until ${record.validUntil}`;
     lines.push(`  ${record.label}\t${candidate}\t${status}`);
+    const events = record.events ?? [];
+    const openings = events.filter((event) => event.event === "RECORDED");
+    if (openings.length === 0) continue;
+    for (let arm = 1; arm <= openings.length; arm += 1) {
+      // Fix 2: status, expiry and the spendable count are BROKER-computed from
+      // the broker's own clock and time zone. The CLI has no clock here, so a
+      // CLI/broker gap across midnight can never turn an expired or revoked
+      // arm's unused slots into spendable capacity on this screen.
+      const summary = armStatus.find((status) => status.arm === arm);
+      if (summary === undefined) continue;
+      const { capacity, used, remaining, spendable, status, until } = summary;
+      const unused = Math.max(0, capacity - used);
+      const budget = spendable
+        ? `remaining ${remaining}`
+        : `remaining 0 — not spendable (${status}), ${unused} unused`;
+      const revokedText = summary.revokedAt === undefined ? "" : `\trevoked ${summary.revokedAt}`;
+      lines.push(
+        `    arm ${arm}\tcapacity ${capacity}\tused ${used}/${capacity}\t${budget}\tuntil ${until}${revokedText}`,
+      );
+      const reserved = events.filter(
+        (event) => event.event === "RESERVED" && (event.arm ?? armAtPosition(events, event)) === arm,
+      );
+      for (const spend of reserved) {
+        const slot = spend.slot ?? 1;
+        const terminal = events.find(
+          (event) =>
+            (event.event === "CONSUMED" || event.event === "CONSUME_FAILED") &&
+            (event.arm ?? armAtPosition(events, event)) === arm &&
+            (event.slot ?? 1) === slot,
+        );
+        const chain =
+          spend.chainID !== undefined
+            ? `chain ${spend.chainID}`
+            : spend.candidate !== undefined
+              ? `candidate ${JSON.stringify(spend.candidate)}`
+              : "no chain identity";
+        const outcome =
+          terminal === undefined
+            ? "pending"
+            : `${terminal.event} ${terminal.at}${
+                terminal.lineage === undefined ? "" : ` lineage ${terminal.lineage}`
+              }${terminal.reason === undefined ? "" : ` reason ${terminal.reason}`}`;
+        const stage = terminal?.stage ?? spend.stage;
+        const stageText =
+          stage === undefined
+            ? ""
+            : ` stage ${stage.n}.${stage.attempt} ref ${stage.ref} commit ${stage.commit} baseline ${stage.baseline}`;
+        lines.push(`      slot ${slot}\t${chain}\treserved ${spend.at}\t${outcome}${stageText}`);
+      }
+    }
   }
   return lines;
 }
@@ -272,16 +438,57 @@ function ownerProofFor(
   labels: string[],
   note: string,
   candidate?: ConsentCandidate,
+  maxReviews?: number,
 ): string {
   const secret = readOwnerCredential(resolveBrokerStateDir());
-  // Q162: the candidate is appended to the signed fields as the 7th preimage
-  // element only when the owner named one, matching ownerProofBinding exactly.
+  // Q162: the candidate is appended as the 7th preimage element only when named.
+  // S1: the validated budget is appended LAST as a string, only when explicit,
+  // matching ownerAuth's ownerProofBinding. The owner signs exactly the integer
+  // shown in the confirmation banner; an absent budget adds no element at all.
   return buildOwnerProof(secret, operation, {
     projectDir,
     labels,
     note,
     ...(candidate === undefined ? {} : { candidate }),
+    ...(maxReviews === undefined ? {} : { maxReviews }),
   });
+}
+
+/**
+ * The clock behind the confirmation banner and its local day-agreement
+ * re-check. There is NO test clock in the production CLI: `SANDBOXCTL_NOW_FILE`
+ * was removed so a stray inherited value cannot change the day the owner sees
+ * and confirms. Harnesses control time with the process TZ or by injecting the
+ * broker clock; the signed payload never carries a day.
+ */
+function currentLocalDate(): Date {
+  return new Date();
+}
+
+/** The broker's local calendar day (the CLI and broker run on the same host). */
+function brokerLocalDayFrom(now: Date): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function brokerLocalDay(): string {
+  return brokerLocalDayFrom(currentLocalDate());
+}
+
+/**
+ * SECURITY: the owner confirms a day, not only a budget. Re-read the local day
+ * AFTER the answer and refuse a confirmation that crossed local midnight before
+ * any request is sent. The signed payload is unchanged: it never carried a day.
+ */
+function assertConfirmationDay(shownDay: string, now: Date = currentLocalDate()): void {
+  const confirmedDay = brokerLocalDayFrom(now);
+  if (confirmedDay !== shownDay) {
+    throw new Error(
+      `the local day changed from ${shownDay} to ${confirmedDay} during confirmation (CONSENT_DAY_CHANGED); record again`,
+    );
+  }
 }
 
 async function doctor(): Promise<void> {
@@ -340,30 +547,61 @@ Commands:
                          Owner only: release a worker whose export cannot be
                          proven clean; the exported result is kept (TTY only)
   consent-record <projectDir> <label[,label]> <note...>
-                 [--commit <sha40> | --branch <name>]
+                 [--commit <sha40> | --branch <name>] [--max-reviews <N>]
                          Owner only: record native-review consent for the named
                          changes for the rest of today. With no selector the
                          consent covers the staging chain (P1e t2). --commit
                          binds one full lowercase commit id; --branch names a
                          branch whose CURRENT tip is resolved and pinned at
-                         recording, so a later moved tip can never consume it
+                         recording, so a later moved tip can never consume it.
+                         --max-reviews N (1 to 20, decimal only) is FINAL after
+                         the note and gives N PER LABEL: each label gets its own
+                         N review slots, not a shared pool. It cannot be combined
+                         with --commit/--branch. Review consent does not
+                         authorize host apply or commit.
   consent-list <projectDir>
                          Owner only: read the project's consent records + audit;
-                         every record shows its candidate (or chain) and status
+                         each arm shows capacity, used slots, remaining, status
+                         and expiry; each spend shows slot, chain, terminal
+                         outcome and stage audit when present. Expired or revoked
+                         capacity is not spendable even if slots remain unused.
   consent-revoke <projectDir> <label[,label]> <note...>
                  [--commit <sha40> | --branch <name>]
                          Owner only: revoke recorded consent (e.g. a re-plan).
                          Without a selector it targets the staging-chain record
                          and refuses an ambiguous label; --commit/--branch name
-                         the exact record (--branch re-resolves its tip)
+                         the exact record (--branch re-resolves its tip).
+                         consent-revoke does not accept --max-reviews.
   cleanup                Destroy all workers after confirmation
   apply <session>        APPLY: integrate the result after interactive confirmation
 
-A consent statement's note comes BEFORE its optional selector; only the exact
-tokens --commit and --branch are selectors.`);
+A consent statement's note comes BEFORE its optional final flag; only the exact
+tokens --commit, --branch and --max-reviews are flags, and all other tokens are
+note text. --max-reviews is valid only on consent-record.
+
+consent-record --max-reviews sends the banner day as expectedDay (the plain
+path sends no day). The broker computes its own local day in the same write
+that records consent and stores nothing if the two differ:
+
+  CONSENT_DAY_CHANGED                  the banner day differs from the broker's
+                                       local day; record again
+
+Typed --max-reviews refusals:
+  CONSENT_MAX_REVIEWS_INVALID                 missing or invalid value
+  CONSENT_MAX_REVIEWS_DUPLICATE               the flag is repeated
+  CONSENT_MAX_REVIEWS_UNSUPPORTED             any command other than consent-record
+  CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED   combined with --commit or --branch`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
   }
 
+  // S1.7 fix 2: the typed budget refusal comes FIRST. A noninteractive
+  // force-release with --max-reviews must report CONSENT_MAX_REVIEWS_UNSUPPORTED
+  // before any force path returns; the TTY guard below must not exit ahead of it.
+  // This runs before createBrokerClient opens a socket, including for
+  // consent-list, which has no statement parser of its own.
+  if (command !== "consent-record" && args.includes("--max-reviews")) {
+    throw new Error(`--max-reviews is not accepted by ${command} (CONSENT_MAX_REVIEWS_UNSUPPORTED)`);
+  }
   // Q145: refuse a non-interactive force-release before any broker contact.
   if (command === "force-release" && (!stdin.isTTY || !stdout.isTTY)) {
     console.error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
@@ -372,7 +610,13 @@ tokens --commit and --branch are selectors.`);
   // Q162: parse (and refuse) a consent statement BEFORE any broker contact, so
   // a malformed selector never opens a socket and never depends on a live broker.
   let consentStatement:
-    | { projectDir: string; labels: string[]; note: string; candidate?: ConsentCandidate }
+    | {
+        projectDir: string;
+        labels: string[];
+        note: string;
+        candidate?: ConsentCandidate;
+        maxReviews?: number;
+      }
     | undefined;
   let consentListDir: string | undefined;
   if (command === "consent-record" || command === "consent-revoke") {
@@ -487,13 +731,22 @@ tokens --commit and --branch are selectors.`);
         if (consentStatement === undefined) {
           throw new Error(`consent-record requires ${CONSENT_STATEMENT_USAGE}`);
         }
-        const { projectDir, labels, note, candidate } = consentStatement;
+        const { projectDir, labels, note, candidate, maxReviews } = consentStatement;
         const target = describeConsentTarget(candidate, "record");
-        // Baseline (P1e t2) banner and prompt are kept verbatim without a selector.
+        // Remember the day shown in the banner; the answer is checked against
+        // it after confirmation so a cross-midnight "y" cannot record a day the
+        // owner did not see.
+        const shownDay = brokerLocalDay();
+        // Baseline (P1e t2) banner and prompt are kept verbatim when no budget
+        // is named. An explicit budget adds the exact facts the owner signs.
+        const budgetNotice =
+          maxReviews === undefined
+            ? ""
+            : `\nBudget:   ${maxReviews} PER LABEL — ${labels.join(", ")} each receive ${maxReviews} review slots (not a shared pool).\nScope:    broker-local day ${shownDay}, until end of that day (23:59:59 local). Unused capacity does not carry forward.\nNotice:   Review consent does not authorize host apply or commit.`;
         console.log(
           candidate === undefined
-            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}`
-            : `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${target}\nNote:      ${note}`,
+            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}${budgetNotice}`
+            : `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${target}\nNote:      ${note}${budgetNotice}`,
         );
         const question =
           candidate === undefined
@@ -503,12 +756,24 @@ tokens --commit and --branch are selectors.`);
           console.log("aborted");
           break;
         }
+        // SECURITY: re-read AFTER the answer, before any request. The signed
+        // payload is untouched: no day is added to the proof.
+        assertConfirmationDay(shownDay);
         const result = await client.request("reviewConsentRecord", "sandboxctl", {
           projectDir,
           labels,
           note,
           ...(candidate === undefined ? {} : { candidate }),
-          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate),
+          ...(maxReviews === undefined ? {} : { maxReviews }),
+          // Fix 3: send the day the owner actually saw ONLY on the
+          // --max-reviews path, the one whose banner prints that day. The
+          // BROKER recomputes its own day in the same write and refuses a
+          // mismatch, so a CLI/broker time-zone gap cannot arm an unconfirmed
+          // day. The day is NOT part of the owner proof. Without the flag the
+          // plain banner shows no day, so the whole request keeps its pre-Q175
+          // fields and order (no expectedDay, no maxReviews).
+          ...(maxReviews === undefined ? {} : { expectedDay: shownDay }),
+          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate, maxReviews),
         });
         console.log(JSON.stringify(result, null, 2));
         break;

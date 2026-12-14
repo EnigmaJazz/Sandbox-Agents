@@ -144,6 +144,12 @@ export interface OwnerProofFields {
    * bytes.
    */
   candidate?: ConsentCandidate;
+  /**
+   * S1: the owner's explicit per-label budget. Appended to the preimage as the
+   * LAST element, as a string, ONLY when supplied. Absent means no element is
+   * added, so legacy six- and candidate seven-element vectors stay identical.
+   */
+  maxReviews?: number;
 }
 
 /** The broker state directory sandboxctl must read the credential from (mirrors config.ts). */
@@ -410,11 +416,13 @@ function assertStateDirNotSymlink(stateRoot: string): void {
  *
  * Q162: the candidate is appended as a 7th element ONLY when the statement names
  * one, so a legacy 6-element preimage keeps verifying and can never collide with
- * a candidate-bearing one.
+ * a candidate-bearing one. S1: an explicit budget is appended LAST, after the
+ * candidate, ONLY when supplied, so absent-budget vectors keep their exact bytes.
  */
 function ownerProofBinding(operation: string, fields: OwnerProofFields, issuedAt: number): string {
   const bound = [OWNER_PROOF_PREFIX, operation, fields.projectDir, fields.labels, fields.note, issuedAt];
   if (fields.candidate !== undefined) bound.push(fields.candidate);
+  if (fields.maxReviews !== undefined) bound.push(String(fields.maxReviews));
   return JSON.stringify(bound);
 }
 

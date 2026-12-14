@@ -329,10 +329,25 @@ project root and requires it to equal the consented commit A. A different commit
 is a typed refusal (`SddRuntimeError`, code `internal`, message exactly `frozen
 review commit does not match the consented commit`); a failed or unreadable read
 is `cannot establish frozen review commit identity`. Both run before lineage
-ownership, the external-lens marker and `CONSUMED`, so the existing ordering
-records exactly one `CONSUME_FAILED` for the burned arm, with no refund and no
-ownership. Unpinned and chain starts are unchanged, and no HEAD check is added to
-capture, materialize or acknowledge. **Residual:** this is a mitigation, not
+ownership, the external-lens marker and `CONSUMED`, so this failure path records
+exactly one terminal event, `CONSUME_FAILED`, for the burned (arm, slot), with no
+refund and no ownership. The general rule is separate: for each (arm, slot)
+there is AT MOST ONE terminal event (`CONSUMED` or `CONSUME_FAILED`), and a
+pending reservation has NO terminal event. Unpinned and chain starts are
+unchanged, and no HEAD check is added to capture, materialize or acknowledge.
+S1 gives each `RECORDED` arm its own capacity N (an integer 1..20; an absent
+`maxReviews` means the legacy capacity 1) with slots numbered 1..N. A pending or
+failed reservation keeps its slot used; capacity is never refunded.
+**Day agreement (fix 2), `--max-reviews` only:** with `--max-reviews N`,
+`sandboxctl consent-record` shows a day in the owner banner and sends it as
+`expectedDay`. The broker recomputes its own local day in the same write that
+records consent and refuses `CONSENT_DAY_CHANGED` when the days differ,
+persisting nothing. Plain `consent-record` (no `--max-reviews`) shows no day and
+sends no `expectedDay`; its request is unchanged, and the broker records the
+consent for its own local day with no day check. The day is deliberately not part of the owner
+proof. The other typed consent-record refusals are `CONSENT_MAX_REVIEWS_INVALID`,
+`CONSENT_MAX_REVIEWS_DUPLICATE`, `CONSENT_MAX_REVIEWS_UNSUPPORTED` and
+`CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED`. **Residual:** this is a mitigation, not
 commit provenance: a provider that freezes B (with A's tree) and an independent
 writer that restores A before the post-read (`A → B → A`) is still accepted.
 Full refusal needs a gentle-ai contract that freezes or reports the commit

@@ -162,13 +162,27 @@ user (subscription terms of service), so they cannot run unattended.
   approval. It is not enough for the agent to say advice was taken.
 - **Formal native review (gentle-ai RAR):** needs owner consent for medium and high risk
   changes. The owner gives it in advance, so the review can run unattended: `sandboxctl
-  consent-record <projectDir> <label[,label]> <note>` records consent for the named changes
-  until the end of the local day (P1e t2). A label names a planned change, so the owner can
-  approve the day's work before any commit exists. With no selector the record funds the
-  staging chain whose stored label matches; `--commit <sha>` or `--branch <name>` pins it to one commit for an
-  ordinary `host_review_start` (Q162). Without a record, `host_review_start` asks the owner at
-  the host prompt (Q173). Agents never supply consent; a `consent` value from an agent has no
-  authority. `sandboxctl consent-list` and `consent-revoke` read and withdraw records.
+  consent-record <projectDir> <label[,label]> <note...> [--commit <sha> | --branch <name>]
+  [--max-reviews <N>]` records consent for the named changes until the end of the local day
+  (P1e t2). A label names a planned change, so the owner can approve the day's work before
+  any commit exists. With no selector the record funds the staging chain whose stored label
+  matches; `--commit <sha>` or `--branch <name>` pins it to one commit for an ordinary
+  `host_review_start` (Q162). `--max-reviews N` (1..20, decimal only, no sign, leading zero,
+  fraction or exponent) is the FINAL flag after the note and gives N review slots to EACH
+  named label, not a shared pool. It cannot be combined with `--commit`/`--branch` and is
+  refused on `consent-revoke` and `consent-list`. Without a record, `host_review_start` asks
+  the owner at the host prompt (Q173). Agents never supply consent; a `consent` value from an
+  agent has no authority. `sandboxctl consent-list` and `consent-revoke` read and withdraw
+  records; the list shows each arm's capacity, used slots, remaining count, status and expiry
+  and each spend's slot, chain, outcome and stage audit.
+
+  **Rollback hazard (S1):** the budget format is NOT transparently backward-compatible. An
+  older broker rejects multiple `CONSUMED` events in one arm and can read a partially spent
+  budget as unspent. Do not downgrade against a budget-bearing live store. Retain the new
+  broker, or have the owner quiesce starts and preserve the current audit store outside
+  active state before an explicit compatible-state recovery. Never restore an older snapshot
+  that could resurrect spent or revoked consent. Broker and CLI install as a pair and retained
+  audit history is required; no migration, audit deletion or rollback script is introduced.
 - **Review slices follow stages.** The native review candidate is a work-unit commit or a PR
   slice, so a stage is normally one candidate. Low-risk stages (`passive`, or under budget) may
   be grouped and reviewed together; `review assess` on the stage decides, as it does today.

@@ -1350,7 +1350,10 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // Q162: `candidate` binds a statement to one host candidate (commit or branch). It is admitted on the
   // two WRITING operations only, and it is bound into the proof; `reviewConsentList` stays a full dump
   // with no selector, so a list can never be narrowed to one candidate.
-  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate"],
+  // Fix 2: `expectedDay` is the day the CLI showed in the owner banner. The
+  // broker compares it with its own local day at write time and refuses a
+  // mismatch (CONSENT_DAY_CHANGED). It is NOT bound into the owner proof.
+  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay"],
   reviewConsentList: ["projectDir", "ownerProof"],
   reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof", "candidate"],
 };

@@ -13,7 +13,14 @@
  * what the parser refuses.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { formatConsentList, parseConsentStatementArgs } from "../../cli/sandboxctl";
+import { defaultConfig } from "../src/config.ts";
+import { reviewConsentList, reviewConsentRecord } from "../src/review-consent.ts";
+import type { OpContext } from "../src/service.ts";
+import { SessionStore } from "../src/state.ts";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -181,5 +188,301 @@ describe("q162 Q4 consent list rendering", () => {
 
   test("positive control: an empty store renders a distinguishable empty dump", () => {
     expect(formatConsentList({ projectID: "proj", records: [] }).join("\n")).toContain("no consent records");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// S1.7: the final --max-reviews flag. Every refusal carries a valid invocation
+// as its positive control, so a failure cannot be blamed on the fixture.
+// ---------------------------------------------------------------------------
+describe("S1.7 consent --max-reviews grammar", () => {
+  const valid = (tokens: string[], command = "consent-record") => parseConsentStatementArgs(tokens, command);
+
+  test("accepted --max-reviews 2 is an integer, leaves the note unchanged and adds no candidate", () => {
+    expect(valid(["feat/x", "owner note", "--max-reviews", "2"])).toEqual({
+      labels: ["feat/x"],
+      note: "owner note",
+      maxReviews: 2,
+    });
+    expect(typeof valid(["feat/x", "owner note", "--max-reviews", "2"]).maxReviews).toBe("number");
+  });
+
+  test("boundary values 1 and 20 are accepted", () => {
+    expect(valid(["feat/x", "note", "--max-reviews", "1"]).maxReviews).toBe(1);
+    expect(valid(["feat/x", "note", "--max-reviews", "20"]).maxReviews).toBe(20);
+  });
+
+  test("the absent flag keeps the legacy shape with no maxReviews field", () => {
+    expect(valid(["feat/x", "note"])).toEqual({ labels: ["feat/x"], note: "note" });
+  });
+
+  test("invalid values are refused as CONSENT_MAX_REVIEWS_INVALID before any side effect", () => {
+    const bad = ["", "0", "21", "-1", "1.5", "1e2", "abc", "02", "+2", "2.0", "1 2", "999999999999999999999"];
+    for (const value of bad) {
+      expect(refusal(["feat/x", "note", "--max-reviews", value])).toContain("CONSENT_MAX_REVIEWS_INVALID");
+    }
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+  });
+
+  test("a duplicate flag is refused", () => {
+    expect(refusal(["feat/x", "note", "--max-reviews", "2", "--max-reviews", "3"])).toContain(
+      "CONSENT_MAX_REVIEWS_DUPLICATE",
+    );
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+  });
+
+  test("a trailing token after the value is refused; the flag is final", () => {
+    expect(refusal(["feat/x", "note", "--max-reviews", "2", "tail"])).toContain("unexpected token");
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+  });
+
+  test("the flag before the note is refused", () => {
+    expect(refusal(["feat/x", "--max-reviews", "2", "note"])).toContain("unexpected token");
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+  });
+
+  test("a missing value is refused as CONSENT_MAX_REVIEWS_INVALID", () => {
+    expect(refusal(["feat/x", "note", "--max-reviews"])).toContain("CONSENT_MAX_REVIEWS_INVALID");
+    expect(refusal(["feat/x", "note", "--max-reviews", "--commit", SHA])).toContain(
+      "CONSENT_MAX_REVIEWS_INVALID",
+    );
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+  });
+
+  test("budget cannot combine with --commit or --branch in either order", () => {
+    const conflict = "CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED";
+    expect(refusal(["feat/x", "note", "--max-reviews", "2", "--commit", SHA])).toContain(conflict);
+    expect(refusal(["feat/x", "note", "--commit", SHA, "--max-reviews", "2"])).toContain(conflict);
+    expect(refusal(["feat/x", "note", "--max-reviews", "2", "--branch", "main"])).toContain(conflict);
+    expect(refusal(["feat/x", "note", "--branch", "main", "--max-reviews", "2"])).toContain(conflict);
+    // Controls: each flag alone is valid.
+    expect(valid(["feat/x", "note", "--max-reviews", "2"]).maxReviews).toBe(2);
+    expect(valid(["feat/x", "note", "--commit", SHA]).candidate).toEqual({ kind: "commit", sha: SHA });
+  });
+
+  test("--max-reviews is refused on consent-revoke and every other command", () => {
+    expect(refusal(["feat/x", "why", "--max-reviews", "2"], "consent-revoke")).toContain(
+      "CONSENT_MAX_REVIEWS_UNSUPPORTED",
+    );
+    expect(refusal(["feat/x", "why", "--max-reviews", "2"], "consent-list")).toContain(
+      "CONSENT_MAX_REVIEWS_UNSUPPORTED",
+    );
+    expect(valid(["feat/x", "why"], "consent-revoke")).toEqual({ labels: ["feat/x"], note: "why" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// S1.9: the list renders each arm's budget and every spend.
+// ---------------------------------------------------------------------------
+describe("S1.9 consent list renders budget capacity and spends", () => {
+  const DAY = "2026-12-13";
+  const identity = (chainID: string) => ({
+    chainID,
+    projectID: "repo",
+    label: "feat/x",
+    target: "reviewStart",
+    day: DAY,
+  });
+  const stage = {
+    n: 1,
+    attempt: 1,
+    ref: "refs/opencode-sandbox/chain/c1/stage/1",
+    commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    baseline: "main",
+  };
+  const budgetedRecord = {
+    label: "feat/x",
+    validUntil: "2026-12-13T23:59:59.999Z",
+    events: [
+      { event: "RECORDED", at: `${DAY}T10:00:00.000Z`, day: DAY, note: "owner", maxReviews: 2 },
+      { event: "RESERVED", at: `${DAY}T11:00:00.000Z`, arm: 1, slot: 1, ...identity("chain-1") },
+      {
+        event: "CONSUMED",
+        at: `${DAY}T11:05:00.000Z`,
+        arm: 1,
+        slot: 1,
+        lineage: "lineage-1",
+        stage,
+        ...identity("chain-1"),
+      },
+      { event: "RESERVED", at: `${DAY}T12:00:00.000Z`, arm: 1, slot: 2, ...identity("chain-2") },
+      {
+        event: "CONSUME_FAILED",
+        at: `${DAY}T12:05:00.000Z`,
+        arm: 1,
+        slot: 2,
+        reason: "runtime failed",
+        ...identity("chain-2"),
+      },
+    ],
+    // A paired broker always supplies armStatus; the CLI only renders it.
+    armStatus: [
+      { arm: 1, capacity: 2, used: 2, remaining: 0, spendable: true, status: "active", until: "2026-12-13T23:59:59.999Z" },
+    ],
+  };
+  const now = new Date(`${DAY}T18:00:00.000Z`);
+
+  test("shows capacity, used slots incl. failed, remaining, status and expiry", () => {
+    const rendered = formatConsentList({ projectID: "repo", records: [budgetedRecord] }).join("\n");
+    expect(rendered).toContain("arm 1");
+    expect(rendered).toContain("capacity 2");
+    expect(rendered).toContain("used 2/2");
+    expect(rendered).toContain("remaining 0");
+    expect(rendered).toContain("2026-12-13T23:59:59.999Z");
+    expect(rendered).toContain("active until");
+  });
+
+  test("each spend shows slot, chainID, time, terminal outcome and stage audit", () => {
+    const rendered = formatConsentList({ projectID: "repo", records: [budgetedRecord] }).join("\n");
+    expect(rendered).toContain("slot 1");
+    expect(rendered).toContain("chain-1");
+    expect(rendered).toContain("CONSUMED");
+    expect(rendered).toContain("lineage-1");
+    expect(rendered).toContain("stage 1.1");
+    expect(rendered).toContain("aaaaaaaa");
+    expect(rendered).toContain("slot 2");
+    expect(rendered).toContain("chain-2");
+    expect(rendered).toContain("CONSUME_FAILED");
+    expect(rendered).toContain("runtime failed");
+  });
+
+  test("pending reservations count as used and are labelled pending", () => {
+    const pending = {
+      ...budgetedRecord,
+      events: [
+        { event: "RECORDED", at: `${DAY}T10:00:00.000Z`, day: DAY, note: "owner", maxReviews: 2 },
+        { event: "RESERVED", at: `${DAY}T11:00:00.000Z`, arm: 1, slot: 1, ...identity("chain-1") },
+      ],
+      armStatus: [
+        { arm: 1, capacity: 2, used: 1, remaining: 1, spendable: true, status: "active", until: "2026-12-13T23:59:59.999Z" },
+      ],
+    };
+    const rendered = formatConsentList({ projectID: "repo", records: [pending] }).join("\n");
+    expect(rendered).toContain("used 1/2");
+    expect(rendered).toContain("remaining 1");
+    expect(rendered).toContain("pending");
+  });
+
+  test("revoked capacity is not spendable even when unused count is nonzero", () => {
+    const revoked = {
+      ...budgetedRecord,
+      events: [{ event: "RECORDED", at: `${DAY}T10:00:00.000Z`, day: DAY, note: "owner", maxReviews: 2 }],
+      revokedAt: `${DAY}T13:00:00.000Z`,
+      armStatus: [
+        { arm: 1, capacity: 2, used: 0, remaining: 0, spendable: false, status: "revoked", until: "2026-12-13T23:59:59.999Z", revokedAt: `${DAY}T13:00:00.000Z` },
+      ],
+    };
+    const rendered = formatConsentList({ projectID: "repo", records: [revoked] }).join("\n");
+    expect(rendered).toContain("capacity 2");
+    expect(rendered).toContain("remaining 0");
+    expect(rendered).toContain("not spendable");
+    expect(rendered).toContain("revoked");
+  });
+
+  test("expired capacity is not spendable even when unused count is nonzero", () => {
+    const expiredRecord = {
+      ...budgetedRecord,
+      armStatus: [
+        { arm: 1, capacity: 2, used: 0, remaining: 0, spendable: false, status: "expired", until: "2026-12-13T23:59:59.999Z" },
+      ],
+    };
+    const rendered = formatConsentList({ projectID: "repo", records: [expiredRecord] }).join("\n");
+    expect(rendered).toContain("remaining 0");
+    expect(rendered).toContain("not spendable");
+    expect(rendered).toContain("expired");
+  });
+
+  test("the arm summary is the broker's, not the CLI clock's", () => {
+    // The broker says the arm is active with one slot left, while the CLI's
+    // own clock is a week past the recorded day. Rendering must follow the
+    // broker summary; an expired verdict from the CLI clock is the bug.
+    const fromBroker = {
+      ...budgetedRecord,
+      events: [
+        { event: "RECORDED", at: `${DAY}T10:00:00.000Z`, day: DAY, note: "owner", maxReviews: 2 },
+        { event: "RESERVED", at: `${DAY}T11:00:00.000Z`, arm: 1, slot: 1, ...identity("chain-1") },
+      ],
+      armStatus: [
+        { arm: 1, capacity: 2, used: 1, remaining: 1, spendable: true, status: "active", until: "2026-12-13T23:59:59.999Z" },
+      ],
+    };
+    const active = formatConsentList({ projectID: "repo", records: [fromBroker] }).join("\n");
+    expect(active).toContain("remaining 1");
+    expect(active).not.toContain("not spendable");
+
+    // Conversely the broker can mark an arm expired while the CLI clock is
+    // still inside that day; its unused slots must stay unspendable.
+    const denied = {
+      ...budgetedRecord,
+      armStatus: [
+        { arm: 1, capacity: 2, used: 0, remaining: 0, spendable: false, status: "expired", until: "2026-12-13T23:59:59.999Z" },
+      ],
+    };
+    const expired = formatConsentList({ projectID: "repo", records: [denied] }).join("\n");
+    expect(expired).toContain("remaining 0");
+    expect(expired).toContain("not spendable (expired)");
+    expect(expired).toContain("2 unused");
+  });
+
+  const armLine = (rendered: string, arm: number): string =>
+    rendered.split("\n").find((line) => line.trim().startsWith(`arm ${arm}\t`)) ?? "";
+
+  test("a revoked historical arm is not spendable after the record is re-armed", () => {
+    const historical = {
+      label: "q108",
+      validUntil: "2026-12-13T23:59:59.999Z",
+      events: [
+        { event: "RECORDED", at: "2026-12-13T09:00:00.000Z", day: "2026-12-13", note: "owner", maxReviews: 2 },
+        { event: "RESERVED", at: "2026-12-13T10:00:00.000Z", arm: 1, slot: 1, chainID: "chain-old", ...identity("chain-old") },
+        { event: "REVOKED", at: "2026-12-13T13:00:00.000Z", day: "2026-12-13", note: "revised", arm: 1 },
+        { event: "RECORDED", at: "2026-12-13T14:00:00.000Z", day: "2026-12-13", note: "owner", maxReviews: 2 },
+      ],
+      armStatus: [
+        { arm: 1, capacity: 2, used: 1, remaining: 0, spendable: false, status: "revoked", until: "2026-12-13T23:59:59.999Z", revokedAt: "2026-12-13T13:00:00.000Z" },
+        { arm: 2, capacity: 2, used: 0, remaining: 2, spendable: true, status: "active", until: "2026-12-13T23:59:59.999Z" },
+      ],
+    };
+    const rendered = formatConsentList({ projectID: "repo", records: [historical] }).join("\n");
+    // The top-level revokedAt is cleared by the re-record; the old arm must
+    // still read revoked from its own REVOKED event and refuse its unused slot.
+    expect(armLine(rendered, 1)).toContain("not spendable (revoked)");
+    expect(armLine(rendered, 1)).toContain("1 unused");
+    expect(armLine(rendered, 2)).toContain("remaining 2");
+    expect(armLine(rendered, 2)).not.toContain("not spendable");
+  });
+
+  test("the broker expires an older arm when a later day re-arms the same label", () => {
+    // No hand-built summary: record on day D, re-arm on D+1, then let the
+    // BROKER compute both arms' status from its own injected `now` clock.
+    const root = mkdtempSync(join(tmpdir(), "consent-args-expiry-"));
+    try {
+      const stateDir = join(root, "state");
+      const config = defaultConfig({ stateDir, projects: [{ id: "repo", path: root }] });
+      const ctx = { config, store: new SessionStore(stateDir) } as unknown as OpContext;
+      const dayD = new Date(2026, 11, 12, 9, 0, 0);
+      const dayNext = new Date(2026, 11, 13, 9, 0, 0);
+      reviewConsentRecord(ctx, "repo", { labels: ["q108"], note: "owner", maxReviews: 2, now: dayD });
+      reviewConsentRecord(ctx, "repo", { labels: ["q108"], note: "owner", maxReviews: 2, now: dayNext });
+
+      const listed = reviewConsentList(ctx, "repo", new Date(2026, 11, 13, 10, 0, 0));
+      const statuses = listed.armStatus[0]!;
+      expect(statuses).toHaveLength(2);
+      const oldArm = statuses[0]!;
+      const newArm = statuses[1]!;
+      // The old arm's expiry is its OWN recorded day, never the re-arm's day.
+      expect(oldArm.until).toBe(new Date(2026, 11, 12, 23, 59, 59, 999).toISOString());
+      expect(oldArm.spendable).toBe(false);
+      expect(oldArm.remaining).toBe(0);
+      expect(newArm.spendable).toBe(true);
+      expect(newArm.remaining).toBe(2);
+
+      const rendered = formatConsentList(listed).join("\n");
+      expect(armLine(rendered, 1)).toContain("not spendable (expired)");
+      expect(armLine(rendered, 1)).toContain("2 unused");
+      expect(armLine(rendered, 2)).toContain("remaining 2");
+      expect(armLine(rendered, 2)).not.toContain("not spendable");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

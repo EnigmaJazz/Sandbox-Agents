@@ -885,6 +885,14 @@ export interface ReviewConsentRecordPayload {
   note: string;
   ownerProof: string;
   candidate?: ConsentCandidate;
+  /** S1: explicit per-label budget (1..20), validated at the CLI and the broker. */
+  maxReviews?: number;
+  /**
+   * Fix 2: the day shown in the owner's confirmation banner (`YYYY-MM-DD`).
+   * The broker compares it with its own local day at write time and refuses a
+   * mismatch with CONSENT_DAY_CHANGED. It is never part of the owner proof.
+   */
+  expectedDay?: string;
 }
 
 export interface ReviewConsentListPayload {

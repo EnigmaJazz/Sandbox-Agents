@@ -139,7 +139,7 @@ const BRANCH_CANDIDATE_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
 /** Q162 AC1: the typed refusal every unresolvable branch selector raises at recording/revoke. */
 export const CONSENT_BRANCH_UNRESOLVED = "CONSENT_BRANCH_UNRESOLVED";
 /** A local day key, as `localDayKey` writes it. */
-const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 /** Control characters make an audit string read differently from its bytes. */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 /** Global twin for replacement (a /g regex is stateful under `test`). */
@@ -175,6 +175,12 @@ export interface ConsentEvent {
   /** RECORDED/REVOKED only: the owner's statement or revocation note. */
   note?: string;
   /**
+   * S1: RECORDED only. The owner's capacity for THIS arm (1..20); a RECORDED
+   * event with no maxReviews has the legacy capacity of 1. It is never defaulted
+   * into an event, and it is mutually exclusive with `candidate`.
+   */
+  maxReviews?: number;
+  /**
    * Consumption events only (legacy shape): the chain whose stored label
    * authorized the spend. Q162: a candidate-bound consumption event carries
    * `candidate` INSTEAD of `chainID`, never both and never neither.
@@ -203,6 +209,11 @@ export interface ConsentEvent {
    * a finalize resolves ITS arm, never whichever arm is current at that moment.
    */
   arm?: number;
+  /**
+   * Consumption events only: the 1-based slot on that arm (RESERVED and its
+   * terminal). Absent means slot 1 for legacy and direct single-shot bytes.
+   */
+  slot?: number;
   /** D7: staged-start audit echoed from the verified binding; legacy events carry none. */
   stage?: ConsentStageAudit;
 }
@@ -266,6 +277,13 @@ export interface ConsentReservation {
    * arm even after a re-arm or a newer arm.
    */
   arm: number;
+  /**
+   * S1: the 1-based slot burned on this arm. Absent on legacy and direct
+   * single-shot reservations; a missing slot reads as slot 1. New chain
+   * reservations carry it, and terminal events resolve their reservation by
+   * (arm, slot), never by arm alone.
+   */
+  slot?: number;
   /** D7: broker-derived staged audit; echo-only, never read from a payload. */
   stage?: ConsentStageAudit;
 }
@@ -305,6 +323,19 @@ export interface ConsentRecordInput {
    * validation: the operation validates it into the canonical two-key object.
    */
   candidate?: unknown;
+  /**
+   * S1: the owner's per-label budget for this statement (1..20). Absent means
+   * the legacy capacity of 1. The op validates it before owner proof and write.
+   */
+  maxReviews?: unknown;
+  /**
+   * Fix 2: the day the CLI showed in the owner's confirmation banner. The
+   * broker computes its OWN local day in this same write and refuses with
+   * CONSENT_DAY_CHANGED when they differ. Absent keeps today's behaviour. It is
+   * never bound into the owner proof: the day is a broker computation, not a
+   * signed caller claim.
+   */
+  expectedDay?: unknown;
   /**
    * Q162 AC1: the branch name a commit candidate was pinned FROM, recorded as
    * display/audit text. Supplied ONLY by the resolving op (it is derived from the
@@ -357,6 +388,23 @@ export function assertConsentLabels(value: unknown): string[] {
     labels.push(entry);
   }
   return labels;
+}
+
+/**
+ * S1: the per-arm review budget is an integer from 1 to 20. The check is done
+ * both at the CLI and here, before the owner proof and before any store write,
+ * so a malformed or out-of-range budget can never be signed or persisted.
+ */
+export function assertMaxReviews(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 20) {
+    throw new ValidationError("maxReviews must be an integer from 1 to 20 (CONSENT_MAX_REVIEWS_INVALID)");
+  }
+  return value;
+}
+
+function isValidMaxReviews(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20;
 }
 
 export function assertConsentNote(value: unknown): string {
@@ -648,6 +696,18 @@ function isStageAudit(value: unknown): value is ConsentStageAudit {
   );
 }
 
+/** Exact stage identity: both absent match; one absent never matches a present stage. */
+function sameStageAudit(a: ConsentStageAudit | undefined, b: ConsentStageAudit | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.n === b.n &&
+    a.attempt === b.attempt &&
+    a.ref === b.ref &&
+    a.commit === b.commit &&
+    a.baseline === b.baseline
+  );
+}
+
 /** Per-kind discrimination: the reload gate is what keeps the consumption names broker-only. */
 function isConsentEvent(value: unknown): value is ConsentEvent {
   if (typeof value !== "object" || value === null) return false;
@@ -657,8 +717,14 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   if (event.candidate !== undefined && !isConsentCandidate(event.candidate)) return false;
   if (event.stage !== undefined && !isStageAudit(event.stage)) return false;
   if (event.event === "RECORDED" || event.event === "REVOKED") {
-    // Q162: `candidate` is the ONE field a statement event may add (the echo of
-    // its record's candidate). Everything else stays forbidden, unchanged.
+    // Q162: `candidate` is the ONE identity field a statement event may add
+    // (the echo of its record's candidate). S1: RECORDED may also add
+    // `maxReviews`, its arm's capacity; REVOKED may not, and a budget never
+    // pairs with a candidate. `slot` belongs to consumption events only.
+    if (event.slot !== undefined) return false;
+    if (event.event === "REVOKED" && event.maxReviews !== undefined) return false;
+    if (event.maxReviews !== undefined && !isValidMaxReviews(event.maxReviews)) return false;
+    if (event.maxReviews !== undefined && event.candidate !== undefined) return false;
     return (
       typeof event.note === "string" &&
       event.chainID === undefined &&
@@ -688,6 +754,11 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   if (event.target !== "reviewStart" || event.note !== undefined) return false;
   // The arm is optional for cycle-1 bytes and strictly positive when present.
   if (event.arm !== undefined && (!Number.isSafeInteger(event.arm) || event.arm < 1)) return false;
+  // S1: a slot is optional (legacy bytes and direct single-shot events carry
+  // none, meaning slot 1) and strictly positive when present. A budget belongs
+  // to a RECORDED statement only, never to a consumption event.
+  if (event.slot !== undefined && (!Number.isSafeInteger(event.slot) || event.slot < 1)) return false;
+  if (event.maxReviews !== undefined) return false;
   if (event.event === "CONSUMED") {
     return (
       typeof event.lineage === "string" &&
@@ -725,11 +796,23 @@ function identityInvariantHolds(record: ConsentRecord): boolean {
       if (!sameConsentCandidate(event.candidate, recordCandidate)) return false;
     }
     if (event.event === "CONSUMED" || event.event === "CONSUME_FAILED") {
-      if (event.arm === undefined) continue;
-      const reserved = record.events.find((other) => other.event === "RESERVED" && other.arm === event.arm);
+      // B3: resolve the terminal's (arm, slot) ONCE and do not skip armless
+      // terminals. A missing arm is inferred from the event's position; the
+      // same resolution finds its reservation in BOTH the identity and the
+      // budget gate, so an armless terminal still gets its stage check.
+      const { arm, slot } = resolvedArmSlot(record.events, event);
+      const reserved = record.events.find(
+        (other) =>
+          other.event === "RESERVED" &&
+          resolvedArmSlot(record.events, other).arm === arm &&
+          (other.slot ?? 1) === slot,
+      );
       if (reserved === undefined) continue;
       if (!sameConsentCandidate(reserved.candidate, event.candidate)) return false;
       if (reserved.chainID !== event.chainID) return false;
+      // Stage identity is frozen in the reservation. A terminal that changes any
+      // field (or drops/adds the audit) is not the spend that was reserved.
+      if (!sameStageAudit(reserved.stage, event.stage)) return false;
     }
   }
   return true;
@@ -763,6 +846,111 @@ function consumedPerArm(events: readonly ConsentEvent[]): number[] {
     arms[arm] = (arms[arm] ?? 0) + 1;
   }
   return arms;
+}
+
+/** The RECORDED statement that opened arm n (the nth one), if the record opened it. */
+function armOpeningRecorded(events: readonly ConsentEvent[], arm: number): ConsentEvent | undefined {
+  let opened = 0;
+  for (const event of events) {
+    if (event.event !== "RECORDED") continue;
+    opened += 1;
+    if (opened === arm) return event;
+  }
+  return undefined;
+}
+
+/**
+ * S1: the arm's OWN RECORDED statement carries its capacity; an absent budget
+ * means the legacy single-shot capacity of 1. A re-arm appends a new RECORDED
+ * with that arm's new capacity, so older arms keep theirs.
+ */
+function armCapacity(events: readonly ConsentEvent[], arm: number): number {
+  return armOpeningRecorded(events, arm)?.maxReviews ?? 1;
+}
+
+/** The arm open at an armless event's position — the consumedPerArm rule. */
+function armOpenAtPosition(events: readonly ConsentEvent[], target: ConsentEvent): number {
+  let opened = 0;
+  for (const event of events) {
+    if (event.event === "RECORDED") opened += 1;
+    if (event === target) return Math.max(1, opened);
+  }
+  return Math.max(1, opened);
+}
+
+/** The single (arm, slot) resolution both reload gates use for a consume event. */
+function resolvedArmSlot(
+  events: readonly ConsentEvent[],
+  event: ConsentEvent,
+): { arm: number; slot: number } {
+  return {
+    arm: event.arm ?? armOpenAtPosition(events, event),
+    slot: event.slot ?? 1,
+  };
+}
+
+/** RESERVED slots already burned on one arm, including armless legacy bytes. */
+function reservedInArm(events: readonly ConsentEvent[], arm: number): number {
+  let count = 0;
+  for (const event of events) {
+    if (event.event !== "RESERVED") continue;
+    if ((event.arm ?? armOpenAtPosition(events, event)) === arm) count += 1;
+  }
+  return count;
+}
+
+/**
+ * S1 reload gate: each (arm, slot) holds at most one RESERVED and one terminal,
+ * every slot lies inside THAT arm's capacity, and once an arm has any RESERVED
+ * event a terminal cannot name a slot no RESERVED opened. A pure legacy record
+ * with no RESERVED at all (cycle-1 CONSUMED bytes) keeps loading unchanged.
+ */
+function budgetInvariantHolds(events: readonly ConsentEvent[]): boolean {
+  const opened = recordedArmCount(events);
+  const firstReservedIndex = events.findIndex((event) => event.event === "RESERVED");
+  const firstReserved = firstReservedIndex === -1 ? undefined : events[firstReservedIndex]!;
+  const armAtFirstReserved =
+    firstReserved === undefined ? undefined : (firstReserved.arm ?? armOpenAtPosition(events, firstReserved));
+  const cells = new Map<string, { reserved: number; terminal: number }>();
+  for (const event of events) {
+    if (event.event !== "RESERVED" && event.event !== "CONSUMED" && event.event !== "CONSUME_FAILED") continue;
+    const { arm, slot } = resolvedArmSlot(events, event);
+    if (!Number.isSafeInteger(arm) || arm < 1 || arm > opened) return false;
+    const capacity = armCapacity(events, arm);
+    if (!Number.isSafeInteger(slot) || slot < 1 || slot > capacity) return false;
+    const key = `${arm}:${slot}`;
+    const cell = cells.get(key) ?? { reserved: 0, terminal: 0 };
+    if (event.event === "RESERVED") cell.reserved += 1;
+    else cell.terminal += 1;
+    if (cell.reserved > 1 || cell.terminal > 1) return false;
+    cells.set(key, cell);
+  }
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]!;
+    if (event.event !== "CONSUMED" && event.event !== "CONSUME_FAILED") continue;
+    const { arm, slot } = resolvedArmSlot(events, event);
+    // B2: legacy means ALL three hold — the arm's RECORDED has no maxReviews
+    // property at all (an explicit 1 is a budget), the terminal has no explicit
+    // slot, and either there is no RESERVED or this arm predates the first one.
+    // Every other terminal needs a PRIOR RESERVED at its exact (arm, slot), so a
+    // re-arm cannot legalize an orphan on an earlier budgeted arm.
+    const opening = armOpeningRecorded(events, arm);
+    const legacy =
+      opening !== undefined &&
+      !Object.hasOwn(opening, "maxReviews") &&
+      event.slot === undefined &&
+      (armAtFirstReserved === undefined || arm < armAtFirstReserved);
+    if (legacy) continue;
+    const funded = events.some(
+      (stored, storedIndex) =>
+        storedIndex < index &&
+        stored.event === "RESERVED" &&
+        resolvedArmSlot(events, stored).arm === arm &&
+        (stored.slot ?? 1) === slot,
+    );
+    if (!funded) return false;
+  }
+  return true;
 }
 
 /**
@@ -804,13 +992,12 @@ function isConsentRecord(value: unknown): value is ConsentRecord {
     // Q162: the record's candidate and its consumption events must agree — the
     // per-event gate admits either identity, this clause pins WHICH one.
     identityInvariantHolds(record as ConsentRecord) &&
-    // An event may only name an arm the record has already opened, and every
-    // event that names one is counted under that same 1-based number. Cardinality:
-    // at most one CONSUMED per arm. A RECORDED statement opens a new arm, so a
-    // re-armed record keeps each arm's own lineage; a second CONSUMED inside the
-    // SAME arm is corruption, never a merge — whatever format recorded it.
+    // An event may only name an arm the record has already opened. S1 replaces
+    // the single-shot cardinality with a per-(arm, slot) budget check: at most
+    // one RESERVED and one terminal per slot, every slot inside that arm's own
+    // RECORDED capacity. Legacy armless bytes still mean slot 1, capacity 1.
     armReferencesValid(record.events) &&
-    consumedPerArm(record.events).every((count) => count <= 1)
+    budgetInvariantHolds(record.events)
   );
 }
 
@@ -850,6 +1037,12 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
   const labels = assertConsentLabels(input.labels);
   const note = assertConsentNote(input.note);
   const candidate = assertConsentCandidate(input.candidate);
+  const maxReviews = assertMaxReviews(input.maxReviews);
+  if (maxReviews !== undefined && candidate !== undefined) {
+    throw new ValidationError(
+      "maxReviews cannot fund a candidate-bound statement (CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED)",
+    );
+  }
   const branchName = input.branchName;
   if (branchName !== undefined) {
     // The annotation is display text derived from a branch the caller named, so
@@ -859,6 +1052,14 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
   const now = input.now ?? new Date();
   const at = now.toISOString();
   const day = localDayKey(now);
+  // Fix 2: the broker owns the day it records. The CLI's shown day must agree
+  // with the broker's own local day, computed from THIS instant. A mismatch
+  // refuses before the store is loaded or mutated, so nothing is written.
+  if (input.expectedDay !== undefined && input.expectedDay !== day) {
+    throw new StateError(
+      `the owner confirmed day ${String(input.expectedDay)} but the broker records day ${day} (CONSENT_DAY_CHANGED); record again`,
+    );
+  }
   const validUntil = endOfLocalDay(now);
   const records = loadConsent(ctx, projectID);
   const touched: ConsentRecord[] = [];
@@ -880,7 +1081,14 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
       // branch annotation describes the SAME pinned commit, so a re-arm re-states
       // it (or keeps the stored one when the owner named the sha directly).
       if (branchName !== undefined) existing.branchName = branchName;
-      existing.events.push({ event: "RECORDED", at, note, day, ...(candidate === undefined ? {} : { candidate }) });
+      existing.events.push({
+        event: "RECORDED",
+        at,
+        note,
+        day,
+        ...(candidate === undefined ? {} : { candidate }),
+        ...(maxReviews === undefined ? {} : { maxReviews }),
+      });
       touched.push(existing);
       continue;
     }
@@ -892,7 +1100,16 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
       validUntil,
       createdAt: at,
       note,
-      events: [{ event: "RECORDED", at, note, day, ...(candidate === undefined ? {} : { candidate }) }],
+      events: [
+        {
+          event: "RECORDED",
+          at,
+          note,
+          day,
+          ...(candidate === undefined ? {} : { candidate }),
+          ...(maxReviews === undefined ? {} : { maxReviews }),
+        },
+      ],
     };
     records.push(created);
     touched.push(created);
@@ -944,9 +1161,84 @@ export function reviewConsentRevoke(ctx: OpContext, projectID: string, input: Co
   return touched;
 }
 
-/** Read the project's consent records, including their audit events. */
-export function reviewConsentList(ctx: OpContext, projectID: string): { projectID: string; records: ConsentRecord[] } {
-  return { projectID, records: loadConsent(ctx, projectID) };
+/**
+ * Fix 2: the broker-computed view of one arm that the owner list renders.
+ * Status, expiry and the spendable count come from the BROKER's clock and time
+ * zone; the CLI never re-derives them from its own. An unused slot on a revoked
+ * or expired arm is still counted, but its spendable count is zero.
+ */
+export interface ConsentArmStatus {
+  arm: number;
+  capacity: number;
+  /** RESERVED slots on this arm, including pending and failed spends. */
+  used: number;
+  /** Unused slots that are actually spendable; zero once revoked or expired. */
+  remaining: number;
+  spendable: boolean;
+  status: "active" | "revoked" | "expired";
+  /** ISO instant of this arm's OWN end-of-day. */
+  until: string;
+  revokedAt?: string;
+}
+
+/** End of the LOCAL day named by a RECORDED event, as an ISO instant. */
+function endOfLocalDayKey(day: string): string | undefined {
+  const match = DAY_KEY_RE.exec(day);
+  if (match === null) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const date = Number(match[3]);
+  const ms = new Date(year, month - 1, date + 1).getTime() - 1;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
+/**
+ * Fix 2: compute the status, expiry and spendable count of every arm of one
+ * record. A historical arm keeps its own RECORDED day and capacity; the latest
+ * uses the record's validUntil. Top-level state the re-record cleared never
+ * makes an older arm look spendable.
+ */
+export function consentArmStatus(record: ConsentRecord, now: Date = new Date()): ConsentArmStatus[] {
+  const openings = record.events.filter((event) => event.event === "RECORDED");
+  if (openings.length === 0) return [];
+  return openings.map((opening, index) => {
+    const arm = index + 1;
+    const latest = arm === openings.length;
+    const until = latest ? record.validUntil : (endOfLocalDayKey(opening.day ?? "") ?? record.validUntil);
+    const openingIndex = record.events.indexOf(opening);
+    const nextOpening = record.events.findIndex(
+      (event, position) => position > openingIndex && event.event === "RECORDED",
+    );
+    const segment = record.events.slice(openingIndex, nextOpening === -1 ? record.events.length : nextOpening);
+    const revoke = segment.find((event) => event.event === "REVOKED");
+    const revoked = revoke !== undefined || (latest && record.revokedAt !== undefined);
+    const expiry = Date.parse(until);
+    const expired = !revoked && Number.isFinite(expiry) && now.getTime() > expiry;
+    const status: ConsentArmStatus["status"] = revoked ? "revoked" : expired ? "expired" : "active";
+    const capacity = opening.maxReviews ?? 1;
+    const used = reservedInArm(record.events, arm);
+    const unused = Math.max(0, capacity - used);
+    return {
+      arm,
+      capacity,
+      used,
+      remaining: revoked || expired ? 0 : unused,
+      spendable: !revoked && !expired,
+      status,
+      until,
+      ...(revoked ? { revokedAt: revoke?.at ?? record.revokedAt } : {}),
+    };
+  });
+}
+
+/** Read the project's consent records and the broker-computed arm status, including audit events. */
+export function reviewConsentList(
+  ctx: OpContext,
+  projectID: string,
+  now: Date = new Date(),
+): { projectID: string; records: ConsentRecord[]; armStatus: ConsentArmStatus[][] } {
+  const records = loadConsent(ctx, projectID);
+  return { projectID, records, armStatus: records.map((record) => consentArmStatus(record, now)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -977,6 +1269,10 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
   const at = now.toISOString();
   const day = localDayKey(now);
   const arm = recordedArmCount(record.events);
+  const capacity = armCapacity(record.events, arm);
+  const used = reservedInArm(record.events, arm);
+  if (used >= capacity) return undefined;
+  const slot = used + 1;
   const stage = input.stage;
   const reservation: ConsentReservation = {
     projectID: input.projectID,
@@ -985,9 +1281,9 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
     at,
     day,
     arm,
+    slot,
     ...(stage === undefined ? {} : { stage }),
   };
-  record.consumedAt = at;
   record.events.push({
     event: "RESERVED",
     at,
@@ -997,8 +1293,12 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
     label: record.label,
     target: "reviewStart",
     arm,
+    slot,
     ...(stage === undefined ? {} : { stage }),
   });
+  // S1: only the LAST slot burns the arm. consumedAt is set BEFORE the single
+  // write, never after it, so the durable state is internally consistent.
+  if (slot === capacity) record.consumedAt = at;
   writeConsent(ctx, input.projectID, records);
   return reservation;
 }
@@ -1085,18 +1385,28 @@ function appendConsumptionEvent(
   // durable identity of this spend, so an owner re-arm (or a newer reservation on
   // a later arm) can no longer strip this arm's terminal event; both `consumedAt`
   // and the recorded arm count may have moved on since reserve.
-  const reserved = record.events.some(
-    (event) =>
-      event.event === "RESERVED" &&
-      event.arm === reservation.arm &&
-      sameConsentCandidate(event.candidate, reservation.candidate) &&
-      event.chainID === reservation.chainID,
+  // S1: a terminal belongs to ONE slot, not to a whole arm. A missing slot
+  // (legacy and direct single-shot bytes) reads as slot 1.
+  const slot = reservation.slot ?? 1;
+  const reserved = record.events.find(
+    (stored) =>
+      stored.event === "RESERVED" &&
+      stored.arm === reservation.arm &&
+      (stored.slot ?? 1) === slot &&
+      sameConsentCandidate(stored.candidate, reservation.candidate) &&
+      stored.chainID === reservation.chainID,
   );
-  if (!reserved) return false;
-  // Fail closed: exactly one terminal event per arm, and only after its RESERVED.
+  if (reserved === undefined) return false;
+  // The terminal must match the STORED reservation's stage identity exactly;
+  // a later correction to ref, commit or any other field cannot finalize it.
+  if (!sameStageAudit(reserved.stage, reservation.stage)) return false;
+  // Fail closed: exactly one terminal event per (arm, slot), and only after its
+  // RESERVED. Another slot on the same arm is independent.
   const terminal = record.events.some(
     (event) =>
-      event.arm === reservation.arm && (event.event === "CONSUMED" || event.event === "CONSUME_FAILED"),
+      event.arm === reservation.arm &&
+      (event.slot ?? 1) === slot &&
+      (event.event === "CONSUMED" || event.event === "CONSUME_FAILED"),
   );
   if (terminal) return false;
   record.events.push({
@@ -1109,6 +1419,7 @@ function appendConsumptionEvent(
     label: reservation.label,
     target: "reviewStart",
     arm: reservation.arm,
+    ...(reservation.slot === undefined ? {} : { slot: reservation.slot }),
     // D7: only terminal events echo the staged audit; legacy reservations carry none.
     ...(reservation.stage === undefined ? {} : { stage: reservation.stage }),
   });
@@ -1160,13 +1471,20 @@ function consentProofFields(
   labels: readonly string[],
   note: string,
   candidate?: ConsentCandidate,
+  maxReviews?: number,
 ): OwnerProofFields {
   if (typeof projectDir !== "string" || projectDir.length === 0) {
     throw new ValidationError("projectDir must be a non-empty string (PROJECT_DIR_REQUIRED)");
   }
-  return candidate === undefined
-    ? { projectDir, labels, note }
-    : { projectDir, labels, note, candidate };
+  // The budget is carried only when the owner supplied it, so an absent-budget
+  // proof keeps the exact legacy preimage. owner-auth.ts appends it last.
+  return {
+    projectDir,
+    labels,
+    note,
+    ...(candidate === undefined ? {} : { candidate }),
+    ...(maxReviews === undefined ? {} : { maxReviews }),
+  };
 }
 
 function payloadFor(operation: string, payload: unknown): Record<string, unknown> {
@@ -1190,16 +1508,34 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
     const payload = payloadFor("reviewConsentRecord", req.payload);
     const labels = assertConsentLabels(payload.labels);
     const note = assertConsentNote(payload.note);
+    const maxReviews = assertMaxReviews(payload.maxReviews);
     const selector = assertConsentCandidate(payload.candidate);
+    // S1: validate the budget and refuse a budget/candidate pair BEFORE the
+    // owner proof and before any store write.
+    if (maxReviews !== undefined && selector !== undefined) {
+      throw new ValidationError(
+        "maxReviews cannot fund a candidate-bound statement (CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED)",
+      );
+    }
     assertOwnerProof(
       ctx.config.stateDir,
       "reviewConsentRecord",
-      consentProofFields(payload.projectDir, labels, note, selector),
+      consentProofFields(payload.projectDir, labels, note, selector, maxReviews),
       payload.ownerProof,
     );
     const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
     const { candidate, branchName } = await pinCandidateSelector(ctx, projectRoot, selector);
-    return { projectID, records: reviewConsentRecord(ctx, projectID, { labels, note, candidate, ...(branchName === undefined ? {} : { branchName }) }) };
+    return {
+      projectID,
+      records: reviewConsentRecord(ctx, projectID, {
+        labels,
+        note,
+        candidate,
+        ...(branchName === undefined ? {} : { branchName }),
+        ...(maxReviews === undefined ? {} : { maxReviews }),
+        ...(payload.expectedDay === undefined ? {} : { expectedDay: payload.expectedDay }),
+      }),
+    };
   };
 }
 

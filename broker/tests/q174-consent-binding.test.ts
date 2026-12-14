@@ -1204,3 +1204,86 @@ test("B4 fix2 a dot segment inside the namespace refuses", async () => {
 test("B4 fix2 a dot segment before the namespace root refuses", async () => {
   await namespaceBypassRow((s) => `${s.stateDir}/./review-clones/repo/${s.chainID}/stage-1.1/../../../..`);
 });
+
+// ---------------------------------------------------------------------------
+// Q175 U1 / S1: S0.4 repeat with N=2 budget on one arm.
+// ---------------------------------------------------------------------------
+
+test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independent slots", async () => {
+  const s = await staged();
+  const input = { labels: ["q174"], note: "q174 S1 budget", maxReviews: 2 };
+  reviewConsentRecord(s.ctx, "repo", input);
+  const audit1 = auditFor(s, 1);
+
+  let release1: () => void = () => {};
+  const gate1 = new Promise<void>((resolve) => {
+    release1 = resolve;
+  });
+  let entered1: () => void = () => {};
+  const entered = new Promise<void>((resolve) => {
+    entered1 = resolve;
+  });
+
+  async function runStage(
+    stage: { clonePath: string; chainID: string; baseline: string; result: string },
+    lineage: string,
+    hold?: Promise<void>,
+    signal?: () => void,
+  ) {
+    const { baseTree, resultTree } = treesAt(stage as Awaited<ReturnType<typeof staged>>);
+    const calls: StartCall[] = [];
+    const sddCtx = {
+      ...s.ctx,
+      sddRuntime: {
+        reviewStartCandidate: async () => candidateFor(baseTree, resultTree),
+        reviewStart: async (payload: Record<string, unknown>, opts?: unknown) => {
+          signal?.();
+          if (hold !== undefined) await hold;
+          calls.push({ op: "reviewStart", payload, options: opts });
+          return { status: 0, json: { lineage_id: lineage } };
+        },
+        reviewStatus: async () => ({ status: 0, json: { name: "expected-revision", value: "rev-1" } }),
+        reviewCaptureResult: async () => ({ status: 0, json: {} }),
+        reviewLensContext: async () => ({ stdout: "GENTLE_AI_REVIEW_CONTEXT\nreview-risk\nEND" }),
+        reviewAcknowledgeApproved: async () => ({ status: 0, json: {} }),
+      },
+    } as unknown as SddOpContext;
+    const started = await buildReviewStartOp(sddCtx)(request("reviewStart", stagedPayload(stage)));
+    return { calls, started };
+  }
+
+  const pending1 = runStage(s, "review-s1n1", gate1, entered1);
+  await entered;
+  expect(consentFile(s).records[0]!.events.filter((event) => event.event === "RESERVED")).toHaveLength(1);
+
+  // Rebuild attempt 2 on the SAME chain; the owner arm is still the only arm.
+  writeFileSync(join(s.repo, "feature2.txt"), "feature 2\n");
+  const result2 = commitAll(s.repo, "result 2");
+  expect(gitIn(s.repo, ["update-ref", "refs/heads/main", s.baseline]).status).toBe(0);
+  expect(gitIn(s.repo, ["update-ref", stageRef(s.chainID, 1, 2), result2]).status).toBe(0);
+  s.store.touch("worker2", { agent: "worker", chain: { id: s.chainID, n: 1, attempt: 2, baseline: s.baseline } });
+  const clone2 = await materializeReviewClone(
+    { stateDir: s.stateDir, projectID: "repo", chainID: s.chainID, stage: 1, attempt: 2, baseline: s.baseline, result: result2 },
+    { projects: s.config.projects, spawn: cloneSpawn },
+  );
+  const s2 = { clonePath: clone2.path, chainID: s.chainID, baseline: s.baseline, result: result2 };
+
+  try {
+    await runStage(s2, "review-s1n2");
+  } finally {
+    release1();
+  }
+  const first = await pending1;
+  expect((first.started as { status: number }).status).toBe(0);
+
+  const events = consentFile(s).records[0]!.events as Array<AuditEvent & { slot?: number }>;
+  expect(events.filter((event) => event.event === "RESERVED").map((event) => [event.slot, event.stage?.ref])).toEqual([
+    [1, audit1.ref],
+    [2, stageRef(s.chainID, 1, 2)],
+  ]);
+  // The late finalize for N.1 keeps its own slot and stage; it never adopts N.2.
+  expect(events.filter((event) => event.event === "CONSUMED").map((event) => [event.slot, event.stage?.ref, event.stage?.commit])).toEqual([
+    [2, stageRef(s.chainID, 1, 2), result2],
+    [1, audit1.ref, s.result],
+  ]);
+});

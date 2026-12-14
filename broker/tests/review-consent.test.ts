@@ -41,6 +41,7 @@ import {
   consentActive,
   endOfLocalDay,
   finalizeReviewConsent,
+  recordConsentConsumptionFailure,
   reserveDirectReviewConsent,
   reserveReviewConsent,
   reviewConsentList,
@@ -217,7 +218,7 @@ describe("store: day-stamped records and append-only audit events", () => {
     expect(readdirSync(join(h.stateDir, "review-consent"))).toEqual(["repo.json"]);
     const raw = JSON.parse(readFileSync(storePath(h), "utf8")) as { records: ConsentRecord[] };
     expect(raw.records.map((record) => record.label)).toEqual(["change-a"]);
-    expect(reviewConsentList(h.ctx, "repo")).toEqual({ projectID: "repo", records });
+    expect(reviewConsentList(h.ctx, "repo").records).toEqual(records);
   });
 
   test("a duplicate active label is refused; the next day re-arms it and keeps the audit trail", () => {
@@ -2824,5 +2825,742 @@ describe("Q169: a D36 worktree virtual id keys its own consent file", () => {
       expect(() => reviewConsentList(h.ctx, bad)).toThrow(ValidationError);
     }
     expect(existsSync(join(h.stateDir, "review-consent"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// S1: per-label consent budget (Q108 S1 / Q175 U1).
+// ---------------------------------------------------------------------------
+
+describe("S1 per-label consent budget", () => {
+  type BudgetEvent = ConsentEvent & { slot?: number; maxReviews?: number };
+  const slotOf = (event: ConsentEvent): number | undefined => (event as BudgetEvent).slot;
+  const eventsOf = (record: ConsentRecord): BudgetEvent[] => record.events as BudgetEvent[];
+  /** Assign to a variable: this unit adds `maxReviews` to ConsentRecordInput. */
+  const budgetRecord = (ctx: OpContext, labels: string[], maxReviews: number, now?: Date) =>
+    reviewConsentRecord(ctx, "repo", {
+      labels,
+      note: "owner confirmed the day's scheduled work",
+      maxReviews,
+      ...(now === undefined ? {} : { now }),
+    });
+  const budgetRecordFor = (h: StartHarness, label: string) =>
+    reviewConsentList(h.ctx, "repo").records.find((record) => record.label === label)!;
+
+  test("S1.1 N=2 funds two chains per label, refuses the third, and leaves q173 independent", async () => {
+    const h = startHarness();
+    budgetRecord(h.ctx, ["q108", "q173"], 2);
+    const a = chainOf(h.ctx, "q108");
+    const b = chainOf(h.ctx, "q108");
+    const over = chainOf(h.ctx, "q108");
+    const other = chainOf(h.ctx, "q173");
+
+    expect((await h.dispatch({ projectDir: h.repo, chainID: a.id })).status).toBe(0);
+    let q108 = budgetRecordFor(h, "q108");
+    expect(q108.consumedAt).toBeUndefined();
+    expect(eventsOf(q108).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1]);
+
+    expect((await h.dispatch({ projectDir: h.repo, chainID: b.id })).status).toBe(0);
+    q108 = budgetRecordFor(h, "q108");
+    expect(q108.consumedAt).toBeDefined();
+    expect(eventsOf(q108).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+
+    const callsBefore = h.calls.length;
+    const bytesBefore = readFileSync(storePath(h), "utf8");
+    const refused = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: over.id, consent: "relay" }));
+    expect((refused as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(callsBefore);
+    expect(readFileSync(storePath(h), "utf8")).toBe(bytesBefore);
+
+    expect((await h.dispatch({ projectDir: h.repo, chainID: other.id })).status).toBe(0);
+    let q173 = budgetRecordFor(h, "q173");
+    expect(eventsOf(q173).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1]);
+    // Same-chain same-lineage re-review spends a fresh slot, not a free continuation.
+    expect((await h.dispatch({ projectDir: h.repo, chainID: other.id })).status).toBe(0);
+    q173 = budgetRecordFor(h, "q173");
+    expect(eventsOf(q173).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+    expect(eventsOf(q173).filter((event) => event.event === "CONSUMED")).toHaveLength(2);
+  });
+
+  test("S1.2 positive control: two concurrent starts both succeed at N=2", async () => {
+    const h = startHarness();
+    budgetRecord(h.ctx, ["q108"], 2);
+    const a = chainOf(h.ctx, "q108");
+    const b = chainOf(h.ctx, "q108");
+    const [ra, rb] = await Promise.all([
+      h.dispatch({ projectDir: h.repo, chainID: a.id }),
+      h.dispatch({ projectDir: h.repo, chainID: b.id }),
+    ]);
+    expect(ra.status).toBe(0);
+    expect(rb.status).toBe(0);
+    expect(h.calls).toHaveLength(2);
+    const rec = budgetRecordFor(h, "q108");
+    expect(eventsOf(rec).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+  });
+
+  test("S1.2 with one slot left exactly one concurrent start dispatches; the other is typed-refused", async () => {
+    const h = startHarness();
+    budgetRecord(h.ctx, ["q108"], 2);
+    const used = chainOf(h.ctx, "q108");
+    expect((await h.dispatch({ projectDir: h.repo, chainID: used.id })).status).toBe(0);
+    const a = chainOf(h.ctx, "q108");
+    const b = chainOf(h.ctx, "q108");
+    const outcomes = await Promise.allSettled([
+      h.dispatch({ projectDir: h.repo, chainID: a.id }),
+      h.dispatch({ projectDir: h.repo, chainID: b.id }),
+    ]);
+    const ok = outcomes.filter((outcome) => outcome.status === "fulfilled");
+    const refused = outcomes.filter((outcome) => outcome.status === "rejected") as PromiseRejectedResult[];
+    expect(ok).toHaveLength(1);
+    expect(refused).toHaveLength(1);
+    expect((refused[0]!.reason as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(2);
+    const rec = budgetRecordFor(h, "q108");
+    expect(eventsOf(rec).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+    expect(eventsOf(rec).filter((event) => event.event === "CONSUMED" || event.event === "CONSUME_FAILED")).toHaveLength(2);
+  });
+
+  test("S1.2 the winning provider call stays pending while the losing start is submitted", async () => {
+    let releaseWin: () => void = () => {};
+    const winGate = new Promise<void>((resolve) => {
+      releaseWin = resolve;
+    });
+    let calls = 0;
+    const h = startHarness(async () => {
+      calls += 1;
+      if (calls === 2) {
+        // Hold the LAST-slot dispatch open until the second start is submitted.
+        await winGate;
+      }
+      return { status: 0, json: { lineage_id: `review-lineage${calls}` }, stderr: "" };
+    });
+    budgetRecord(h.ctx, ["q108"], 2);
+    const used = chainOf(h.ctx, "q108");
+    expect((await h.dispatch({ projectDir: h.repo, chainID: used.id })).status).toBe(0);
+
+    const winner = chainOf(h.ctx, "q108");
+    const loser = chainOf(h.ctx, "q108");
+    const pendingWin = h.dispatch({ projectDir: h.repo, chainID: winner.id });
+    // Premise: slot 2 is RESERVED and its provider call is still in flight.
+    await Promise.resolve();
+    expect(h.calls).toHaveLength(2);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED")).toHaveLength(2);
+
+    const refused = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: loser.id }));
+    expect((refused as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(2); // exactly one dispatch for the one remaining slot
+
+    releaseWin();
+    expect((await pendingWin).status).toBe(0);
+    const rec = budgetRecordFor(h, "q108");
+    expect(eventsOf(rec).filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+    expect(eventsOf(rec).filter((event) => event.event === "CONSUMED" || event.event === "CONSUME_FAILED")).toHaveLength(2);
+  });
+
+  test("S1.2 positive control: two held-pending starts both fund their own slot at N=2", async () => {
+    let releaseBoth: () => void = () => {};
+    const bothGate = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const h = startHarness(async () => {
+      await bothGate;
+      return { status: 0, json: { lineage_id: "review-lineageheld" }, stderr: "" };
+    });
+    budgetRecord(h.ctx, ["q108"], 2);
+    const a = chainOf(h.ctx, "q108");
+    const b = chainOf(h.ctx, "q108");
+    const pendingA = h.dispatch({ projectDir: h.repo, chainID: a.id });
+    const pendingB = h.dispatch({ projectDir: h.repo, chainID: b.id });
+    await Promise.resolve();
+    expect(h.calls).toHaveLength(2);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
+    releaseBoth();
+    expect((await pendingA).status).toBe(0);
+    expect((await pendingB).status).toBe(0);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "CONSUMED")).toHaveLength(2);
+  });
+
+  test("S1.3 a failed slot keeps one RESERVED + CONSUME_FAILED and the next slot still funds", async () => {
+    let n = 0;
+    const h = startHarness(async () => {
+      n += 1;
+      return n === 1
+        ? { status: 1, json: null, stderr: "provider refused" }
+        : { status: 0, json: { lineage_id: `review-budget${n}` }, stderr: "" };
+    });
+    budgetRecord(h.ctx, ["q108"], 2);
+    const a = chainOf(h.ctx, "q108");
+    expect((await h.dispatch({ projectDir: h.repo, chainID: a.id })).status).toBe(1);
+    let rec = budgetRecordFor(h, "q108");
+    expect(rec.consumedAt).toBeUndefined();
+    expect(rec.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    const b = chainOf(h.ctx, "q108");
+    expect((await h.dispatch({ projectDir: h.repo, chainID: b.id })).status).toBe(0);
+    rec = budgetRecordFor(h, "q108");
+    expect(eventsOf(rec).filter((event) => event.event === "CONSUME_FAILED").map((event) => event.slot)).toEqual([1]);
+    expect(eventsOf(rec).filter((event) => event.event === "CONSUMED").map((event) => event.slot)).toEqual([2]);
+    expect(rec.consumedAt).toBeDefined();
+  });
+
+  test("S1.3 typed refusals grant no START and leave funded bytes unchanged", async () => {
+    const h = startHarness();
+    budgetRecord(h.ctx, ["q108", "revoked"], 2);
+    budgetRecord(h.ctx, ["old"], 2, new Date(Date.now() - 86_400_000));
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["revoked"], note: "scope revised" });
+    const valid = chainOf(h.ctx, "q108");
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["unknown chain", { projectDir: h.repo, chainID: "c000000000000", consent: "relay" }],
+      ["unlabelled chain", { projectDir: h.repo, chainID: chainOf(h.ctx).id, consent: "relay" }],
+      ["foreign project", { projectDir: h.other, chainID: valid.id, consent: "relay" }],
+      ["revoked", { projectDir: h.repo, chainID: chainOf(h.ctx, "revoked").id, consent: "relay" }],
+      ["expired", { projectDir: h.repo, chainID: chainOf(h.ctx, "old").id, consent: "relay" }],
+    ];
+    for (const [label, payload] of cases) {
+      const before = readFileSync(storePath(h), "utf8");
+      const error = await refusalOf(h.dispatch(payload));
+      expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+      expect(h.calls).toHaveLength(0);
+      expect(readFileSync(storePath(h), "utf8")).toBe(before);
+    }
+    expect((await h.dispatch({ projectDir: h.repo, chainID: valid.id })).status).toBe(0);
+    expect(h.calls).toHaveLength(1);
+    expect(budgetRecordFor(h, "q108").consumedAt).toBeUndefined();
+  });
+
+  test("S1.3 failure table: throw, unusable lineage and an unwritable owner record each burn one slot", async () => {
+    const cases: Array<{
+      name: string;
+      start: (n: number) => Promise<SddRuntimeResult>;
+      reason: RegExp;
+      throws: boolean;
+      setup?: (h: StartHarness) => void;
+      cleanup?: (h: StartHarness) => void;
+    }> = [
+      {
+        name: "runtime throw",
+        start: async (n) => {
+          if (n === 1) throw new Error("spawn exploded");
+          return OK_START;
+        },
+        reason: /did not run/,
+        throws: true,
+      },
+      {
+        name: "unusable lineage",
+        start: async (n) => (n === 1 ? { status: 0, json: {}, stderr: "" } : OK_START),
+        reason: /usable lineage_id/,
+        throws: false,
+      },
+      {
+        name: "ownership-write failure",
+        start: async (n) =>
+          n === 1 ? { status: 0, json: { lineage_id: "review-lineage1" }, stderr: "" } : OK_START,
+        reason: /ownership/,
+        throws: true,
+        setup: (h) => {
+          writeFileSync(join(h.stateDir, "advisor"), "not a directory");
+        },
+        cleanup: (h) => {
+          rmSync(join(h.stateDir, "advisor"));
+        },
+      },
+    ];
+    for (const c of cases) {
+      let n = 0;
+      const h = startHarness(async () => {
+        n += 1;
+        return c.start(n);
+      });
+      c.setup?.(h);
+      budgetRecord(h.ctx, ["q108"], 2);
+      const first = chainOf(h.ctx, "q108");
+      let error: unknown;
+      try {
+        await h.dispatch({ projectDir: h.repo, chainID: first.id });
+      } catch (thrown) {
+        error = thrown;
+      }
+      expect(error !== undefined, c.name).toBe(c.throws);
+      const failed = budgetRecordFor(h, "q108");
+      expect(failed.events.map((event) => event.event), c.name).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+      expect(eventsOf(failed).filter((event) => event.event === "CONSUME_FAILED").map((event) => event.slot), c.name).toEqual([1]);
+      expect(eventsOf(failed).find((event) => event.event === "CONSUME_FAILED")!.reason, c.name).toMatch(c.reason);
+      expect(failed.consumedAt, c.name).toBeUndefined(); // capacity reduced once; slot 2 still open
+      expect(h.calls, c.name).toHaveLength(1);
+
+      c.cleanup?.(h);
+      const second = chainOf(h.ctx, "q108");
+      expect((await h.dispatch({ projectDir: h.repo, chainID: second.id })).status, c.name).toBe(0);
+      const after = budgetRecordFor(h, "q108");
+      expect(eventsOf(after).filter((event) => event.event === "CONSUMED").map((event) => event.slot), c.name).toEqual([2]);
+      expect(after.consumedAt, c.name).toBeDefined();
+    }
+  });
+
+  test("S1.3 a moved HEAD burns the reserved slot once; a steady re-record still funds a start", async () => {
+    const base = mkdtempSync(join(tmpdir(), "s1-moved-head-"));
+    roots.push(base);
+    const repo = join(base, "repo");
+    const stateDir = join(base, "state");
+    mkdirSync(repo);
+    mkdirSync(stateDir);
+    const tip = initRepo(repo);
+    const store = new SessionStore(stateDir);
+    const ctx = {
+      config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }] }),
+      store,
+      git: { spawn: spawnRealGit, runnerMode: "real" as const },
+    } as unknown as OpContext;
+    store.touch("orch", { agent: "gentle-orchestrator" });
+    const calls: Record<string, unknown>[] = [];
+    const tree = gitIn(repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim();
+    const sddCtx = {
+      ...ctx,
+      sddRuntime: {
+        reviewStart: async (payload: Record<string, unknown>) => {
+          calls.push(payload);
+          return OK_START;
+        },
+        reviewStartCandidate: async () => ({
+          target: `target-${tree}`,
+          targetEvidence: `v1:base-diff:workspace:${tree}:${tree}:sha256:${"d".repeat(64)}`,
+          candidateTree: tree,
+          baseTree: tree,
+        }),
+      },
+    } as unknown as SddOpContext;
+    const dispatch = (payload: Record<string, unknown>) =>
+      buildReviewStartOp(sddCtx)(
+        req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+      ) as Promise<SddRuntimeResult>;
+    reviewConsentRecord(ctx, "repo", {
+      labels: ["change-a"],
+      note: "s1 moved head",
+      candidate: { kind: "commit", sha: tip },
+    });
+    let heads = 0;
+    const originalGit = ctx.git.spawn;
+    ctx.git.spawn = async (argv, opts) => {
+      if (argv[0] === "git" && argv.includes("HEAD^{commit}")) {
+        heads += 1;
+        if (heads === 2) {
+          writeFileSync(join(repo, "src", "moved.txt"), "moved\n");
+          commitAll(repo, "moved after the reserve");
+        }
+      }
+      return originalGit(argv, opts);
+    };
+    const error = await refusalOf(dispatch({ projectDir: repo, committedOnly: true }));
+    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(calls).toHaveLength(0);
+    const moved = reviewConsentList(ctx, "repo").records[0]!;
+    expect(moved.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    // A direct candidate record is single-shot: neither event carries a slot.
+    expect(slotOf(moved.events[1]!)).toBeUndefined();
+    expect(slotOf(moved.events[2]!)).toBeUndefined();
+    expect(moved.events[2]!.reason).toMatch(/HEAD/);
+    expect(moved.consumedAt).toBeDefined(); // no refund
+
+    // Positive control: a fresh owner statement with a steady HEAD funds a start.
+    ctx.git.spawn = originalGit;
+    writeFileSync(join(repo, "src", "steady.txt"), "steady\n");
+    const steadyTip = commitAll(repo, "steady");
+    reviewConsentRecord(ctx, "repo", {
+      labels: ["change-a"],
+      note: "s1 steady head",
+      candidate: { kind: "commit", sha: steadyTip },
+    });
+    expect((await dispatch({ projectDir: repo, committedOnly: true })).status).toBe(0);
+    expect(calls).toHaveLength(1);
+    const records = reviewConsentList(ctx, "repo").records;
+    expect(records[0]!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
+    expect(records[1]!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUMED"]);
+  });
+
+  test("S1.4 two reservations on one arm finish in reverse order, each on its own slot", () => {
+    const h = harness();
+    budgetRecord(h.ctx, ["change-a"], 2);
+    // Both reservations on the SAME chain and lineage: each slot must still be
+    // its own spend, resolved by (arm, slot), not by (arm, chainID).
+    const chain = chainOf(h.ctx, "change-a");
+    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    const second = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    expect(slotOf(first)).toBe(1);
+    expect(slotOf(second)).toBe(2);
+    expect(finalizeReviewConsent(h.ctx, second, "lineage-2")).toBe(true);
+    expect(finalizeReviewConsent(h.ctx, first, "lineage-1")).toBe(true);
+    const bytesBefore = readFileSync(storePath(h), "utf8");
+    expect(finalizeReviewConsent(h.ctx, first, "lineage-again")).toBe(false);
+    expect(readFileSync(storePath(h), "utf8")).toBe(bytesBefore);
+    expect(finalizeReviewConsent(h.ctx, second, "lineage-again")).toBe(false);
+    expect(readFileSync(storePath(h), "utf8")).toBe(bytesBefore);
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(eventsOf(record).filter((event) => event.event === "CONSUMED").map((event) => [event.arm, event.slot, event.chainID, event.lineage])).toEqual([
+      [1, 2, chain.id, "lineage-2"],
+      [1, 1, chain.id, "lineage-1"],
+    ]);
+  });
+
+  test("S1.4 duplicate finalize and finalize-after-failure append nothing", () => {
+    const h = harness();
+    budgetRecord(h.ctx, ["change-a"], 2);
+    const chain = chainOf(h.ctx, "change-a");
+    const failed = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    expect(recordConsentConsumptionFailure(h.ctx, failed, "provider refused")).toBe(true);
+    const bytes = readFileSync(storePath(h), "utf8");
+    expect(finalizeReviewConsent(h.ctx, failed, "late-lineage")).toBe(false);
+    expect(recordConsentConsumptionFailure(h.ctx, failed, "again")).toBe(false);
+    expect(readFileSync(storePath(h), "utf8")).toBe(bytes);
+    // The second slot is independent and still funds its own terminal.
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    expect(slotOf(next)).toBe(2);
+    expect(finalizeReviewConsent(h.ctx, next, "lineage-2")).toBe(true);
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(eventsOf(record).filter((event) => event.event === "CONSUMED" || event.event === "CONSUME_FAILED").map((event) => [event.event, event.slot])).toEqual([
+      ["CONSUME_FAILED", 1],
+      ["CONSUMED", 2],
+    ]);
+  });
+
+  test("S1.4 revoke and re-record during pending slots keep old slots in the old arm", () => {
+    const h = harness();
+    budgetRecord(h.ctx, ["change-a"], 2);
+    const oldChain = chainOf(h.ctx, "change-a");
+    const old = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: oldChain.id, label: "change-a" })!;
+    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "scope revised" });
+    budgetRecord(h.ctx, ["change-a"], 2);
+    const newChain = chainOf(h.ctx, "change-a");
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: newChain.id, label: "change-a" })!;
+    expect(next.arm).toBe(2);
+    expect(slotOf(next)).toBe(1);
+    expect(finalizeReviewConsent(h.ctx, old, "old-lineage")).toBe(true);
+    expect(finalizeReviewConsent(h.ctx, next, "new-lineage")).toBe(true);
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(eventsOf(record).filter((event) => event.event === "CONSUMED").map((event) => [event.arm, event.slot])).toEqual([
+      [1, 1],
+      [2, 1],
+    ]);
+  });
+
+  test("S1.5 a slot-2 finalize after local midnight keeps its reservation day; a new arm funds the next morning", () => {
+    const h = harness();
+    const [record] = budgetRecord(h.ctx, ["change-a"], 2, DAY);
+    const boundary = new Date(Date.parse(record!.validUntil));
+    // The budget day is the broker's LOCAL calendar day, never a UTC slice.
+    expect([boundary.getDate(), boundary.getHours(), boundary.getMinutes(), boundary.getSeconds(), boundary.getMilliseconds()]).toEqual([16, 23, 59, 59, 999]);
+    const dstDay = new Date(2026, 2, 8, 12, 0, 0, 0);
+    const dstEnd = new Date(endOfLocalDay(dstDay));
+    expect([dstEnd.getDate(), dstEnd.getHours(), dstEnd.getMinutes(), dstEnd.getSeconds()]).toEqual([8, 23, 59, 59]);
+
+    const chain = chainOf(h.ctx, "change-a");
+    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: DAY })!;
+    expect(slotOf(first)).toBe(1);
+    // The LAST slot is reserved just before local midnight and finalized after it.
+    const reserved = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: boundary })!;
+    expect(reserved.day).toBe("2026-11-16");
+    expect(slotOf(reserved)).toBe(2);
+    expect(finalizeReviewConsent(h.ctx, reserved, "late-lineage", NEXT_DAY)).toBe(true);
+    const terminal = reviewConsentList(h.ctx, "repo").records[0]!.events.find(
+      (event) => event.event === "CONSUMED" && slotOf(event) === 2,
+    )!;
+    expect(terminal.day).toBe("2026-11-16");
+    expect(slotOf(terminal)).toBe(2);
+    expect(terminal.lineage).toBe("late-lineage");
+
+    // Expiry refuses a NEW reservation without appending an event: use another
+    // label whose second slot is still open, so the refusal is about the day.
+    budgetRecord(h.ctx, ["change-b"], 2, DAY);
+    const other = chainOf(h.ctx, "change-b");
+    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: "change-b", now: DAY })).toBeDefined();
+    const openBytes = readFileSync(storePath(h), "utf8");
+    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: "change-b", now: NEXT_DAY })).toBeUndefined();
+    expect(readFileSync(storePath(h), "utf8")).toBe(openBytes);
+
+    const [newArm] = budgetRecord(h.ctx, ["change-a"], 2, NEXT_DAY);
+    expect(newArm!.events.filter((event) => event.event === "RECORDED")).toHaveLength(2);
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: NEXT_DAY })!;
+    expect(next.arm).toBe(2);
+    expect(slotOf(next)).toBe(1);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "CONSUMED").map((event) => [event.arm, event.slot])).toEqual([[1, 2]]);
+  });
+
+  test("S1.5 the broker day is the LOCAL calendar day even when the UTC date differs", () => {
+    const modulePath = join(import.meta.dir, "..", "src", "review-consent.ts");
+    const script = [
+      `import { endOfLocalDay } from ${JSON.stringify(modulePath)};`,
+      "const d = new Date(Date.UTC(2026, 10, 16, 2, 0, 0));",
+      "process.stdout.write(JSON.stringify({ utc: d.toISOString().slice(0, 10), local: d.getDate(), end: endOfLocalDay(d) }));",
+    ].join("\n");
+    const inZone = (tz: string) => {
+      const result = spawnSync(process.execPath, ["-e", script], {
+        cwd: join(import.meta.dir, ".."),
+        env: { ...process.env, TZ: tz },
+        encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout) as { utc: string; local: number; end: string };
+    };
+    const eastern = inZone("America/New_York");
+    // The UTC slice is 2026-11-16, but the broker's LOCAL day is 2026-11-15.
+    expect(eastern.utc).toBe("2026-11-16");
+    expect(eastern.local).toBe(15);
+    expect(eastern.end).toBe(new Date("2026-11-16T04:59:59.999Z").toISOString());
+  });
+
+  test("S1.6 legacy fixtures load unchanged; an N=2 record loads; corrupt slot copies fail closed", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const recorded = { event: "RECORDED", at, note: "owner note", day };
+    const identity = { at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart" };
+    const legacyConsumed = { ...identity, event: "CONSUMED", lineage: "legacy-lineage" };
+    const shell = (events: unknown[], extra: Record<string, unknown> = {}) => ({
+      projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, ...extra,
+    });
+    const write = (events: unknown[], extra: Record<string, unknown> = {}) =>
+      writeFileSync(path, JSON.stringify({ records: [shell(events, extra)] }));
+
+    write([recorded, legacyConsumed], { consumedAt: at });
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(1);
+
+    const budgetRecorded = { ...recorded, maxReviews: 2 };
+    const reserved = (slot: number) => ({ ...identity, event: "RESERVED", arm: 1, slot });
+    const consumed = (slot: number, lineage: string) => ({ ...identity, event: "CONSUMED", arm: 1, slot, lineage });
+    const valid = [budgetRecorded, reserved(1), consumed(1, "L1"), reserved(2), consumed(2, "L2")];
+    write(valid, { consumedAt: at });
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(5);
+
+    const stageFor = (chainID: string, commit: string) => ({
+      n: 1,
+      attempt: 1,
+      ref: `refs/opencode-sandbox/chain/${chainID}/stage/1`,
+      commit,
+      baseline: "b".repeat(40),
+    });
+    const corrupt: Array<[string, unknown[]]> = [
+      ["wrong chain identity", [budgetRecorded, reserved(1), { ...consumed(1, "L1"), chainID: "c000000000001" }]],
+      [
+        "wrong stage identity",
+        [
+          budgetRecorded,
+          { ...reserved(1), stage: stageFor("c0123456789ab", "a".repeat(40)) },
+          { ...consumed(1, "L1"), stage: stageFor("c0123456789ab", "c".repeat(40)) },
+        ],
+      ],
+      ["duplicate RESERVED slot", [budgetRecorded, reserved(1), reserved(1), consumed(1, "L1")]],
+      ["slot above capacity", [budgetRecorded, reserved(1), reserved(3), consumed(1, "L1")]],
+      ["terminal on a slot with no RESERVED", [budgetRecorded, reserved(1), consumed(2, "L2")]],
+      ["conflicting terminals", [budgetRecorded, reserved(1), consumed(1, "L1"), consumed(1, "L2")]],
+      ["unopened arm", [budgetRecorded, reserved(1), { ...consumed(1, "L1"), arm: 2 }]],
+      [
+        "candidate statement carrying a budget",
+        [{ ...budgetRecorded, candidate: { kind: "commit", sha: "a".repeat(40) } }, reserved(1), consumed(1, "L1")],
+      ],
+    ];
+    for (const [label, events] of corrupt) {
+      write(events, { candidate: label.startsWith("candidate") ? { kind: "commit", sha: "a".repeat(40) } : undefined, consumedAt: at });
+      expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
+    }
+  });
+
+  test("S1.6 legacy terminal-only history still loads after the owner opens a later budget arm", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const recorded = { event: "RECORDED", at, note: "owner note", day };
+    const identity = { at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart" };
+    const later = "c111111111111";
+    const events = [
+      recorded,
+      // Arm 1 has NO RESERVED at all: legacy single-shot terminal.
+      { ...identity, event: "CONSUMED", lineage: "legacy-lineage" },
+      { ...recorded, note: "budgeted re-arm", maxReviews: 2 },
+      { ...identity, event: "RESERVED", arm: 2, slot: 1, chainID: later },
+      { ...identity, event: "CONSUMED", arm: 2, slot: 1, chainID: later, lineage: "budget-lineage" },
+    ];
+    writeFileSync(path, JSON.stringify({
+      records: [{ projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, consumedAt: at }],
+    }));
+    const record = reviewConsentList(h.ctx, "repo").records[0]!;
+    expect(record.events).toHaveLength(5);
+    expect(record.events.filter((event) => event.event === "CONSUMED").map((event) => event.day)).toEqual([day, day]);
+  });
+
+  test("S1.6 an orphan budgeted terminal fails reload", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const events = [
+      { event: "RECORDED", at, note: "budgeted day", day, maxReviews: 2 },
+      // Slot 2 was consumed, but no RESERVED ever opened it: orphan budget spend.
+      { at, day, event: "CONSUMED", arm: 1, slot: 2, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart", lineage: "orphan-lineage" },
+    ];
+    writeFileSync(path, JSON.stringify({
+      records: [{ projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, consumedAt: at }],
+    }));
+    expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
+  });
+
+  test("S1.6 a re-arm does not legalize an orphan terminal on the earlier budgeted arm", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const recorded = (note: string) => ({ event: "RECORDED", at, note, day, maxReviews: 2 });
+    const identity = (chainID: string) => ({ at, day, chainID, projectID: "repo", label: "change-a", target: "reviewStart" });
+    const events = [
+      recorded("budgeted arm 1"),
+      // No RESERVED ever opened arm 1 slot 1: this terminal is an orphan, and a
+      // later re-arm must not turn it into a legacy single-shot spend.
+      { ...identity("c0123456789ab"), event: "CONSUMED", arm: 1, slot: 1, lineage: "orphan-lineage" },
+      recorded("budgeted re-arm"),
+      { ...identity("c111111111111"), event: "RESERVED", arm: 2, slot: 1 },
+      { ...identity("c111111111111"), event: "CONSUMED", arm: 2, slot: 1, lineage: "new-arm-lineage" },
+    ];
+    writeFileSync(path, JSON.stringify({
+      records: [{ projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, consumedAt: at }],
+    }));
+    expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
+  });
+
+  test("S1.6 an explicit maxReviews:1 arm with a terminal and no RESERVED fails reload", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const events = [
+      // An explicit budget of 1 is NOT an absent budget: the terminal needs a RESERVED.
+      { event: "RECORDED", at, note: "explicit single slot", day, maxReviews: 1 },
+      { at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart", event: "CONSUMED", arm: 1, lineage: "orphan-lineage" },
+    ];
+    writeFileSync(path, JSON.stringify({
+      records: [{ projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, consumedAt: at }],
+    }));
+    expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
+  });
+
+  test("S1.6 an armless terminal must echo the stage of its inferred reservation", () => {
+    const h = harness();
+    const path = storePath(h);
+    mkdirSync(join(h.stateDir, "review-consent"), { recursive: true });
+    const at = new Date().toISOString();
+    const day = "2026-11-16";
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const chainID = "c0123456789ab";
+    const stage = (commit: string) => ({
+      n: 1,
+      attempt: 1,
+      ref: `refs/opencode-sandbox/chain/${chainID}/stage/1`,
+      commit,
+      baseline: "b".repeat(40),
+    });
+    const identity = { at, day, chainID, projectID: "repo", label: "change-a", target: "reviewStart" };
+    const events = [
+      { event: "RECORDED", at, note: "budgeted arm", day, maxReviews: 1 },
+      { ...identity, event: "RESERVED", arm: 1, slot: 1, stage: stage("a".repeat(40)) },
+      // Armless terminal: its (arm, slot) resolve to (1, 1), so the stage check
+      // against that RESERVED must still run — not be skipped as in the legacy path.
+      { ...identity, event: "CONSUMED", lineage: "armless-lineage", stage: stage("c".repeat(40)) },
+    ];
+    writeFileSync(path, JSON.stringify({
+      records: [{ projectID: "repo", label: "change-a", validUntil: future, createdAt: at, note: "owner note", events, consumedAt: at }],
+    }));
+    expect(() => reviewConsentList(h.ctx, "repo")).toThrow(StateError);
+  });
+
+  test("S1.3/S1.6 finalize refuses a terminal whose stage differs from its stored reservation", () => {
+    const h = harness();
+    budgetRecord(h.ctx, ["change-a"], 2);
+    const chain = chainOf(h.ctx, "change-a");
+    const stage = {
+      n: 1,
+      attempt: 1,
+      ref: `refs/opencode-sandbox/chain/${chain.id}/stage/1`,
+      commit: "a".repeat(40),
+      baseline: "b".repeat(40),
+    };
+    const reservation = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", stage })!;
+    const tampered = { ...reservation, stage: { ...stage, commit: "c".repeat(40) } };
+    const bytes = readFileSync(storePath(h), "utf8");
+    expect(finalizeReviewConsent(h.ctx, tampered, "wrong-stage-lineage")).toBe(false);
+    expect(readFileSync(storePath(h), "utf8")).toBe(bytes);
+    // Positive control: the exact stored stage still finalizes.
+    expect(finalizeReviewConsent(h.ctx, reservation, "right-stage-lineage")).toBe(true);
+    const terminal = reviewConsentList(h.ctx, "repo").records[0]!.events.find((event) => event.event === "CONSUMED")!;
+    expect(terminal.stage).toEqual(stage);
+  });
+});
+
+describe("S1 fix2: the broker owns the confirming day (expectedDay)", () => {
+  const dayKey = (date: Date): string =>
+    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const NOW = new Date("2026-12-13T10:00:00.000Z");
+  const recordWithDay = (ctx: OpContext, expectedDay: unknown, now: Date = NOW) =>
+    reviewConsentRecord(ctx, "repo", {
+      labels: ["q108"],
+      note: "owner confirmed the banner day",
+      ...(expectedDay === undefined ? {} : { expectedDay }),
+      now,
+    });
+
+  test("a matching expectedDay records the broker's own local day", () => {
+    const h = harness();
+    const records = recordWithDay(h.ctx, dayKey(NOW));
+    expect(records).toHaveLength(1);
+    expect(records[0]!.events[0]!.event).toBe("RECORDED");
+    expect(records[0]!.events[0]!.day).toBe(dayKey(NOW));
+  });
+
+  test("a different expectedDay refuses CONSENT_DAY_CHANGED and persists nothing", () => {
+    const h = harness();
+    expect(existsSync(storePath(h))).toBe(false);
+    expect(() => recordWithDay(h.ctx, "1999-01-01")).toThrow(/CONSENT_DAY_CHANGED/);
+    expect(existsSync(storePath(h))).toBe(false);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(0);
+  });
+
+  test("a malformed expectedDay is a day refusal and persists nothing", () => {
+    const h = harness();
+    expect(() => recordWithDay(h.ctx, "13/12/2026")).toThrow(/CONSENT_DAY_CHANGED/);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(0);
+  });
+
+  test("an absent expectedDay keeps the legacy day behaviour", () => {
+    const h = harness();
+    const records = recordWithDay(h.ctx, undefined);
+    expect(records[0]!.events[0]!.day).toBe(dayKey(NOW));
+    expect(records[0]!.events[0]!.maxReviews).toBeUndefined();
+  });
+
+  test("the record operation admits expectedDay without binding the day into the proof", async () => {
+    const h = harness();
+    const labels = ["q108"];
+    const note = "owner confirmed the banner day";
+    // The proof covers only the legacy fields: the day is the broker's own
+    // computation, never a signed element.
+    const ownerProof = buildOwnerProof(h.secret, "reviewConsentRecord", { projectDir: h.repo, labels, note });
+    await expect(
+      buildReviewConsentRecordOp(h.ctx)(req("reviewConsentRecord", "owner", {
+        projectDir: h.repo,
+        labels,
+        note,
+        expectedDay: "1999-01-01",
+        ownerProof,
+      })),
+    ).rejects.toThrow(/CONSENT_DAY_CHANGED/);
+    expect(existsSync(storePath(h))).toBe(false);
   });
 });

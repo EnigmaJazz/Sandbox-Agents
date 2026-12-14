@@ -675,3 +675,61 @@ describe("F4: the owner credential may not live in an agent-readable root", () =
     expect(existsSync(ownerCredentialPath(exposed))).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// S1: the owner proof binds an explicit per-label budget (Q175 U1).
+// ---------------------------------------------------------------------------
+
+describe("S1: the owner proof binds an explicit per-label budget", () => {
+  test("an explicit-budget proof records; changing, removing or adding maxReviews invalidates it", async () => {
+    const h = await harness();
+    const client = await connect(h.socketPath);
+    try {
+      const secret = readOwnerCredential(h.stateDir);
+      const note = "owner confirmed";
+      const fieldsFor = (labels: string[], maxReviews?: number) => ({
+        projectDir: h.repo,
+        labels,
+        note,
+        ...(maxReviews === undefined ? {} : { maxReviews }),
+      });
+      const store = () => join(h.stateDir, "review-consent", "repo.json");
+
+      const positive = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-a"], 2));
+      const recorded = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo, labels: ["change-a"], note, maxReviews: 2, ownerProof: positive,
+      });
+      expect(recorded.ok).toBe(true);
+      const events = (recorded.result as { records: Array<{ events: Array<{ event: string; maxReviews?: number }> }> }).records[0]!.events;
+      expect(events[0]!.maxReviews).toBe(2);
+
+      const cases: Array<[string, string, string, Record<string, unknown>]> = [
+        ["changed", "change-b", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-b"], 3)), { maxReviews: 2 }],
+        ["removed", "change-c", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-c"])), { maxReviews: 2 }],
+        ["added", "change-d", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-d"], 2)), {}],
+      ];
+      for (const [label, lab, proof, extra] of cases) {
+        const before = readFileSync(store(), "utf8");
+        const response = await client.request("reviewConsentRecord", "sandboxctl", {
+          projectDir: h.repo, labels: [lab], note, ...extra, ownerProof: proof,
+        });
+        expect(refusal(response)).toMatch(/OWNER_PROOF_INVALID/);
+        expect(readFileSync(store(), "utf8")).toBe(before);
+      }
+
+      // Absent-budget bytes are unchanged: a legacy proof still authorizes a
+      // legacy payload and carries no budget. The seven-element candidate vector
+      // is pinned by the candidate suite in review-consent.test.ts.
+      const legacy = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["legacy"]));
+      const legacyRecord = await client.request("reviewConsentRecord", "sandboxctl", {
+        projectDir: h.repo, labels: ["legacy"], note, ownerProof: legacy,
+      });
+      expect(legacyRecord.ok).toBe(true);
+      const legacyEvents = (legacyRecord.result as { records: Array<{ events: Array<{ maxReviews?: number }> }> }).records[0]!.events;
+      expect(legacyEvents[0]!.maxReviews).toBeUndefined();
+    } finally {
+      client.close();
+      h.server.shutdown();
+    }
+  });
+});
