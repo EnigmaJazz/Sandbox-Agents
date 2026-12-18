@@ -87,7 +87,10 @@
       "$HOME/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b/.codegraph",
       "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.git",
       "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.atl",
-      "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.codegraph"
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q73-review/.codegraph",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q182-u3-review/.git",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q182-u3-review/.atl",
+      "$HOME/ai-workspace/worktrees/workflow_optimisation/q182-u3-review/.codegraph"
     ],
     "allow_file": [
       "$HOME/.auto-update-history.json",
@@ -123,7 +126,8 @@
       "/home/james/ai-workspace/worktrees",
       "$HOME/.local/share/opencode-v2-reviewer/readiness",
       "/home/james/ai-workspace/worktrees/agent-sandbox-integration/q102-r1b",
-      "/home/james/ai-workspace/worktrees/workflow_optimisation/q73-review"
+      "/home/james/ai-workspace/worktrees/workflow_optimisation/q73-review",
+      "/home/james/ai-workspace/worktrees/workflow_optimisation/q182-u3-review"
     ],
     "read_file": [
       "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password"
