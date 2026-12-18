@@ -294,7 +294,8 @@ test("S4-3l: classifyRunDetailed names the closed reason and a short identifier;
   cases.push([length, "readback_invalid", "finish", "length"]);
   const empty = clone(base); empty[1].content = [];
   cases.push([empty, "readback_invalid", "output_empty", "none"]);
-  cases.push([base.slice(0, 2), "readback_invalid", "count", "n2"]);
+  // S4-3u fix 1: newest-first [idle, assistant] reverses to [assistant, idle], which is not well ordered.
+  cases.push([base.slice(0, 2), "readback_invalid", "kinds", "assistant.idle.idle"]);
   const other = clone(base); other[1].agent = "build";
   cases.push([other, "readback_invalid", "agent", "none"]);
   for (const [raw, code, why, field] of cases) {
@@ -768,4 +769,159 @@ test("S4-3s: assistant records and parts follow the full OpenCode 2.5.1 schema; 
   // A tool part still refuses.
   const tool = clone(base); parts(tool).push({ type: "tool", id: "t", name: "bash", state: { status: "completed" }, time: { created: 1 } });
   refused(tool, UID);
+});
+
+test("S4-3u: a multi-step run is accepted up to the cap; earlier steps are validated and never reach the output", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const base = okRecords();
+  const UID = base[2].id as string;
+  const CANARY = "Q178EARLIER-CANARY-4b1e9c";
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const detail = (raw: Record<string, unknown>[]) => m.classifyRunDetailed(parse(raw), ctx, UID);
+  /** newest first: idle, last answer, N earlier tool steps, user. */
+  const run = (n: number, mutate?: (r: Record<string, unknown>) => void): Record<string, unknown>[] => {
+    const out = [clone(base[0]), clone(base[1])];
+    for (let i = 0; i < n; i += 1) {
+      const r = clone(base[1]);
+      r.id = `msg_${String(i + 1).padStart(26, "0")}`;
+      r.finish = "tool-calls";
+      delete r.rawFinish;
+      r.content = [{ type: "text", text: CANARY + i }, { type: "tool", id: "t1", name: "bash", state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] }, time: { created: 1 } }];
+      mutate?.(r);
+      out.push(r);
+    }
+    out.push(clone(base[2]));
+    return out;
+  };
+  // Accepted 4-message run: only the newest assistant's text is the output.
+  const four = run(1);
+  expect(detail(four)).toEqual({ ok: true, output: "q178 readback part-B" });
+  expect(JSON.stringify(detail(four))).not.toContain(CANARY);
+  // The same run through the invocation settles complete and sends only the final text.
+  const h = await harness({ records: four });
+  expect(h.result.settled).toEqual({ kind: "complete" });
+  expect(h.sent).toEqual(["q178 readback part-B"]);
+  expect(h.sent.join("")).not.toContain(CANARY);
+  // An earlier assistant must finish "tool-calls"; another finish maps to its closed token.
+  for (const [finish, field] of [["stop", "stop"], ["length", "length"]] as const) {
+    const d = detail(run(1, (r) => { r.finish = finish; }));
+    expect({ finish, d }).toEqual({ finish, d: { ok: false, code: "readback_invalid", why: "finish", field } });
+  }
+  // An absent required finish is the same missing-key refusal as on the newest assistant.
+  expect(detail(run(1, (r) => { delete r.finish; }))).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field: "missing.finish" });
+  // Earlier agent and model changes refuse with their own tokens.
+  expect(detail(run(1, (r) => { r.agent = "build"; }))).toEqual({ ok: false, code: "readback_invalid", why: "agent", field: "none" });
+  expect(detail(run(1, (r) => { r.model = { providerID: "q178stub", id: "other" }; }))).toEqual({ ok: false, code: "readback_invalid", why: "model", field: "none" });
+  // Earlier rawFinish: a native tool reason is valid; a final-answer reason or a bad shape refuses.
+  for (const raw of ["tool_calls", "FUNCTION_CALL", "tool-use"]) {
+    expect(detail(run(1, (r) => { r.rawFinish = raw; }))).toEqual({ ok: true, output: "q178 readback part-B" });
+  }
+  for (const raw of ["stop", "length"]) {
+    expect(detail(run(1, (r) => { r.rawFinish = raw; }))).toEqual({ ok: false, code: "readback_invalid", why: "finish", field: "raw_conflict" });
+  }
+  for (const raw of [null, "", "x".repeat(65), 1]) {
+    expect(detail(run(1, (r) => { r.rawFinish = raw; }))).toEqual({ ok: false, code: "readback_invalid", why: "finish", field: "raw" });
+  }
+  // An earlier opaque part type is refused; a tool part on the newest assistant is still refused.
+  for (const [type, field] of [["file", "file"], ["unknownType", "other"]] as const) {
+    expect(detail(run(1, (r) => { (r.content as unknown[]).push({ type }); }))).toEqual({ ok: false, code: "readback_invalid", why: "part", field });
+  }
+  const lastTool = run(1);
+  (lastTool[1].content as unknown[]).push({ type: "tool", name: "bash" });
+  expect(detail(lastTool)).toEqual({ ok: false, code: "readback_invalid", why: "part", field: "tool" });
+  // Earlier record-shape checks reuse the same tokens.
+  expect(detail(run(1, (r) => { r.extra = 1; }))).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field: "extra.other" });
+  expect(detail(run(1, (r) => { delete r.cost; }))).toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field: "missing.cost" });
+  // Count: 9 messages exceed the cap, 8 is the accepted boundary, 2 keeps the n2 control.
+  expect(detail(run(6))).toEqual({ ok: false, code: "readback_invalid", why: "count", field: "over_cap" });
+  expect(detail(run(5))).toEqual({ ok: true, output: "q178 readback part-B" });
+  // S4-3u fix 1: [idle, assistant] is not well ordered; the closed kinds token replaces the old n2 count.
+  expect(detail(base.slice(0, 2))).toEqual({ ok: false, code: "readback_invalid", why: "kinds", field: "assistant.idle.idle" });
+  // Well-ordered user + idle controls: succeeded idle gives n2; failed idle keeps its terminal cause.
+  expect(detail([clone(base[0]), clone(base[2])])).toEqual({ ok: false, code: "readback_invalid", why: "count", field: "n2" });
+  const n2Failed = [clone(base[0]), clone(base[2])];
+  n2Failed[0] = { ...n2Failed[0], outcome: "failed" };
+  expect(detail(n2Failed)).toEqual({ ok: false, code: "model_failed", why: "terminal_failed", field: "none" });
+  // The new and reused field tokens all belong to the closed table.
+  for (const field of ["none", "stop", "length", "raw", "raw_conflict", "file", "other", "tool", "over_cap", "n2", "extra.other", "missing.cost", "missing.finish"]) {
+    expect({ field, closed: m.CLASSIFY_FIELDS.has(field) }).toEqual({ field, closed: true });
+  }
+  expect(m.CLASSIFY_FIELDS.has("over_cap")).toBe(true);
+});
+
+test("S4-3u fix 1: earlier tool parts need a strict 2.5.1 envelope; step parts refuse; shape precedes the cause", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const base = okRecords();
+  const UID = base[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const detail = (raw: Record<string, unknown>[]) => m.classifyRunDetailed(parse(raw), ctx, UID);
+  const goodTool = (): Record<string, unknown> => ({ type: "tool", id: "t1", name: "bash", state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] }, time: { created: 1 } });
+  /** newest first: idle, last answer, N earlier tool steps, user. */
+  const run = (n: number, mutate?: (r: Record<string, unknown>) => void): Record<string, unknown>[] => {
+    const out = [clone(base[0]), clone(base[1])];
+    for (let i = 0; i < n; i += 1) {
+      const r = clone(base[1]);
+      r.id = `msg_${String(i + 1).padStart(26, "0")}`;
+      r.finish = "tool-calls";
+      delete r.rawFinish;
+      r.content = [{ type: "text", text: "early" + i }, goodTool()];
+      mutate?.(r);
+      out.push(r);
+    }
+    out.push(clone(base[2]));
+    return out;
+  };
+  const part = (r: Record<string, unknown>, i: number) => (r.content as Record<string, unknown>[])[i];
+  const refusal = (field: string) => ({ ok: false, code: "readback_invalid", why: "part", field });
+  // Control: a valid completed envelope on an earlier step is accepted; its opaque values never reach the output.
+  expect(detail(run(1))).toEqual({ ok: true, output: "q178 readback part-B" });
+  // Malformed envelopes on an earlier tool step each refuse with the closed `tool` token.
+  const badTool: Array<[string, (p: Record<string, unknown>) => void]> = [
+    ["extra key", (p) => { p.extra = 1; }],
+    ["missing name", (p) => { delete p.name; }],
+    ["missing state", (p) => { delete p.state; }],
+    ["name wrong type", (p) => { p.name = 1; }],
+    ["time wrong type", (p) => { p.time = { created: "x" }; }],
+    ["running state", (p) => { p.state = { status: "running", input: {}, metadata: {} }; }],
+    ["streaming state", (p) => { p.state = { status: "streaming", input: "" }; }],
+    ["state extra key", (p) => { (p.state as Record<string, unknown>).extra = 1; }],
+    ["state missing content", (p) => { delete (p.state as Record<string, unknown>).content; }],
+  ];
+  for (const [label, mutate] of badTool) {
+    expect({ label, d: detail(run(1, (r) => mutate(part(r, 1)))) }).toEqual({ label, d: refusal("tool") });
+  }
+  // 2.5.1 has no step parts; on an earlier step both fall through to their closed tokens.
+  for (const field of ["step-start", "step-finish"]) {
+    expect({ field, d: detail(run(1, (r) => { part(r, 1).type = field; })) }).toEqual({ field, d: refusal(field) });
+  }
+  // Controls: the unchanged text and reasoning validation still refuses malformed parts.
+  const badText: Array<[string, (p: Record<string, unknown>) => void]> = [
+    ["text extra key", (p) => { p.extra = 1; }],
+    ["text missing text", (p) => { delete p.text; }],
+    ["text wrong type", (p) => { p.text = 1; }],
+  ];
+  for (const [label, mutate] of badText) {
+    expect({ label, d: detail(run(1, (r) => mutate(part(r, 0)))) }).toEqual({ label, d: refusal("text") });
+  }
+  const badReasoning: Array<[string, Record<string, unknown>]> = [
+    ["reasoning extra key", { type: "reasoning", text: "r", extra: 1 }],
+    ["reasoning missing text", { type: "reasoning" }],
+    ["reasoning wrong type", { type: "reasoning", text: 1 }],
+  ];
+  for (const [label, value] of badReasoning) {
+    expect({ label, d: detail(run(1, (r) => { (r.content as unknown[])[0] = value; })) }).toEqual({ label, d: refusal("reasoning") });
+  }
+  // Shape (order and cap) is checked before the terminal cause.
+  const failed = (raw: Record<string, unknown>[]) => { const r = clone(raw); r[0] = { ...r[0], outcome: "failed" }; return r; };
+  expect(detail(failed(run(6)))).toEqual({ ok: false, code: "readback_invalid", why: "count", field: "over_cap" });
+  const failedIdle = { ...clone(base[0]), outcome: "failed" };
+  const wrongMiddle = [failedIdle, { id: "msg_" + "8".repeat(26), time: { created: 1 }, type: "other" }, clone(base[1]), clone(base[2])];
+  expect(detail(wrongMiddle)).toEqual({ ok: false, code: "readback_invalid", why: "kinds", field: "user.assistant.idle" });
+  for (const field of ["tool", "step-start", "step-finish", "text", "reasoning", "over_cap", "user.assistant.idle", "assistant.idle.idle", "n2"]) {
+    expect({ field, closed: m.CLASSIFY_FIELDS.has(field) }).toEqual({ field, closed: true });
+  }
 });

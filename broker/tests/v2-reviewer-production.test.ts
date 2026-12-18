@@ -1601,10 +1601,10 @@ async function entryHome(opts: { location: string; omitRoots?: boolean; rootsLoc
 }
 
 /** The pinned HTTP surface: probe, authenticated info, sweep, create, prompt, readback and closure. */
-function entryFetch(opts: { location: string; version: string; failInfo?: boolean }) {
+function entryFetch(opts: { location: string; version: string; failInfo?: boolean; records?: any[] }) {
   const SID = "ses_" + "1".repeat(26);
   const USER_MSG = "msg_25ef09d57001K9ATMLuADc2amR";
-  const records = (clone(WIRE.messagesOk.data) as any[]).map((r) => r.type === "user" ? { ...r, text: MATERIALISED } : r);
+  const records = opts.records ?? (clone(WIRE.messagesOk.data) as any[]).map((r) => r.type === "user" ? { ...r, text: MATERIALISED } : r);
   const calls: string[] = [];
   let session: any, gets = 0, deleted = false;
   const response = (status: number, value?: unknown): any => ({
@@ -1652,16 +1652,17 @@ function entryFetch(opts: { location: string; version: string; failInfo?: boolea
 async function entrySpawn() {
   const core = await coreMod();
   const spawns: any[] = [];
+  const completes: any[] = [];
   const spawn = (spec: any, h: any) => {
     spawns.push(spec);
     const frame = (o: any) => Buffer.from(JSON.stringify({ schema: core.TRANSPORT_SCHEMA, ...o }) + "\n");
     return {
       write: () => { queueMicrotask(() => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }))); },
-      end: () => { setTimeout(() => { h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: `GO:${REVIEW_TEXT}` })); h.close(0, null); }, 0); },
+      end: (data: string) => { completes.push(JSON.parse(data)); setTimeout(() => { h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: `GO:${REVIEW_TEXT}` })); h.close(0, null); }, 0); },
       kill: () => { setTimeout(() => h.close(null, "SIGTERM"), 0); },
     };
   };
-  return { spawn: spawn as any, spawns };
+  return { spawn: spawn as any, spawns, completes };
 }
 
 /** Host-faithful V2 tool.transform editor: get/add/update each wrap `execute` in a NEW function. */
@@ -1681,6 +1682,7 @@ async function driveEntry(opts: {
   home: string; location: string; version: string; failInfo?: boolean;
   assertImpl?: (request: any) => Promise<unknown>;
   getImpl?: (input: { sessionID: string }, allowedRoot: string) => Promise<any>;
+  records?: any[];
 }) {
   const transport = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
   const allowed = realpathSync(mkdtempSync(join(tmpdir(), "q178-entry-root-"))); dirs.push(allowed);
@@ -1703,7 +1705,7 @@ async function driveEntry(opts: {
     },
     event: { subscribe: async function* () { /* no session event ever arrives */ } },
   };
-  const fetch = entryFetch({ location: opts.location, version: opts.version, failInfo: opts.failInfo });
+  const fetch = entryFetch({ location: opts.location, version: opts.version, failInfo: opts.failInfo, records: opts.records });
   const spawn = await entrySpawn();
   const env: Record<string, string | undefined> = {
     OPENCODE_V2_RELAY_HOME: opts.home,
@@ -1916,4 +1918,59 @@ test("S4-3l: a refusal after the prompt sends one output-unavailable completion;
   expect(t.lensReleaseLine("timeout")).toBe("[reviewer-relay] owned lens release outcome=timeout");
   expect(t.lensReleaseLine("reviewer_relay_frame_refused")).toBe("[reviewer-relay] owned lens release outcome=reviewer_relay_frame_refused");
   expect(t.lensReleaseLine("ses_1 /home/u")).toBe("[reviewer-relay] owned lens release outcome=other");
+});
+
+test("S4-3u (real entry): a four-message run completes; a classify refusal reaches the caller with its true code", async () => {
+  const { refusalMessage } = await clientMod();
+  const CANARY = "Q178ENTRY-EARLIER-CANARY";
+  const base = clone(WIRE.messagesOk.data) as any[];
+  /** newest first: idle, last answer, earlier assistant (with the patched finish), user. */
+  const multi = (finish: string) => {
+    const out = [clone(base[0]), clone(base[1])];
+    const earlier = clone(base[1]);
+    earlier.id = "msg_" + "b".repeat(26);
+    earlier.finish = finish;
+    if (finish === "tool-calls") delete earlier.rawFinish;
+    earlier.content = [{ type: "text", text: CANARY }, { type: "tool", id: "t1", name: "bash", state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] }, time: { created: 1 } }];
+    out.push(earlier, clone(base[2]));
+    out[3].text = MATERIALISED;
+    return out;
+  };
+  // Accepted: the owned execute returns the final text; the COMPLETE frame carries output, not the error token.
+  const h1 = await entryHome({});
+  const ok = await driveEntry({ home: h1.home, location: join(h1.tree.root, "location"), version: h1.version, records: multi("tool-calls") });
+  let result: any;
+  try {
+    await ok.before({ tool: "subagent", id: "c-u-ok", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    result = await ok.execute();
+  } finally {
+    await ok.dispose();
+  }
+  expect(result).toEqual(HOST_RESULT);
+  expect(JSON.stringify(result)).not.toContain(CANARY);
+  expect(ok.spawn.completes).toHaveLength(1);
+  expect(ok.spawn.completes[0].error).toBeUndefined();
+  expect(ok.spawn.completes[0].output).toBe(REVIEW_TEXT);
+  // Refusal: an earlier assistant with finish "stop" is a classify refusal. The caller sees the true code, and the
+  // journal names finish/stop; on the base it refused count/n4, so this line is RED until the classifier accepts the run.
+  const h2 = await entryHome({});
+  const bad = await driveEntry({ home: h2.home, location: join(h2.tree.root, "location"), version: h2.version, records: multi("stop") });
+  const lines: string[] = [];
+  const keep = { log: console.log, warn: console.warn, error: console.error, info: console.info };
+  console.log = console.warn = console.error = console.info = ((...a: unknown[]) => { lines.push(a.map(String).join(" ")); }) as never;
+  let err: any;
+  try {
+    await bad.before({ tool: "subagent", id: "c-u-bad", sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    try { await bad.execute(); } catch (e) { err = e; }
+  } finally {
+    Object.assign(console, keep);
+    await bad.dispose();
+  }
+  expect(err.code).toBe("readback_invalid");
+  expect(err.code).not.toBe("reviewer_unavailable");
+  expect(err.message).toContain(refusalMessage("readback_invalid"));
+  expect(lines).toContain("[reviewer-relay] owned classify refused why=finish field=stop");
+  // Named S17 residual: the completion frame still carries the fixed error token, not the true settlement code.
+  expect(bad.spawn.completes).toHaveLength(1);
+  expect(bad.spawn.completes[0].error).toBe("opencode_task_host_output_unavailable");
 });
