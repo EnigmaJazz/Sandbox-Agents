@@ -1014,14 +1014,46 @@ const extraToken = (k: string): string =>
   (ASSISTANT_OPTIONAL as readonly string[]).includes(k) ? `extra.${k}` : `extra.${pick(ASSISTANT_EXTRA, k)}`;
 
 /**
- * Chronological run check: exactly the acknowledged user record with the submitted text, one completed assistant
- * for this agent and model with `finish` "stop" (when present, a short provider `rawFinish` that is not a known conflict, S4-3m; absent is allowed, S4-3r), then one terminal idle. A retry, error, tool, incomplete or unknown part, an extra or
- * missing assistant field, or an unknown record anywhere refuses even when the idle record succeeded. Returns the
- * assistant's text parts joined with no separator; reasoning is never included.
+ * Chronological run check: the acknowledged user record with the submitted text, one to six assistant records, then
+ * one terminal idle (at most READBACK_RUN_MAX messages total). The newest assistant is the completed answer for this
+ * agent and model with `finish` "stop" (when present, a short provider `rawFinish` that is not a known conflict,
+ * S4-3m; absent is allowed, S4-3r); earlier assistants are tool steps with `finish` "tool-calls". A retry, error,
+ * incomplete or unknown part, an extra or missing assistant field, or an unknown record anywhere refuses even when
+ * the idle record succeeded. Returns only the newest assistant's text parts joined with no separator; reasoning and
+ * earlier step content are never included.
  */
 /** Own keys of `o`: every `required` key present, and nothing outside `required` and `optional`. */
 const keysWithin = (o: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean =>
   required.every((k) => Object.prototype.hasOwnProperty.call(o, k)) && Object.keys(o).every((k) => required.includes(k) || optional.includes(k));
+
+/**
+ * Q178 S4-3u fix 1: the strict envelope of a tool part on an earlier tool step. The installed pinned 2.5.1 bundle
+ * defines Session.Message.Assistant as a union of exactly three parts: text, reasoning and tool. A tool part has the
+ * closed keys type/id/name/state/time with executed and native optional, and `state` is tagged by `status`:
+ * completed or error (streaming and running are refused here). Input, metadata, native, error and every content item
+ * stay opaque: only the envelope keys and primitive types are checked, and no value is read into the output.
+ */
+const toolStepEnvelope = (p: Record<string, unknown>): boolean => {
+  if (!plain(p) || !keysWithin(p, ["type", "id", "name", "state", "time"], ["executed", "native"])) return false;
+  if (typeof p.id !== "string" || typeof p.name !== "string") return false;
+  if (p.executed !== undefined && typeof p.executed !== "boolean") return false;
+  if (p.native !== undefined && !plain(p.native)) return false;
+  if (!nums(p.time, ["created"], ["created", "ran", "completed"])) return false;
+  if (!plain(p.state)) return false;
+  const state = p.state;
+  if (state.status === "completed") {
+    return keysWithin(state, ["status", "input", "content"], ["metadata"])
+      && plain(state.input) && Array.isArray(state.content) && state.content.length > 0
+      && (state.metadata === undefined || plain(state.metadata));
+  }
+  if (state.status === "error") {
+    return keysWithin(state, ["status", "input", "error"], ["content", "metadata"])
+      && plain(state.input) && plain(state.error)
+      && (state.content === undefined || (Array.isArray(state.content) && state.content.length > 0))
+      && (state.metadata === undefined || plain(state.metadata));
+  }
+  return false;
+};
 
 export function classifyRun(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string): { ok: true; output: string } | { ok: false; code: SettlementCode } {
   const r = classifyRunDetailed(newestFirst, ctx, userID);
@@ -1048,7 +1080,11 @@ const PART_TYPES = ["text", "reasoning", "tool", "step-start", "step-finish", "f
 const ASSISTANT_EXTRA = ["error", "retry", "attempt", "summary", "parentID", "mode", "path", "system", "providerID", "modelID",
   "structured", "variant"] as const;
 const KIND_NAMES = ["user", "assistant", "idle", "undefined"] as const;
-const COUNTS = ["n0", "n1", "n2", "n4", "n5", "n6", "n7", "n8", "n9", "n_many"] as const;
+const COUNTS = ["n0", "n1", "n2", "n4", "n5", "n6", "n7", "n8", "n9", "over_cap", "n_many"] as const;
+/** S4-3u: total messages = user + at most six assistant records + idle. */
+const READBACK_RUN_MAX = 8;
+/** S4-3u: the only native finish reasons an earlier tool step may declare. */
+const TOOL_STEP_FINISHES = ["tool_calls", "function_call", "tool_use"] as const;
 const KINDS = KIND_NAMES.flatMap((a) => KIND_NAMES.flatMap((b) => KIND_NAMES.map((c) => `${a}.${b}.${c}`)));
 /** Every value `field` can take. The transport journals only members of this set. */
 export const CLASSIFY_FIELDS: ReadonlySet<string> = new Set<string>([
@@ -1060,12 +1096,28 @@ const pick = (table: readonly string[], v: unknown, fallback = "other"): string 
 const errorToken = (v: unknown): string =>
   pick(ERROR_TYPES, v, typeof v === "string" && v.startsWith("provider.") ? "provider.other" : "other");
 
-/** `classifyRun` with the S4-3l reason. The decision is identical: `classifyRun` is this function without `why`. */
+/**
+ * `classifyRun` with the S4-3l reason. The decision is identical: `classifyRun` is this function without `why`.
+ * S4-3u fix 1: shape is checked first (user, assistant steps, idle; then the cap), so a bad order or an over-cap run
+ * refuses before any terminal cause; a well-ordered run still reports its terminal-cause tokens. Every earlier
+ * assistant is validated as a tool step and the output comes only from the newest assistant.
+ */
+// Named residual (S4-3u): the provider-facing completion frame built by S17
+// opencode/plugins/lib/reviewer-relay-core.ts buildCompleteFrame still emits the fixed error
+// "opencode_task_host_output_unavailable" on a refusal, which the provider maps to reviewer_unavailable; carrying the
+// true settlement code to the provider needs an S17 change and is out of scope here.
 export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string):
   { ok: true; output: string } | { ok: false; code: SettlementCode; why: ClassifyWhy; field: string } {
   const no = (why: ClassifyWhy, field = "none", code: SettlementCode = "readback_invalid") => ({ ok: false as const, code, why, field });
   const run = [...newestFirst].reverse();
-  const idle = run[run.length - 1];
+  const first = run[0];
+  const last = run[run.length - 1];
+  const idle = last;
+  // S4-3u fix 1: order and cap precede the terminal cause. Optional chaining keeps short and empty runs safe.
+  if (first?.kind !== "user" || idle?.kind !== "idle" || run.slice(1, -1).some((r) => r.kind !== "assistant")) {
+    return no("kinds", pick(KINDS, `${first?.kind ?? "undefined"}.${run[1]?.kind ?? "undefined"}.${last?.kind ?? "undefined"}`));
+  }
+  if (run.length > READBACK_RUN_MAX) return no("count", "over_cap");
   if (idle?.kind === "idle") {
     if (!nums(idle.raw.time, ["created"], ["created"])) return no("idle_time"); // malformed before any cause
     const rest = Object.fromEntries(Object.entries(idle.raw).filter(([k]) => k !== "id" && k !== "time"));
@@ -1079,50 +1131,59 @@ export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx
       return no("terminal_error", errorToken(err === undefined ? undefined : (err.name ?? err.type)));
     }
   }
-  if (run.length !== 3) return no("count", pick(COUNTS, `n${run.length}`, "n_many"));
-  const [user, assistant] = run;
-  if (user.kind !== "user" || assistant.kind !== "assistant" || idle?.kind !== "idle") return no("kinds", pick(KINDS, `${user.kind}.${assistant.kind}.${idle?.kind}`));
-  if (user.id !== userID || user.text !== ctx.text) return no("user");
-  const a = assistant.raw;
-  if (!plain(a)) return no("assistant_keys");
-  const aExtra = Object.keys(a).filter((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k));
-  // S4-3o: `native` and `snapshot` are allowed in a valid shape only; every other extra key and every missing key except `rawFinish` (S4-3r) refuses.
-  const aBad = aExtra.find((k) => !optionalShape(k, a[k]));
-  if (aBad !== undefined) return no("assistant_keys", extraToken(aBad));
-  // Q178 S4-3r: OpenCode 2.5.1 sets `rawFinish` only when the provider gives a native reason (schema: optional), so
-  // its absence is allowed; when present it is checked below exactly as before.
-  const aMissing = ASSISTANT_KEYS.find((k) => k !== "rawFinish" && !Object.prototype.hasOwnProperty.call(a, k));
-  if (aMissing !== undefined) return no("assistant_keys", `missing.${aMissing}`);
-  if (a.agent !== ctx.agent) return no("agent");
-  if (!sameModel(a.model, ctx.model)) return no("model");
-  // S4-3m: `finish` is OpenCode's normalised enum and decides; `rawFinish` is the provider's native reason (for an
-  // OpenAI-compatible route `native_finish_reason ?? finish_reason`), so a short non-empty string is accepted unless RAW_FINISH_CONFLICT names it.
-  if (a.finish !== "stop") return no("finish", pick(FINISHES, a.finish));
-  if (Object.prototype.hasOwnProperty.call(a, "rawFinish")) {
-    if (typeof a.rawFinish !== "string" || a.rawFinish.length === 0 || a.rawFinish.length > RAW_FINISH_MAX) return no("finish", "raw");
-    // r1: a native reason that names truncation, filtering, a tool step, an error or an abort contradicts "stop".
-    if (RAW_FINISH_CONFLICT.has(a.rawFinish.toLowerCase().replace(/-/g, "_"))) return no("finish", "raw_conflict");
+  if (run.length < 3) return no("count", pick(COUNTS, `n${run.length}`, "n_many"));
+  // The shape check above already proved the first record is the user; the repeated guard only narrows its type.
+  if (first?.kind !== "user" || first.id !== userID || first.text !== ctx.text) return no("user");
+  let output = "";
+  for (let i = 1; i < run.length - 1; i += 1) {
+    const step = i < run.length - 2; // earlier assistant: a tool step, never the answer
+    const a = run[i].raw;
+    if (!plain(a)) return no("assistant_keys");
+    const aExtra = Object.keys(a).filter((k) => !(ASSISTANT_KEYS as readonly string[]).includes(k));
+    // S4-3o: `native` and `snapshot` are allowed in a valid shape only; every other extra key and every missing key except `rawFinish` (S4-3r) refuses.
+    const aBad = aExtra.find((k) => !optionalShape(k, a[k]));
+    if (aBad !== undefined) return no("assistant_keys", extraToken(aBad));
+    // Q178 S4-3r: OpenCode 2.5.1 sets `rawFinish` only when the provider gives a native reason (schema: optional), so
+    // its absence is allowed; when present it is checked below exactly as before.
+    const aMissing = ASSISTANT_KEYS.find((k) => k !== "rawFinish" && !Object.prototype.hasOwnProperty.call(a, k));
+    if (aMissing !== undefined) return no("assistant_keys", `missing.${aMissing}`);
+    if (a.agent !== ctx.agent) return no("agent");
+    if (!sameModel(a.model, ctx.model)) return no("model");
+    // S4-3m: `finish` is OpenCode's normalised enum and decides; `rawFinish` is the provider's native reason (for an
+    // OpenAI-compatible route `native_finish_reason ?? finish_reason`), so a short non-empty string is accepted unless the
+    // closed conflict table (final answer) or the tool-step table (earlier step) names it.
+    if (a.finish !== (step ? "tool-calls" : "stop")) return no("finish", pick(FINISHES, a.finish));
+    if (Object.prototype.hasOwnProperty.call(a, "rawFinish")) {
+      if (typeof a.rawFinish !== "string" || a.rawFinish.length === 0 || a.rawFinish.length > RAW_FINISH_MAX) return no("finish", "raw");
+      const raw = a.rawFinish.toLowerCase().replace(/-/g, "_");
+      if (step ? !(TOOL_STEP_FINISHES as readonly string[]).includes(raw) : RAW_FINISH_CONFLICT.has(raw)) return no("finish", "raw_conflict");
+    }
+    if (typeof a.cost !== "number") return no("cost");
+    if (!plain(a.tokens)) return no("tokens");
+    if (!nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])) return no("time");
+    if (!Array.isArray(a.content)) return no("content");
+    const texts: string[] = [];
+    for (const p of a.content as unknown[]) {
+      if (!plain(p)) return no("part");
+      // The installed pinned 2.5.1 bundle defines exactly three assistant part types: Text { type, text, native? },
+      // Reasoning { type, text, native?, time? } (time { created, completed? }) and Tool { type, id, name, state,
+      // time, executed?, native? }. There are no step parts. `native` is opaque provider data and never read; a
+      // reasoning part carrying `time` must be complete, one without `time` is accepted (the record's time.completed
+      // decides). On an earlier step text is validated but never output, reasoning is skipped and a tool part must
+      // satisfy the closed envelope; on the last assistant only text supplies the output.
+      if (p.type === "text" && keysWithin(p, ["type", "text"], ["native"]) && typeof p.text === "string"
+        && (p.native === undefined || plain(p.native))) { if (!step) texts.push(p.text); }
+      else if (p.type === "reasoning" && keysWithin(p, ["type", "text"], ["native", "time"]) && typeof p.text === "string"
+        && (p.native === undefined || plain(p.native))
+        && (p.time === undefined || nums(p.time, ["created", "completed"], ["created", "completed"]))) continue; // reasoning; never output
+      else if (step && p.type === "tool" && toolStepEnvelope(p)) continue;
+      else return no("part", pick(PART_TYPES, p.type));
+    }
+    if (step) continue; // earlier steps never check output_empty or output_size
+    output = texts.join("");
+    if (output.length === 0) return no("output_empty");
+    if (Buffer.byteLength(output, "utf8") > RESULT_MAX_BYTES) return no("output_size");
   }
-  if (typeof a.cost !== "number") return no("cost");
-  if (!plain(a.tokens)) return no("tokens");
-  if (!nums(a.time, ["created", "completed"], ["created", "firstToken", "streamed", "completed"])) return no("time");
-  if (!Array.isArray(a.content)) return no("content");
-  const texts: string[] = [];
-  for (const p of a.content as unknown[]) {
-    if (!plain(p)) return no("part");
-    // Q178 S4-3s: the 2.5.1 part schemas are Text { type, text, native? } and Reasoning { type, text, native?, time? }
-    // (time { created, completed? }). `native` is opaque provider data and never read. A reasoning part that carries
-    // `time` must be complete; one without `time` is accepted, because the assistant record's own time.completed decides.
-    if (p.type === "text" && keysWithin(p, ["type", "text"], ["native"]) && typeof p.text === "string"
-      && (p.native === undefined || plain(p.native))) texts.push(p.text);
-    else if (p.type === "reasoning" && keysWithin(p, ["type", "text"], ["native", "time"]) && typeof p.text === "string"
-      && (p.native === undefined || plain(p.native))
-      && (p.time === undefined || nums(p.time, ["created", "completed"], ["created", "completed"]))) continue; // reasoning; never output
-    else return no("part", pick(PART_TYPES, p.type));
-  }
-  const output = texts.join("");
-  if (output.length === 0) return no("output_empty");
-  if (Buffer.byteLength(output, "utf8") > RESULT_MAX_BYTES) return no("output_size");
   return { ok: true, output };
 }
 
