@@ -163,7 +163,7 @@ export interface ReviewerIdentity {
 export const REVIEWER_IDENTITIES: readonly ReviewerIdentity[] = [
   { agent: "asi-review-risk", providerID: "opencode-go", model: "minimax-m4", variant: null },
   { agent: "asi-review-resilience", providerID: "opencode-go", model: "glm-5.3", variant: "high" },
-  { agent: "asi-review-readability", providerID: "opencode-go", model: "muse-spark-1.3-contributor", variant: "high" },
+  { agent: "asi-review-readability", providerID: "opencode-go", model: "muse-ember-1.1", variant: "high" },
   { agent: "asi-review-reliability", providerID: "opencode-go", model: "qwen3.7-plus", variant: "high" },
   { agent: "asi-review-refuter", providerID: "opencode-go", model: "grok-4.7", variant: "high" },
   { agent: "asi-review-validator", providerID: "opencode-go", model: "hy4", variant: null },

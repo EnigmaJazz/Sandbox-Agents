@@ -1215,21 +1215,21 @@ describe("C. context hook binds the EVENT agent and effective model against the 
 
   test("C1-2: readability binds at variant high, and empty is refused on both sides", async () => {
     const leaf = await loadLeaf();
-    // The fragment declares readability as opencode-go/muse-spark-1.3-contributor:high, so the event must carry exactly that.
+    // The fragment declares readability as opencode-go/muse-ember-1.1:high, so the event must carry exactly that.
     const session = persisted({ agent: "asi-review-readability" });
-    const ok = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "high" } });
+    const ok = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" } });
     expect((await guardFor(leaf, { session }).context(ok)).system).toEqual([leaf.TRANSPORT_ISOLATION_SYSTEM]);
     // An explicit EMPTY variant on either side is refused, and never treated as the declared high one.
-    const emptyConfig = reviewerConfig({ agent: { ...allAgents(), "asi-review-readability": { model: "opencode-go/muse-spark-1.3-contributor", variant: "" } } });
+    const emptyConfig = reviewerConfig({ agent: { ...allAgents(), "asi-review-readability": { model: "opencode-go/muse-ember-1.1", variant: "" } } });
     await expect(guardFor(leaf, { config: emptyConfig, session }).context(ok)).rejects.toThrow(
       /the reviewer config variant for asi-review-readability is empty/,
     );
-    const emptyEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "" } });
+    const emptyEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "" } });
     await expect(guardFor(leaf, { session }).context(emptyEvent)).rejects.toThrow(/the event reports no readable effective model/);
     // An ABSENT variant is a mismatch against a declared high, not a wildcard, and so is a promoted one.
-    const absentEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor" } });
+    const absentEvent = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-ember-1.1" } });
     await expect(guardFor(leaf, { session }).context(absentEvent)).rejects.toThrow(/the effective model\/variant differs/);
-    const promoted = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-spark-1.3-contributor", variant: "max" } });
+    const promoted = contextEvent({ agent: "asi-review-readability", model: { providerID: "opencode-go", id: "muse-ember-1.1", variant: "max" } });
     await expect(guardFor(leaf, { session }).context(promoted)).rejects.toThrow(/the effective model\/variant differs from the configured identity/);
   });
 

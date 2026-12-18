@@ -86,7 +86,7 @@
       "description": "Relay reviewer (R2 readability lens). Provider-materialized prompt only.",
       "hidden": true,
       "mode": "subagent",
-      "model": "opencode-go/muse-spark-1.3-contributor",
+      "model": "opencode-go/muse-ember-1.1",
       "variant": "high",
       "prompt": "Follow only the provider-materialized review prompt. Do not inspect the live worktree, delegate, or edit anything.",
       "tools": { "*": false, "bash": false, "edit": false, "read": false, "task": false, "write": false },

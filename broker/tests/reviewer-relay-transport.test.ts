@@ -2030,7 +2030,7 @@ function stripJsoncComments(source: string): string {
 const COUNTERPART_MODELS: Record<string, readonly [string, string | undefined]> = {
   "asi-review-risk": ["opencode-go/minimax-m4", undefined],
   "asi-review-resilience": ["opencode-go/glm-5.3", "high"],
-  "asi-review-readability": ["opencode-go/muse-spark-1.3-contributor", "high"],
+  "asi-review-readability": ["opencode-go/muse-ember-1.1", "high"],
   "asi-review-reliability": ["opencode-go/qwen3.7-plus", "high"],
   "asi-review-refuter": ["opencode-go/grok-4.7", "high"],
   "asi-review-validator": ["opencode-go/hy4", undefined],
