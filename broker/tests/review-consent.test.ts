@@ -540,7 +540,7 @@ const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-line
  * Q172: an explicit review base. Every start that must reach the runtime names
  * one; omission is refused before consent, spawn, or lineage.
  */
-const START_BASE = "main";
+const START_BASE = "a".repeat(40);
 
 /** A review-start handler wired to a stub runtime, over two approved projects. */
 function startHarness(
@@ -556,6 +556,16 @@ function startHarness(
   const ctx = {
     config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }, { id: "other", path: other }] }),
     store,
+    // No real git here: resolve the dummy 40-hex base for the Q192 commit check.
+    git: {
+      runnerMode: "planned" as const,
+      spawn: async (argv: string[]) => ({
+        status: 0,
+        stdout: argv.includes("rev-parse") ? `${START_BASE}\n` : "",
+        stderr: "",
+        timedOut: false,
+      }),
+    },
   } as unknown as OpContext;
   store.touch("orch", { agent: "gentle-orchestrator" });
   const calls: Record<string, unknown>[] = [];
@@ -641,9 +651,9 @@ describe("P1e t3: an active record supplies granted at review start", () => {
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeUndefined();
 
     // Positive control on the same fixture: an explicit base still starts and burns once.
-    await h.dispatchRaw({ projectDir: h.repo, chainID: chain.id, baseRef: "origin/main" });
+    await h.dispatchRaw({ projectDir: h.repo, chainID: chain.id, baseRef: START_BASE });
     expect(h.calls).toHaveLength(1);
-    expect(h.calls[0]).toMatchObject({ consent: "granted", baseRef: "origin/main" });
+    expect(h.calls[0]).toMatchObject({ consent: "granted", baseRef: START_BASE });
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
       "RECORDED",
       "RESERVED",
@@ -868,6 +878,8 @@ describe("P1e t3 F1: an in-flight arm keeps its terminal audit across a re-arm",
 
     // A reserves synchronously, then its start is still awaiting the runtime.
     const pendingA = h.dispatch({ projectDir: h.repo, chainID: chainA.id });
+    // The Q192 git check adds one await before the reserve; drain it.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     // Premise, not decoration: A is RESERVED with no terminal event yet.
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
       "RECORDED",
@@ -2034,7 +2046,7 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(
-        req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+        req("reviewStart", "orch", { baseRef: tip, ...payload }),
       ) as Promise<SddRuntimeResult>;
     /** Q172: the same handler with NO default base, so omission can be exercised. */
     const dispatchRaw = (payload: Record<string, unknown>) =>
@@ -2109,8 +2121,8 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeUndefined();
 
     // Positive control on the same fixture: an explicit base consumes it once.
-    await h.dispatchRaw({ projectDir: h.repo, committedOnly: true, baseRef: START_BASE });
-    expect(h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: h.tip, baseRef: START_BASE });
+    await h.dispatchRaw({ projectDir: h.repo, committedOnly: true, baseRef: h.tip });
+    expect(h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: h.tip, baseRef: h.tip });
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
       "RECORDED",
       "RESERVED",
@@ -2223,7 +2235,7 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       },
     } as unknown as SddOpContext;
     const restartedResult = (await buildReviewStartOp(restarted)(
-      req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true, baseRef: START_BASE }),
+      req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true, baseRef: h.tip }),
     )) as { kind?: string };
     expect(restartedResult.kind).toBe("owner_consent_required");
     expect(restartCalls).toHaveLength(0);
@@ -2515,6 +2527,7 @@ describe("Q167: the consented commit must survive the provider START", () => {
     tree: string;
     evidence: string;
     runtimeCalls: Array<{ argv: string[] }>;
+    candidateCalls: Array<Record<string, unknown>>;
   }
 
   /**
@@ -2537,7 +2550,15 @@ describe("Q167: the consented commit must survive the provider START", () => {
     const ctx = {
       config: defaultConfig({ stateDir, projects: [{ id: "repo", path: repo }] }),
       store,
-      git: { spawn: spawnRealGit, runnerMode: "real" as const },
+      git: {
+        runnerMode: "real" as const,
+        spawn: async (argv: string[], opts: Parameters<typeof spawnRealGit>[1]) => {
+          if (argv.at(-1) === `${BASE_COMMIT}^{commit}`) {
+            return { status: 0, stdout: `${BASE_COMMIT}\n`, stderr: "", timedOut: false };
+          }
+          return spawnRealGit(argv, opts);
+        },
+      },
     } as unknown as OpContext;
     store.touch("orch", { agent: "gentle-orchestrator" });
 
@@ -2610,6 +2631,7 @@ describe("Q167: the consented commit must survive the provider START", () => {
       spawn,
     });
     const calls: Record<string, unknown>[] = [];
+    const candidateCalls: Record<string, unknown>[] = [];
     const sddCtx = {
       ...ctx,
       sddRuntime: {
@@ -2618,11 +2640,18 @@ describe("Q167: the consented commit must survive the provider START", () => {
           return runtime.reviewStart(payload);
         },
         reviewStatus: (payload: Record<string, unknown>) => runtime.reviewStatus(payload),
+        // Q167 replay premise: the second START re-negotiates the candidate.
+        // Delegate to the real scripted executor so a missing method cannot be
+        // mistaken for a typed provider-negotiation refusal.
+        reviewStartCandidate: (payload: Record<string, unknown>) => {
+          candidateCalls.push(payload);
+          return runtime.reviewStartCandidate(payload);
+        },
       },
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { baseRef: BASE_COMMIT, ...payload })) as Promise<SddRuntimeResult>;
-    return { h: { repo, stateDir, ctx, sddCtx, calls, tip: commitA, dispatch }, commitB, tree, evidence, runtimeCalls };
+    return { h: { repo, stateDir, ctx, sddCtx, calls, tip: commitA, dispatch }, commitB, tree, evidence, runtimeCalls, candidateCalls };
   }
 
   /** Record the day's consent for the frozen fixture's candidate A. */
@@ -2663,8 +2692,16 @@ describe("Q167: the consented commit must survive the provider START", () => {
     // No second spend and no CONSUMED: the arm stays burned and uncredited. The
     // next invocation has no pre-approval and cannot start; the unresolvable base
     // is a typed Q173 refusal, never an interactive fallback.
+    expect(f.candidateCalls, "first start uses the recorded candidate").toHaveLength(0);
     const replay = await refusalOf(directStart(f.h));
-    expect((replay as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    // With the real reviewStartCandidate mock the replay re-negotiates through
+    // the scripted runtime. Its base tree cannot be established at the broker
+    // root, so the exact typed refusal is this message. A missing-method
+    // TypeError would instead yield the generic "no exact candidate" message.
+    expect((replay as Error).message).toBe(
+      "CONSENT_START_REFUSED: the approved base-commit tree cannot be established",
+    );
+    expect(f.candidateCalls, "the replay re-negotiated the candidate").toHaveLength(1);
     expect(f.h.calls).toHaveLength(1);
     const after = reviewConsentList(f.h.ctx, "repo").records[0]!;
     expect(after.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
@@ -2942,7 +2979,7 @@ describe("S1 per-label consent budget", () => {
     const loser = chainOf(h.ctx, "q108");
     const pendingWin = h.dispatch({ projectDir: h.repo, chainID: winner.id });
     // Premise: slot 2 is RESERVED and its provider call is still in flight.
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(h.calls).toHaveLength(2);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED")).toHaveLength(2);
 
@@ -2971,7 +3008,7 @@ describe("S1 per-label consent budget", () => {
     const b = chainOf(h.ctx, "q108");
     const pendingA = h.dispatch({ projectDir: h.repo, chainID: a.id });
     const pendingB = h.dispatch({ projectDir: h.repo, chainID: b.id });
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(h.calls).toHaveLength(2);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "RESERVED").map((event) => event.slot)).toEqual([1, 2]);
     releaseBoth();
@@ -3131,7 +3168,7 @@ describe("S1 per-label consent budget", () => {
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(
-        req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+        req("reviewStart", "orch", { baseRef: tip, ...payload }),
       ) as Promise<SddRuntimeResult>;
     reviewConsentRecord(ctx, "repo", {
       labels: ["change-a"],

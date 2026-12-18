@@ -800,6 +800,8 @@ async function directGitStdout(ctx: SddOpContext, projectRoot: string, args: rea
 }
 
 const DIRECT_COMMIT_RE = /^[0-9a-f]{40}$/;
+/** Q192: raw, lowercase-only full commit id required of every START base. */
+const START_REF_DETAIL = "the review base ref must be a full 40-hex commit id";
 
 /**
  * Resolve the DIRECT-path candidate from git, at the ONE canonical root that also
@@ -1458,6 +1460,14 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     // reservation (chain or direct), git candidate work, the runtime dispatch, and
     // any lineage write.
     const baseRef = payload.baseRef;
+    // Q192: a base is a commit id, not a ref name, short sha or other object.
+    // The full-40-hex shape check runs BEFORE `assertReviewBaseRef` so revision
+    // magic such as `HEAD~1` gets the typed Q192 refusal instead of the legacy
+    // validator message, on both the approved-root and staged paths. Guard it to
+    // non-empty strings so Q172's omitted/empty/non-string refusal is unchanged.
+    if (typeof baseRef === "string" && baseRef.length > 0 && !DIRECT_COMMIT_RE.test(baseRef)) {
+      throw consentRefusal("CONSENT_START_REFUSED", START_REF_DETAIL);
+    }
     assertReviewBaseRef(baseRef);
     if (payload.trace !== undefined) assertTraceOutsideProject(projectDir, payload.trace);
     // External advisors (A4): an external-lens lineage starts WITHOUT a runtime
@@ -1499,6 +1509,9 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       const stagedBase = await directGitStdout(ctx, binding.projectRoot, [
         "rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`,
       ]);
+      if (stagedBase === null || !DIRECT_COMMIT_RE.test(stagedBase) || stagedBase !== baseRef) {
+        throw consentRefusal("CONSENT_START_REFUSED", START_REF_DETAIL);
+      }
       if (stagedBase !== binding.baseline) {
         throw consentRefusal("CONSENT_START_REFUSED", "the review base ref does not resolve to the staged baseline at the review clone");
       }
@@ -1595,6 +1608,23 @@ export function buildReviewStartOp(ctx: SddOpContext) {
           : { failure: `review start ${started.status === null ? "returned no exit status" : `exited ${started.status}`} without a usable lineage_id` },
       );
       return started;
+    }
+    // Q192 approved-root path: a 40-hex spelling still has to be a COMMIT at
+    // the canonical root, identical to the caller's raw value. A tree, tag or
+    // unknown object is refused before any consent reserve or burn.
+    let canonicalRoot: { projectID: string; projectRoot: string } | undefined;
+    try {
+      canonicalRoot = resolveCanonicalProjectRoot(ctx, projectDir);
+    } catch {
+      canonicalRoot = undefined; // the existing start paths keep their own canonical refusal
+    }
+    if (canonicalRoot !== undefined) {
+      const approvedBase = await directGitStdout(ctx, canonicalRoot.projectRoot, [
+        "rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`,
+      ]);
+      if (approvedBase === null || !DIRECT_COMMIT_RE.test(approvedBase) || approvedBase !== baseRef) {
+        throw consentRefusal("CONSENT_START_REFUSED", START_REF_DETAIL);
+      }
     }
     // Q173 authority selection. The order is fixed: existing authorization ->
     // canonical identity/base checks -> Q162 pre-approval FIRST -> validated

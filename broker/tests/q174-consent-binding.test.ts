@@ -167,9 +167,9 @@ function request(operation: string, payload: Record<string, unknown>): BrokerReq
     agent: "gentle-orchestrator", payload,
   } as BrokerRequestEnvelope;
 }
-function stagedPayload(s: { clonePath: string; chainID: string }): Record<string, unknown> {
+function stagedPayload(s: { clonePath: string; chainID: string; baseline: string }): Record<string, unknown> {
   // B5: a staged START needs a runtime agent; every staged row uses one.
-  return { projectDir: s.clonePath, baseRef: "main", chainID: s.chainID, projection: "staged", committedOnly: true, agent: "opencode" };
+  return { projectDir: s.clonePath, baseRef: s.baseline, chainID: s.chainID, projection: "staged", committedOnly: true, agent: "opencode" };
 }
 const auditFor = (s: { chainID: string; result: string; baseline: string }, attempt: number) => ({
   n: 1, attempt, ref: stageRef(s.chainID, 1, attempt), commit: s.result, baseline: s.baseline,
@@ -216,6 +216,43 @@ async function startStaged(options: StageOptions = {}, lineage = "review-s0b") {
   const started = await buildReviewStartOp(sddCtx)(request("reviewStart", stagedPayload(s)));
   return { s, sddCtx, calls, lineage, started };
 }
+
+test("Q192: an inexact staged review base ref refuses before consent is reserved", async () => {
+  type Staged = Awaited<ReturnType<typeof staged>>;
+  const cases: Array<[string, (s: Staged) => string]> = [
+    ["a short sha", (s) => s.baseline.slice(0, 7)],
+    ["a branch name", () => "main"],
+    ["an uppercase full sha", (s) => s.baseline.toUpperCase()],
+    ["a 40-hex tree id", (s) => gitIn(s.clonePath, ["rev-parse", "--verify", `${s.baseline}^{tree}`]).stdout.trim()],
+    ["a revision suffix", () => "HEAD~1"],
+  ];
+  const refusalMessage = "CONSENT_START_REFUSED: the review base ref must be a full 40-hex commit id";
+  for (const [name, refOf] of cases) {
+    const s = await staged();
+    reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q192" });
+    const calls: StartCall[] = [];
+    const sddCtx = {
+      ...s.ctx,
+      sddRuntime: {
+        reviewStart: async (payload: Record<string, unknown>, opts?: unknown) => {
+          calls.push({ op: "reviewStart", payload, options: opts });
+          return { status: 0, json: { lineage_id: "review-x" } };
+        },
+      },
+    } as unknown as SddOpContext;
+    const storeFile = join(s.stateDir, "review-consent", "repo.json");
+    const before = readFileSync(storeFile, "utf8");
+    const req = request("reviewStart", { ...stagedPayload(s), baseRef: refOf(s) });
+    expect(await refusal(() => buildReviewStartOp(sddCtx)(req)), name).toBe(refusalMessage);
+    expect(calls, name).toHaveLength(0);
+    expect(readFileSync(storeFile, "utf8"), name).toBe(before);
+    expect(consentFile(s).records[0]!.events.map((event) => event.event), name).toEqual(["RECORDED"]);
+    expect(existsSync(join(s.stateDir, "advisor")), name).toBe(false);
+  }
+  // Positive control: the exact baseline still funds one staged start.
+  const control = await startStaged();
+  expect((control.started as { status: number }).status).toBe(0);
+});
 
 test("parseReviewClonePath returns the derived identity of a canonical leaf", () => {
   const f = fixture();
@@ -612,7 +649,7 @@ test("S0.4b an off-baseline baseRef refuses before any reserve or provider call"
       },
     },
   } as unknown as SddOpContext;
-  const req = request("reviewStart", { ...stagedPayload(s), baseRef: "HEAD" });
+  const req = request("reviewStart", { ...stagedPayload(s), baseRef: s.result });
   expect(await refusal(() => buildReviewStartOp(sddCtx)(req))).toBe(
     "CONSENT_START_REFUSED: the review base ref does not resolve to the staged baseline at the review clone",
   );
@@ -654,7 +691,7 @@ test("a REJECTED event written after base negotiation refuses at the synchronous
   const decisionPath = join(s.stateDir, "chains", `${s.chainID}.decisions.json`);
   let wrote = false;
   const spawn: OpContext["git"]["spawn"] = async (argv, opts) => {
-    if (!wrote && opts?.cwd === s.clonePath && argv.includes("main^{commit}")) {
+    if (!wrote && opts?.cwd === s.clonePath && argv.includes(`${s.baseline}^{commit}`)) {
       wrote = true;
       writeFileSync(decisionPath, JSON.stringify({
         events: [{ n: 1, event: "REJECTED", result: s.result, at: new Date().toISOString(), by: { sessionID: "orch", agent: "stage-review" } }],
