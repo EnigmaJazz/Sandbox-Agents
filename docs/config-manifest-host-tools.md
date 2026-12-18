@@ -316,6 +316,17 @@ stored consent, an export baseline, or provider output. Re-entry into START
 `baseRef` too; a continuation that omits it is refused rather than filled in from
 `targetEvidence` or a provider default.
 
+**Q192 — START binds an exact commit id.** `host_review_start` requires `baseRef`
+to be exactly `/^[0-9a-f]{40}$/` (raw value, lowercase only; no trim or case fold)
+on both the approved-root and the staged path, and requires git to resolve that
+value to the same commit. A short sha, branch name, uppercase sha, tree id, tag id
+or unknown object refuses with the typed `ValidationError`
+`CONSENT_START_REFUSED: the review base ref must be a full 40-hex commit id`
+before any review-consent reserve or burn. The Q173 F2 single-use `hostApproval`
+burn stays before request validation; it is approval replay protection, not a
+review-consent consumption. The Q172 missing/empty validation and the STATUS,
+materialize, runtime and argv behavior are unchanged.
+
 Distinction: only START is gated. `host_review_assess`, `host_review_status`
 (selectorless), and the bound status/capture/acknowledgement/recover calls remain
 optional and unchanged — they are not themselves START. For the intended

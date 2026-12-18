@@ -124,7 +124,12 @@ To retry a review after a failed start:
 1. Find the cause of the failure in the broker journal and correct it.
 2. Record the consent again with `sandboxctl consent-record`, with the same
    label, `--commit` or `--branch` as before.
-3. Start the review again.
+3. Start the review again with the full 40-hex commit id as `--base-ref`.
+
+A short sha, branch name, uppercase sha or tree id refuses with
+`CONSENT_START_REFUSED: the review base ref must be a full 40-hex commit id`
+before consent is consumed. Correct the argument and retry; do not record
+consent again for that refusal.
 
 If you do not record the consent again, `host_review_start` asks the owner
 through the host prompt. There is no automatic release of a used consent

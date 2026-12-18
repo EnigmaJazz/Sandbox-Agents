@@ -47,6 +47,8 @@ const LINEAGE = "review-d6d1312c5655c0de";
 const REVISION = `sha256:${"a".repeat(64)}`;
 const ROTATED = `sha256:${"c".repeat(64)}`;
 const TARGET = `sha256:${"b".repeat(64)}`;
+/** Q192: START names a full 40-hex commit id that the setup git seam resolves. */
+const BASE_COMMIT = "a".repeat(40);
 
 const roots: string[] = [];
 afterEach(() => {
@@ -125,7 +127,15 @@ function setup() {
     resources: {},
     budget: {},
     adapter: {},
-    git: { runnerMode: "planned", spawn: async () => ({ status: 0, stdout: "", stderr: "", timedOut: false }) },
+    git: {
+      runnerMode: "planned",
+      spawn: async (argv: string[]) => ({
+        status: 0,
+        stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_COMMIT}\n` : "",
+        stderr: "",
+        timedOut: false,
+      }),
+    },
   } as unknown as SddOpContext;
   /**
    * Q173: a review start dispatches only when Q162 consent funds it or the owner
@@ -147,7 +157,7 @@ function setup() {
   /** An ordinary (internal) start: no external-lens marker, ownership recorded. */
   const startInternal = async () => {
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: "origin/main", chainID: fund() }),
+      req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: BASE_COMMIT, chainID: fund() }),
     );
   };
   /**
@@ -477,7 +487,7 @@ describe("the owner record is written at lineage creation", () => {
   test("a successful start records the envelope session exclusively, mode 0600", async () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main", chainID: fund() }),
+      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
     );
     const path = ownerPath(stateDir);
     expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -489,7 +499,7 @@ describe("the owner record is written at lineage creation", () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     const start = (sessionID: string) =>
       buildReviewStartOp(ctx)(
-        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: "origin/main", chainID: fund() }),
+        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
       );
     await start(OWNER);
     const before = readFileSync(ownerPath(stateDir), "utf8");
@@ -509,7 +519,7 @@ describe("a linked worktree keys capture binding by the base project id", () => 
       req("reviewStart", OWNER, {
         projectDir,
         target: TARGET,
-        baseRef: "origin/main",
+        baseRef: BASE_COMMIT,
         chainID: fund(resolveProjectID(projectDir, ctx.config.projects)),
       }),
     );

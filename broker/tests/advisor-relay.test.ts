@@ -23,8 +23,8 @@ const ADVISOR = "advisor-repo-aaaaaaaaaaaaaaaa";
 const LINEAGE = "review-d6d1312c5655c0de";
 const SUBJECT = `sha256:${"a".repeat(64)}`;
 const TARGET = `sha256:${"b".repeat(64)}`;
-/** Q172: every start names its base explicitly; the harness supplies one. */
-const BASE_REF = "origin/main";
+/** Q192: every start names an exact full 40-hex commit id; the harness resolves it. */
+const BASE_REF = "a".repeat(40);
 const REVISION = `sha256:${"c".repeat(64)}`;
 
 interface Provider {
@@ -109,6 +109,15 @@ function setup() {
         captures.push(payload);
         return payload.preflight ? capturePlan.preflight : capturePlan.capture;
       },
+    },
+    git: {
+      runnerMode: "planned" as const,
+      spawn: async (argv: string[]) => ({
+        status: 0,
+        stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_REF}\n` : "",
+        stderr: "",
+        timedOut: false,
+      }),
     },
   } as unknown as SddOpContext;
   const req = (operation: string, sessionID: string, payload: Record<string, unknown>) =>

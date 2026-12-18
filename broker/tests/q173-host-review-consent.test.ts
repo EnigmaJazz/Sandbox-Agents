@@ -45,7 +45,6 @@ afterAll(() => {
 });
 
 const OK_START: SddRuntimeResult = { status: 0, json: { lineage_id: "review-lineage1" }, stderr: "" };
-const BASE = "main";
 const DIGEST = `sha256:${"c".repeat(64)}`;
 
 interface CandidateEvidence {
@@ -204,7 +203,7 @@ function harness(overrides: RuntimeStub = {}): Harness {
     },
   } as unknown as SddOpContext;
   const dispatchAs = (sessionID: string, payload: Record<string, unknown>) =>
-    buildReviewStartOp(sddCtx)(req("reviewStart", sessionID, { baseRef: BASE, ...payload })) as Promise<
+    buildReviewStartOp(sddCtx)(req("reviewStart", sessionID, { baseRef: tip, ...payload })) as Promise<
       Record<string, unknown>
     >;
   return {
@@ -254,6 +253,40 @@ async function refusalOf(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("expected the review start to be refused");
 }
 
+test("Q192: an inexact review base ref refuses before review consent is reserved", async () => {
+  const cases: Array<[string, (h: Harness) => string]> = [
+    ["a short sha", (h) => h.tip.slice(0, 7)],
+    ["a branch name", () => "main"],
+    ["an uppercase full sha", (h) => h.tip.toUpperCase()],
+    ["a 40-hex tree id", (h) => gitIn(h.repo, ["rev-parse", "--verify", `${h.tip}^{tree}`]).stdout.trim()],
+    ["a revision suffix", () => "HEAD~1"],
+  ];
+  const refusalMessage = "CONSENT_START_REFUSED: the review base ref must be a full 40-hex commit id";
+  for (const [name, refOf] of cases) {
+    const h = harness();
+    recordCommit(h, h.tip);
+    const before = readFileSync(consentFile(h), "utf8");
+    const error = await refusalOf(
+      h.dispatch(startPayload(h, { committedOnly: true, baseRef: refOf(h) })),
+    );
+    expect(error, name).toBeInstanceOf(ValidationError);
+    expect((error as Error).message, name).toBe(refusalMessage);
+    expect(h.calls, name).toHaveLength(0);
+    expect(h.ackCalls, name).toHaveLength(0);
+    expect(readFileSync(consentFile(h), "utf8"), name).toBe(before);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event), name).toEqual([
+      "RECORDED",
+    ]);
+    expect(readLineageOwnerAbsent(h), name).toBe(true);
+  }
+  // Positive control: the exact full commit id still dispatches once.
+  const control = harness();
+  recordCommit(control, control.tip);
+  const started = await control.dispatch(startPayload(control, { committedOnly: true }));
+  expect(started.status).toBe(0);
+  expect(control.calls).toHaveLength(1);
+});
+
 // ---------------------------------------------------------------------------
 // R1 — raw model consent has no authority
 // ---------------------------------------------------------------------------
@@ -267,7 +300,7 @@ test("R1: raw model consent without internal approval returns owner_consent_requ
   expect(result.approvalContext).toMatchObject({
     projectID: "repo",
     projectRoot: h.repo,
-    baseRef: BASE,
+    baseRef: h.tip,
     baseCommit: h.tip,
     candidate: { kind: "commit", sha: h.tip },
     committedOnly: false,
@@ -338,7 +371,7 @@ test("R1 positive control: resubmitting the returned approvalID starts exactly o
     target: "target-1",
     targetEvidence: "provider-issued-token",
     projection: "workspace",
-    baseRef: BASE,
+    baseRef: h.tip,
   });
   expect(h.calls[0]).not.toHaveProperty("hostApproval");
 });
@@ -469,20 +502,25 @@ test("R5: wrong session refuses without spending the owner's approval", async ()
 });
 
 test("R5: changed arguments or a moved candidate make the ID stale", async () => {
-  const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
-    ["target", {}, { target: "target-1" }],
-    ["targetEvidence", {}, { targetEvidence: "provider-issued-token" }],
-    ["projection", {}, { projection: "staged" }],
-    ["untracked scope", {}, { untrackedScope: "exclude", expectedUntrackedInventory: DIGEST }],
-    ["base", {}, { baseRef: "HEAD" }],
-    ["committedOnly", {}, { committedOnly: true }],
+  const cases: Array<[string, Record<string, unknown>, (h: Harness) => Record<string, unknown>]> = [
+    ["target", {}, () => ({ target: "target-1" })],
+    ["targetEvidence", {}, () => ({ targetEvidence: "provider-issued-token" })],
+    ["projection", {}, () => ({ projection: "staged" })],
+    ["untracked scope", {}, () => ({ untrackedScope: "exclude", expectedUntrackedInventory: DIGEST })],
+    ["base", {}, (h) => {
+      writeFileSync(join(h.repo, "src", "base-second.txt"), "second\n");
+      const second = commitAll(h.repo, "second base commit");
+      expect(gitIn(h.repo, ["reset", "--hard", "--quiet", h.tip]).status).toBe(0);
+      return { baseRef: second };
+    }],
+    ["committedOnly", {}, () => ({ committedOnly: true })],
   ];
-  for (const [name, initial, changed] of cases) {
+  for (const [name, initial, changedOf] of cases) {
     const h = harness();
     const pending = await h.dispatch(startPayload(h, initial));
     expect(pending.kind, name).toBe("owner_consent_required");
     const error = await refusalOf(
-      h.dispatch(startPayload(h, { ...changed, hostApproval: { approvalID: pending.approvalID } })),
+      h.dispatch(startPayload(h, { ...changedOf(h), hostApproval: { approvalID: pending.approvalID } })),
     );
     expect((error as Error).message, name).toMatch(/CONSENT_APPROVAL_STALE/);
     expect(h.calls, name).toHaveLength(0);
@@ -936,7 +974,7 @@ test("F1: provider evidence naming another base is refused, never bound to the a
   writeFileSync(join(h.repo, "src", "b.txt"), "second\n");
   const second = commitAll(h.repo, "second");
   expect(second).not.toBe(first);
-  const otherTree = baseTreeOf(h.repo, first);
+  const otherTree = baseTreeOf(h.repo, second);
   h.setReviewStartCandidate(async () => ({
     target: "target-other",
     targetEvidence: `v1:base-diff:workspace:${otherTree}:${"a".repeat(40)}:sha256:${"b".repeat(64)}`,
@@ -998,7 +1036,7 @@ test("Q177: evidence naming another tree, a commit id or a ref is refused with a
   const arms: Array<[string, (h: Harness) => string, RegExp, RegExp]> = [
     ["another 40-hex tree", () => "e".repeat(40), /does not bind the approved base tree/, /names no exact/],
     ["a commit id in the base field", (h) => h.tip, /does not bind the approved base tree/, /names no exact/],
-    ["a ref name in the base field", () => BASE, /names no exact 40-hex base tree/, /does not bind/],
+    ["a ref name in the base field", () => "main", /names no exact 40-hex base tree/, /does not bind/],
   ];
   for (const [name, field, expected, other] of arms) {
     const h = harness();
@@ -1695,7 +1733,7 @@ async function runQ173BRealSide(opts: {
         ARM: opts.arm,
         SIDE: opts.side,
         PROJECT_DIR: h.repo,
-        BASE_REF: BASE,
+        BASE_REF: h.tip,
         INJECT: opts.inject ?? "none",
         ASK: opts.ask ?? "approve",
         BROKER_SOCKET: socketPath,
