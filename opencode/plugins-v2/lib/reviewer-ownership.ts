@@ -1102,10 +1102,11 @@ const errorToken = (v: unknown): string =>
  * refuses before any terminal cause; a well-ordered run still reports its terminal-cause tokens. Every earlier
  * assistant is validated as a tool step and the output comes only from the newest assistant.
  */
-// Named residual (S4-3u): the provider-facing completion frame built by S17
-// opencode/plugins/lib/reviewer-relay-core.ts buildCompleteFrame still emits the fixed error
-// "opencode_task_host_output_unavailable" on a refusal, which the provider maps to reviewer_unavailable; carrying the
-// true settlement code to the provider needs an S17 change and is out of scope here.
+// Named residual (S4-3u): a mapped code such as `reviewer_relay_frame_refused` is returned to the in-process caller
+// only. The provider-facing completion frame built by S17 opencode/plugins/lib/reviewer-relay-core.ts
+// buildCompleteFrame still emits the fixed error "opencode_task_host_output_unavailable" on a refusal; this unit does
+// not send the caller's code to the provider, and that token's exact provider-side interpretation is unverified
+// against the installed gentle-ai 5.3.0. Changing the frame needs an S17 change and is out of scope here.
 export function classifyRunDetailed(newestFirst: readonly ReviewerMessage[], ctx: Pick<InvocationContext, "agent" | "model" | "text">, userID: string):
   { ok: true; output: string } | { ok: false; code: SettlementCode; why: ClassifyWhy; field: string } {
   const no = (why: ClassifyWhy, field = "none", code: SettlementCode = "readback_invalid") => ({ ok: false as const, code, why, field });
