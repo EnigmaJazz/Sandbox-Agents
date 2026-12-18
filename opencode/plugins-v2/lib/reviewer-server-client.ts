@@ -863,6 +863,7 @@ export function recheckAttestation(
 export const Q178_REFUSAL_CODES = Object.freeze([
   "local_reviewer_refused", "permission_denied", "capability", "auth", "reviewer_unavailable",
   "model_failed", "readback_invalid", "deadline", "aborted", "cleanup_blocked",
+  "reviewer_relay_frame_refused",
 ] as const);
 export type Q178RefusalCode = (typeof Q178_REFUSAL_CODES)[number];
 
@@ -896,6 +897,7 @@ const REFUSAL_MESSAGES: Readonly<Record<Q178RefusalCode, string>> = Object.freez
   deadline: "Q178 reviewer: deadline expired.",
   aborted: "Q178 reviewer: aborted.",
   cleanup_blocked: "Q178 reviewer: cleanup not proved; dispatch blocked.",
+  reviewer_relay_frame_refused: "Q178 reviewer: the relay frame was refused.",
 });
 export function refusalMessage(code: Q178RefusalCode): string {
   return REFUSAL_MESSAGES[code];

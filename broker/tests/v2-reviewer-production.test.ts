@@ -728,22 +728,30 @@ async function invApi(opts: { text?: string; faults?: Record<string, (n: number)
 }
 
 /** The Go transport child: sends the prompt frame on the start frame, a result on COMPLETE, then closes. */
-async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string | null }; closeGate?: Promise<unknown>; killGate?: Promise<unknown>; stderr?: string; resultOutput?: (o: string) => string; extraFrame?: boolean; noResult?: boolean; afterResult?: () => void; throwOnSpawn?: boolean; silent?: boolean; promptDelayMs?: number } = {}) {
+async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string | null }; closeGate?: Promise<unknown>; killGate?: Promise<unknown>; stderr?: string; resultOutput?: (o: string) => string; extraFrame?: boolean; noResult?: boolean; afterResult?: () => void; throwOnSpawn?: boolean; silent?: boolean; promptDelayMs?: number; refused?: "before_prompt" | "after_complete"; afterClose?: () => void } = {}) {
   const core = await coreMod();
   const spawns: Array<{ command: string; argv: readonly string[]; cwd: string; env: Record<string, string> }> = [];
   const starts: Array<Record<string, unknown>> = [];
   const completes: Array<Record<string, unknown>> = [];
   const log = { kills: 0, closed: 0 };
   const frame = (o: Record<string, unknown>) => Buffer.from(JSON.stringify({ schema: core.TRANSPORT_SCHEMA, ...o }) + "\n");
+  // A provider `refused` frame names only a bounded reason and cause; the child explains itself on stderr.
+  const refusedFrame = () => frame({ operation: core.TRANSPORT_OPERATIONS.refused, error: "reviewer_declined", cause: "policy" });
   const spawn = (spec: (typeof spawns)[number], h: { stdout: (b: Buffer) => void; stderr: (b: Buffer) => void; error: (c: unknown) => void; close: (c: number | null, s: string | null) => void }) => {
     if (opts.throwOnSpawn) throw new Error("CANARY_SPAWN_THROW /secret/path");
     spawns.push(spec);
     let done = false;
-    const close = (code: number | null, signal: string | null) => { if (done) return; done = true; log.closed += 1; h.close(code, signal); };
+    const close = (code: number | null, signal: string | null) => { if (done) return; done = true; log.closed += 1; h.close(code, signal); opts.afterClose?.(); };
     return {
       write: (data: string) => {
         starts.push(JSON.parse(data));
         if (opts.silent) return; // never sends the prompt frame: only the core deadline ends it
+        if (opts.refused === "before_prompt") {
+          h.stdout(refusedFrame());
+          if (opts.stderr) h.stderr(Buffer.from(opts.stderr));
+          close(0, null);
+          return;
+        }
         const send = () => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }));
         if (opts.promptDelayMs !== undefined) setTimeout(send, opts.promptDelayMs); else queueMicrotask(send);
       },
@@ -751,6 +759,12 @@ async function fakeSpawn(opts: { exit?: { code: number | null; signal?: string |
         const f = JSON.parse(data); completes.push(f);
         setTimeout(async () => {
           if (opts.stderr) h.stderr(Buffer.from(opts.stderr));
+          if (opts.refused === "after_complete") {
+            h.stdout(refusedFrame());
+            if (opts.closeGate) await opts.closeGate;
+            close(0, null);
+            return;
+          }
           if (opts.noResult) { if (opts.closeGate) await opts.closeGate; const e0 = opts.exit ?? { code: 0 }; close(e0.code, e0.signal ?? null); return; }
           h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: (opts.resultOutput ?? ((o: string) => `GO:${o}`))(f.output as string) }));
           if (opts.extraFrame) h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: "again" }));
@@ -864,11 +878,13 @@ test("P6c (B5): a delayed stdout EOF holds the slot until the child closes; cont
 test("P6d (B5): a COMPLETE the relay refuses (extra frame) or an empty admitted result is a refusal; every refusal waits for closure before the slot frees", async () => {
   const x = await invoker({ spawn: await fakeSpawn({ extraFrame: true }) });
   const r = await x.invoker.invoke(x.req());
-  expect(r.ok).toBe(false);
+  expect(r).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: "delivery" });
   expect(x.spawn.log.closed).toBe(1);
   expect(x.slots.live().size).toBe(0);
   const y = await invoker({ spawn: await fakeSpawn({ resultOutput: () => "" }) });
-  expect((await y.invoker.invoke(y.req())).ok).toBe(false);
+  expect(await y.invoker.invoke(y.req())).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: "delivery" });
+  expect(y.spawn.log.closed).toBe(1);
+  expect(y.slots.live().size).toBe(0);
   // Control: a refusal before the child exists (no call id) never spawns.
   const z = await invoker();
   expect((await z.invoker.invoke({ binding: { callerSessionID: "s", agent: AGENT }, prompt: HOST_PROMPT })).ok).toBe(false);
@@ -1649,16 +1665,24 @@ function entryFetch(opts: { location: string; version: string; failInfo?: boolea
 }
 
 /** The Go transport child: prompt frame on the start frame, one result frame, then a clean close. */
-async function entrySpawn() {
+async function entrySpawn(opts: { refused?: "before_prompt" | "after_complete"; stderr?: string } = {}) {
   const core = await coreMod();
   const spawns: any[] = [];
   const completes: any[] = [];
   const spawn = (spec: any, h: any) => {
     spawns.push(spec);
     const frame = (o: any) => Buffer.from(JSON.stringify({ schema: core.TRANSPORT_SCHEMA, ...o }) + "\n");
+    const refusedFrame = () => frame({ operation: core.TRANSPORT_OPERATIONS.refused, error: "reviewer_declined", cause: "policy" });
+    const poison = () => { if (opts.stderr) h.stderr(Buffer.from(opts.stderr)); };
     return {
-      write: () => { queueMicrotask(() => h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }))); },
-      end: (data: string) => { completes.push(JSON.parse(data)); setTimeout(() => { h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: `GO:${REVIEW_TEXT}` })); h.close(0, null); }, 0); },
+      write: () => { queueMicrotask(() => {
+        if (opts.refused === "before_prompt") { h.stdout(refusedFrame()); poison(); h.close(0, null); return; }
+        h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.prompt, nonce: "n1", prompt: MATERIALISED }));
+      }); },
+      end: (data: string) => { completes.push(JSON.parse(data)); setTimeout(() => {
+        if (opts.refused === "after_complete") { h.stdout(refusedFrame()); poison(); h.close(0, null); return; }
+        h.stdout(frame({ operation: core.TRANSPORT_OPERATIONS.result, output: `GO:${REVIEW_TEXT}` })); h.close(0, null);
+      }, 0); },
       kill: () => { setTimeout(() => h.close(null, "SIGTERM"), 0); },
     };
   };
@@ -1683,6 +1707,8 @@ async function driveEntry(opts: {
   assertImpl?: (request: any) => Promise<unknown>;
   getImpl?: (input: { sessionID: string }, allowedRoot: string) => Promise<any>;
   records?: any[];
+  refused?: "before_prompt" | "after_complete";
+  stderr?: string;
 }) {
   const transport = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
   const allowed = realpathSync(mkdtempSync(join(tmpdir(), "q178-entry-root-"))); dirs.push(allowed);
@@ -1706,7 +1732,7 @@ async function driveEntry(opts: {
     event: { subscribe: async function* () { /* no session event ever arrives */ } },
   };
   const fetch = entryFetch({ location: opts.location, version: opts.version, failInfo: opts.failInfo, records: opts.records });
-  const spawn = await entrySpawn();
+  const spawn = await entrySpawn({ refused: opts.refused, stderr: opts.stderr });
   const env: Record<string, string | undefined> = {
     OPENCODE_V2_RELAY_HOME: opts.home,
     OPENCODE_V2_RUNTIME_BIN_DIR: "/usr/bin",
@@ -1796,6 +1822,183 @@ test("S4-3k: a relay core refusal before materialisation reaches onRelayRefused 
   const literal = [...core.matchAll(/new RelayRefusal\("([a-z_]+)"/g)].map((m) => m[1]!);
   expect(literal.length).toBeGreaterThan(15);
   for (const c of literal) expect({ c, line: t.relayRefusedLine(c) }).toEqual({ c, line: `[reviewer-relay] owned relay refused code=${c}` });
+});
+
+test("Q178 S2: the relay cause-to-code table is total, own-property only, and covers every core literal", async () => {
+  const p = await prod();
+  const c = await clientMod();
+  const rows: Array<[string | undefined, string]> = [
+    ["reviewer_relay_root_refused", "permission_denied"],
+    ["reviewer_relay_policy_refused", "permission_denied"],
+    ["reviewer_relay_environment_refused", "capability"],
+    ["reviewer_relay_session_lookup_failed", "reviewer_unavailable"],
+    ["reviewer_relay_frame_refused", "reviewer_relay_frame_refused"],
+    ["reviewer_relay_frame_malformed", "reviewer_relay_frame_refused"],
+    ["reviewer_relay_frame_oversized", "reviewer_relay_frame_refused"],
+    ["reviewer_relay_stderr_oversized", "reviewer_unavailable"],
+    ["reviewer_relay_deadline_expired", "deadline"],
+    ["reviewer_relay_aborted", "aborted"],
+    ["reviewer_relay_disposed", "reviewer_unavailable"],
+    ["reviewer_relay_completion_duplicate", "local_reviewer_refused"],
+    ["reviewer_relay_concurrency_refused", "reviewer_unavailable"],
+    ["reviewer_relay_child_exited", "reviewer_unavailable"],
+    ["reviewer_relay_spawn_failed", "reviewer_unavailable"],
+    ["reviewer_relay_task_refused", "local_reviewer_refused"],
+    ["local_reviewer_refused", "local_reviewer_refused"],
+    ["thrown", "reviewer_unavailable"],
+    [undefined, "reviewer_unavailable"],
+    ["unknown_code", "reviewer_unavailable"],
+    ["toString", "reviewer_unavailable"],
+    ["constructor", "reviewer_unavailable"],
+    ["__proto__", "reviewer_unavailable"],
+  ];
+  for (const [code, expected] of rows) expect({ code, got: p.mapRelayRefusalCode(code) }).toEqual({ code, got: expected });
+  // Only the core code is an input: a provider reason, cause or detail cannot change the mapping.
+  expect(p.mapRelayRefusalCode("reviewer_relay_frame_refused: Error: CANARY /secret/path ses_x (cause: policy)")).toBe("reviewer_unavailable");
+  const codes = new Set<string>(c.Q178_REFUSAL_CODES);
+  for (const [, expected] of rows) expect(codes.has(expected)).toBe(true);
+  const { readFileSync } = await import("fs");
+  const core = readFileSync(new URL("../../opencode/plugins/lib/reviewer-relay-core.ts", import.meta.url), "utf8");
+  const literals = [...core.matchAll(/new RelayRefusal\("([a-z_]+)"/g)].map((m) => m[1]!);
+  expect(literals.length).toBeGreaterThan(15);
+  // Capture the ACTUAL private mapping synchronously: spy on the exact hasOwnProperty call inside
+  // mapRelayRefusalCode, then restore the native method before any await or assertion. Never leave it patched.
+  const nativeHasOwn = Object.prototype.hasOwnProperty;
+  let table: Record<string, string> | undefined;
+  try {
+    Object.prototype.hasOwnProperty = function (this: unknown, key: PropertyKey): boolean {
+      table = this as Record<string, string>;
+      return nativeHasOwn.call(this, key);
+    } as typeof nativeHasOwn;
+    p.mapRelayRefusalCode("reviewer_relay_frame_refused");
+  } finally {
+    Object.prototype.hasOwnProperty = nativeHasOwn;
+  }
+  expect(table).toBeDefined();
+  // Every core literal is an OWN key of the real table, even when its value equals the fallback.
+  for (const literal of literals) {
+    expect({ literal, ownKey: Object.prototype.hasOwnProperty.call(table, literal) }).toEqual({ literal, ownKey: true });
+    const mapped = p.mapRelayRefusalCode(literal);
+    expect({ literal, mapped, inCodes: codes.has(mapped) }).toEqual({ literal, mapped, inCodes: true });
+  }
+});
+
+test("Q178 S3/S4/S5: a provider refused frame returns the frame code on both paths with fixed reasons", async () => {
+  const earlyCodes: string[] = [];
+  const early = await invoker({ spawn: await fakeSpawn({ refused: "before_prompt" }), inv: { onRelayRefused: (code: string) => earlyCodes.push(code) } });
+  expect(await early.invoker.invoke(early.req())).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: "relay" });
+  expect(earlyCodes).toEqual(["reviewer_relay_frame_refused"]);
+  expect(early.api.calls.some((x) => x.startsWith("create:"))).toBe(false); // no reviewer session before the prompt
+  expect(early.spawn.completes).toHaveLength(0);
+  expect(early.slots.live().size).toBe(0);
+
+  const lateCodes: string[] = [];
+  const late = await invoker({ spawn: await fakeSpawn({ refused: "after_complete" }), inv: { onRelayRefused: (code: string) => lateCodes.push(code) } });
+  expect(await late.invoker.invoke(late.req())).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: "delivery" });
+  expect(lateCodes).toEqual(["reviewer_relay_frame_refused"]);
+  expect(late.spawn.completes).toHaveLength(1); // exactly one COMPLETE, no second send
+  expect(late.spawn.log.closed).toBe(1);
+  expect(late.slots.live().size).toBe(0);
+});
+
+test("Q178 S4: failed delivery selects abort, then expiry, then the mapped code; the reason stays delivery", async () => {
+  // Abort wins with the deadline ALREADY EXPIRED at the same moment: afterClose latches both before the selection.
+  const ctl = new AbortController();
+  let lapsedAtClose = false;
+  const aborted = await invoker({
+    spawn: await fakeSpawn({ refused: "after_complete", afterClose: () => { ctl.abort(); lapsedAtClose = true; } }),
+    deadlineMs: 1000,
+    inv: { nowMs: () => lapsedAtClose ? 2000 : 0 },
+  });
+  expect(await aborted.invoker.invoke(aborted.req(1, { signal: ctl.signal }))).toEqual({ ok: false, code: "aborted", reason: "delivery" });
+  expect(aborted.slots.live().size).toBe(0);
+  // Control with the SAME lapsed deadline and no abort: expiry wins. This proves the deadline was expired above.
+  let expired = false;
+  const overdue = await invoker({ spawn: await fakeSpawn({ refused: "after_complete", afterClose: () => { expired = true; } }), deadlineMs: 1000, inv: { nowMs: () => expired ? 2000 : 0 } });
+  expect(await overdue.invoker.invoke(overdue.req())).toEqual({ ok: false, code: "deadline", reason: "delivery" });
+  expect(overdue.slots.live().size).toBe(0);
+  // Without either condition the mapped code wins.
+  const plain = await invoker({ spawn: await fakeSpawn({ refused: "after_complete" }) });
+  expect(await plain.invoker.invoke(plain.req())).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: "delivery" });
+  // Control: a child exit after COMPLETE with no result frame stays reviewer_unavailable, not the frame code.
+  const exit = await invoker({ spawn: await fakeSpawn({ noResult: true }) });
+  expect(await exit.invoker.invoke(exit.req())).toEqual({ ok: false, code: "reviewer_unavailable", reason: "delivery" });
+});
+
+test("Q178 S1/S7: the real entry returns the frame code and fixed message on both refusal paths", async () => {
+  const c = await clientMod();
+  const message = c.refusalMessage("reviewer_relay_frame_refused");
+  expect(message).toBe("Q178 reviewer: the relay frame was refused.");
+  for (const refused of ["before_prompt", "after_complete"] as const) {
+    const h = await entryHome({});
+    const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version, refused });
+    await run.before({ tool: "subagent", id: `c-q178-${refused}`, sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+    let err: any;
+    try { await run.execute(); } catch (e) { err = e; }
+    try {
+      expect(err.code).toBe("reviewer_relay_frame_refused");
+      expect(err.message).toContain(message);
+      expect(run.fetch.calls.some((x) => x.includes("POST /api/session"))).toBe(refused === "after_complete");
+    } finally { await run.dispose(); }
+  }
+});
+
+test("Q178 S5: a poisoned provider refusal line never reaches the caller result or the journal", async () => {
+  const CANARY_LINE = "Error: CANARY /secret/path ses_x";
+  const TOKENS = [CANARY_LINE, "CANARY", "/secret/path", "ses_x", "reviewer_declined"];
+  const c = await clientMod();
+  const fixedMessage = c.refusalMessage("reviewer_relay_frame_refused");
+  // Inspect the ACTUAL object (every own property name and value). No result object is built in this test.
+  const actual = (o: unknown): string => o === null || o === undefined ? String(o)
+    : `${String(o)}|` + Object.getOwnPropertyNames(o).map((k) => `${k}=${String((o as Record<string, unknown>)[k])}`).join("|");
+  const probe = async (refused: "before_prompt" | "after_complete", path: "entry" | "invoker") => {
+    for (const r of refs.splice(0)) await r.dispose(); // the owner is process-wide; each probe needs a fresh attestation
+    const lines: string[] = [];
+    const keep = { log: console.log, error: console.error, warn: console.warn, info: console.info };
+    const grab = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+    console.log = console.error = console.warn = console.info = grab as never;
+    let result: unknown;
+    let thrown: unknown;
+    let journal: string[] = [];
+    let spyWorks = false;
+    try {
+      if (path === "entry") {
+        const h = await entryHome({});
+        const run = await driveEntry({ home: h.home, location: join(h.tree.root, "location"), version: h.version, refused, stderr: CANARY_LINE });
+        try {
+          await run.before({ tool: "subagent", id: `c-q178-canary-${refused}`, sessionID: "ses_caller", input: { agent: AGENT, prompt: HOST_PROMPT } });
+          try { await run.execute(); } catch (e) { thrown = e; }
+          journal = lines.slice(); // the real journal BEFORE the planted control line
+          console.log(CANARY_LINE); // planted while the spy is live: a zero count above is meaningful
+          spyWorks = lines.some((l) => l.includes(CANARY_LINE));
+        } finally { await run.dispose(); }
+      } else {
+        const x = await invoker({ spawn: await fakeSpawn({ refused, stderr: CANARY_LINE }) });
+        result = await x.invoker.invoke(x.req());
+        journal = lines.slice();
+        console.log(CANARY_LINE);
+        spyWorks = lines.some((l) => l.includes(CANARY_LINE));
+      }
+    } finally {
+      Object.assign(console, keep);
+    }
+    expect({ path, refused, spyWorks }).toEqual({ path, refused, spyWorks: true });
+    const seen = journal.join("\n") + "\n" + (path === "entry" ? actual(thrown) : actual(result));
+    for (const token of TOKENS) expect({ path, refused, token, leaked: seen.includes(token) }).toEqual({ path, refused, token, leaked: false });
+    return { result, thrown };
+  };
+  for (const refused of ["before_prompt", "after_complete"] as const) {
+    const entry = await probe(refused, "entry");
+    expect(entry.thrown).toBeDefined();
+    expect((entry.thrown as { code?: unknown }).code).toBe("reviewer_relay_frame_refused");
+    expect((entry.thrown as { message?: unknown }).message).toContain(fixedMessage);
+    const call = await probe(refused, "invoker");
+    expect(call.result).toEqual({ ok: false, code: "reviewer_relay_frame_refused", reason: refused === "before_prompt" ? "relay" : "delivery" });
+  }
+  // Positive control: the core formatter allowlists the code only.
+  const t = await import("../../opencode/plugins-v2/reviewer-relay-transport.ts");
+  expect(t.relayRefusedLine("reviewer_relay_frame_refused")).toBe("[reviewer-relay] owned relay refused code=reviewer_relay_frame_refused");
+  expect(t.relayRefusedLine(CANARY_LINE)).toBe("[reviewer-relay] owned relay refused code=other");
 });
 
 test("S4-3l: a refusal after the prompt sends one output-unavailable completion; success and pre-prompt refusals send none", async () => {

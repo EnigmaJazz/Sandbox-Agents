@@ -248,6 +248,13 @@ test("T5 RED: no canary reaches a refusal message; every code has a fixed messag
   expect(JSON.stringify(outcome)).toContain(CANARY); // detector positive
   const r = c.refusalFor(outcome, "authenticated");
   expect(r).toEqual({ code: "reviewer_unavailable", message: c.refusalMessage("reviewer_unavailable") });
+  // Q178 S1: exactly one closed member is added, with its fixed content-free message.
+  expect([...c.Q178_REFUSAL_CODES]).toEqual([
+    "local_reviewer_refused", "permission_denied", "capability", "auth", "reviewer_unavailable",
+    "model_failed", "readback_invalid", "deadline", "aborted", "cleanup_blocked", "reviewer_relay_frame_refused",
+  ]);
+  expect(c.refusalMessage("reviewer_relay_frame_refused")).toBe("Q178 reviewer: the relay frame was refused.");
+  // The new message takes part in the existing regex and canary checks below.
   for (const code of c.Q178_REFUSAL_CODES) {
     const msg = c.refusalMessage(code);
     expect(msg).toMatch(/^Q178 reviewer: [a-z ;]+\.$/);

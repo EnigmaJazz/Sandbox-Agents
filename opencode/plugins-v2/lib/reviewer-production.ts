@@ -28,6 +28,44 @@ export const LENS_RELEASE_MS = 10_000;
 import { refusalCodeFor, reviewerTree, sessionCursorAnchor } from "./reviewer-server-client.ts";
 import type { Q178RefusalCode, ReviewerClientCause } from "./reviewer-server-client.ts";
 
+/**
+ * Q178 S2: the closed relay-core refusal codes. Only this code is an input to the caller mapping; a provider
+ * reason, cause, detail, refusal text or child stderr is never projected into a caller code.
+ */
+type RelayCoreCode =
+  | "reviewer_relay_root_refused" | "reviewer_relay_policy_refused" | "reviewer_relay_environment_refused"
+  | "reviewer_relay_session_lookup_failed" | "reviewer_relay_frame_refused" | "reviewer_relay_frame_malformed"
+  | "reviewer_relay_frame_oversized" | "reviewer_relay_stderr_oversized" | "reviewer_relay_deadline_expired"
+  | "reviewer_relay_aborted" | "reviewer_relay_disposed" | "reviewer_relay_completion_duplicate"
+  | "reviewer_relay_concurrency_refused" | "reviewer_relay_child_exited" | "reviewer_relay_spawn_failed"
+  | "reviewer_relay_task_refused" | "local_reviewer_refused";
+/** Total over every core literal and the untyped `thrown` case; every other value takes the fallback. */
+const RELAY_REFUSAL_CODE: Readonly<Record<RelayCoreCode | "thrown", Q178RefusalCode>> = Object.freeze({
+  reviewer_relay_root_refused: "permission_denied",
+  reviewer_relay_policy_refused: "permission_denied",
+  reviewer_relay_environment_refused: "capability",
+  reviewer_relay_session_lookup_failed: "reviewer_unavailable",
+  reviewer_relay_frame_refused: "reviewer_relay_frame_refused",
+  reviewer_relay_frame_malformed: "reviewer_relay_frame_refused",
+  reviewer_relay_frame_oversized: "reviewer_relay_frame_refused",
+  reviewer_relay_stderr_oversized: "reviewer_unavailable",
+  reviewer_relay_deadline_expired: "deadline",
+  reviewer_relay_aborted: "aborted",
+  reviewer_relay_disposed: "reviewer_unavailable",
+  reviewer_relay_completion_duplicate: "local_reviewer_refused",
+  reviewer_relay_concurrency_refused: "reviewer_unavailable",
+  reviewer_relay_child_exited: "reviewer_unavailable",
+  reviewer_relay_spawn_failed: "reviewer_unavailable",
+  reviewer_relay_task_refused: "local_reviewer_refused",
+  local_reviewer_refused: "local_reviewer_refused",
+  thrown: "reviewer_unavailable",
+});
+/** Own-property membership only: an inherited key or an unknown string is `reviewer_unavailable`. */
+export function mapRelayRefusalCode(code: string | undefined): Q178RefusalCode {
+  if (code === undefined || !Object.prototype.hasOwnProperty.call(RELAY_REFUSAL_CODE, code)) return "reviewer_unavailable";
+  return RELAY_REFUSAL_CODE[code as RelayCoreCode | "thrown"];
+}
+
 /** The only home source. There is no fallback: the process HOME is an overlay (start-secure-opencode-v2:101-105). */
 export const RELAY_HOME_ENV = "OPENCODE_V2_RELAY_HOME";
 
@@ -428,8 +466,10 @@ export interface InvokerDeps {
   /** Q178 S4-3j: the reviewer step that latched the first cause, with its code and last answer kind. Content free. */
   onInvokeStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
   /**
-   * Q178 S4-3k: the closed relay core code when `startRelay` refuses before materialisation, or `thrown` for an
-   * exception that is not a `RelayRefusal`. Only the code is passed: never the refusal text or child stderr.
+   * Q178 S4-3k/S7: the closed relay core code on BOTH refusal paths — when `startRelay` refuses before
+   * materialisation, and when `live.complete` refuses during delivery after COMPLETE — or `thrown` for an
+   * exception that is not a `RelayRefusal`. Only the code is passed: never the refusal text, provider reason or
+   * cause, frame field, child stderr, candidate, prompt, path, session id or credential. Never changes the decision.
    */
   onRelayRefused?: (code: string) => void;
   /** Q178 S4-3l: the closed reason of a refused `classify` step and its identifier field. Journal only. */
@@ -587,10 +627,11 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         if (late === "deadline") return deny("deadline", "deadline");
         const code = e instanceof RelayRefusal ? e.code : undefined;
         try { deps.onRelayRefused?.(code ?? "thrown"); } catch { /* a hook never changes the decision */ }
-        if (code === "reviewer_relay_root_refused") return deny("root_depth", "permission_denied"); // s4-plan.md:145-146
-        if (code === "reviewer_relay_deadline_expired") return deny("deadline", "deadline");
-        if (code === "reviewer_relay_aborted") return deny("aborted", "aborted");
-        return deny("relay", "reviewer_unavailable");
+        const mapped = mapRelayRefusalCode(code);
+        if (code === "reviewer_relay_root_refused") return deny("root_depth", mapped); // s4-plan.md:145-146
+        if (code === "reviewer_relay_deadline_expired") return deny("deadline", mapped);
+        if (code === "reviewer_relay_aborted") return deny("aborted", mapped);
+        return deny("relay", mapped);
       }
       const live = relay;
       try {
@@ -623,6 +664,8 @@ export function createInvoker(deps: InvokerDeps): Invoker {
       };
       // B5: the Go-admitted value counts only if the send returned it; a throw or a non-string is a failed send.
       const sent: { ok: boolean; output?: string; attempted: boolean } = { ok: false, attempted: false };
+      // Q178 S4: only the closed core code of a `RelayRefusal` is retained from a failed COMPLETE.
+      let deliveryCode: string | undefined;
       // S4-3l: a refusal after the prompt still completes the provider dispatch, with no output, exactly once.
       const releaseLens = async (): Promise<void> => {
         if (sent.attempted) return;
@@ -651,7 +694,11 @@ export function createInvoker(deps: InvokerDeps): Invoker {
             const admittedOutput = await live.complete(output);
             sent.ok = typeof admittedOutput === "string" && admittedOutput.length > 0;
             if (sent.ok) sent.output = admittedOutput;
-          } catch { sent.ok = false; }
+          } catch (e) {
+            sent.ok = false;
+            deliveryCode = e instanceof RelayRefusal ? e.code : undefined;
+            try { deps.onRelayRefused?.(deliveryCode ?? "thrown"); } catch { /* a hook never changes the decision */ }
+          }
           return sent.ok;
         },
         ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
@@ -660,7 +707,13 @@ export function createInvoker(deps: InvokerDeps): Invoker {
         ...(deps.onClassify === undefined ? {} : { onClassify: deps.onClassify }),
       });
       if (outcome.settled.kind !== "complete") { await releaseLens(); return deny("invocation", outcome.settled.code); }
-      if (!outcome.completeSent || !sent.ok || sent.output === undefined) return deny("delivery", "reviewer_unavailable");
+      if (!outcome.completeSent || !sent.ok || sent.output === undefined) {
+        // Q178 S4: abort wins, then expiry, then the mapped relay code. The reason stays `delivery`; a failed
+        // delivery never returns ok, sends a second COMPLETE, or frees the slot before the child closes.
+        if (controller.signal.aborted) return deny("delivery", "aborted");
+        if (deadlineAt - now() <= 0) return deny("delivery", "deadline");
+        return deny("delivery", mapRelayRefusalCode(deliveryCode));
+      }
       // The result counts only after the child exited with status 0 and stdout reached EOF (the `close` event).
       await childClosed;
       // An aborted or expired call is a refusal even if Go sent a result before EOF.
