@@ -24,7 +24,7 @@
     },
     "asi-review-readability": {
       "providerID": "opencode-go",
-      "id": "muse-spark-1.3-contributor",
+      "id": "muse-ember-1.1",
       "variant": "high",
       "promptSha256": "7777777777777777777777777777777777777777777777777777777777777777"
     },
