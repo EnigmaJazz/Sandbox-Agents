@@ -305,14 +305,14 @@ describe("Q195 S5 host_codex_review admission uses only the stored orchestrator"
   });
 
   test("unbound, other identities, pm roles and an unlisted orchestrator name are denied", async () => {
-    const cases: Array<[string | undefined, string[]]> = [
-      [undefined, ["gentle-orchestrator"]],
-      ["worker", ["gentle-orchestrator"]],
-      ["pm-odd", ["gentle-orchestrator"]],
-      ["pm", ["gentle-orchestrator"]],
-      ["gentle-orchestrator", []],
+    const cases: Array<[string | undefined, string[], string]> = [
+      [undefined, ["gentle-orchestrator"], "UNBOUND_SESSION_MUTATION_DENIED"],
+      ["worker", ["gentle-orchestrator"], "codex_review_orchestrator_only"],
+      ["pm-odd", ["gentle-orchestrator"], "codex_review_orchestrator_only"],
+      ["pm", ["gentle-orchestrator"], "codex_review_orchestrator_only"],
+      ["gentle-orchestrator", [], "codex_review_orchestrator_only"],
     ];
-    for (const [agent, readOnlyAgents] of cases) {
+    for (const [agent, readOnlyAgents, reason] of cases) {
       const admission = buildToolAdmissionOp({
         store: { get: () => (agent ? { agent, state: "HOST_READ_ONLY", projectID: "repo" } : undefined) },
         config: { readOnlyAgents },
@@ -320,7 +320,7 @@ describe("Q195 S5 host_codex_review admission uses only the stored orchestrator"
       await expect(admission(request())).resolves.toMatchObject({
         classification: "HOST_APPROVED_MUTATION",
         decision: "deny",
-        reason: "codex_review_orchestrator_only",
+        reason,
       });
     }
   });

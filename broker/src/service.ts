@@ -4063,9 +4063,11 @@ export function buildToolAdmissionOp(ctx: OpContext): OpHandler {
     }
     const record = ctx.store.get(req.sessionID);
     // Q195 S5: host_codex_review is admitted ONLY to the broker-stored
-    // read-only orchestrator. This precedes the generic unbound/decide paths;
-    // an envelope-only claim can never replace the stored identity.
-    if (payload.tool === "host_codex_review") {
+    // read-only orchestrator. This branch is bound-only; an envelope-only claim
+    // can never replace the stored identity. An unbound session falls through to
+    // the generic unbound path so its deny carries an UNBOUND_SESSION_ reason and
+    // the V2 guard never caches it after binding.
+    if (payload.tool === "host_codex_review" && record?.agent) {
       if (!isReadOnlyOrchestratorAgent(record?.agent, ctx.config)) {
         return {
           schema,
