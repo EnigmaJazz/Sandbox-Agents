@@ -1100,7 +1100,11 @@ const errorToken = (v: unknown): string =>
 const SDK_ERROR_NAMES = ["APIError", "ProviderAuthError", "UnknownError", "MessageOutputLengthError", "MessageAbortedError",
   "StructuredOutputError", "ContextOverflowError", "ContentFilterError"] as const;
 /** Every value `ClassifyErrorDetail.name` can take. The transport journals only members of this set. */
-export const CLASSIFY_ERROR_NAMES: ReadonlySet<string> = new Set<string>(["none", "other", "provider.other", ...ERROR_TYPES, ...SDK_ERROR_NAMES]);
+/** Q178: the other closed `provider.*` error names of the installed OpenCode V2 runtime. Journal only; the decision table is unchanged. */
+const JOURNAL_PROVIDER_NAMES = ["provider.go-limit", "provider.free-limit", "provider.go-access", "provider.budget-limit",
+  "provider.model-budget-limit", "provider.quota", "provider.transport", "provider.invalid-output", "provider.unknown",
+  "provider.error", "provider.unsupported-operation", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit"] as const;
+export const CLASSIFY_ERROR_NAMES: ReadonlySet<string> = new Set<string>(["none", "other", "provider.other", ...ERROR_TYPES, ...SDK_ERROR_NAMES, ...JOURNAL_PROVIDER_NAMES]);
 /** Q178: closed tokens from an assistant `error` key: a closed error name and a status `100`-`599` or `none`. */
 export interface ClassifyErrorDetail { name: string; status: string }
 export function classifyErrorDetail(newestFirst: readonly ReviewerMessage[]): ClassifyErrorDetail | undefined {
@@ -1110,7 +1114,7 @@ export function classifyErrorDetail(newestFirst: readonly ReviewerMessage[]): Cl
     const d = plain(e.data) ? e.data : {};
     const code = d.statusCode ?? e.statusCode;
     const n = e.name ?? e.type;
-    return { name: typeof n === "string" && (SDK_ERROR_NAMES as readonly string[]).includes(n) ? n : errorToken(n), status: Number.isInteger(code) && (code as number) >= 100 && (code as number) <= 599 ? String(code) : "none" };
+    return { name: typeof n === "string" && ((SDK_ERROR_NAMES as readonly string[]).includes(n) || (JOURNAL_PROVIDER_NAMES as readonly string[]).includes(n)) ? n : errorToken(n), status: Number.isInteger(code) && (code as number) >= 100 && (code as number) <= 599 ? String(code) : "none" };
   }
   return undefined;
 }
