@@ -26,7 +26,7 @@ import {
   type AdmitReason, type SweepBlockStep, type AttestOutcome, type Attested, type InvocationBinding, type InvokeReason, type Invoker, type OwnerReference,
   type ClassifyWhy, type InvokeAnswer, type InvokeDetail, type InvokeStep, type SettlementCode,
 } from "./lib/reviewer-production.ts";
-import { CLASSIFY_FIELDS } from "./lib/reviewer-ownership.ts";
+import { CLASSIFY_ERROR_NAMES, CLASSIFY_FIELDS } from "./lib/reviewer-ownership.ts";
 import {
   ANCHOR_RELATIVE, AcceptedAttestation, REVIEWER_ORIGIN, createReviewerSessionHttp, makeSeams,
   readAttestation, recheckAttestation, reviewerTree,
@@ -108,6 +108,13 @@ const CLASSIFY_TOKENS: Readonly<Record<ClassifyWhy, true>> = Object.freeze({
 export function classifyRefusedLine(why: unknown, field: unknown): string {
   const f = typeof field === "string" && CLASSIFY_FIELDS.has(field) ? field : "other";
   return `[reviewer-relay] owned classify refused why=${token(CLASSIFY_TOKENS, why)} field=${f}`;
+}
+/** Q178: the provider error name and HTTP status of an `extra.error` refusal. Both are re-checked against closed shapes, else `other` / `none`. */
+export function classifyErrorLine(detail: unknown): string {
+  const d = (typeof detail === "object" && detail !== null ? detail : {}) as { name?: unknown; status?: unknown };
+  const name = typeof d.name === "string" && CLASSIFY_ERROR_NAMES.has(d.name) ? d.name : "other";
+  const status = typeof d.status === "string" && /^[1-5]\d\d$/.test(d.status) ? d.status : "none";
+  return `[reviewer-relay] owned classify error name=${name} status=${status}`;
 }
 /** Q178 S4-3l: the lens release after a post-prompt refusal: `sent`, `timeout`, a relay core code, or `thrown`. */
 export function lensReleaseLine(outcome: unknown): string {
@@ -285,7 +292,10 @@ export function createReviewerRelayTransport(seams: TransportSeams = {}) {
         },
         onInvokeStop: (at, code, answer, detail) => { console.log(invokeStopLine(at, code, answer, detail)); },
         onRelayRefused: (code) => { console.log(relayRefusedLine(code)); },
-        onClassify: (why, field) => { console.log(classifyRefusedLine(why, field)); },
+        onClassify: (why, field, detail) => {
+          console.log(classifyRefusedLine(why, field));
+          if (detail !== undefined) console.log(classifyErrorLine(detail));
+        },
         onLensRelease: (outcome) => { console.log(lensReleaseLine(outcome)); },
         host: {
           // Both seams close over the ONE immutable plugin setup context. The per-call tool execute
