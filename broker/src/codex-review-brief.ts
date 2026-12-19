@@ -79,6 +79,18 @@ export interface CodexReviewBriefResult {
 const roleRefused = (): CodexReviewError =>
   new CodexReviewError("codex_review_role_contract_missing");
 
+const evidenceRefused = (): CodexReviewError =>
+  new CodexReviewError("codex_review_test_evidence_missing");
+
+/**
+ * Narrow read seam for deterministic read-failure tests. Production uses the
+ * node:fs primitive; a test installs a scoped stub and restores it with null.
+ */
+let codexReviewReadSync: typeof readSync = readSync;
+export function setCodexReviewReadSyncForTests(fn: typeof readSync | null): void {
+  codexReviewReadSync = fn ?? readSync;
+}
+
 /** Expand a leading "~/" to the home directory; other paths are used as-is. */
 function expandRolePath(configured: string): string {
   return configured.startsWith("~/")
@@ -111,7 +123,7 @@ export function readRoleContract(configuredPath: string): string {
     const buffer = Buffer.alloc(CODEX_ROLE_CONTRACT_MAX_BYTES + 1);
     let read = 0;
     while (read < buffer.length) {
-      const count = readSync(fd, buffer, read, buffer.length - read, read);
+      const count = codexReviewReadSync(fd, buffer, read, buffer.length - read, read);
       if (count === 0) break;
       read += count;
     }
@@ -121,8 +133,17 @@ export function readRoleContract(configuredPath: string): string {
       throw roleRefused();
     }
     return text;
+  } catch (error) {
+    // A read failure must not escape as a raw Error: the socket mapper would
+    // turn it into `internal` and echo its message and path.
+    if (error instanceof CodexReviewError) throw error;
+    throw roleRefused();
   } finally {
-    closeSync(fd);
+    try {
+      closeSync(fd);
+    } catch {
+      throw roleRefused();
+    }
   }
 }
 
@@ -181,7 +202,7 @@ export function collectTestEvidence(
     }
     try {
       const buffer = Buffer.alloc(512);
-      const count = readSync(fd, buffer, 0, buffer.length, 0);
+      const count = codexReviewReadSync(fd, buffer, 0, buffer.length, 0);
       const match = LOG_HEADER_RE.exec(buffer.subarray(0, count).toString("utf8"));
       if (!match) continue;
       if (match[5] !== projectId || match[6] !== headTree) continue;
@@ -198,8 +219,17 @@ export function collectTestEvidence(
         pass: exitCode === 0 && !timedOut && !truncated,
         mtimeMs: stat.mtimeMs,
       });
+    } catch (error) {
+      // Malformed records are still ignored above; only a thrown read or close
+      // failure becomes a closed S19 code, never a raw Error on the wire.
+      if (error instanceof CodexReviewError) throw error;
+      throw evidenceRefused();
     } finally {
-      closeSync(fd);
+      try {
+        closeSync(fd);
+      } catch {
+        throw evidenceRefused();
+      }
     }
   }
   found.sort(

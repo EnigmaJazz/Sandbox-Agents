@@ -244,7 +244,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
     }
   });
 
-  test("probe failures, absent binary and invalid inputs fail closed", async () => {
+  test("probe failures and invalid inputs fail closed with the Run code", async () => {
     for (const patch of [{ status: 1 }, { timedOut: true }, { outputTruncated: true }, { stderrTruncated: true }, { stdoutLossy: true }]) {
       const { spawn, calls } = scripted([{ ...reply(runShow()), ...patch }]);
       await refuse(verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY), "codex_review_run_refused");
@@ -255,9 +255,6 @@ describe("Q195 U4 S12: verify the existing Run", () => {
     expect(thrown.calls.length).toBe(1);
     const nonjson = scripted([{ stdout: "not json" }]);
     await refuse(verifyOrcaCodexReviewRun(nonjson.spawn, { runId: RUN, projectRoot: ROOT }, BINARY), "codex_review_run_refused");
-    const absent = scripted([]);
-    await refuse(verifyOrcaCodexReviewRun(absent.spawn, { runId: RUN, projectRoot: ROOT }, "/nonexistent/orca"), "codex_review_run_refused");
-    expect(absent.calls.length).toBe(0);
     const badInputs = [
       { runId: "run_xyz", projectRoot: ROOT },
       { runId: RUN, projectRoot: "relative" },
@@ -268,6 +265,15 @@ describe("Q195 U4 S12: verify the existing Run", () => {
       await refuse(verifyOrcaCodexReviewRun(spawn, input, BINARY), "codex_review_run_refused");
       expect(calls.length).toBe(0);
     }
+  });
+
+  test("a missing Orca binary refuses with the launch-failed code before any spawn", async () => {
+    const absent = scripted([]);
+    await refuse(
+      verifyOrcaCodexReviewRun(absent.spawn, { runId: RUN, projectRoot: ROOT }, "/nonexistent/orca"),
+      "codex_review_launch_failed",
+    );
+    expect(absent.calls.length).toBe(0);
   });
 
   test("accepts captured result.runId and the full result.run.id form", async () => {
@@ -402,10 +408,19 @@ describe("Q195 U4 S13: fixed worker-start", () => {
     }
   });
 
-  test("a worker-start timeout refuses with codex_review_timed_out and no retry", async () => {
+  test("a launch timeout message is exactly the code with no invented dispatch ID", async () => {
     const { spawn, calls } = scripted([{ timedOut: true }]);
-    await refuse(startOrcaCodexReview(spawn, START, BINARY), "codex_review_timed_out");
-    expect(calls.length).toBe(1);
+    try {
+      await startOrcaCodexReview(spawn, START, BINARY);
+    } catch (error) {
+      expect(error).toBeInstanceOf(CodexReviewError);
+      expect((error as { code?: unknown }).code).toBe("codex_review_timed_out");
+      expect((error as Error).message).toBe("codex_review_timed_out");
+      expect((error as Error).message).not.toContain(DISPATCH);
+      expect(calls.length).toBe(1);
+      return;
+    }
+    throw new Error("expected codex_review_timed_out");
   });
 
   test("invalid inputs and an absent binary refuse before any spawn", async () => {

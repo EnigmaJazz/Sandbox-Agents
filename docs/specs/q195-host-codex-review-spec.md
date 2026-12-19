@@ -136,7 +136,7 @@ Files, S17-protected: new `broker/src/codex-review.ts`, `broker/src/server.ts`. 
 
 Acceptance: record the check and spawn sequence. For each ordered failure, assert that later checks and launch do not run. The success case launches once; a launch failure makes no second attempt.
 
-**S16. Verdict from one line of raw bound report.** Parse the bound `worker_done` body before any display cap or redaction. Require exactly one verdict line and enforce the first-line format in S9. Accept only `Verdict: PASS` or `Verdict: FLAWS_FOUND`. Reject absent, malformed, duplicate or conflicting verdict lines. Never promote a refusal to `PASS`.
+**S16. Verdict from one line of raw bound report.** (Receipt mode, S17: the broker does not read the verdict. S16 applies to the Tier 2 reader of the Codex `worker_done`; the U4 settlement reader is not wired into the operation.) Parse the bound `worker_done` body before any display cap or redaction. Require exactly one verdict line and enforce the first-line format in S9. Accept only `Verdict: PASS` or `Verdict: FLAWS_FOUND`. Reject absent, malformed, duplicate or conflicting verdict lines. Never promote a refusal to `PASS`.
 
 Acceptance: test both valid verdicts, absent and malformed lines, duplicates including beyond the display cap, and conflicting lines. Seed a wrong-dispatch report and verify it cannot supply a verdict.
 
@@ -151,15 +151,15 @@ Acceptance: test both valid verdicts, absent and malformed lines, duplicates inc
 }
 ```
 
-Codex sends its own `worker_done` to the Run inbox. The broker sends no message and reads no verdict. The Tier 2 that owns the Run reads the verdict and tells the master. `codex_review_timed_out` covers only the launch call; `codex_review_verdict_invalid` is not used by this route and stays reserved. Acceptance: a test proves the receipt shape for a valid launch and proves that the broker makes no inbox read or send.
+The receipt `codex.effort` is the `--effort` value the broker actually sent in worker-start; when no `--effort` flag is sent the receipt effort is `"default"`. Codex sends its own `worker_done` to the Run inbox. The broker sends no message and reads no verdict. The Tier 2 that owns the Run reads the verdict and tells the master. `codex_review_timed_out` covers only the launch call; `codex_review_verdict_invalid` is not used by this route and stays reserved. Acceptance: a test proves the receipt shape for a valid launch and proves that the broker makes no inbox read or send.
 
-Acceptance: check the exact envelope, candidate and report bindings, body cap and redaction, and both verdicts. A deadline returns `codex_review_timed_out` with the dispatch ID. It does not cancel, relaunch or send another message.
+Acceptance: check the exact receipt envelope and its candidate, native review and Codex bindings. A launch deadline returns `codex_review_timed_out` with no retry. It does not cancel, relaunch or send a message.
 
 **S18. Master refusal behavior.** On any refusal, stop and report the code to Tier 2. Do not retry the same candidate. On timeout, Tier 2 can still receive the verdict from the original dispatch.
 
 Acceptance: the workflow handoff states the stop rule for all refusal codes, and documents the single inbox route and late verdict on timeout.
 
-**S19. Closed refusal set.** Project every tool refusal with `CodexReviewError extends Error` and an own `code` property. Do not echo caller values, paths, IDs or record contents in refusal text. Only the timeout and invalid-verdict results carry the broker-observed dispatch ID. Do not return a `CONSENT_*` code.
+**S19. Closed refusal set.** Project every tool refusal with `CodexReviewError extends Error` and an own `code` property. Do not echo caller values, paths, IDs or record contents in refusal text. A refusal carries a dispatch ID only where its row allows it, and only when the broker observed one; no refusal invents an ID. Do not return a `CONSENT_*` code.
 
 | Code | Condition |
 |---|---|
@@ -175,10 +175,10 @@ Acceptance: the workflow handoff states the stop rule for all refusal codes, and
 | `codex_review_role_contract_missing` | Role contract is missing, nonregular, oversized, blank or lacks its marker. |
 | `codex_review_run_refused` | Run probe fails, the Run is not open, or no live dispatch uses this worktree. |
 | `codex_review_launch_failed` | Orca binary is missing, start fails, or receipt is malformed or has an absent or different Run. |
-| `codex_review_timed_out` | Deadline passes before settlement. Carries the dispatch ID. |
-| `codex_review_verdict_invalid` | Settled dispatch lacks exactly one valid verdict in its bound `worker_done`. Carries the dispatch ID. |
+| `codex_review_timed_out` | Launch call deadline passes before settlement. Carries the dispatch ID only when the broker observed one. |
+| `codex_review_verdict_invalid` | Reserved for the settlement/verdict reader; not used by the receipt route. Carries the broker-observed dispatch ID when used. |
 
-Acceptance: compare the closed set and verify `toBrokerError` preserves each exact wire code. Check that diagnostics do not disclose supplied values or raw process output. Check the two dispatch ID exceptions and the absence of consent codes.
+Acceptance: compare the closed set and verify `toBrokerError` preserves each exact wire code. Check that diagnostics do not disclose supplied values or raw process output. Check that a broker-observed dispatch ID appears only where allowed, never an invented one, and that there are no consent codes. In receipt mode `codex_review_timed_out` has no observed ID; `codex_review_verdict_invalid` stays reserved for the unused settlement reader.
 
 ## U6 — Document the contract and verification (~120 authored lines)
 

@@ -920,7 +920,8 @@ export async function verifyOrcaCodexReviewRun(
   const code: CodexReviewCode = "codex_review_run_refused";
   const runId = assertCodeRunId(input.runId, code);
   const projectRoot = assertCodeRoot(input.projectRoot, code, true);
-  if (!existsSync(binary)) refuseCode(code);
+  // S19: a missing binary is a launch failure, not a Run-probe refusal.
+  if (!existsSync(binary)) refuseCode("codex_review_launch_failed");
   const probeOpts = {
     timeoutMs: ORCA_PROBE_TIMEOUT_MS,
     maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,

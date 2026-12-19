@@ -1,8 +1,8 @@
 /**
- * Q195 U1 r1 blocker 1: the LIVE broker dispatch must route `codexReview` to
- * the registered stub. These tests drive BrokerServer's dispatch path, not a
- * direct buildCodexReviewOp call. They assert both the stub's raw own code and
- * the socket-envelope mapping produced by toBrokerError.
+ * Q195 U1 r1 blocker 1: the LIVE broker dispatch must route `codexReview`
+ * through the guarded handler. These tests drive BrokerServer's dispatch path,
+ * not a direct handler call. U5 changed the final case from the retired stub
+ * code to the first real gate refusal for the unregistered `/repo`.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -94,7 +94,9 @@ describe("Q195 U1 r1: codexReview through the broker dispatch boundary", () => {
     expectCode(error, "codex_review_input_invalid");
   });
 
-  test("stored orchestrator with the exact five-key payload gets codex_review_not_implemented and no OS call", async () => {
+  test("stored orchestrator with the five-key payload is refused at the project gate with no OS call", async () => {
+    // U5 wiring: /repo is not registered, so the guarded handler refuses at
+    // the first gate check. No git, STATUS or Orca process is started.
     const { server, internals } = serverFor("valid");
     internals.ctx.store.touch("valid-session", { agent: "gentle-orchestrator", state: "HOST_READ_ONLY" });
     let spawns = 0;
@@ -103,7 +105,7 @@ describe("Q195 U1 r1: codexReview through the broker dispatch boundary", () => {
       throw new Error("unexpected OS call");
     };
     const error = await refusal(server, internals, request("valid-session", validPayload));
-    expectCode(error, "codex_review_not_implemented");
+    expectCode(error, "codex_review_project_refused");
     expect(spawns).toBe(0);
   });
 });
