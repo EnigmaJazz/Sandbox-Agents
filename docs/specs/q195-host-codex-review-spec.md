@@ -101,9 +101,9 @@ Acceptance: include matching summaries and ignore records for another project or
 | `medium` | No flags; Codex default. |
 | `high`, missing or unknown | `--model <codexModel> --effort high` |
 
-`codexModel` is broker config, default `gpt-6.2-sol`. Use a configurable `waitMs`, default 30 minutes. Cap the whole brief at 64 KiB; do not launch with an oversized brief. Pass it as one argv value, not through a shell.
+`codexModel` is broker config, default `gpt-6.2-sol`. Do not add a `waitMs` setting: S17 receipt mode returns at launch and does not wait for the verdict. Cap the whole brief at 64 KiB; do not launch with an oversized brief. Pass it as one argv value, not through a shell.
 
-Acceptance: check each effort row, including absent and unknown risk. Check config defaults, a configured model and wait, and the brief byte limit. No caller or native risk tier can override effort.
+Acceptance: check each effort row, including absent and unknown risk. Check config defaults, a configured model, and the brief byte limit. No caller or native risk tier can override effort.
 
 ## U4 — Bind the Run and validate Orca output (~250 authored lines)
 
