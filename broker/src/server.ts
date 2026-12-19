@@ -61,7 +61,7 @@ import {
   refuseAdvisorSessionOnMain,
   type AdvisorBinding,
 } from "./advisor-socket.ts";
-import { HOST_MUTATION_IDENTITY_OPERATIONS, ValidationError, findProject } from "./validation.ts";
+import { HOST_MUTATION_IDENTITY_OPERATIONS, ValidationError, assertPayloadKeys, findProject } from "./validation.ts";
 import { isRole, normalizeRoleKey } from "./role-policy.ts";
 import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
@@ -69,6 +69,7 @@ import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } fr
 import { cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
+import { buildReviewLineageReleaseOp } from "./lineage-release.ts";
 import { ensureOwnerCredential } from "./owner-auth.ts";
 import { SANDBOX_OPERATIONS } from "./types.ts";
 import {
@@ -307,6 +308,7 @@ const NO_SESSION_TOUCH_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>([
   "reviewConsentRecord",
   "reviewConsentList",
   "reviewConsentRevoke",
+  "reviewLineageRelease",
 ]);
 
 interface SocketLike {
@@ -916,6 +918,16 @@ export class BrokerServer {
     if (req.operation.length > MAX_OPERATION_NAME_LENGTH) {
       return { id: req.id, error: new ValidationError("operation name exceeds 128 characters") };
     }
+    // The live socket path builds its envelope directly instead of going through
+    // validateEnvelope. Check the release shape here too, with one fixed token:
+    // the generic unknown-key diagnostic would echo the supplied field name.
+    if (req.operation === "reviewLineageRelease") {
+      try {
+        assertPayloadKeys("reviewLineageRelease", req.payload);
+      } catch {
+        return { id: req.id, error: new ValidationError("lineage_release_input_invalid") };
+      }
+    }
     return {
       envelope: {
         version: 1,
@@ -1006,6 +1018,8 @@ export class BrokerServer {
         return buildReviewConsentListOp(this.ctx)(req);
       case "reviewConsentRevoke":
         return buildReviewConsentRevokeOp(this.ctx)(req);
+      case "reviewLineageRelease":
+        return buildReviewLineageReleaseOp(this.ctx)(req);
       case "listWorkers":
         return buildListWorkersOp(this.ctx)(req);
       case "hostSystemSummary":

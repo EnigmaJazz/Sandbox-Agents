@@ -12,6 +12,8 @@
  *   sandboxctl stop <session>
  *   sandboxctl inspect-unexported <session>   (read-only report, Q145)
  *   sandboxctl force-release <session>        (owner only: TTY + typed session ID, Q145)
+ *   sandboxctl lineage-release <projectDir> <lineage> <reason...>
+ *                                             (owner only: TTY + typed lineage id, owner release)
  *   sandboxctl consent-record <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>]
  *                                             (owner only, P1e t2 + Q162 + S1; N per label, 1..20)
  *   sandboxctl consent-list <projectDir>      (owner only, P1e t2 + S1)
@@ -54,15 +56,20 @@ async function confirm(prompt: string): Promise<boolean> {
   }
 }
 
-/** Q145: the typed answer must equal the session ID, and both ends must be a real terminal. */
-async function confirmTyped(prompt: string, expected: string): Promise<boolean> {
+/** Q145 / owner release: the typed answer must equal the value, and both ends must be a real terminal. */
+async function confirmTyped(
+  prompt: string,
+  expected: string,
+  label = "session ID",
+  exact = false,
+): Promise<boolean> {
   if (!stdin.isTTY || !stdout.isTTY) {
     throw new Error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
   }
   const rl = createInterface({ input: stdin, output: stdout });
   try {
-    const answer = await rl.question(`${prompt}\nType the session ID to confirm: `);
-    return answer.trim() === expected;
+    const answer = await rl.question(`${prompt}\nType the ${label} to confirm: `);
+    return exact ? answer === expected : answer.trim() === expected;
   } finally {
     rl.close();
   }
@@ -81,6 +88,20 @@ function requireProjectDir(projectDir: string | undefined): string {
     throw new Error(`project directory must be an absolute path: ${String(projectDir)}`);
   }
   return projectDir;
+}
+
+/** Owner release: the lineage token is validated locally; the broker re-checks it. */
+const RELEASE_LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
+
+export function parseReleaseArgs(args: readonly string[]): { projectDir: string; lineage: string; reason: string } {
+  const projectDir = requireProjectDir(args[0]);
+  const lineage = args[1];
+  if (typeof lineage !== "string" || !RELEASE_LINEAGE_RE.test(lineage)) {
+    throw new Error(`lineage-release requires a lineage matching ${String(RELEASE_LINEAGE_RE)}: ${String(lineage)}`);
+  }
+  const reason = args.slice(2).join(" ").trim();
+  if (reason.length === 0) throw new Error("lineage-release requires a reason");
+  return { projectDir, lineage, reason };
 }
 
 /** One owner statement may cover a comma-separated list of named changes; never a wildcard. */
@@ -433,7 +454,7 @@ export function formatConsentList(result: {
  * and payload; the proof never leaves the request and is never printed.
  */
 function ownerProofFor(
-  operation: "reviewConsentRecord" | "reviewConsentList" | "reviewConsentRevoke",
+  operation: "reviewConsentRecord" | "reviewConsentList" | "reviewConsentRevoke" | "reviewLineageRelease",
   projectDir: string,
   labels: string[],
   note: string,
@@ -572,6 +593,12 @@ Commands:
                          and refuses an ambiguous label; --commit/--branch name
                          the exact record (--branch re-resolves its tip).
                          consent-revoke does not accept --max-reviews.
+  lineage-release <projectDir> <lineage> <reason...>
+                          Owner only: release an abandoned review lineage so
+                          another session can start it. TTY only; the owner
+                          types the exact lineage id. Before the typed prompt
+                          the CLI prints, exactly:
+                          Abandon the lineage in gentle-ai first. Release cannot be undone.
   cleanup                Destroy all workers after confirmation
   apply <session>        APPLY: integrate the result after interactive confirmation
 
@@ -605,6 +632,11 @@ Typed --max-reviews refusals:
   // Q145: refuse a non-interactive force-release before any broker contact.
   if (command === "force-release" && (!stdin.isTTY || !stdout.isTTY)) {
     console.error("force-release requires an interactive terminal (stdin and stdout must be a TTY)");
+    process.exit(2);
+  }
+  // Owner release is TTY-only and must refuse before a socket or proof exists.
+  if (command === "lineage-release" && (!stdin.isTTY || !stdout.isTTY)) {
+    console.error("lineage-release requires an interactive terminal (stdin and stdout must be a TTY)");
     process.exit(2);
   }
   // Q162: parse (and refuse) a consent statement BEFORE any broker contact, so
@@ -724,6 +756,26 @@ Typed --max-reviews refusals:
           lossDigest: report.lossDigest,
         });
         console.log(JSON.stringify(result));
+        break;
+      }
+
+      case "lineage-release": {
+        const { projectDir, lineage, reason } = parseReleaseArgs(args);
+        // Printed before confirmTyped's prompt; no flag and no proof is echoed.
+        console.log("Abandon the lineage in gentle-ai first. Release cannot be undone.");
+        const prompt = `Release lineage ${lineage} in ${projectDir} for reason: ${reason}`;
+        // Lineage release requires the exact ID; force-release keeps its trim.
+        if (!(await confirmTyped(prompt, lineage, "lineage ID", true))) {
+          console.log("aborted");
+          break;
+        }
+        const result = await client.request("reviewLineageRelease", "sandboxctl", {
+          projectDir,
+          lineage,
+          reason,
+          ownerProof: ownerProofFor("reviewLineageRelease", projectDir, [lineage], reason),
+        });
+        console.log(JSON.stringify(result, null, 2));
         break;
       }
 
