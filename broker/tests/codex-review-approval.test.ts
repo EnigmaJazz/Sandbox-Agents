@@ -44,6 +44,8 @@ const BASE_TREE = "c".repeat(40);
 const HEAD_TREE = "d".repeat(40);
 const STATUS_V1 = "gentle-ai.review-integration.status/v1";
 const STATUS_V2 = "gentle-ai.review-integration.status/v2";
+const STATUS_V9 = "gentle-ai.review-integration.status/v9";
+const CAPTURED_STATUS_PATH = join(import.meta.dir, "fixtures/q195-status-pre-ack-approved.json");
 
 let tmp: string;
 let stateDir: string;
@@ -106,6 +108,21 @@ function approved(patch: Record<string, unknown> = {}): Record<string, unknown> 
     ...patch,
   };
 }
+interface CapturedStatus {
+  output: {
+    json: {
+      schema: string;
+      authority: { state: string };
+      projection: { base_tree: string; current_candidate_tree: string };
+    };
+  };
+}
+
+/** The real pre-ack envelope; the gitignored u0 source is replaced by a tracked fixture. */
+function capturedStatus(): CapturedStatus {
+  return JSON.parse(readFileSync(CAPTURED_STATUS_PATH, "utf8")) as CapturedStatus;
+}
+
 function lineageDir(project = PROJECT): string {
   return join(stateDir, "advisor", project, "external-lineages");
 }
@@ -209,6 +226,24 @@ describe("Q195 U2 S7 approval", () => {
     expect(call.options.cwd).toBe(projectRoot);
     expect(call.options.timeoutMs).toBe(120000);
     expect((call.options.env as Record<string, string>).NO_COLOR).toBe("1");
+  });
+
+  test("accepts the captured pre-acknowledgement STATUS v9 envelope", async () => {
+    const captured = capturedStatus();
+    expect(captured.output.json.schema).toBe(STATUS_V9);
+    writeOwner(LINEAGE);
+    statusFn = async () => statusResult(captured.output.json);
+    expect(await run({
+      baseTree: captured.output.json.projection.base_tree,
+      headTree: captured.output.json.projection.current_candidate_tree,
+    })).toEqual({ lineage: LINEAGE, authorityState: "approved" });
+    expect(statusCalls.length).toBe(1);
+  });
+
+  test("an unknown STATUS schema such as v10 is refused", async () => {
+    writeOwner(LINEAGE);
+    statusFn = async () => statusResult(approved({ schema: "gentle-ai.review-integration.status/v10" }));
+    await refuse(run(), "codex_review_native_unavailable");
   });
 
   test("staged owned lineage passes at the derived clone path with STATUS there", async () => {
@@ -331,7 +366,7 @@ describe("Q195 U2 S7 approval", () => {
     }
   });
 
-  test("schema must be a string and exactly one of the two known values", async () => {
+  test("schema must be a string and exactly one of the three known values", async () => {
     writeOwner(LINEAGE);
     const bad: unknown[] = [123, {}, [STATUS_V2], "unknown", undefined];
     for (const schema of bad) {

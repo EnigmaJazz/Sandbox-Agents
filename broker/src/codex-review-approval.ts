@@ -55,6 +55,7 @@ const STATUS_TIMEOUT_MS = 120_000;
 const STATUS_SCHEMAS = new Set([
   "gentle-ai.review-integration.status/v1",
   "gentle-ai.review-integration.status/v2",
+  "gentle-ai.review-integration.status/v9",
 ]);
 const CLONE_KEYS = [
   "root", "path", "projectID", "chainID", "n", "attempt", "ref", "result",

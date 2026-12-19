@@ -1,0 +1,129 @@
+{
+  "tool": "host_review_status",
+  "input": {
+    "agent": "opencode",
+    "baseRef": "8a31f23982c4d3a471f82023af9b647721c38c6d",
+    "committedOnly": true,
+    "lineage": "review-a3721782bcf5410d",
+    "repositoryContext": "rctx2_ca0e850bd0abbe306972ecfa2ad3029d10c049d361363496f6d7c6e1fdbc9192"
+  },
+  "output": {
+    "status": 0,
+    "json": {
+      "schema": "gentle-ai.review-integration.status/v9",
+      "contract": "gentle-ai.review-integration/v2",
+      "operation": "review.status",
+      "applicability": "current_target",
+      "authority": {
+        "version": "compact-v2",
+        "lineage_id": "review-a3721782bcf5410d",
+        "state": "approved",
+        "generation": 1,
+        "revision": "sha256:5680a5946bfde9e6139cff46e072ec411b1b4e935c279d8eb6b652124ec5927c"
+      },
+      "action": "execute",
+      "replayability": "manual_action_required",
+      "frozen": {
+        "tier": "medium",
+        "original_changed_lines": 204,
+        "correction_budget": 102
+      },
+      "target_identity": "sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086",
+      "projection": {
+        "schema": "gentle-ai.review-integration.projection/v1",
+        "kind": "base-diff",
+        "projection": "workspace",
+        "base_tree": "8a31f23982c4d3a471f82023af9b647721c38c6d",
+        "initial_review_tree": "23e680c7eb033b6383ed0e7d96306856f0cfdbd9",
+        "current_candidate_tree": "23e680c7eb033b6383ed0e7d96306856f0cfdbd9",
+        "paths_digest": "sha256:4442046dddfc8c514e7a77ffcd2811dd5bf5ea1509fc3cee971e6e225bb9b82a",
+        "paths": [
+          "global-config/plugins/astra-sol-upgrade.ts",
+          "tests/test_astra_v2_only.py"
+        ],
+        "intended_untracked": [],
+        "intended_untracked_proof": "sha256:b97229718d4c7fe50a8892eb474ae5aa6491697bccb400e3e31dbaca4894d2f3",
+        "initial_snapshot_identity": "sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086",
+        "current_snapshot_identity": "sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086"
+      },
+      "repair": {
+        "schema": "gentle-ai.review-authority-repair-assessment/v1",
+        "status": "unsupported",
+        "counts": {
+          "lineages": 0,
+          "compact_lineages": 0,
+          "legacy_lineages": 0,
+          "events": 0,
+          "bytes": 0,
+          "eligible_candidates": 0,
+          "unsupported_lineages": 0,
+          "conflicts": 0
+        },
+        "supported_operations": [
+          "review/complete-fix",
+          "review/validate-fix"
+        ],
+        "authorization_schema": "gentle-ai.review-repair-authorization/v1"
+      },
+      "candidates": [],
+      "forecast": {
+        "horizon": "partial",
+        "steps": [
+          {
+            "step": 1,
+            "kind": "execute",
+            "reason_code": "approved_acknowledgement_required",
+            "description": "approved acknowledgement required"
+          }
+        ]
+      },
+      "next_transition": {
+        "kind": "execute",
+        "reason_code": "approved_acknowledgement_required",
+        "execute": {
+          "operation": "review.acknowledge-approved",
+          "command": "gentle-ai review acknowledge-approved --cwd=<redacted-repo-path> --lineage=review-a3721782bcf5410d --target=sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086 --expected-revision=sha256:5680a5946bfde9e6139cff46e072ec411b1b4e935c279d8eb6b652124ec5927c --token=0043e7476586f54f440c1eb71a19423b66cbc4821d13592d1331fa0407e0fa9b",
+          "arguments": [
+            {
+              "name": "cwd",
+              "value": "<redacted-repo-path>",
+              "token": "--cwd=<redacted-repo-path>"
+            },
+            {
+              "name": "lineage",
+              "value": "review-a3721782bcf5410d",
+              "token": "--lineage=review-a3721782bcf5410d"
+            },
+            {
+              "name": "target",
+              "value": "sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086",
+              "token": "--target=sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086"
+            },
+            {
+              "name": "expected-revision",
+              "value": "sha256:5680a5946bfde9e6139cff46e072ec411b1b4e935c279d8eb6b652124ec5927c",
+              "token": "--expected-revision=sha256:5680a5946bfde9e6139cff46e072ec411b1b4e935c279d8eb6b652124ec5927c"
+            },
+            {
+              "name": "token",
+              "value": "0043e7476586f54f440c1eb71a19423b66cbc4821d13592d1331fa0407e0fa9b",
+              "token": "--token=0043e7476586f54f440c1eb71a19423b66cbc4821d13592d1331fa0407e0fa9b"
+            }
+          ],
+          "preconditions": [
+            {
+              "name": "state",
+              "value": "approved"
+            }
+          ],
+          "binding": {
+            "lineage_id": "review-a3721782bcf5410d",
+            "revision": "sha256:5680a5946bfde9e6139cff46e072ec411b1b4e935c279d8eb6b652124ec5927c",
+            "target_identity": "sha256:f5bbec67f39b1a9fd1e7136dd7cee63dab0049fe0aa12760d07f0f7335838086"
+          }
+        }
+      }
+    },
+    "stderr": ""
+  }
+}

@@ -18,7 +18,17 @@
  * §30: argv vectors only. No shell string is ever built here.
  */
 import { existsSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { StateError } from "./state.ts";
+import type { SpawnFn, SpawnResult } from "./msb.ts";
+import {
+  CodexReviewError,
+  ORCA_DISPATCH_ID_RE,
+  ORCA_OUTCOMES,
+  ORCA_TASK_ID_RE,
+  type OrcaOutcome,
+} from "./validation.ts";
 import {
   assertOrcaBody,
   assertOrcaDispatchId,
@@ -650,4 +660,573 @@ export function parseOrcaAskResult(stdout: string): OrcaAskReceipt {
     throw new OrcaAskResultRefusal("answered receipt without answerMessageId");
   }
   return { messageId, timedOut, answer, outcome: "answered" };
+}
+
+// ---------------------------------------------------------------------------
+// Q195 U4 (S12/S13/S14/S19): Run-bound Codex review helpers.
+//
+// Everything below is additive. The report bridge above is unchanged. Every
+// refusal is a CodexReviewError whose message is the fixed code alone, except
+// `codex_review_verdict_invalid`, which also carries the broker-observed
+// dispatch id. No raw stdout, stderr, path or record content is ever echoed.
+// ---------------------------------------------------------------------------
+
+/** `run_` plus exactly 12 lowercase hex characters (U0 capture). */
+export const ORCA_RUN_ID_RE = /^run_[0-9a-f]{12}$/;
+
+export const ORCA_CODEX_START_TIMEOUT_MS = 120_000;
+export const ORCA_CODEX_START_MAX_OUTPUT_BYTES = 64 * 1024;
+
+const CODEX_WORKSPACE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODEX_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/;
+const CODEX_HEAD_RE = /^[0-9a-f]{40}$/;
+const CODEX_BRIEF_MAX_BYTES = 65_536;
+const CODEX_CURSOR_MAX_BYTES = 4096;
+const CODEX_CURSOR_RE = /^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]+$/;
+
+export const ORCA_CODEX_WORKER_LIST_MAX_PAGES = 20;
+
+type CodexReviewCode =
+  | "codex_review_run_refused"
+  | "codex_review_launch_failed"
+  | "codex_review_verdict_invalid"
+  | "codex_review_timed_out";
+
+function refuseCode(code: CodexReviewCode, dispatchId?: string): never {
+  const error = new CodexReviewError(code);
+  if (code === "codex_review_verdict_invalid" && dispatchId !== undefined) {
+    error.message = `${code}: ${dispatchId}`;
+  }
+  throw error;
+}
+
+function assertCodeRunId(
+  value: unknown,
+  code: CodexReviewCode = "codex_review_launch_failed",
+): string {
+  if (typeof value !== "string" || !ORCA_RUN_ID_RE.test(value)) refuseCode(code);
+  return value;
+}
+
+function assertCodeRoot(
+  value: unknown,
+  code: CodexReviewCode = "codex_review_launch_failed",
+  canonical = false,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    !isAbsolute(value) ||
+    value.includes("\u0000")
+  ) {
+    refuseCode(code);
+  }
+  if (!canonical) return value;
+  try {
+    return realpathSync(value);
+  } catch {
+    refuseCode(code);
+  }
+}
+
+function assertCodeHead(value: unknown, code: CodexReviewCode): string {
+  if (typeof value !== "string" || !CODEX_HEAD_RE.test(value)) refuseCode(code);
+  return value;
+}
+
+function assertCodeBrief(value: unknown, code: CodexReviewCode): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.includes("\u0000") ||
+    Buffer.byteLength(value, "utf8") > CODEX_BRIEF_MAX_BYTES
+  ) {
+    refuseCode(code);
+  }
+  return value;
+}
+
+function assertCodeEffortFlags(value: unknown, code: CodexReviewCode): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length === 0) {
+    if (!Array.isArray(value)) refuseCode(code);
+    return [];
+  }
+  if (value.length !== 4 || value[0] !== "--model" || value[2] !== "--effort") refuseCode(code);
+  const model = value[1];
+  const effort = value[3];
+  if (typeof model !== "string" || !CODEX_MODEL_RE.test(model)) refuseCode(code);
+  if (effort !== "low" && effort !== "high") refuseCode(code);
+  return ["--model", model, "--effort", effort];
+}
+
+/** Every spawn integrity flag must be clean before stdout can be evidence. */
+function codeStdout(
+  result: SpawnResult,
+  code: CodexReviewCode,
+  dispatchId?: string,
+): string {
+  if (
+    result.status !== 0 ||
+    result.timedOut ||
+    result.outputTruncated === true ||
+    result.stderrTruncated === true ||
+    result.stdoutLossy === true
+  ) {
+    refuseCode(code, dispatchId);
+  }
+  return result.stdout;
+}
+
+// -- S12: read-only Run and worktree probes ----------------------------------
+
+export function buildOrcaCodexReviewRunShowArgv(binary: string, runId: string): string[] {
+  return [binary, "orchestration", "run-show", "--id", runId, "--json"];
+}
+
+export function buildOrcaCodexReviewWorkerListArgv(
+  binary: string,
+  runId: string,
+  cursor?: string,
+): string[] {
+  return [
+    binary,
+    "orchestration",
+    "worker-list",
+    "--run",
+    runId,
+    ...(cursor === undefined ? [] : ["--cursor", cursor]),
+    "--json",
+  ];
+}
+
+export function parseOrcaCodexReviewRunShow(stdout: string, runId: string): { runId: string } {
+  const code: CodexReviewCode = "codex_review_run_refused";
+  let reply: unknown = undefined;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    refuseCode(code);
+  }
+  if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result)) refuseCode(code);
+  if (!ORCA_RUN_ID_RE.test(runId)) refuseCode(code);
+  const result = reply.result;
+  let found: string | undefined = undefined;
+  if (Object.hasOwn(result, "runId")) {
+    const id = result.runId;
+    if (typeof id !== "string" || !ORCA_RUN_ID_RE.test(id) || id !== runId) refuseCode(code);
+    found = id;
+  }
+  if (Object.hasOwn(result, "run")) {
+    const run = result.run;
+    if (!isRecord(run)) refuseCode(code);
+    const id = run.id;
+    if (typeof id !== "string" || !ORCA_RUN_ID_RE.test(id) || id !== runId) refuseCode(code);
+    if (found !== undefined && found !== id) refuseCode(code);
+    found = id;
+  }
+  if (found === undefined) refuseCode(code);
+  return { runId };
+}
+
+function parseCodexWorkspacePath(value: unknown, code: CodexReviewCode): string {
+  if (typeof value !== "string") refuseCode(code);
+  const marker = value.indexOf("::");
+  if (marker < 0) refuseCode(code);
+  const uuid = value.slice(0, marker);
+  const path = value.slice(marker + 2);
+  if (!CODEX_WORKSPACE_UUID_RE.test(uuid) || !isAbsolute(path) || path.includes("\u0000")) {
+    refuseCode(code);
+  }
+  return path;
+}
+
+export interface OrcaCodexReviewLiveDispatch {
+  dispatchId: string;
+  taskId: string;
+}
+
+export interface OrcaCodexReviewWorkerListPage {
+  dispatch?: OrcaCodexReviewLiveDispatch;
+  nextCursor?: string;
+}
+
+/**
+ * Every worker entry must keep the captured shape and stay inside this Run.
+ * One live entry must use this worktree. The cursor is validated before the
+ * page is returned so no later page is driven by a malformed value.
+ */
+export function parseOrcaCodexReviewWorkerList(
+  stdout: string,
+  projectRoot: string,
+  runId: string,
+): OrcaCodexReviewWorkerListPage {
+  const code: CodexReviewCode = "codex_review_run_refused";
+  let reply: unknown = undefined;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    refuseCode(code);
+  }
+  if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result)) refuseCode(code);
+  const scope = reply.result.scope;
+  if (!isRecord(scope) || scope.run !== runId) refuseCode(code);
+  const workers = reply.result.workers;
+  if (!Array.isArray(workers)) refuseCode(code);
+  let dispatch: OrcaCodexReviewLiveDispatch | undefined = undefined;
+  for (const worker of workers) {
+    if (!isRecord(worker)) refuseCode(code);
+    for (const field of ["dispatchId", "taskId", "state", "liveness", "workspace"]) {
+      if (typeof worker[field] !== "string") refuseCode(code);
+    }
+    const dispatchId = worker.dispatchId as string;
+    const taskId = worker.taskId as string;
+    if (!ORCA_DISPATCH_ID_RE.test(dispatchId) || !ORCA_TASK_ID_RE.test(taskId)) {
+      refuseCode(code);
+    }
+    for (const field of ["runId", "run_id"]) {
+      if (Object.hasOwn(worker, field)) {
+        const named = worker[field];
+        if (typeof named !== "string" || named !== runId) refuseCode(code);
+      }
+    }
+    const path = parseCodexWorkspacePath(worker.workspace, code);
+    if (worker.liveness === "live" && path === projectRoot && dispatch === undefined) {
+      dispatch = { dispatchId: worker.dispatchId as string, taskId: worker.taskId as string };
+    }
+  }
+  const rawCursor = reply.result.nextCursor;
+  let nextCursor: string | undefined = undefined;
+  if (rawCursor !== undefined) {
+    if (
+      typeof rawCursor !== "string" ||
+      rawCursor.length === 0 ||
+      Buffer.byteLength(rawCursor, "utf8") > CODEX_CURSOR_MAX_BYTES ||
+      !CODEX_CURSOR_RE.test(rawCursor)
+    ) {
+      refuseCode(code);
+    }
+    nextCursor = rawCursor;
+  }
+  return { dispatch, nextCursor };
+}
+
+export async function verifyOrcaCodexReviewRun(
+  spawn: SpawnFn,
+  input: { runId: unknown; projectRoot: unknown },
+  binary: string = ORCA_BINARY,
+): Promise<{ runId: string }> {
+  const code: CodexReviewCode = "codex_review_run_refused";
+  const runId = assertCodeRunId(input.runId, code);
+  const projectRoot = assertCodeRoot(input.projectRoot, code, true);
+  if (!existsSync(binary)) refuseCode(code);
+  const probeOpts = {
+    timeoutMs: ORCA_PROBE_TIMEOUT_MS,
+    maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,
+  };
+  let show!: SpawnResult;
+  try {
+    show = await spawn(buildOrcaCodexReviewRunShowArgv(binary, runId), probeOpts);
+  } catch {
+    refuseCode(code);
+  }
+  parseOrcaCodexReviewRunShow(codeStdout(show, code), runId);
+  let cursor: string | undefined = undefined;
+  for (let page = 0; page < ORCA_CODEX_WORKER_LIST_MAX_PAGES; page++) {
+    let list!: SpawnResult;
+    try {
+      list = await spawn(buildOrcaCodexReviewWorkerListArgv(binary, runId, cursor), probeOpts);
+    } catch {
+      refuseCode(code);
+    }
+    const parsed = parseOrcaCodexReviewWorkerList(codeStdout(list, code), projectRoot, runId);
+    if (parsed.dispatch !== undefined) return { runId };
+    if (parsed.nextCursor === undefined) refuseCode(code);
+    cursor = parsed.nextCursor;
+  }
+  refuseCode(code);
+}
+
+// -- S13: one fixed worker-start, one strict receipt -------------------------
+
+export interface OrcaCodexReviewStartInput {
+  runId: unknown;
+  projectRoot: unknown;
+  headCommit: unknown;
+  brief: unknown;
+  effortFlags?: unknown;
+}
+
+export interface OrcaCodexReviewReceipt {
+  dispatchId: string;
+  taskId: string;
+  runId: string;
+}
+
+export function buildOrcaCodexReviewStartArgv(
+  binary: string,
+  input: OrcaCodexReviewStartInput,
+): string[] {
+  const code: CodexReviewCode = "codex_review_launch_failed";
+  const runId = assertCodeRunId(input.runId, code);
+  const projectRoot = assertCodeRoot(input.projectRoot, code);
+  const headCommit = assertCodeHead(input.headCommit, code);
+  const brief = assertCodeBrief(input.brief, code);
+  const effortFlags = assertCodeEffortFlags(input.effortFlags, code);
+  return [
+    binary,
+    "orchestration",
+    "worker-start",
+    "--worktree",
+    `path:${projectRoot}`,
+    "--agent",
+    "codex",
+    "--run",
+    runId,
+    "--task-title",
+    `Q195 Codex review ${headCommit.slice(0, 7)}`,
+    "--spec",
+    brief,
+    ...effortFlags,
+    "--json",
+  ];
+}
+
+export function parseOrcaCodexReviewStartReceipt(
+  stdout: string,
+  runId: string,
+  projectRoot: string,
+): OrcaCodexReviewReceipt {
+  const code: CodexReviewCode = "codex_review_launch_failed";
+  let reply: unknown = undefined;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    refuseCode(code);
+  }
+  if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result)) refuseCode(code);
+  const result = reply.result;
+  if (
+    typeof result.runId !== "string" ||
+    !ORCA_RUN_ID_RE.test(result.runId) ||
+    result.runId !== runId ||
+    typeof result.dispatchId !== "string" ||
+    !ORCA_DISPATCH_ID_RE.test(result.dispatchId) ||
+    typeof result.taskId !== "string" ||
+    !ORCA_TASK_ID_RE.test(result.taskId) ||
+    result.state !== "ready" ||
+    result.agent !== "codex"
+  ) {
+    refuseCode(code);
+  }
+  if (parseCodexWorkspacePath(result.workspace, code) !== projectRoot) refuseCode(code);
+  return {
+    dispatchId: result.dispatchId as string,
+    taskId: result.taskId as string,
+    runId: result.runId as string,
+  };
+}
+
+export async function startOrcaCodexReview(
+  spawn: SpawnFn,
+  input: OrcaCodexReviewStartInput,
+  binary: string = ORCA_BINARY,
+): Promise<OrcaCodexReviewReceipt> {
+  const code: CodexReviewCode = "codex_review_launch_failed";
+  const argv = buildOrcaCodexReviewStartArgv(binary, input);
+  if (!existsSync(binary)) refuseCode(code);
+  let result!: SpawnResult;
+  try {
+    result = await spawn(argv, {
+      timeoutMs: ORCA_CODEX_START_TIMEOUT_MS,
+      maxOutputBytes: ORCA_CODEX_START_MAX_OUTPUT_BYTES,
+    });
+  } catch {
+    refuseCode(code);
+  }
+  if (result.timedOut === true) refuseCode("codex_review_timed_out");
+  return parseOrcaCodexReviewStartReceipt(
+    codeStdout(result, code),
+    String(input.runId),
+    String(input.projectRoot),
+  );
+}
+
+// -- S14: settled dispatch and its one bound read path -----------------------
+
+export function buildOrcaCodexReviewSettleArgv(binary: string, dispatchId: string): string[] {
+  return [binary, "orchestration", "worker-show", "--dispatch", dispatchId, "--json"];
+}
+
+export function buildOrcaCodexReviewInboxArgv(binary: string, runId: string): string[] {
+  return [binary, "orchestration", "inbox", "--run", runId, "--full", "--json"];
+}
+
+export interface OrcaCodexReviewSettlement extends OrcaCodexReviewReceipt {
+  state: "succeeded";
+}
+
+export function parseOrcaCodexReviewSettlement(
+  stdout: string,
+  expected: OrcaCodexReviewReceipt,
+): OrcaCodexReviewSettlement {
+  const code: CodexReviewCode = "codex_review_verdict_invalid";
+  const id = expected.dispatchId;
+  let reply: unknown = undefined;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    refuseCode(code, id);
+  }
+  if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result)) refuseCode(code, id);
+  const result = reply.result;
+  if (
+    typeof result.dispatchId !== "string" ||
+    !ORCA_DISPATCH_ID_RE.test(result.dispatchId) ||
+    result.dispatchId !== expected.dispatchId ||
+    typeof result.taskId !== "string" ||
+    !ORCA_TASK_ID_RE.test(result.taskId) ||
+    result.taskId !== expected.taskId ||
+    typeof result.runId !== "string" ||
+    !ORCA_RUN_ID_RE.test(result.runId) ||
+    result.runId !== expected.runId ||
+    result.state !== "succeeded" ||
+    result.stage !== "settled"
+  ) {
+    refuseCode(code, id);
+  }
+  return {
+    dispatchId: result.dispatchId as string,
+    taskId: result.taskId as string,
+    runId: result.runId as string,
+    state: "succeeded",
+  };
+}
+
+export interface OrcaCodexReviewBoundReport {
+  messageId: string;
+  body: string;
+  outcome: OrcaOutcome;
+}
+
+/**
+ * Parse the captured Run-inbox envelope. Every message keeps the known shape;
+ * messages outside this dispatch/task/Run are ignored, never promoted. The
+ * body is returned raw, before any display cap or redaction.
+ */
+export function parseOrcaCodexReviewInbox(
+  stdout: string,
+  expected: OrcaCodexReviewReceipt,
+  settledState: "succeeded",
+): OrcaCodexReviewBoundReport[] {
+  const code: CodexReviewCode = "codex_review_verdict_invalid";
+  const id = expected.dispatchId;
+  let reply: unknown = undefined;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    refuseCode(code, id);
+  }
+  if (
+    !isRecord(reply) ||
+    typeof reply.id !== "string" ||
+    reply.ok !== true ||
+    !isRecord(reply.result) ||
+    !isRecord(reply._meta)
+  ) {
+    refuseCode(code, id);
+  }
+  const messages = reply.result.messages;
+  if (
+    !Array.isArray(messages) ||
+    typeof reply.result.count !== "number" ||
+    reply.result.count !== messages.length
+  ) {
+    refuseCode(code, id);
+  }
+  const reports: OrcaCodexReviewBoundReport[] = [];
+  for (const message of messages) {
+    if (!isRecord(message)) refuseCode(code, id);
+    for (const field of ["id", "run_id", "from_handle", "to_handle", "subject", "body", "type", "payload"]) {
+      if (typeof message[field] !== "string") refuseCode(code, id);
+    }
+    if (
+      message.type !== "worker_done" ||
+      message.run_id !== expected.runId ||
+      message.to_handle !== `run:${expected.runId}`
+    ) {
+      continue;
+    }
+    let payload: unknown = undefined;
+    try {
+      payload = JSON.parse(message.payload as string);
+    } catch {
+      refuseCode(code, id);
+    }
+    if (
+      !isRecord(payload) ||
+      typeof payload.taskId !== "string" ||
+      typeof payload.dispatchId !== "string"
+    ) {
+      refuseCode(code, id);
+    }
+    if (payload.dispatchId !== expected.dispatchId || payload.taskId !== expected.taskId) {
+      continue;
+    }
+    if (!(ORCA_OUTCOMES as readonly unknown[]).includes(payload.outcome)) refuseCode(code, id);
+    if (payload.outcome !== settledState) refuseCode(code, id);
+    reports.push({
+      messageId: message.id as string,
+      body: message.body as string,
+      outcome: payload.outcome as OrcaOutcome,
+    });
+  }
+  return reports;
+}
+
+export async function readOrcaCodexReviewSettlement(
+  spawn: SpawnFn,
+  expected: OrcaCodexReviewReceipt,
+  binary: string = ORCA_BINARY,
+): Promise<{
+  settlement: OrcaCodexReviewSettlement;
+  reports: OrcaCodexReviewBoundReport[];
+}> {
+  const code: CodexReviewCode = "codex_review_verdict_invalid";
+  const runId = assertCodeRunId(expected.runId, code);
+  const dispatchId =
+    typeof expected.dispatchId === "string" && ORCA_DISPATCH_ID_RE.test(expected.dispatchId)
+      ? expected.dispatchId
+      : refuseCode(code);
+  const taskId =
+    typeof expected.taskId === "string" && ORCA_TASK_ID_RE.test(expected.taskId)
+      ? expected.taskId
+      : refuseCode(code);
+  if (!existsSync(binary)) refuseCode(code, dispatchId);
+  const probeOpts = {
+    timeoutMs: ORCA_PROBE_TIMEOUT_MS,
+    maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,
+  };
+  let settleResult!: SpawnResult;
+  try {
+    settleResult = await spawn(buildOrcaCodexReviewSettleArgv(binary, dispatchId), probeOpts);
+  } catch {
+    refuseCode(code, dispatchId);
+  }
+  const bound: OrcaCodexReviewReceipt = { runId, dispatchId, taskId };
+  const settlement = parseOrcaCodexReviewSettlement(codeStdout(settleResult, code, dispatchId), bound);
+  let inboxResult!: SpawnResult;
+  try {
+    inboxResult = await spawn(buildOrcaCodexReviewInboxArgv(binary, runId), probeOpts);
+  } catch {
+    refuseCode(code, dispatchId);
+  }
+  const reports = parseOrcaCodexReviewInbox(
+    codeStdout(inboxResult, code, dispatchId),
+    bound,
+    settlement.state,
+  );
+  if (reports.length !== 1) refuseCode(code, dispatchId);
+  return { settlement, reports };
 }
