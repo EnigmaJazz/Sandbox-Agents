@@ -55,6 +55,7 @@ export type Operation =
   | "reviewConsentRecord"
   | "reviewConsentList"
   | "reviewConsentRevoke"
+  | "reviewLineageRelease"
   | "listWorkers"
   | "metrics"
   // Host-side SDD runtime: fixed argv and trusted project roots only.
@@ -176,6 +177,7 @@ export const SANDBOX_GUARD_CLASS = {
   reviewConsentRecord: "exempt-from-sandbox-guard",
   reviewConsentList: "exempt-from-sandbox-guard",
   reviewConsentRevoke: "exempt-from-sandbox-guard",
+  reviewLineageRelease: "exempt-from-sandbox-guard",
   listWorkers: "sandbox-dispatch-guard",
   metrics: "exempt-from-sandbox-guard",
   sddStatus: "exempt-from-sandbox-guard",
@@ -279,6 +281,7 @@ export const OPERATIONS: readonly Operation[] = [
   "reviewConsentRecord",
   "reviewConsentList",
   "reviewConsentRevoke",
+  "reviewLineageRelease",
   "listWorkers",
   "metrics",
   "sddStatus",

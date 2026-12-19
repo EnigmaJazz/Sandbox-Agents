@@ -1356,9 +1356,28 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay"],
   reviewConsentList: ["projectDir", "ownerProof"],
   reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof", "candidate"],
+  reviewLineageRelease: ["projectDir", "lineage", "reason", "ownerProof"],
 };
 
 export function assertPayloadKeys(operation: string, payload: unknown): void {
+  // Owner release refuses a bad shape or an unknown key with ONE fixed token.
+  // The generic diagnostic below echoes the supplied key name, which must
+  // never leave the broker at this boundary (or from the handler).
+  if (operation === "reviewLineageRelease") {
+    // An omitted or null payload is invalid too. Refuse both here with the
+    // same fixed token so the envelope never forwards them to the handler.
+    if (
+      payload === undefined || payload === null ||
+      typeof payload !== "object" || Array.isArray(payload)
+    ) {
+      throw new ValidationError("lineage_release_input_invalid");
+    }
+    const allowed = ALLOWED_PAYLOAD_KEYS.reviewLineageRelease!;
+    for (const key of Object.keys(payload as Record<string, unknown>)) {
+      if (!allowed.includes(key)) throw new ValidationError("lineage_release_input_invalid");
+    }
+    return;
+  }
   if (operation === "toolAdmission" && (typeof payload !== "object" || payload === null || Array.isArray(payload))) {
     throw new ValidationError("payload must be a JSON object");
   }

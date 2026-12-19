@@ -449,7 +449,7 @@ type NamespaceClaim = "inside" | "outside";
  * physical alias behind a symlink. A claim is never sent through ordinary
  * resolution; only `parseReviewClonePath` may admit it.
  */
-function classifyProjectDir(stateDir: string, projectDir: unknown): NamespaceClaim {
+export function classifyProjectDir(stateDir: string, projectDir: unknown): NamespaceClaim {
   if (
     typeof projectDir !== "string" ||
     projectDir.length === 0 ||

@@ -100,17 +100,48 @@ The binding is in
 `assertOwnership` refuses review actions from any other session. A recovered
 review copies the owner of its predecessor to the successor lineage.
 
-If a review refuses because the session is not the owner:
+When the owner abandons a review, the owner can release its broker record so a
+new session can start the same lineage. First abandon the review in gentle-ai;
+the CLI prints this warning and neither the CLI nor the broker checks provider
+state. Then, after deployment and a broker restart, run:
 
-1. Read the owner session id:
-   `jq -r .sessionID ~/.local/state/opencode-sandbox/advisor/worktrees/external-lineages/<lineage>.owner`
-2. Go to the worktree of the review.
-3. Attach to that session: `opencode2 --session <sessionID>`.
-4. Continue the review in that session.
+```sh
+bun cli/sandboxctl lineage-release <workflow-worktree-path> review-d9dc8d39a643d727 "abandoned in gentle-ai 18/12"
+```
 
-Do not edit or copy a `.owner` file to move a review to a new session.
-If the owner session does not exist any more, stop and ask the owner.
-There is no supported rebind path (owner decision 13/12/26, option A).
+The workflow worktree path must resolve to project ID `worktrees`. The command
+requires a TTY: the owner types the exact lineage id to confirm. The broker
+verifies an owner proof bound to that path, lineage and reason before it moves
+any file.
+
+The broker moves the `.owner` record, an optional external marker and any relay
+locks into the sibling quarantine
+`~/.local/state/opencode-sandbox/advisor/worktrees/external-lineages-released/`.
+Each entry has the stem `<lineage>.<YYYYMMDDTHHMMSSZ>-<8 hex>`. The old record's
+bytes and mode are unchanged; no sidecar is written and no reader consults the
+quarantine. Start the new review directly after the release. Between the release
+and the new START, `reviewRecover` treats the lineage as absent, so do not
+recover it in that interval.
+
+Do not edit, copy or remove a `.owner` file, a quarantine entry or the incident
+record by hand. If a release is refused, fix the stated cause and run the
+command again; a name collision is safe and a new stem is used.
+
+Refusal tokens (the message contains the token, never a path, session id,
+lineage, project id or proof):
+
+- `lineage_release_input_invalid` — bad arguments or an unknown field
+- `OWNER_PROOF_REQUIRED` — no owner proof
+- `OWNER_PROOF_INVALID` — malformed or mismatched proof
+- `OWNER_PROOF_STALE` — proof outside its validity window
+- `lineage_release_project_refused` — clone namespace or unregistered project
+- `lineage_release_path_refused` — unsafe path, failed check or name collision
+- `lineage_release_absent` — no owner file in the validated lineage directory
+- `lineage_release_unreadable` — corrupt record or wrong recorded project
+- `lineage_release_clone_bound` — the record has a clone binding
+
+A clone-bound record is never released. If one is stuck, ask the owner; do not
+change the record by hand.
 
 ## 9. Review start failed: consent used up
 

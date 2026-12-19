@@ -17,11 +17,16 @@
  * route, so an unmarked (internal) lineage is gated exactly like an
  * external-lens one; a marker without a record is refused fail-closed.
  */
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, realpathSync, readFileSync, unlinkSync, writeFileSync,
+  type Stats,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { PolicyError } from "./policy.ts";
 import type { OpContext } from "./service.ts";
 import { ValidationError } from "./validation.ts";
+import { redact } from "./logging.ts";
 
 const LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
 const PROJECT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -266,4 +271,171 @@ export function markExternalLensLineage(ctx: Pick<OpContext, "config">, projectI
 
 export function isExternalLensLineage(ctx: Pick<OpContext, "config">, projectId: string, lineage: string): boolean {
   return existsSync(join(lineagesDir(ctx, projectId), assertLineage(lineage)));
+}
+
+// ---------------------------------------------------------------------------
+// Owner release (lineage-owner-release S4/S5). This walk never calls
+// lineagesDir(): that helper creates directories and follows symlinks.
+// ---------------------------------------------------------------------------
+const RELEASE_LENSES = ["review-risk", "review-resilience", "review-readability", "review-reliability"] as const;
+const RELEASED_DIR = "external-lineages-released";
+const RELEASED_MODE = 0o700;
+
+export interface LineageReleaseResult {
+  released: true;
+  lineage: string;
+  /** Basename stem of the quarantine entries, never a path. */
+  quarantine: string;
+}
+
+function releaseRefuse(token: string): never {
+  throw new PolicyError(token);
+}
+
+/** `<lineage>.<YYYYMMDDTHHMMSSZ>-<8 hex>`: one stem for the whole release. */
+function releaseStem(lineage: string): string {
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  return `${lineage}.${stamp}-${randomBytes(4).toString("hex")}`;
+}
+
+function assertRealDirectory(path: string): void {
+  let info: Stats;
+  try {
+    info = lstatSync(path);
+  } catch {
+    releaseRefuse("lineage_release_path_refused");
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) releaseRefuse("lineage_release_path_refused");
+}
+
+function ownerTargetStat(path: string): Stats {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") releaseRefuse("lineage_release_absent");
+    releaseRefuse("lineage_release_path_refused");
+  }
+}
+
+function realPathOrRefuse(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    releaseRefuse("lineage_release_path_refused");
+  }
+}
+
+interface ReleaseMove {
+  source: string;
+  destination: string;
+}
+
+/** An optional marker: absent is fine, anything but a regular file is refused. */
+function presentRegular(path: string, destination: string, moves: ReleaseMove[]): void {
+  let info: Stats;
+  try {
+    info = lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") releaseRefuse("lineage_release_path_refused");
+    return;
+  }
+  if (!info.isFile() || info.isSymbolicLink()) releaseRefuse("lineage_release_path_refused");
+  moves.push({ source: path, destination });
+}
+
+/**
+ * Move one owner record and its optional external/relay markers into the
+ * sibling quarantine. Every path and present file is checked before the first
+ * link; links are exclusive (EEXIST refuses) and the owner is unlinked LAST,
+ * so any failure before that final unlink leaves the owner record intact.
+ * `stem` is a test seam; production callers get a fresh random stem.
+ */
+export function releaseLineageOwner(
+  ctx: Pick<OpContext, "config" | "logger">,
+  projectId: string,
+  lineage: string,
+  reason: string,
+  stem: string = releaseStem(lineage),
+): LineageReleaseResult {
+  const state = ctx.config.stateDir;
+  const project = join(state, "advisor", projectId);
+  const external = join(project, "external-lineages");
+  assertRealDirectory(state);
+  assertRealDirectory(join(state, "advisor"));
+  assertRealDirectory(project);
+  assertRealDirectory(external);
+
+  const owner = join(external, lineage + OWNER_SUFFIX);
+  const ownerInfo = ownerTargetStat(owner);
+  if (!ownerInfo.isFile() || ownerInfo.isSymbolicLink()) releaseRefuse("lineage_release_path_refused");
+  if (realPathOrRefuse(owner) !== join(realPathOrRefuse(external), lineage + OWNER_SUFFIX)) {
+    releaseRefuse("lineage_release_path_refused");
+  }
+
+  const record = readOwnerRecord(owner);
+  if (!record || record.projectId !== projectId) releaseRefuse("lineage_release_unreadable");
+  if (record.clone !== undefined) releaseRefuse("lineage_release_clone_bound");
+
+  const released = join(project, RELEASED_DIR);
+  let releasedExists = true;
+  try {
+    const info = lstatSync(released);
+    if (!info.isDirectory() || info.isSymbolicLink()) releaseRefuse("lineage_release_path_refused");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") releaseRefuse("lineage_release_path_refused");
+    releasedExists = false;
+  }
+  if (!releasedExists) {
+    // The parent is already validated as a real directory, so creation is
+    // non-recursive. Wrap both operations: a raw fs error would expose the
+    // state path through the socket's internal-error fallback.
+    try {
+      mkdirSync(released, { mode: RELEASED_MODE });
+      chmodSync(released, RELEASED_MODE);
+    } catch {
+      releaseRefuse("lineage_release_path_refused");
+    }
+  }
+
+  const moves: ReleaseMove[] = [];
+  presentRegular(join(external, lineage), join(released, stem + ".external"), moves);
+  const relayed = join(project, "relayed");
+  let relayReal = false;
+  try {
+    const info = lstatSync(relayed);
+    if (!info.isDirectory() || info.isSymbolicLink()) releaseRefuse("lineage_release_path_refused");
+    relayReal = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") releaseRefuse("lineage_release_path_refused");
+  }
+  if (relayReal) {
+    for (const lens of RELEASE_LENSES) {
+      presentRegular(join(relayed, `${lineage}.${lens}`), join(released, `${stem}.relayed.${lens}`), moves);
+    }
+  }
+  // The owner is appended last so its unlink is the final state change.
+  moves.push({ source: owner, destination: join(released, stem + OWNER_SUFFIX) });
+
+  for (const move of moves) {
+    try {
+      linkSync(move.source, move.destination);
+    } catch {
+      releaseRefuse("lineage_release_path_refused");
+    }
+  }
+  for (const move of moves) {
+    try {
+      unlinkSync(move.source);
+    } catch {
+      releaseRefuse("lineage_release_path_refused");
+    }
+  }
+
+  ctx.logger.log({
+    operation: "reviewLineageRelease",
+    projectID: projectId,
+    result: "ok",
+    detail: `${lineage} ${redact(reason)}`,
+  });
+  return { released: true, lineage, quarantine: stem };
 }
