@@ -14,13 +14,32 @@
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { FORBIDDEN_WORKER_FIELDS, type BrokerResponseEnvelope, OPERATIONS } from "./types.ts";
+import {
+  FORBIDDEN_WORKER_FIELDS,
+  type BrokerResponseEnvelope,
+  type CodexReviewPayload,
+  OPERATIONS,
+} from "./types.ts";
 
 export class ValidationError extends Error {
   readonly code = "validation" as const;
   constructor(message: string) {
     super(message);
     this.name = "ValidationError";
+  }
+}
+
+/**
+ * Q195 S19: a typed Codex-review refusal. The message is always the fixed code
+ * itself, so no caller value, path or id can be echoed through `toBrokerError`,
+ * which preserves an own `code` property on an `Error`.
+ */
+export class CodexReviewError extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.name = "CodexReviewError";
+    this.code = code;
   }
 }
 
@@ -1096,12 +1115,61 @@ export const HOST_MUTATION_OPERATIONS: readonly string[] = [
   "chainAttach",
 ];
 
+/**
+ * Q195 S5: the Codex review operation is deliberately NOT in
+ * HOST_MUTATION_OPERATIONS, so no `pm-*` identity inherits it. Only the dedicated
+ * `authorizeHostDispatch` / admission branches may grant it, and both require
+ * the broker-stored read-only orchestrator identity.
+ */
+export const CODEX_REVIEW_OPERATIONS: readonly string[] = ["codexReview"];
+
+/** The exact broker payload shape; the model can never supply another field. */
+export const CODEX_REVIEW_PAYLOAD_KEYS = [
+  "projectDir", "baseCommit", "headCommit", "specPath", "runId",
+] as const;
+
+const CODEX_REVIEW_COMMIT_RE = /^[0-9a-f]{40}$/;
+const CODEX_REVIEW_ZERO_OID = "0".repeat(40);
+const CODEX_REVIEW_RUN_ID_RE = /^run_[0-9a-f]{12}$/;
+const CODEX_REVIEW_SPEC_MAX_BYTES = 512;
+const CODEX_REVIEW_SPEC_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * Q195 S3: strict validation of the five-key broker payload. Every rejection
+ * is one fixed-code typed refusal; no caller value, path or id is echoed.
+ */
+export function assertCodexReviewPayload(payload: unknown): asserts payload is CodexReviewPayload {
+  const refuse = (): never => { throw new CodexReviewError("codex_review_input_invalid"); };
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return refuse();
+  const record = payload as Record<string, unknown>;
+  if (Object.keys(record).length !== CODEX_REVIEW_PAYLOAD_KEYS.length) return refuse();
+  for (const key of CODEX_REVIEW_PAYLOAD_KEYS) {
+    if (!Object.hasOwn(record, key) || typeof record[key] !== "string") return refuse();
+  }
+  const baseCommit = record.baseCommit as string;
+  const headCommit = record.headCommit as string;
+  const specPath = record.specPath as string;
+  const runId = record.runId as string;
+  const projectDir = record.projectDir as string;
+  if (!CODEX_REVIEW_COMMIT_RE.test(baseCommit) || baseCommit === CODEX_REVIEW_ZERO_OID) return refuse();
+  if (!CODEX_REVIEW_COMMIT_RE.test(headCommit) || headCommit === CODEX_REVIEW_ZERO_OID || headCommit === baseCommit) return refuse();
+  const specBytes = Buffer.byteLength(specPath, "utf8");
+  if (specBytes < 1 || specBytes > CODEX_REVIEW_SPEC_MAX_BYTES) return refuse();
+  if (!specPath.endsWith(".md")) return refuse();
+  if (specPath.startsWith("/") || specPath.startsWith("-")) return refuse();
+  if (specPath.split("/").includes("..")) return refuse();
+  if (CODEX_REVIEW_SPEC_CONTROL_RE.test(specPath)) return refuse();
+  if (!CODEX_REVIEW_RUN_ID_RE.test(runId)) return refuse();
+  if (projectDir.length === 0 || Buffer.byteLength(projectDir, "utf8") > MAX_HOST_PATH_BYTES || CONTROL_CHARS.test(projectDir)) return refuse();
+}
+
 export function hostToolAccess(operation: unknown): HostToolAccess {
   if (typeof operation === "string") {
     if ((HOST_READ_OPERATIONS as readonly string[]).includes(operation)) return "read";
     if ((HOST_MUTATION_OPERATIONS as readonly string[]).includes(operation)) return "mutation";
     if (STAGE_DECISION_OPERATIONS.includes(operation)) return "mutation";
     if (GATE_ROUTER_OPERATIONS.includes(operation)) return "mutation";
+    if ((CODEX_REVIEW_OPERATIONS as readonly string[]).includes(operation)) return "mutation";
   }
   throw new ValidationError(`unknown host tool operation: ${String(operation)}`);
 }
@@ -1323,6 +1391,9 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // Orca report bridge: fixed binary/argv; a field the message type cannot carry
   // is refused by broker/src/orca.ts, never dropped.
   orcaReport: ["terminal", "taskId", "dispatchId", "type", "subject", "body", "outcome", "options", "phase"],
+  // Q195 S3: only the four model fields plus the host-resolved projectDir. No
+  // agent, model, effort, argv, shell text, prompt text or test output is accepted.
+  codexReview: ["projectDir", "baseCommit", "headCommit", "specPath", "runId"],
   // Staging chains (staging-chain.ts); the broker derives every baseline, so no ref or commit is accepted.
   chainCreate: ["projectDir", "lane", "label"],
   chainStatus: ["chainID"],

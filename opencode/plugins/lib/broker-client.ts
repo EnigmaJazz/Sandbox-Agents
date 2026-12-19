@@ -111,6 +111,8 @@ export const OPERATION_TIMEOUT_MS: Record<string, number> = {
   ghIssueCreate: 130_000,
   // Q171: exceed the 15 s liveness probe + the 90 s ask kill net (105 s).
   orcaReport: 130_000,
+  // Q195 S2: launch-only receipt budget (U0 chose the receipt route).
+  codexReview: 130_000,
   planDocAppend: 30_000,
   sddAttemptGrant: 130_000,
   reviewLensContext: 130_000,

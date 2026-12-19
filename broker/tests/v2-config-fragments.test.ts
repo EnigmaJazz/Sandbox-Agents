@@ -38,9 +38,9 @@ const v1 = parseJsonc(resolve(V1_DIR, "sandbox-permissions.jsonc")).permission a
 const v2 = parseJsonc(resolve(V2_DIR, "sandbox-permissions.jsonc")).permission as Record<string, unknown>;
 
 describe("tool table scan (positive control: the checks below are not vacuous)", () => {
-  test("finds the 53 tools and the 25 that ask for approval", () => {
-    expect(tools.size).toBe(53);
-    expect([...tools.values()].filter(Boolean).length).toBe(25);
+  test("finds the 54 tools and the 26 that ask for approval", () => {
+    expect(tools.size).toBe(54);
+    expect([...tools.values()].filter(Boolean).length).toBe(26);
   });
   test("the V1 fragment is known to lack rules for three asking tools", () => {
     const missing = [...tools.keys()].filter((name) => !(name in v1));
@@ -62,6 +62,12 @@ describe("V2 permission fragment", () => {
   test("the git branch tool is ask in both fragments", () => {
     expect(v1.host_git_branch).toBe("ask");
     expect(v2.host_git_branch).toBe("ask");
+  });
+
+  test("host_codex_review is denied in both fragments and asks in code", () => {
+    expect(v1.host_codex_review).toBe("deny");
+    expect(v2.host_codex_review).toBe("deny");
+    expect(tools.get("host_codex_review")).toBe(true);
   });
 
   test("every tool that asks for approval in code is `ask` or `deny`", () => {

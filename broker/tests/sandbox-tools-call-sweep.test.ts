@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 // Safety net for the P0 move (docs/upgrades/opencode-v2.md): call every registered tool once with
 // a fake broker and assert none fails with a ReferenceError, which is what a helper that did not
@@ -34,8 +35,145 @@ async function sweep(): Promise<{ count: number; referenceErrors: string[] }> {
 
 test("every tool body resolves its helpers (no ReferenceError)", async () => {
   const result = await sweep();
-  expect(result.count).toBe(53);
+  expect(result.count).toBe(54);
   expect(result.referenceErrors).toEqual([]);
+});
+
+/**
+ * Q195 S4: one ctx.ask per call, exact scope metadata, no broker call when the
+ * ask refuses, and a payload built only from the four model fields plus the
+ * host-resolved projectDir. Runs in a subprocess so the module mocks stay local.
+ */
+async function codexReviewProbe(input: {
+  args: Record<string, unknown>;
+  askMode: "approve" | "refuse" | "throw";
+}): Promise<{ asks: any[]; requests: any[]; result?: unknown; error?: string }> {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("@opencode-ai/plugin", () => ({ tool: (definition) => definition }));
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    let asks = [];
+    let requests = [];
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (...args) => { requests.push(args); return { ok: true }; },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-q195.sock",
+    }));
+    const { default: plugin } = await import("./opencode/plugins/sandbox-tools.ts");
+    const tool = plugin().tool.host_codex_review;
+    const ctx = {
+      sessionID: "q195-session",
+      directory: "/tmp/q195-project",
+      agent: "gentle-orchestrator",
+      ask: async (request) => {
+        asks.push(request);
+        if ("${input.askMode}" === "refuse") throw new Error("permission.rejected");
+        if ("${input.askMode}" === "throw") throw new Error("boom");
+        return undefined;
+      },
+    };
+    try {
+      const result = await tool.execute(${JSON.stringify(input.args)}, ctx);
+      console.log(JSON.stringify({ asks, requests, result }));
+    } catch (error) {
+      console.log(JSON.stringify({ asks, requests, error: String(error) }));
+    }
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`codex review probe failed: ${stderr}`);
+  return JSON.parse(stdout.trim().split("\n").pop()!);
+}
+
+test("host_codex_review asks once with exact scope metadata and forwards a fixed payload", async () => {
+  const args = {
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    specPath: "docs/specs/q195-host-codex-review-spec.md",
+    runId: "run_0123456789ab",
+  };
+  const probe = await codexReviewProbe({ args, askMode: "approve" });
+  expect(probe.error).toBeUndefined();
+  expect(probe.asks).toHaveLength(1);
+  expect(probe.asks[0].permission).toBe("host_codex_review");
+  expect(probe.asks[0].always).toEqual([]);
+  expect(probe.asks[0].metadata).toMatchObject(args);
+  expect(probe.asks[0].metadata.scope).toBe("one Codex review dispatch; not consent; not native review");
+  expect(probe.asks[0].metadata.summary).toContain("one Codex review dispatch; not consent; not native review");
+  expect(probe.requests).toHaveLength(1);
+  const [operation, sessionID, payload, agent] = probe.requests[0];
+  expect(operation).toBe("codexReview");
+  expect(sessionID).toBe("q195-session");
+  expect(agent).toBe("gentle-orchestrator");
+  expect(Object.keys(payload).sort()).toEqual(["baseCommit", "headCommit", "projectDir", "runId", "specPath"]);
+  expect(payload.projectDir).toBe("/tmp/q195-project");
+  expect(JSON.parse(probe.result)).toEqual({ ok: true });
+});
+
+test("host_codex_review refuses extra keys and never calls the broker when the ask is refused", async () => {
+  const args = {
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    specPath: "docs/specs/q195-host-codex-review-spec.md",
+    runId: "run_0123456789ab",
+  };
+  const extra = await codexReviewProbe({ args: { ...args, projectDir: "/model/controlled", agent: "worker" }, askMode: "approve" });
+  expect(extra.error).toBeDefined();
+  expect(extra.asks).toHaveLength(0);
+  expect(extra.requests).toHaveLength(0);
+
+  const refused = await codexReviewProbe({ args, askMode: "refuse" });
+  expect(refused.error).toBeDefined();
+  expect(refused.asks).toHaveLength(1);
+  expect(refused.requests).toHaveLength(0);
+
+  const thrown = await codexReviewProbe({ args, askMode: "throw" });
+  expect(thrown.error).toBeDefined();
+  expect(thrown.requests).toHaveLength(0);
+});
+
+test("host_codex_review rejects every S3 violation before ctx.ask and before the broker", async () => {
+  const args = {
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    specPath: "docs/specs/q195-host-codex-review-spec.md",
+    runId: "run_0123456789ab",
+  };
+  const invalid = [
+    { ...args, baseCommit: "0".repeat(40) },
+    { ...args, headCommit: "0".repeat(40) },
+    { ...args, specPath: "docs/spec\u0000.md" },
+    { ...args, specPath: "docs/spec\n.md" },
+    { ...args, specPath: "docs/spec\u0085.md" },
+    { ...args, specPath: "docs/spec\u009f.md" },
+    { ...args, specPath: "é".repeat(255) + ".md" },
+  ];
+  for (const bad of invalid) {
+    const probe = await codexReviewProbe({ args: bad, askMode: "approve" });
+    expect(probe.error).toBeDefined();
+    expect(probe.asks).toHaveLength(0);
+    expect(probe.requests).toHaveLength(0);
+  }
+});
+
+test("host_codex_review zod args carry the shared S3 constraints in source", () => {
+  const source = readFileSync(
+    new URL("../../opencode/plugins/lib/tool-specs-host-ops.ts", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("  host_codex_review: defineTool({");
+  expect(start).toBeGreaterThan(-1);
+  const argsBlock = source.slice(start, source.indexOf("    execute:", start));
+  expect(argsBlock).toContain("CODEX_REVIEW_COMMIT_RE");
+  expect(argsBlock).toContain("CODEX_REVIEW_ZERO_COMMIT");
+  expect(argsBlock).toContain("CODEX_REVIEW_RUN_ID_RE");
+  expect(argsBlock).toContain("isCodexReviewSpecPath");
+  expect(argsBlock).not.toContain("max(512)");
 });
 
 test("positive control: a ReferenceError is what the sweep looks for", () => {

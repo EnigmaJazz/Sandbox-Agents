@@ -71,6 +71,9 @@
     "host_process_list": "allow",
     // Orca report bridge: fixed binary/argv, broker-validated fields, no approval (low impact).
     "host_orca_report": "allow",
+    // Q195: one Run-bound Codex review dispatch. Denied here for every agent;
+    // the workflow config grants `ask` only to gentle-orchestrator.
+    "host_codex_review": "deny",
     // Staging chains: denied for every agent here; the stage-review agent's own block enables them. The broker refuses decisions from any other identity (stageReviewAgents); the two reads are additionally open to the broker-derived read-only orchestrator (gentle-orchestrator).
     "host_stage_list": "deny",
     "host_stage_show": "deny",

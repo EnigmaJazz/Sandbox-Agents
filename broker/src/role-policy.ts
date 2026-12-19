@@ -181,6 +181,10 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   host_review_capture_correction_plan: "HOST_APPROVED_MUTATION", host_review_capture_refuter: "HOST_APPROVED_MUTATION",
   host_review_capture_validation: "HOST_APPROVED_MUTATION", host_review_validate: "HOST_APPROVED_MUTATION",
   host_review_recover: "HOST_APPROVED_MUTATION", host_register_project: "HOST_APPROVED_MUTATION",
+  // Q195: one Run-bound Codex review dispatch. HOST_APPROVED_MUTATION keeps the
+  // read-only orchestrator eligible; authorization is narrowed further by the
+  // dedicated stored-caller checks at admission and dispatch.
+  host_codex_review: "HOST_APPROVED_MUTATION", codexReview: "HOST_APPROVED_MUTATION",
   host_sdd_status: "HOST_READ_STRUCTURED", host_sdd_continue: "HOST_READ_STRUCTURED",
   host_sdd_task_result: "HOST_READ_STRUCTURED", host_sdd_archive_compose: "HOST_APPROVED_MUTATION",
   host_sdd_attempt_grant: "HOST_APPROVED_MUTATION",

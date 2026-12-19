@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildGhIssueCreateAsk,
+  buildCodexReviewAsk,
+  CODEX_REVIEW_SCOPE_PHRASE,
   buildGitBranchAsk,
   buildGitCommitAsk,
   buildReviewAcknowledgeApprovedAsk,
@@ -506,10 +508,73 @@ describe("Q173-B owner consent prompt and assertion", () => {
   });
 });
 
+describe("Q195 S4 codex review ask metadata", () => {
+  const args = {
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    specPath: "docs/specs/q195-host-codex-review-spec.md",
+    runId: "run_0123456789ab",
+  };
+
+  test("the ask names one dispatch, never auto-approves, and carries both commits, spec and run", () => {
+    const ask = buildCodexReviewAsk(args);
+    expect(ask.permission).toBe("host_codex_review");
+    expect(ask.patterns).toEqual(["*"]);
+    expect(ask.always).toEqual([]);
+    expect(ask.metadata.hostOperation).toBe("codexReview");
+    expect(ask.metadata).toMatchObject(args);
+    expect(ask.metadata.scope).toBe("one Codex review dispatch; not consent; not native review");
+    expect(ask.metadata.summary).toContain("one Codex review dispatch; not consent; not native review");
+    expect(CODEX_REVIEW_SCOPE_PHRASE).toBe("one Codex review dispatch; not consent; not native review");
+  });
+
+  test("malformed fields fail closed before an ask can be built", () => {
+    expect(() => buildCodexReviewAsk({ ...args, baseCommit: "short" })).toThrow(HostToolAskError);
+    expect(() => buildCodexReviewAsk({ ...args, headCommit: "A".repeat(40) })).toThrow(HostToolAskError);
+    expect(() => buildCodexReviewAsk({ ...args, headCommit: args.baseCommit })).toThrow(HostToolAskError);
+    expect(() => buildCodexReviewAsk({ ...args, specPath: "/etc/passwd.md" })).toThrow(HostToolAskError);
+    expect(() => buildCodexReviewAsk({ ...args, runId: "RUN_0123456789ab" })).toThrow(HostToolAskError);
+  });
+
+  test("rejects all-zero base or head commits before an ask can be built", () => {
+    expect(() => buildCodexReviewAsk(args)).not.toThrow();
+    expect(() => buildCodexReviewAsk({ ...args, baseCommit: "0".repeat(40) })).toThrow(HostToolAskError);
+    expect(() => buildCodexReviewAsk({ ...args, headCommit: "0".repeat(40) })).toThrow(HostToolAskError);
+  });
+
+  test("rejects NUL and other control characters in specPath before an ask can be built", () => {
+    for (const specPath of [
+      "docs/spec\u0000.md",
+      "docs/spec\n.md",
+      "docs/spec\u007f.md",
+      "docs/spec\u0085.md",
+      "docs/spec\u009f.md",
+    ]) {
+      expect(() => buildCodexReviewAsk({ ...args, specPath })).toThrow(HostToolAskError);
+    }
+    expect(() => buildCodexReviewAsk({ ...args, specPath: "docs/spec.md" })).not.toThrow();
+  });
+
+  test("bounds specPath by UTF-8 bytes, not by character count", () => {
+    const tooLong = "é".repeat(255) + ".md";
+    expect(tooLong.length).toBeLessThanOrEqual(512);
+    expect(Buffer.byteLength(tooLong, "utf8")).toBe(513);
+    expect(() => buildCodexReviewAsk({ ...args, specPath: tooLong })).toThrow(HostToolAskError);
+
+    const atBound = "é".repeat(254) + "a.md";
+    expect(Buffer.byteLength(atBound, "utf8")).toBe(512);
+    expect(() => buildCodexReviewAsk({ ...args, specPath: atBound })).not.toThrow();
+  });
+});
+
 describe("host review client timeouts", () => {
   test("bounds the reviewLensContext client wait above the read default", () => {
     expect(OPERATION_TIMEOUT_MS.reviewLensContext).toBe(130_000);
     expect(OPERATION_TIMEOUT_MS.reviewLensContext).toBeGreaterThan(30_000);
+  });
+
+  test("bounds the codexReview client wait for the launch receipt", () => {
+    expect(OPERATION_TIMEOUT_MS.codexReview).toBe(130_000);
   });
 
   test("gives reviewMaterialize a 60-second operation budget", () => {

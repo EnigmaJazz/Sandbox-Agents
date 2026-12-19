@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { TOOL_CLASSIFICATION_INVENTORY, classifyOperation } from "../src/role-policy.ts";
 import { validateEnvelope, ValidationError } from "../src/validation.ts";
 import { buildToolAdmissionOp } from "../src/service.ts";
@@ -286,4 +286,53 @@ test("toolAdmission rejects invalid tool names at envelope validation", () => {
     expect(error).toBeInstanceOf(ValidationError);
     expect((error as Error).message).toMatch(/unexpected field 'extra'/);
   }
+});
+
+describe("Q195 S5 host_codex_review admission uses only the stored orchestrator", () => {
+  const request = () => ({
+    version: 1, id: "req-codex", operation: "toolAdmission", sessionID: "session-codex",
+    payload: { tool: "host_codex_review" },
+  } as never);
+
+  test("the configured stored gentle-orchestrator is admitted", async () => {
+    const admission = buildToolAdmissionOp({
+      store: { get: () => ({ agent: "gentle-orchestrator", state: "HOST_READ_ONLY", projectID: "repo" }) },
+      config: { readOnlyAgents: ["gentle-orchestrator"] },
+    } as never);
+    await expect(admission(request())).resolves.toMatchObject({
+      classification: "HOST_APPROVED_MUTATION", decision: "allow",
+    });
+  });
+
+  test("unbound, other identities, pm roles and an unlisted orchestrator name are denied", async () => {
+    const cases: Array<[string | undefined, string[]]> = [
+      [undefined, ["gentle-orchestrator"]],
+      ["worker", ["gentle-orchestrator"]],
+      ["pm-odd", ["gentle-orchestrator"]],
+      ["pm", ["gentle-orchestrator"]],
+      ["gentle-orchestrator", []],
+    ];
+    for (const [agent, readOnlyAgents] of cases) {
+      const admission = buildToolAdmissionOp({
+        store: { get: () => (agent ? { agent, state: "HOST_READ_ONLY", projectID: "repo" } : undefined) },
+        config: { readOnlyAgents },
+      } as never);
+      await expect(admission(request())).resolves.toMatchObject({
+        classification: "HOST_APPROVED_MUTATION",
+        decision: "deny",
+        reason: "codex_review_orchestrator_only",
+      });
+    }
+  });
+
+  test("an envelope-only orchestrator claim cannot override the stored identity", async () => {
+    const admission = buildToolAdmissionOp({
+      store: { get: () => ({ agent: "worker", state: "HOST_READ_ONLY", projectID: "repo" }) },
+      config: { readOnlyAgents: ["gentle-orchestrator"] },
+    } as never);
+    await expect(admission({
+      version: 1, id: "req-codex", operation: "toolAdmission", sessionID: "session-codex", agent: "gentle-orchestrator",
+      payload: { tool: "host_codex_review" },
+    } as never)).resolves.toMatchObject({ decision: "deny", reason: "codex_review_orchestrator_only" });
+  });
 });

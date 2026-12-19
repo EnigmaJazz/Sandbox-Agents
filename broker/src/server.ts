@@ -66,7 +66,7 @@ import { isRole, normalizeRoleKey } from "./role-policy.ts";
 import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
-import { cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
+import { buildCodexReviewOp, cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
 import { buildReviewLineageReleaseOp } from "./lineage-release.ts";
@@ -1133,6 +1133,8 @@ export class BrokerServer {
         return buildRegisterProjectOp(this.ctx)(req);
       case "orcaReport":
         return buildOrcaReportOp(this.ctx)(req);
+      case "codexReview":
+        return buildCodexReviewOp(this.ctx)(req);
       case "chainCreate":
         return buildChainCreateOp(this.ctx)(req);
       case "chainStatus":
