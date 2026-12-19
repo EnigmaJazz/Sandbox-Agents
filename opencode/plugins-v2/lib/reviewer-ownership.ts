@@ -952,8 +952,8 @@ export interface InvocationContext {
    * free; a hook never changes the decision. Called when a cause is latched in the main sequence or by the readiness check before COMPLETE.
    */
   onStop?: (at: InvokeStep, code: SettlementCode, answer: InvokeAnswer, detail: InvokeDetail) => void;
-  /** Q178 S4-3l: the closed reason and identifier field of a refused `classify` step. Journal only. */
-  onClassify?: (why: ClassifyWhy, field: string) => void;
+  /** Q178 S4-3l: the closed reason and identifier field of a refused `classify` step. Journal only. `detail` (extra.error only): closed error name and HTTP status. */
+  onClassify?: (why: ClassifyWhy, field: string, detail?: ClassifyErrorDetail) => void;
   setTimer?: (ms: number, fire: () => void) => () => void;
 }
 export interface InvocationResult { settled: SettledAs; completeSent: boolean; }
@@ -1095,6 +1095,25 @@ const pick = (table: readonly string[], v: unknown, fallback = "other"): string 
   v === undefined ? "none" : typeof v === "string" && table.includes(v) ? v : fallback;
 const errorToken = (v: unknown): string =>
   pick(ERROR_TYPES, v, typeof v === "string" && v.startsWith("provider.") ? "provider.other" : "other");
+
+/** Q178: the closed OpenCode assistant error names (SDK v2 `AssistantMessage.error.name`). Journaled verbatim. */
+const SDK_ERROR_NAMES = ["APIError", "ProviderAuthError", "UnknownError", "MessageOutputLengthError", "MessageAbortedError",
+  "StructuredOutputError", "ContextOverflowError", "ContentFilterError"] as const;
+/** Every value `ClassifyErrorDetail.name` can take. The transport journals only members of this set. */
+export const CLASSIFY_ERROR_NAMES: ReadonlySet<string> = new Set<string>(["none", "other", "provider.other", ...ERROR_TYPES, ...SDK_ERROR_NAMES]);
+/** Q178: closed tokens from an assistant `error` key: a closed error name and a status `100`-`599` or `none`. */
+export interface ClassifyErrorDetail { name: string; status: string }
+export function classifyErrorDetail(newestFirst: readonly ReviewerMessage[]): ClassifyErrorDetail | undefined {
+  for (const r of newestFirst) {
+    if (r.kind !== "assistant" || !plain(r.raw) || !Object.prototype.hasOwnProperty.call(r.raw, "error")) continue;
+    const e = plain(r.raw.error) ? r.raw.error : {};
+    const d = plain(e.data) ? e.data : {};
+    const code = d.statusCode ?? e.statusCode;
+    const n = e.name ?? e.type;
+    return { name: typeof n === "string" && (SDK_ERROR_NAMES as readonly string[]).includes(n) ? n : errorToken(n), status: Number.isInteger(code) && (code as number) >= 100 && (code as number) <= 599 ? String(code) : "none" };
+  }
+  return undefined;
+}
 
 /**
  * `classifyRun` with the S4-3l reason. The decision is identical: `classifyRun` is this function without `why`.
@@ -1356,7 +1375,7 @@ export async function runInvocation(ctx: InvocationContext): Promise<InvocationR
     step("classify");
     const run = classifyRunDetailed(records, ctx, ack.messageID);
     if (!run.ok) {
-      try { ctx.onClassify?.(run.why, run.field); } catch { /* a hook never changes the decision */ }
+      try { ctx.onClassify?.(run.why, run.field, run.field === "extra.error" ? classifyErrorDetail(records) : undefined); } catch { /* a hook never changes the decision */ }
       throw new Stop(run.code);
     }
     step("terminal");

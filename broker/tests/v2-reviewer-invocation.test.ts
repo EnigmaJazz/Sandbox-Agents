@@ -272,6 +272,35 @@ test("C3 RED: retry, tool or unknown parts, a failed idle, a bad shape or a movi
   expect(moving.sent).toEqual([]);
 });
 
+test("Q178: classifyErrorDetail names a closed error token and status for an extra.error refusal", async () => {
+  const m = await own();
+  const c = await client();
+  const ctx = { agent: AGENT, model: MODEL, text: TEXT };
+  const UID = okRecords()[2].id as string;
+  const parse = (raw: Record<string, unknown>[]) => c.parseMessagePage({ data: raw, cursor: { previous: null, next: null } })!.records;
+  const withError = (error: unknown) => { const r = clone(okRecords()); r[1].error = error; return parse(r); };
+  const SECRET = "sk-live-secret body text";
+  const d = (error: unknown) => (m as any).classifyErrorDetail(withError(error));
+  expect(d({ name: "provider.rate-limit", data: { statusCode: 429, message: SECRET } })).toEqual({ name: "provider.rate-limit", status: "429" });
+  expect(d({ type: "provider.auth", statusCode: 401 })).toEqual({ name: "provider.auth", status: "401" });
+  expect(d({ name: "ZhipuError " + SECRET, data: { statusCode: 500 } })).toEqual({ name: "other", status: "500" });
+  expect(d({ name: "provider.weird", data: { statusCode: 99 } })).toEqual({ name: "provider.other", status: "none" });
+  expect(d({ name: "unknown", data: { statusCode: "429" } })).toEqual({ name: "unknown", status: "none" });
+  expect(d({ data: { statusCode: 600.5 } })).toEqual({ name: "none", status: "none" });
+  // OpenCode SDK v2 assistant error names pass verbatim; their status sits in data.statusCode.
+  expect(d({ name: "APIError", data: { statusCode: 503, message: SECRET, isRetryable: true } })).toEqual({ name: "APIError", status: "503" });
+  expect(d({ name: "ProviderAuthError", data: { providerID: "zhipu", message: SECRET } })).toEqual({ name: "ProviderAuthError", status: "none" });
+  expect(d({ name: "ContextOverflowError", data: { message: SECRET } })).toEqual({ name: "ContextOverflowError", status: "none" });
+  expect(d({ name: "apierror" })).toEqual({ name: "other", status: "none" });
+  expect(JSON.stringify(d({ name: "x", data: { message: SECRET, statusCode: 502 } }))).not.toContain("secret");
+  // No error key on the refusing record: no detail.
+  const noErr = clone(okRecords()); noErr[1].retry = 1;
+  expect((m as any).classifyErrorDetail(parse(noErr))).toBeUndefined();
+  // The decision is unchanged.
+  expect(m.classifyRunDetailed(withError({ name: "provider.auth", data: { statusCode: 401, message: SECRET } }), ctx, UID))
+    .toEqual({ ok: false, code: "readback_invalid", why: "assistant_keys", field: "extra.error" });
+});
+
 test("S4-3l: classifyRunDetailed names the closed reason and a short identifier; the decision equals classifyRun", async () => {
   const m = await own();
   const c = await client();

@@ -473,7 +473,7 @@ export interface InvokerDeps {
    */
   onRelayRefused?: (code: string) => void;
   /** Q178 S4-3l: the closed reason of a refused `classify` step and its identifier field. Journal only. */
-  onClassify?: (why: ClassifyWhy, field: string) => void;
+  onClassify?: (why: ClassifyWhy, field: string, detail?: { name: string; status: string }) => void;
   /**
    * Q178 S4-3l: after the provider held the prompt and the invocation refused before any completion, the relay sends
    * the explicit "output unavailable" completion so the provider can settle the lens slot. Called with `sent` when
