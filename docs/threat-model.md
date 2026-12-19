@@ -264,6 +264,19 @@ copy, or restores the prior files.
    admission, not prevented. Magic Context exclusion will rest on the installed
    positive-control proof (Gate 14 item 8, pending); the configured-root disjointness must be proved
    again if Magic Context discovery widens.
+9. **Accepted residual — Codex Run binding (`host_codex_review`, Q195).**
+   **Two open Runs with live dispatches in the same worktree cannot be
+   distinguished by stored master-session ownership.** **No session-to-Run
+   record exists**: Orca Run state is external, and the broker proves only that
+   an open Run exists with a live dispatch in the canonical worktree. **Tier 2
+   selects Allow once for the intended Run** (the plugin `ctx.ask` metadata names
+   both commits, the spec path, the Run ID and `one Codex review dispatch; not
+   consent; not native review`). Do not claim stronger ownership proof. The gate
+   otherwise proves the exact registered repository, a contained spec, the exact
+   candidate, owned native approval, bound test evidence, the Run worktree
+   binding, the fixed brief and one `worker-start`, never retried. Receipt mode
+   returns at launch: the broker reads no inbox and no verdict; Codex sends its
+   own `worker_done` to the Run inbox and Tier 2 tells the master.
 
 ## §29 adversarial checklist (review guide for the reviewer agent)
 

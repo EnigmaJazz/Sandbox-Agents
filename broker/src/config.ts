@@ -122,6 +122,20 @@ export interface SddRuntimeConfig {
   legacySddEnabled: boolean;
 }
 
+/**
+ * Q195 S9/S11: broker-only inputs to the Tier 4 Codex brief builder. There is
+ * no waitMs: the receipt route (S17) never waits for the Codex verdict.
+ */
+export interface CodexReviewConfig {
+  /**
+   * Role-contract path. A leading "~/" is expanded to the home directory when
+   * the brief module reads the file; the config stores the literal value.
+   */
+  roleContractPath: string;
+  /** Model used only to form effort flags; never supplied by a tool caller. */
+  codexModel: string;
+}
+
 // ---------------------------------------------------------------------------
 // Role model configuration (role-model R4, delegation-roles R5)
 // ---------------------------------------------------------------------------
@@ -266,6 +280,8 @@ export interface BrokerConfig {
   resource: ResourceConfig;
   hostRead: HostReadConfig;
   sddRuntime: SddRuntimeConfig;
+  /** Q195 S9/S11: role contract and model for the Codex brief builder. */
+  codexReview: CodexReviewConfig;
   testRunners: TestRunnerConfig[];
   /** Repo-relative paths a stage's test evidence may rely on although git ignores them (e.g. node_modules). Any other ignored file in /work writes no evidence. */
   evidenceIgnoredAllow: string[];
@@ -274,11 +290,12 @@ export interface BrokerConfig {
 
 export type BrokerConfigOverrides = Omit<
   Partial<BrokerConfig>,
-  "resource" | "sddRuntime" | "roleModels"
+  "resource" | "sddRuntime" | "roleModels" | "codexReview"
 > & {
   resource?: Partial<ResourceConfig>;
   sddRuntime?: Partial<SddRuntimeConfig>;
   roleModels?: Partial<RoleModelsConfig>;
+  codexReview?: Partial<CodexReviewConfig>;
 };
 
 /** S7: sensitive host paths always denied to model/tool access. */
@@ -330,6 +347,15 @@ export const DEFAULT_READ_ONLY_AGENTS: string[] = [
   "pm-odd-astra",
   "pm-systematic-astra",
 ];
+
+/**
+ * Q195 S9/S11 defaults. No waitMs: the receipt route (S17) returns the launch
+ * receipt and never waits for the verdict.
+ */
+export const DEFAULT_CODEX_REVIEW_CONFIG: CodexReviewConfig = {
+  roleContractPath: "~/ai-workspace/workflow_optimisation-main/roles/tier-4.md",
+  codexModel: "gpt-6.2-sol",
+};
 
 /** Role-model defaults per capability-model §6 (model-policy independence). */
 export const DEFAULT_ROLE_MODELS: RoleModelsConfig = {
@@ -564,6 +590,7 @@ export function defaultConfig(
       outputMaxBytes: 512 * 1024,
       legacySddEnabled: false,
     },
+    codexReview: { ...DEFAULT_CODEX_REVIEW_CONFIG },
     network: {
       mode: "deny-by-default",
       note: "Placeholder: final worker net config (S12) is generated at Gate 3 with allowlist domains only.",
@@ -574,6 +601,10 @@ export function defaultConfig(
     ...dropUndefined(overrides),
     resource: { ...cfg.resource, ...dropUndefined(overrides.resource) },
     sddRuntime: { ...cfg.sddRuntime, ...dropUndefined(overrides.sddRuntime) },
+    codexReview: {
+      ...cfg.codexReview,
+      ...dropUndefined(overrides.codexReview),
+    },
     roleModels: { ...cfg.roleModels, ...dropUndefined(overrides.roleModels) },
     readOnlyAgents: overrides.readOnlyAgents ?? cfg.readOnlyAgents,
   };
@@ -612,6 +643,20 @@ export function defaultConfig(
     throw new ConfigError(
       `invalid reviewHelperInterpreter: expected a non-empty absolute path (got ${JSON.stringify(merged.reviewHelperInterpreter)})`,
     );
+  }
+  // Q195 S9/S11: codexReview values are broker-only strings. A present-but-invalid
+  // value aborts startup rather than silently building a different brief.
+  for (const key of ["roleContractPath", "codexModel"] as const) {
+    const value = merged.codexReview[key];
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(value)
+    ) {
+      throw new ConfigError(
+        `invalid codexReview.${key}: expected a non-empty string without control characters`,
+      );
+    }
   }
   // F4: the owner credential may never sit in a root the confined agent reads.
   // Register the exact roots this configuration grants — the S6 external read

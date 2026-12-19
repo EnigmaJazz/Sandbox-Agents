@@ -5,10 +5,17 @@
 import { z } from "zod";
 import {
   buildGhIssueCreateAsk,
+  buildCodexReviewAsk,
   buildGitBranchAsk,
   buildGitCommitAsk,
   buildPlanDocAppendAsk,
   buildGitPushAsk,
+  CODEX_REVIEW_COMMIT_RE,
+  CODEX_REVIEW_RUN_ID_RE,
+  CODEX_REVIEW_ZERO_COMMIT,
+  isCodexReviewCommit,
+  isCodexReviewRunId,
+  isCodexReviewSpecPath,
 } from "./host-tool-approval.ts";
 import {
   defineTool,
@@ -505,6 +512,60 @@ export const hostOpsToolSpecs = {
       await ctx.ask(await stageDecisionAsk(ctx, "host_stage_reconcile", args));
       const c = await client();
       const result = await c.request("stageReconcile", ctx.sessionID, args, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
+  host_codex_review: defineTool({
+    description:
+      "Start one Run-bound Codex (Tier 4) review of the unapplied diff baseCommit..headCommit " +
+      "(orchestrator-only; requires human approval). The broker proves the stored caller, the " +
+      "registered repository, the spec, the approved native review and the open Run before one " +
+      "worker-start. This call does not grant consent and does not run a native review. " +
+      "Returns a launch receipt as JSON.",
+    args: {
+      baseCommit: z.string()
+        .regex(CODEX_REVIEW_COMMIT_RE)
+        .refine((value: string) => value !== CODEX_REVIEW_ZERO_COMMIT, "baseCommit must not be all zeros"),
+      headCommit: z.string()
+        .regex(CODEX_REVIEW_COMMIT_RE)
+        .refine((value: string) => value !== CODEX_REVIEW_ZERO_COMMIT, "headCommit must not be all zeros"),
+      specPath: z.string()
+        .refine(isCodexReviewSpecPath, "specPath must be a project-relative markdown path of at most 512 UTF-8 bytes"),
+      runId: z.string().regex(CODEX_REVIEW_RUN_ID_RE),
+    },
+    execute: async (args, ctx) => {
+      // Strict surface: the model supplies exactly four fields. Anything else,
+      // including a model-supplied projectDir, is refused and never forwarded.
+      const allowed = ["baseCommit", "headCommit", "specPath", "runId"];
+      if (Object.keys(args).some((key) => !allowed.includes(key))) {
+        throw new Error("host_codex_review refuses fields outside its four-field schema");
+      }
+      if (
+        !isCodexReviewCommit(args.baseCommit) ||
+        !isCodexReviewCommit(args.headCommit) ||
+        args.baseCommit === args.headCommit ||
+        !isCodexReviewSpecPath(args.specPath) ||
+        !isCodexReviewRunId(args.runId)
+      ) {
+        throw new Error("host_codex_review refuses invalid S3 fields before approval or dispatch");
+      }
+      await ctx.ask(buildCodexReviewAsk({
+        baseCommit: args.baseCommit,
+        headCommit: args.headCommit,
+        specPath: args.specPath,
+        runId: args.runId,
+      }));
+      // A refused or failed ask throws here: the broker operation is never called.
+      const c = await client();
+      const payload = {
+        projectDir: currentProjectDirectory(ctx.directory),
+        baseCommit: args.baseCommit,
+        headCommit: args.headCommit,
+        specPath: args.specPath,
+        runId: args.runId,
+      };
+      const result = await c.request("codexReview", ctx.sessionID, payload, ctx.agent);
       return JSON.stringify(result, null, 2);
     },
   }),

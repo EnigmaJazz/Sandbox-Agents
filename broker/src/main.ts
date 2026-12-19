@@ -67,9 +67,11 @@ function usage(): string {
 /**
  * Env-driven policy overrides: BROKER_PROJECTS (JSON array of {id, path}),
  * BROKER_EXTERNAL_ROOTS (JSON array of approved read-only paths, S6),
- * BROKER_EXTERNAL_COPY_TARGETS (JSON array of approved copy file targets, S15)
- * and BROKER_WORKER_ROOT_DISK. Projects/roots/targets/binaries come from
- * trusted configuration — never from request payloads (§7).
+ * BROKER_EXTERNAL_COPY_TARGETS (JSON array of approved copy file targets, S15),
+ * BROKER_CODEX_MODEL and BROKER_CODEX_ROLE_CONTRACT_PATH (Q195 S9/S11), and
+ * BROKER_WORKER_ROOT_DISK. Projects/roots/targets/binaries/models come from
+ * trusted configuration — never from request payloads (§7). There is no
+ * Codex-review wait knob: the receipt route (S17) never waits for a verdict.
  */
 function parseBrokerEnv(): {
   projects?: { id: string; path: string }[];
@@ -78,6 +80,7 @@ function parseBrokerEnv(): {
   resource?: { maxApplyDiffLines?: number };
   externalCopyTargets?: string[];
   sddRuntime?: { binary: string };
+  codexReview?: { roleContractPath?: string; codexModel?: string };
   advisorProjects?: string[];
 } {
   const raw = process.env.BROKER_PROJECTS;
@@ -88,6 +91,7 @@ function parseBrokerEnv(): {
     resource?: { maxApplyDiffLines?: number };
     externalCopyTargets?: string[];
     sddRuntime?: { binary: string };
+    codexReview?: { roleContractPath?: string; codexModel?: string };
     advisorProjects?: string[];
   } = {};
   const gentleAiBinary = process.env.BROKER_GENTLE_AI_BINARY;
@@ -174,6 +178,29 @@ function parseBrokerEnv(): {
       console.error(`invalid BROKER_ADVISOR_PROJECTS: ${(err as Error).message}`);
       process.exit(1);
     }
+  }
+  const codexModel = process.env.BROKER_CODEX_MODEL;
+  if (codexModel !== undefined) {
+    if (codexModel.length === 0 || /[\u0000-\u001f\u007f]/.test(codexModel)) {
+      console.error(
+        "invalid BROKER_CODEX_MODEL: must be a non-empty string without control characters",
+      );
+      process.exit(1);
+    }
+    out.codexReview = { ...out.codexReview, codexModel };
+  }
+  const codexRoleContractPath = process.env.BROKER_CODEX_ROLE_CONTRACT_PATH;
+  if (codexRoleContractPath !== undefined) {
+    if (
+      codexRoleContractPath.length === 0 ||
+      /[\u0000-\u001f\u007f]/.test(codexRoleContractPath)
+    ) {
+      console.error(
+        "invalid BROKER_CODEX_ROLE_CONTRACT_PATH: must be a non-empty string without control characters",
+      );
+      process.exit(1);
+    }
+    out.codexReview = { ...out.codexReview, roleContractPath: codexRoleContractPath };
   }
   return out;
 }

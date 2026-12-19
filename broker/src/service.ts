@@ -163,8 +163,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import {
+  assertCodexReviewPayload,
   assertPlanDocHeading,
   assertPlanDocName,
+  CodexReviewError,
+  CODEX_REVIEW_OPERATIONS,
   findProject,
   gitDirFor,
   isWithin,
@@ -243,6 +246,16 @@ export function authorizeHostDispatch(
   const policy = new HostToolPolicy(ctx.config.readOnlyAgents);
   const existing = ctx.store.get(sessionID);
   const trusted = existing?.agent;
+  // Q195 S5: dedicated stored-caller gate. It precedes every generic branch
+  // (gate router, stage review, plan-writer, policy.decide), so a refusal always
+  // carries its own code. `trusted` is the broker-stored session agent, never
+  // the caller's envelope claim.
+  if ((CODEX_REVIEW_OPERATIONS as readonly string[]).includes(operation)) {
+    if (!isReadOnlyOrchestratorAgent(trusted, ctx.config)) {
+      throw new CodexReviewError("codex_review_orchestrator_only");
+    }
+    return policy.access(operation);
+  }
   // D22: the gate router holds exactly one operation and nothing else (broker-derived identity, never the envelope claim).
   if (GATE_ROUTER_OPERATIONS.includes(operation)) {
     if (!isGateRouterAgent(trusted, ctx.config)) {
@@ -4049,6 +4062,22 @@ export function buildToolAdmissionOp(ctx: OpContext): OpHandler {
       };
     }
     const record = ctx.store.get(req.sessionID);
+    // Q195 S5: host_codex_review is admitted ONLY to the broker-stored
+    // read-only orchestrator. This branch is bound-only; an envelope-only claim
+    // can never replace the stored identity. An unbound session falls through to
+    // the generic unbound path so its deny carries an UNBOUND_SESSION_ reason and
+    // the V2 guard never caches it after binding.
+    if (payload.tool === "host_codex_review" && record?.agent) {
+      if (!isReadOnlyOrchestratorAgent(record?.agent, ctx.config)) {
+        return {
+          schema,
+          tool: payload.tool,
+          classification: capability,
+          decision: "deny",
+          reason: "codex_review_orchestrator_only",
+        };
+      }
+    }
     if (!record?.agent) {
       const state = record?.state ?? "HOST_READ_ONLY";
       // Unbound sessions have no broker-trusted identity, so only non-mutating capabilities are allowed.
@@ -5405,6 +5434,20 @@ function classifyOrcaAskResult(result: SpawnResult): OrcaAskClassification {
     };
   }
   return unconfirmed("status 0 is not a coherent answered receipt", receipt.messageId);
+}
+
+/**
+ * Q195 U1: the registered, caller-restricted stub. It checks the broker-stored
+ * caller FIRST, then validates the exact payload, then returns a typed
+ * not-implemented refusal. It makes no Orca dispatch and no OS call; later
+ * units replace this body with the gate, brief, Run binding and launch.
+ */
+export function buildCodexReviewOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    authorizeHostDispatch(ctx, "codexReview", req.sessionID, req.agent);
+    assertCodexReviewPayload(req.payload);
+    throw new CodexReviewError("codex_review_not_implemented");
+  };
 }
 
 /**

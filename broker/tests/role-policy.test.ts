@@ -581,3 +581,12 @@ describe("orchestrator-readonly — R3 independent plugin guard", () => {
     expect(DEFAULT_ROLE_MODELS.worker[0]).toBe("kinver/professional");
   });
 });
+
+describe("Q195 codex review tool classification", () => {
+  test("both the plugin tool and the broker operation are HOST_APPROVED_MUTATION", () => {
+    expect(TOOL_CLASSIFICATION_INVENTORY.host_codex_review).toBe("HOST_APPROVED_MUTATION");
+    expect(TOOL_CLASSIFICATION_INVENTORY.codexReview).toBe("HOST_APPROVED_MUTATION");
+    expect(classifyOperation("host_codex_review")).toBe("HOST_APPROVED_MUTATION");
+    expect(classifyOperation("codexReview")).toBe("HOST_APPROVED_MUTATION");
+  });
+});

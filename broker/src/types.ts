@@ -129,6 +129,8 @@ export type Operation =
 
   // Orca report bridge: fixed binary + fixed argv, broker-validated fields (S1–S6).
   | "orcaReport"
+  // Q195: one Run-bound, orchestrator-only Codex review dispatch (S2).
+  | "codexReview"
   // Staging chains (staging-chain.ts, P2 read half): chain records and the stage-review reads.
   | "chainCreate"
   | "chainStatus"
@@ -238,6 +240,7 @@ export const SANDBOX_GUARD_CLASS = {
   toolAdmission: "exempt-from-sandbox-guard",
   registerProject: "exempt-from-sandbox-guard",
   orcaReport: "exempt-from-sandbox-guard",
+  codexReview: "exempt-from-sandbox-guard",
   chainCreate: "exempt-from-sandbox-guard",
   chainStatus: "exempt-from-sandbox-guard",
   chainAttach: "exempt-from-sandbox-guard",
@@ -342,6 +345,7 @@ export const OPERATIONS: readonly Operation[] = [
   "toolAdmission",
   "registerProject",
   "orcaReport",
+  "codexReview",
   "chainCreate",
   "chainStatus",
   "chainAttach",
@@ -1043,6 +1047,34 @@ export interface OrcaReportPayload {
   outcome?: "succeeded" | "failed" | "blocked";
   options?: string[];
   phase?: string;
+}
+
+/**
+ * Q195 S3: the exact broker payload. The four model fields are validated
+ * strictly; `projectDir` is host-supplied by the plugin from the current
+ * project directory and is never accepted from the model.
+ */
+export interface CodexReviewPayload {
+  projectDir: string;
+  baseCommit: string;
+  headCommit: string;
+  specPath: string;
+  runId: string;
+}
+
+/** Q195 S17: the receipt returned after a valid worker-start receipt. */
+export interface CodexReviewReceipt {
+  schema: "opencode-sandbox.codex-review-receipt/v1";
+  candidate: {
+    baseCommit: string;
+    headCommit: string;
+    baseTree: string;
+    headTree: string;
+    specPath: string;
+    specSha256: string;
+  };
+  nativeReview: { lineage: string; authorityState: string };
+  codex: { runId: string; dispatchId: string; taskId: string; effort: string };
 }
 
 // ---------------------------------------------------------------------------

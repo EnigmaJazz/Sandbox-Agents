@@ -64,6 +64,10 @@
     // Orca report bridge: fixed binary/argv, broker-validated fields, no approval
     // (low impact). V2 silently allows a tool with NO rule, so this rule is required.
     "host_orca_report": "allow",
+    // Q195: one Run-bound Codex review dispatch. V2 silently allows an unlisted
+    // tool, so this deny is required; the workflow config grants only the
+    // gentle-orchestrator agent `ask`.
+    "host_codex_review": "deny",
     // Staging chains: denied for every agent here; the stage-review agent's own block enables them. The broker refuses decisions from any other identity (stageReviewAgents); the two reads are additionally open to the broker-derived read-only orchestrator (gentle-orchestrator).
     "host_stage_list": "deny",
     "host_stage_show": "deny",

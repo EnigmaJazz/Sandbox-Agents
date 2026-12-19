@@ -25,6 +25,8 @@ import {
   assertIntendedUntracked,
   assertIntendedUntrackedSelection,
   assertCanonicalRoots,
+  assertCodexReviewPayload,
+  CodexReviewError,
   assertExpectedRevision,
   assertLowercaseRequestId,
   assertObjectiveRelation,
@@ -75,6 +77,7 @@ import {
 import { defaultConfig } from "../src/config.ts";
 import { MsbAdapter, assertWorkerEnv, setSpawnImpl } from "../src/msb.ts";
 import { checkAdmission, computeBudget } from "../src/policy.ts";
+import { toBrokerError } from "../src/server.ts";
 
 const limits = {
   itemMaxBytes: 4096,
@@ -1072,5 +1075,112 @@ describe("commit and issue text validators", () => {
 
   test("continues accepting multi-line issue bodies", () => {
     expect(() => assertGhBody("Issue summary\n\nDetails\twith a tab")).not.toThrow();
+  });
+});
+
+describe("Q195 S3 codex review payload validation", () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const valid = () => ({
+    projectDir: "/srv/project",
+    baseCommit: base,
+    headCommit: head,
+    specPath: "docs/specs/q195-host-codex-review-spec.md",
+    runId: "run_0123456789ab",
+  });
+
+  test("accepts the exact five-key broker payload", () => {
+    expect(() => assertCodexReviewPayload(valid())).not.toThrow();
+  });
+
+  test("refuses a typed fixed-code error for missing, extra or non-string fields", () => {
+    const bad: unknown[] = [
+      undefined, null, [], "payload",
+      { ...valid(), baseCommit: undefined },
+      { ...valid(), headCommit: undefined },
+      { ...valid(), specPath: undefined },
+      { ...valid(), runId: undefined },
+      { ...valid(), projectDir: undefined },
+      { ...valid(), extra: 1 },
+      (() => { const p = valid() as Record<string, unknown>; delete p.runId; return p; })(),
+      { ...valid(), runId: 5 },
+    ];
+    for (const payload of bad) {
+      let error: unknown;
+      try { assertCodexReviewPayload(payload); } catch (caught) { error = caught; }
+      expect(error).toBeInstanceOf(CodexReviewError);
+      expect((error as CodexReviewError).code).toBe("codex_review_input_invalid");
+      expect((error as Error).message).toBe("codex_review_input_invalid");
+    }
+  });
+
+  test("refuses short, uppercase, all-zero and equal commits", () => {
+    for (const payload of [
+      { ...valid(), baseCommit: "abc" },
+      { ...valid(), baseCommit: "A".repeat(40) },
+      { ...valid(), baseCommit: "0".repeat(40) },
+      { ...valid(), headCommit: "0".repeat(40) },
+      { ...valid(), headCommit: base },
+    ]) {
+      expect(() => assertCodexReviewPayload(payload)).toThrow(CodexReviewError);
+    }
+  });
+
+  test("refuses spec paths that are absolute, flag-like, traversing, non-md, oversized or control-bearing", () => {
+    for (const specPath of [
+      "/etc/passwd.md",
+      "-spec.md",
+      "docs/../secret.md",
+      "docs/specs/readme.txt",
+      "a".repeat(510) + ".md",
+      "docs/spec\u0000.md",
+      "docs/spec\n.md",
+      "docs/spec\u0085.md",
+      "docs/spec\u009f.md",
+      "",
+    ]) {
+      expect(() => assertCodexReviewPayload({ ...valid(), specPath })).toThrow(CodexReviewError);
+    }
+    expect(() => assertCodexReviewPayload({ ...valid(), specPath: "a.md" })).not.toThrow();
+  });
+
+  test("refuses a run id that is not run_ plus twelve lowercase hex", () => {
+    for (const runId of ["RUN_0123456789ab", "run_0123456789A", "run_short", "run_0123456789abc", ""] ) {
+      expect(() => assertCodexReviewPayload({ ...valid(), runId })).toThrow(CodexReviewError);
+    }
+  });
+
+  test("S3 violations carry the fixed codex_review_input_invalid wire code", () => {
+    const violations = [
+      { ...valid(), baseCommit: "0".repeat(40) },
+      { ...valid(), headCommit: "0".repeat(40) },
+      { ...valid(), specPath: "docs/spec\u0000.md" },
+      { ...valid(), specPath: "docs/spec\n.md" },
+      { ...valid(), specPath: "docs/spec\u0085.md" },
+      { ...valid(), specPath: "docs/spec\u009f.md" },
+      { ...valid(), specPath: "é".repeat(255) + ".md" },
+    ];
+    for (const payload of violations) {
+      let error: unknown;
+      try { assertCodexReviewPayload(payload); } catch (caught) { error = caught; }
+      expect(error).toBeInstanceOf(CodexReviewError);
+      expect((error as CodexReviewError).code).toBe("codex_review_input_invalid");
+      expect(toBrokerError(error)).toEqual({
+        code: "codex_review_input_invalid",
+        message: "codex_review_input_invalid",
+      });
+    }
+    const atBound = "é".repeat(254) + "a.md";
+    expect(Buffer.byteLength(atBound, "utf8")).toBe(512);
+    expect(() => assertCodexReviewPayload({ ...valid(), specPath: atBound })).not.toThrow();
+  });
+
+  test("codexReview is a mutation outside the ordinary mutation allowlist", () => {
+    expect(hostToolAccess("codexReview")).toBe("mutation");
+    expect(HOST_MUTATION_OPERATIONS).not.toContain("codexReview");
+    const policy = new HostToolPolicy(["gentle-orchestrator", "pm-odd"]);
+    for (const identity of ["gentle-orchestrator", "pm-odd", "pm"]) {
+      expect(policy.decide("codexReview", identity).allowed).toBe(false);
+    }
   });
 });

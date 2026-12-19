@@ -67,6 +67,7 @@ import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
 import { cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
+import { buildCodexReviewHandler, type CodexReviewDeps } from "./codex-review.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
 import { buildReviewLineageReleaseOp } from "./lineage-release.ts";
@@ -1133,6 +1134,12 @@ export class BrokerServer {
         return buildRegisterProjectOp(this.ctx)(req);
       case "orcaReport":
         return buildOrcaReportOp(this.ctx)(req);
+      case "codexReview": {
+        // Narrow test seam: production leaves this unset, so the handler keeps
+        // the pinned binary and the ctx.git.spawn Orca boundary.
+        const deps = (this.ctx as unknown as { codexReviewDeps?: CodexReviewDeps }).codexReviewDeps;
+        return buildCodexReviewHandler(this.ctx, deps)(req);
+      }
       case "chainCreate":
         return buildChainCreateOp(this.ctx)(req);
       case "chainStatus":

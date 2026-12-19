@@ -4,7 +4,7 @@ import { MsbError } from "../src/msb.ts";
 import { ReviewMaterializeError } from "../src/review-materialize.ts";
 import { ReviewRunError } from "../src/review-run.ts";
 import { StateError } from "../src/state.ts";
-import { ValidationError } from "../src/validation.ts";
+import { CodexReviewError, ValidationError } from "../src/validation.ts";
 
 // The end-to-end dispatch round trip is deliberately deferred to U2-2, where
 // the review-materialize operation exists. This suite exercises the mapper.
@@ -63,5 +63,36 @@ describe("broker error code mapping", () => {
     const error = new Error("untrusted code") as Error & { code: unknown };
     error.code = code;
     expect(toBrokerError(error).code).toBe("internal");
+  });
+
+  // Q195 S19: the closed set survives the wire mapping byte-for-byte.
+  const CODEX_REVIEW_CODES = [
+    "codex_review_orchestrator_only",
+    "codex_review_input_invalid",
+    "codex_review_project_refused",
+    "codex_review_spec_refused",
+    "codex_review_candidate_refused",
+    "codex_review_native_unavailable",
+    "codex_review_native_not_approved",
+    "codex_review_candidate_mismatch",
+    "codex_review_test_evidence_missing",
+    "codex_review_role_contract_missing",
+    "codex_review_run_refused",
+    "codex_review_launch_failed",
+    "codex_review_timed_out",
+    "codex_review_verdict_invalid",
+  ];
+
+  test.each(CODEX_REVIEW_CODES)("preserves codex-review code %s", (code) => {
+    const error = new CodexReviewError(code);
+    expect(error.code).toBe(code);
+    expect(error.message).toBe(code);
+    expect(toBrokerError(error)).toEqual({ code, message: code });
+    expect(code.startsWith("CONSENT_")).toBe(false);
+  });
+
+  test("the codex-review refusal set is exactly 14 closed codes", () => {
+    expect(CODEX_REVIEW_CODES).toHaveLength(14);
+    expect(new Set(CODEX_REVIEW_CODES).size).toBe(14);
   });
 });

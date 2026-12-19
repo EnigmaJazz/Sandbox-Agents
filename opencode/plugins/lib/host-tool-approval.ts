@@ -35,7 +35,8 @@ export type HostMutationOperation =
   | "reviewRecover"
   | "sddArchiveCompose"
   | "registerProject"
-  | "sandboxResultInstall";
+  | "sandboxResultInstall"
+  | "codexReview";
 
 export interface HostToolAskMetadata {
   hostOperation: HostMutationOperation;
@@ -278,6 +279,74 @@ export function buildGhIssueCreateAsk(args: GhIssueCreateAskArgs): HostToolAsk {
       bodyPreview: preview,
       bodyBytes: Buffer.byteLength(args.body, "utf8"),
     },
+  });
+}
+
+/** The exact scope sentence shown in the Codex review approval prompt. */
+export const CODEX_REVIEW_SCOPE_PHRASE = "one Codex review dispatch; not consent; not native review";
+
+export interface CodexReviewAskArgs {
+  baseCommit: string;
+  headCommit: string;
+  specPath: string;
+  runId: string;
+}
+
+/**
+ * Q195 S3: one rule set shared by the ask builder and the host tool's zod
+ * schema. Length is measured in UTF-8 BYTES, never characters, and every
+ * control character (including NUL) is rejected before any approval prompt.
+ */
+export const CODEX_REVIEW_COMMIT_RE = /^[0-9a-f]{40}$/;
+export const CODEX_REVIEW_ZERO_COMMIT = "0".repeat(40);
+export const CODEX_REVIEW_SPEC_MAX_BYTES = 512;
+export const CODEX_REVIEW_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+export const CODEX_REVIEW_RUN_ID_RE = /^run_[0-9a-f]{12}$/;
+
+export function isCodexReviewCommit(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    CODEX_REVIEW_COMMIT_RE.test(value) &&
+    value !== CODEX_REVIEW_ZERO_COMMIT
+  );
+}
+
+export function isCodexReviewSpecPath(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (Buffer.byteLength(value, "utf8") > CODEX_REVIEW_SPEC_MAX_BYTES) return false;
+  if (!value.endsWith(".md")) return false;
+  if (value.startsWith("/") || value.startsWith("-")) return false;
+  if (value.split("/").includes("..")) return false;
+  if (CODEX_REVIEW_CONTROL_RE.test(value)) return false;
+  return true;
+}
+
+export function isCodexReviewRunId(value: unknown): value is string {
+  return typeof value === "string" && CODEX_REVIEW_RUN_ID_RE.test(value);
+}
+
+/**
+ * Q195 S4: approval metadata for `host_codex_review`. Pure and dependency-free;
+ * it leaves `always` empty, so the one dispatch can never be silently approved.
+ */
+export function buildCodexReviewAsk(args: CodexReviewAskArgs): HostToolAsk {
+  if (!isCodexReviewCommit(args.baseCommit)) {
+    throw new HostToolAskError("baseCommit must be a nonzero full lowercase 40-hex commit id");
+  }
+  if (!isCodexReviewCommit(args.headCommit)) {
+    throw new HostToolAskError("headCommit must be a nonzero full lowercase 40-hex commit id");
+  }
+  if (args.headCommit === args.baseCommit) throw new HostToolAskError("headCommit must differ from baseCommit");
+  if (!isCodexReviewSpecPath(args.specPath)) {
+    throw new HostToolAskError("specPath must be a project-relative markdown path of at most 512 UTF-8 bytes");
+  }
+  if (!isCodexReviewRunId(args.runId)) throw new HostToolAskError("runId must match run_[0-9a-f]{12}");
+  const { baseCommit, headCommit, specPath, runId } = args;
+  return buildHostToolAsk({
+    permission: "host_codex_review",
+    operation: "codexReview",
+    summary: `Codex review of ${baseCommit.slice(0, 12)}..${headCommit.slice(0, 12)}: ${CODEX_REVIEW_SCOPE_PHRASE}`,
+    details: { baseCommit, headCommit, specPath, runId, scope: CODEX_REVIEW_SCOPE_PHRASE },
   });
 }
 

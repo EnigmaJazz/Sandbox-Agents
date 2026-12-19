@@ -240,12 +240,15 @@ default.
 
 ## 5. Tool inventory + authority matrix
 
-By default, `opencode/plugins/sandbox-tools.ts` registers **53 tools**: **13
-`sandbox_*`** and **40 host tools**, of which **25** call `ctx.ask` before they
-act. Both counts are pinned by `broker/tests/sandbox-tools-surface.test.ts`
-(tool count at `:53`, `ctx.ask` total at `:56-58`) and its fixture
-`broker/tests/fixtures/sandbox-tools-surface.json`; the tool count is also
-asserted by `broker/tests/sandbox-tools-call-sweep.test.ts:37`.
+By default, `opencode/plugins/sandbox-tools.ts` registers **54 tools**: **13
+`sandbox_*`** and **41 host tools**. Across both groups **26** tools call
+`ctx.ask` before they act: **23 host tools** (including `host_codex_review`,
+section 5k) and the **3 sandbox tools** `sandbox_apply`, `sandbox_copy_out` and
+`sandbox_copy_in`. The 54 count is pinned by
+`broker/tests/sandbox-tools-surface.test.ts` (tool count at `:53`, `ctx.ask`
+total at `:85-91`) and its fixture
+`broker/tests/fixtures/sandbox-tools-surface.json`; the count is also asserted
+by `broker/tests/sandbox-tools-call-sweep.test.ts:37`.
 The five remaining legacy tool definitions are in
 `opencode/plugins/lib/legacy-sdd-tools.ts` and are registered only when
 `OPENCODE_SANDBOX_LEGACY_SDD=1`. The broker's `broker/src/legacy-sdd.ts`
@@ -786,6 +789,95 @@ Added with unit U4b of the multi-tier orchestration spec (the tool table now reg
 | Test evidence (D30) | written by the broker at stage finish, not by `testRun`: each configured runner (`BROKER_TEST_RUNNERS`, broker config only) is run inside the worker sandbox in `/work/<cwd>` (argv vector, runner timeout, per-stream output cap, env `CI`/`NO_COLOR`), and bound to the stage only if the sandbox tree equals the pinned result's tree before and after; non-zero exit, timeout, signal or output over the cap is a failing log, an infrastructure failure writes none; the ids appear as `testRunRefs` on `stageShow`/`stageList`/`chainStatus` (a pointer; the gate re-validates). `argv[0]` must exist inside the worker image. Host `testRun` logs carry no binding and are never gate evidence. No log is written when git-ignored files exist in `/work` outside `BROKER_EVIDENCE_IGNORED_ALLOW` (JSON array of literal repo-relative paths, default `["node_modules"]`), or when the hashed tree contains a gitlink (mode 160000, a nested repository) or the worker repository sets `core.fileMode=false`, `core.symlinks=false`, `core.worktree` (any value), `core.bare=true` or `core.sparseCheckout=true`. Residual, not detected: a nested git repository (the tree records only a gitlink, mode 160000, while the runner sees the repository's tracked and untracked files); tracked `*.bundle` files and `.broker-tmp/` (excluded from `add -A`, so the index version is kept while the file the runner reads can differ); anything outside `/work`; file mode when the worker sets `core.fileMode=false` (the tree says 100644, the runner sees an executable); `.gitattributes` text/eol normalisation; and symlinks (the tree records the link, the runner follows it). The hash is computed inside a worker-controlled sandbox, so it is a consistency check and not a trust boundary (a live process can swap the index file or set `core.worktree`); a green log proves only that the stage passes its own tests under those conditions. One finish per session at a time (an overlapping `prepareResult`/`keepResult` is refused; the reaper skips a session being finished and never overlaps its own sweeps). `destroyWorker` is refused during a finish; a finish that never settles loses the guard after the runners' timeouts plus 5 minutes; `<stateDir>/test-runs` keeps the newest 500 logs |
 | Supplied by the router | the per-criterion probabilities from Jev (unverifiable by the broker: the router identity is their trust root), the expected criterion ids, the stage and log references |
 | Record | one line on the `## Gates` log of `odd/tasks/<name>.md`, author = the bound router identity, `ref=d22-auto:<checkpoint>:<chain>.<n>:sha256:<digest>`; only a first `PASS`; replay-idempotent; refused after a PLANNER `REFINE`/`ESCALATE` or any existing `PASS` |
+
+### 5k. Run-bound Codex review (`host_codex_review`, Q195)
+
+This is the 54th tool: section 5 now registers **54 tools** (13 `sandbox_*`,
+41 host tools), of which **26** call `ctx.ask`. NOT INSTALLED: the tool row and
+both permission rows are a manual S17/workflow handoff, not installed until the
+owner merges and restarts.
+
+`host_codex_review` asks the broker to start ONE Run-bound, read-only Tier 4
+Codex review of the exact approved post-correction UNAPPLIED diff. The broker
+returns the S17 receipt as soon as `worker-start` succeeds: the call does not
+wait for or read a verdict, grants no consent, and does not run, acknowledge or
+start a native review. Codex sends its own `worker_done` to the Run inbox; the
+Tier 2 that owns the Run reads the verdict and tells the master.
+
+| Aspect | Value |
+|---|---|
+| Tool | `host_codex_review` (`opencode/plugins/lib/tool-specs-host-ops.ts`, one shared spec for V1/V2); plugin client budget `OPERATION_TIMEOUT_MS.codexReview` = 130_000 (`opencode/plugins/lib/broker-client.ts:115`) covers the whole broker call (gate, STATUS, evidence, Run probe, brief, launch), not launch alone; the Orca `worker-start` spawn deadline is `ORCA_CODEX_START_TIMEOUT_MS` = 120_000 (`broker/src/orca.ts:677`) |
+| Caller | broker-stored session bound to `gentle-orchestrator` AND in `readOnlyAgents`; the envelope `agent` is not proof (`broker/src/role-policy.ts`, `broker/src/service.ts` `authorizeHostDispatch` branch, `broker/src/codex-review.ts`) |
+| Class | `CODEX_REVIEW_OPERATIONS` / `HOST_APPROVED_MUTATION` (`broker/src/validation.ts`, `TOOL_CLASSIFICATION_INVENTORY`); not in `HOST_MUTATION_OPERATIONS` and not granted to any `pm-*` role |
+| Fragment | `deny` in both `opencode/config-fragments/sandbox-permissions.jsonc` and `opencode/plugins-v2/config-fragments/sandbox-permissions.jsonc` |
+| Plugin ask | `buildCodexReviewAsk`: one `ctx.ask` per call, `always: []`, metadata names both commits, the spec path, the Run ID and `one Codex review dispatch; not consent; not native review`; Tier 2 selects Allow once for the intended Run |
+| Workflow (handoff, not this repo) | global `permission.host_codex_review = "deny"` plus a sole `agent["gentle-orchestrator"]` `ask` in both config versions (V2 derived by `scripts/derive-v2-config.py --apply`) |
+
+**Input (S3).** Strict object, four required string fields and no other keys:
+`baseCommit` and `headCommit` each `^[0-9a-f]{40}$`, non-zero, `head != base`;
+`specPath` a project-relative POSIX `.md` path, 1-512 bytes, no leading `/` or
+`-`, no `..` segment and no control character; `runId` `^run_[0-9a-f]{12}$`.
+The plugin alone sets `projectDir` from `currentProjectDirectory(ctx.directory)`;
+the broker payload has exactly `projectDir`, `baseCommit`, `headCommit`,
+`specPath`, `runId`. No caller agent, model, effort, argv, shell text, prompt
+text or test output is a tool input.
+
+**Ordered checks (S15, first failure wins).** Caller, payload boundary, registered
+root, contained spec (regular file <= 256 KiB, exactly one `Threat model:` line
+<= 1024 bytes), exact candidate (each object resolves to itself, both trees,
+base ancestry, nonempty diff), owned native approval (gentle-ai STATUS with
+`--lineage <id>`, `--base-ref <baseCommit>`, `--committed-only`, base and head
+trees both exact, no consent record read or written), bound test evidence
+(broker test-run logs for the project and head tree; no raw output in the brief),
+existing Run binding (Orca `run-show` + `worker-list`; worktree-level, NOT a
+session-to-Run ownership proof), fixed brief and role contract
+(`~/ai-workspace/workflow_optimisation-main/roles/tier-4.md` default, contains
+`# Tier 4: Codex`), then exactly one `worker-start`, never retried. Receipt mode
+returns at launch: no inbox read, no send and no verdict wait. See
+`broker/src/codex-review.ts`, `broker/src/codex-review-gate.ts`,
+`broker/src/codex-review-approval.ts`, `broker/src/codex-review-brief.ts`,
+`broker/src/orca.ts` and `broker/src/server.ts` case `codexReview`.
+
+**Receipt (S17).**
+```text
+{
+  "schema": "opencode-sandbox.codex-review-receipt/v1",
+  "candidate": { "baseCommit", "headCommit", "baseTree", "headTree", "specPath", "specSha256" },
+  "nativeReview": { "lineage", "authorityState" },
+  "codex": { "runId", "dispatchId", "taskId", "effort" }
+}
+```
+`codex.effort` is the `--effort` value actually sent in `worker-start`; for
+`medium` risk no flag is sent and the receipt effort is `"default"`.
+
+**Closed refusal set (S19).** `CodexReviewError extends Error` with its own `code`;
+refusal text never echoes caller values, paths, IDs, record contents or raw
+process output; a broker-observed dispatch ID is carried only where the row
+allows and is never invented; no `CONSENT_*` code.
+
+| Code | Condition |
+|---|---|
+| `codex_review_orchestrator_only` | Stored caller fails the orchestrator check or the session is unbound. |
+| `codex_review_input_invalid` | Input shape or field fails S3. |
+| `codex_review_project_refused` | Root is not registered or an approved worktree. |
+| `codex_review_spec_refused` | Spec fails containment, file, size or threat-model checks. |
+| `codex_review_candidate_refused` | Candidate fails object, tree, ancestry or nonempty-diff checks. |
+| `codex_review_native_unavailable` | STATUS fails, times out, truncates, is not JSON or returns an unknown envelope. |
+| `codex_review_native_not_approved` | No owned approved lineage, or more than one approved match. |
+| `codex_review_candidate_mismatch` | Approved status does not bind the requested base and head trees. |
+| `codex_review_test_evidence_missing` | No broker test-run log binds the project and head tree. |
+| `codex_review_role_contract_missing` | Role contract is missing, nonregular, oversized, blank or lacks its marker. |
+| `codex_review_run_refused` | Run probe fails, the Run is not open, or no live dispatch uses this worktree. |
+| `codex_review_launch_failed` | Orca binary is missing, start fails, or receipt is malformed or has an absent or different Run. |
+| `codex_review_timed_out` | Launch call deadline passes before settlement. In receipt mode no dispatch ID was observed, so the refusal carries none. |
+| `codex_review_verdict_invalid` | Reserved for the settlement/verdict reader; not used by the receipt route. Carries the broker-observed dispatch ID when used. |
+
+**Ownership limit (accepted residual, S20).** The Run check is a worktree
+binding only. Two open Runs with live dispatches in the same worktree cannot be
+distinguished by stored master-session ownership, and no session-to-Run record
+exists; Tier 2 selects Allow once for the intended Run. Do not claim stronger
+ownership proof. On any refusal, stop and report the code; do not retry the same
+candidate.
 
 ### Discrepancies (explicitly flagged)
 
