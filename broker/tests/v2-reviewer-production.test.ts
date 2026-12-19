@@ -2122,6 +2122,7 @@ test("S4-3l: a refusal after the prompt sends one output-unavailable completion;
   expect(t.classifyErrorLine({ name: "provider.auth", status: "none" })).toBe("[reviewer-relay] owned classify error name=provider.auth status=none");
   expect(t.classifyErrorLine({ name: "other", status: "500" })).toBe("[reviewer-relay] owned classify error name=other status=500");
   expect(t.classifyErrorLine({ name: "APIError", status: "503" })).toBe("[reviewer-relay] owned classify error name=APIError status=503");
+  expect(t.classifyErrorLine({ name: "provider.quota", status: "none" })).toBe("[reviewer-relay] owned classify error name=provider.quota status=none");
   expect(t.classifyErrorLine({ name: "extra.error", status: "503" })).toBe("[reviewer-relay] owned classify error name=other status=503");
   expect(t.classifyErrorLine({ name: "Model unavailable: openai/x", status: "sk-live-1" })).toBe("[reviewer-relay] owned classify error name=other status=none");
   expect(t.classifyErrorLine({ name: "ses_abc", status: "99" })).toBe("[reviewer-relay] owned classify error name=other status=none");

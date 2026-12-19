@@ -292,6 +292,8 @@ test("Q178: classifyErrorDetail names a closed error token and status for an ext
   expect(d({ name: "ProviderAuthError", data: { providerID: "zhipu", message: SECRET } })).toEqual({ name: "ProviderAuthError", status: "none" });
   expect(d({ name: "ContextOverflowError", data: { message: SECRET } })).toEqual({ name: "ContextOverflowError", status: "none" });
   expect(d({ name: "apierror" })).toEqual({ name: "other", status: "none" });
+  expect(d({ name: "provider.go-limit" })).toEqual({ name: "provider.go-limit", status: "none" });
+  expect(d({ type: "provider.transport" })).toEqual({ name: "provider.transport", status: "none" });
   expect(JSON.stringify(d({ name: "x", data: { message: SECRET, statusCode: 502 } }))).not.toContain("secret");
   // No error key on the refusing record: no detail.
   const noErr = clone(okRecords()); noErr[1].retry = 1;
