@@ -19,6 +19,7 @@ import {
   rmSync,
   unlinkSync,
   openSync,
+  closeSync,
   fsyncSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -141,11 +142,20 @@ export class SessionStore {
     const tmp = join(this.tmpDir, `${record.sessionID}.${randomUUID()}.tmp`);
     const data = JSON.stringify(record, null, 2);
     writeFileSync(tmp, data, { mode: 0o600, flag: "w" });
+    let fd: number | null = null;
     try {
-      const fd = openSyncForSync(tmp);
+      fd = openSyncForSync(tmp);
       if (fd !== null) fdSync(fd);
       renameSync(tmp, this.recordPath(record.sessionID));
     } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* best effort */
+        }
+      }
+      // Close the sync descriptor before unlinking the temp path.
       try {
         if (existsSync(tmp)) unlinkSync(tmp);
       } catch {

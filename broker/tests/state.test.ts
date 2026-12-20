@@ -4,7 +4,16 @@
  * corrupt or inconsistent state.
  */
 import { describe, expect, test, afterAll } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  readdirSync,
+  openSync,
+  closeSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,6 +36,27 @@ const ALL_STATES: SessionState[] = [
   "RETAINED",
   "FAILED_CLOSED",
 ];
+
+/**
+ * Count open descriptors. readdirSync itself opens one descriptor, and that
+ * descriptor is present in both the before and after listing, so it cancels
+ * out of any delta.
+ */
+function countFds(): number {
+  return readdirSync("/proc/self/fd").length;
+}
+
+/** /proc/self/fd probe: unavailable procfs must fail loudly, never vacuously. */
+function assertProcFdAvailable(): void {
+  try {
+    readdirSync("/proc/self/fd");
+  } catch (err) {
+    process.stderr.write(
+      `state.test.ts: /proc/self/fd is unavailable (${err instanceof Error ? err.message : String(err)}); refusing to run fd-leak assertions\n`,
+    );
+    throw new Error("proc_self_fd_unavailable");
+  }
+}
 
 describe("legal transition graph (§10)", () => {
   test("covers the documented flow", () => {
@@ -129,6 +159,56 @@ describe("SessionStore", () => {
     store.transition("sessA", "SANDBOX_ACTIVE", "RESULT_READY", { resultRef: "refs/opencode-sandbox/result/sessA" });
     store.transition("sessA", "RESULT_READY", "REJECTED");
     expect(store.get("sessA")?.state).toBe("REJECTED");
+  });
+
+  // Q176: persist() must not leak the descriptor it opens for fsync.
+  const fdDir = mkdtempSync(join(tmpdir(), "broker-state-fd-"));
+  const fdStore = new SessionStore(fdDir);
+
+  test("persist does not leak file descriptors (Q176)", () => {
+    assertProcFdAvailable();
+
+    // Positive control: prove countFds() observes descriptors at all.
+    const controlBefore = countFds();
+    const controlFds: number[] = [];
+    try {
+      for (let i = 0; i < 64; i++) controlFds.push(openSync("/dev/null", "r"));
+      expect(countFds() - controlBefore).toBe(64);
+    } finally {
+      for (const fd of controlFds) closeSync(fd);
+    }
+    expect(countFds() - controlBefore).toBe(0);
+
+    const sanity = countFds();
+    expect(Number.isFinite(sanity)).toBe(true);
+    expect(sanity).toBeGreaterThanOrEqual(3);
+
+    for (let i = 0; i < 3; i++) fdStore.touch(`warm${i}`, {});
+    const start = countFds();
+    const N = 200;
+    for (let i = 0; i < N; i++) fdStore.touch(`leak${i}`, { projectID: `p${i}` });
+    const final = countFds();
+    expect({ persists: N, startFds: start, finalFds: final, delta: final - start }).toMatchObject({
+      delta: 0,
+    });
+  });
+
+  test("persist leaves no fd and no tmp behind when the record write fails (Q176)", () => {
+    // Forced failure at the record target: a directory in place of the file.
+    mkdirSync(join(fdDir, "sessions", "forced.json"));
+    const blockedStart = countFds();
+    expect(() => fdStore.touch("forced", {})).toThrow();
+    expect(countFds() - blockedStart).toBe(0);
+
+    // Forced failure inside persist(): the sessions directory is gone, so the
+    // rename after the fsync fails and the finally block must close the fd.
+    rmSync(join(fdDir, "sessions"), { recursive: true, force: true });
+    const renameStart = countFds();
+    expect(() => fdStore.touch("renamed", {})).toThrow();
+    expect(countFds() - renameStart).toBe(0);
+
+    const leftovers = readdirSync(join(fdDir, "tmp")).filter((f) => f.endsWith(".tmp"));
+    expect(leftovers).toHaveLength(0);
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
