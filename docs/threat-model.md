@@ -236,7 +236,7 @@ copy, or restores the prior files.
    The S4 gate proves liveness, not ownership. The caller supplies `terminal`,
    `taskId` and `dispatchId` (plugin `tool-specs-host-ops.ts:267-269`, forwarded
    at `:281`); the broker validates their form (`service.ts:3420-3423`), runs
-   the read-only `orca orchestration worker-show --dispatch <ctx_…> --json`
+   the read-only `orca orchestration worker-show --dispatch <ctx_…> --full --json`
    probe (`service.ts:3426`), and compares its reply with those same
    caller-supplied values (`service.ts:3438`; `orca.ts:214-284`). A caller
    holding another live worker's tuple can therefore pass the probe and send

@@ -52,7 +52,7 @@ function scriptedSpawn(responses: Array<Partial<SpawnResult>>): {
   return { spawn, calls };
 }
 
-/** The verified `orchestration worker-show --json` dispatch record for a live dispatch. */
+/** The verified `orchestration worker-show --full --json` dispatch record for a live dispatch. */
 function liveDispatch(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: DISPATCH,
@@ -204,7 +204,7 @@ describe("S1: one fixed binary and one fixed argv per message type", () => {
 
   test("the liveness probe is the fixed read-only worker-show argv and never acks", () => {
     const argv = buildOrcaDispatchProbeArgv(BINARY, DISPATCH);
-    expect(argv).toEqual([BINARY, "orchestration", "worker-show", "--dispatch", DISPATCH, "--json"]);
+    expect(argv).toEqual([BINARY, "orchestration", "worker-show", "--dispatch", DISPATCH, "--full", "--json"]);
     expect(argv).not.toContain("--ack");
     expect(argv).not.toContain("check");
     expect(argv).not.toContain("--terminal");
@@ -340,8 +340,8 @@ describe("S3: every field is validated broker-side", () => {
 });
 
 describe("S4: the liveness probe gates every send", () => {
-  /** The exact `orchestration worker-show --json` vector the probe must use. */
-  const PROBE_ARGV = [BINARY, "orchestration", "worker-show", "--dispatch", DISPATCH, "--json"];
+  /** The exact `orchestration worker-show --full --json` vector the probe must use. */
+  const PROBE_ARGV = [BINARY, "orchestration", "worker-show", "--dispatch", DISPATCH, "--full", "--json"];
 
   /**
    * Run one report against a single scripted probe reply and return the
@@ -383,6 +383,20 @@ describe("S4: the liveness probe gates every send", () => {
     expect(argv).not.toContain("--ack");
     expect(argv).not.toContain("check");
     expect(argv).not.toContain("--terminal");
+  });
+
+  test("the concise worker-show view (no --full) is refused and nothing is sent", async () => {
+    // Field names from Orca CLI 1.4.273: without --full there is no result.dispatch.
+    const concise = {
+      ok: true,
+      result: {
+        dispatchId: DISPATCH, taskId: TASK, runId: "run_699dda9dd007", state: "running", stage: "running",
+        liveness: "live", activity: null, lastActivity: null, terminal: TERMINAL, terminalState: "open",
+        workspace: null, attention: null, lastError: null,
+      },
+    };
+    const error = await refusal({ stdout: JSON.stringify(concise) });
+    expect(error.message).toContain("returned no dispatch object");
   });
 
   test("a live dispatch is accepted by the parser directly", () => {
