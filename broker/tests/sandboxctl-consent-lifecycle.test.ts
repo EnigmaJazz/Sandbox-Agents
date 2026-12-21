@@ -141,6 +141,11 @@ async function connect(socketPath: string): Promise<{
   };
 }
 
+/** Q196: every recorded daily label names one candidate tree. */
+const TREE = "b".repeat(40);
+const Q108 = `q108:${TREE}`;
+const Q173 = `q173:${TREE}`;
+const Q175 = `q175:${TREE}`;
 const CHAIN_A = "c000000000001";
 const CHAIN_B = "c000000000002";
 const CHAIN_C = "c000000000003";
@@ -177,7 +182,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
   test("record, reserve, finalize, list, revoke, re-record and refusal keep per-arm arithmetic", async () => {
     const h = await harness();
     try {
-      const record = await runCli(h, ["consent-record", h.repo, "q108,q173,q175", "owner note", "--max-reviews", "2"]);
+      const record = await runCli(h, ["consent-record", h.repo, [Q108, Q173, Q175].join(","), "owner note", "--max-reviews", "2"]);
       expect(record.status).toBe(0);
       expect(record.stdout).toContain("2 PER LABEL");
 
@@ -192,23 +197,23 @@ describe("S1.9 real broker + CLI lifecycle", () => {
       const a = reserveReviewConsent(h.ctx, {
         projectID: "repo",
         chainID: CHAIN_A,
-        label: "q108",
+        label: Q108,
         stage: STAGE,
       });
       expect(a?.slot).toBe(1);
       expect(finalizeReviewConsent(h.ctx, a!, "lineage-a")).toBe(true);
-      const b = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_B, label: "q173" });
+      const b = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_B, label: Q173 });
       expect(b?.slot).toBe(1);
       expect(recordConsentConsumptionFailure(h.ctx, b!, "runtime failed")).toBe(true);
-      const c = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_C, label: "q173" });
+      const c = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_C, label: Q173 });
       expect(c?.slot).toBe(2);
       expect(finalizeReviewConsent(h.ctx, c!, "lineage-c")).toBe(true);
-      const d = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_D, label: "q175" });
+      const d = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_D, label: Q175 });
       expect(d?.slot).toBe(1);
 
       const list = await runCli(h, ["consent-list", h.repo]);
       expect(list.status).toBe(0);
-      for (const label of ["q108", "q173", "q175"]) expect(list.stdout).toContain(label);
+      for (const label of [Q108, Q173, Q175]) expect(list.stdout).toContain(label);
       expect(list.stdout).toContain("capacity 2");
       // A nonempty store is visible with the owner proof (the JSON dump below
       // the rendered summary is the authoritative form).
@@ -228,41 +233,41 @@ describe("S1.9 real broker + CLI lifecycle", () => {
       // must not satisfy the check.
       const spendFor = (label: string, chain: string): string =>
         labelBlock(label).split("\n").find((line) => line.includes(chain)) ?? "";
-      expect(spendFor("q108", CHAIN_A)).toContain("slot 1");
-      expect(spendFor("q108", CHAIN_A)).toContain("CONSUMED");
-      expect(spendFor("q108", CHAIN_A)).toContain("lineage-a");
-      expect(spendFor("q108", CHAIN_A)).toContain("stage 1.1");
-      expect(spendFor("q173", CHAIN_B)).toContain("slot 1");
-      expect(spendFor("q173", CHAIN_B)).toContain("CONSUME_FAILED");
-      expect(spendFor("q173", CHAIN_B)).toContain("runtime failed");
-      expect(spendFor("q173", CHAIN_C)).toContain("slot 2");
-      expect(spendFor("q173", CHAIN_C)).toContain("CONSUMED");
-      expect(spendFor("q173", CHAIN_C)).toContain("lineage-c");
-      expect(spendFor("q175", CHAIN_D)).toContain("slot 1");
-      expect(spendFor("q175", CHAIN_D)).toContain("pending");
-      expect(labelBlock("q108")).toContain("used 1/2");
-      expect(labelBlock("q108")).toContain("remaining 1");
-      expect(labelBlock("q173")).toContain("used 2/2");
-      expect(labelBlock("q173")).toContain("remaining 0");
-      expect(labelBlock("q175")).toContain("used 1/2");
-      expect(labelBlock("q175")).toContain("remaining 1");
+      expect(spendFor(Q108, CHAIN_A)).toContain("slot 1");
+      expect(spendFor(Q108, CHAIN_A)).toContain("CONSUMED");
+      expect(spendFor(Q108, CHAIN_A)).toContain("lineage-a");
+      expect(spendFor(Q108, CHAIN_A)).toContain("stage 1.1");
+      expect(spendFor(Q173, CHAIN_B)).toContain("slot 1");
+      expect(spendFor(Q173, CHAIN_B)).toContain("CONSUME_FAILED");
+      expect(spendFor(Q173, CHAIN_B)).toContain("runtime failed");
+      expect(spendFor(Q173, CHAIN_C)).toContain("slot 2");
+      expect(spendFor(Q173, CHAIN_C)).toContain("CONSUMED");
+      expect(spendFor(Q173, CHAIN_C)).toContain("lineage-c");
+      expect(spendFor(Q175, CHAIN_D)).toContain("slot 1");
+      expect(spendFor(Q175, CHAIN_D)).toContain("pending");
+      expect(labelBlock(Q108)).toContain("used 1/2");
+      expect(labelBlock(Q108)).toContain("remaining 1");
+      expect(labelBlock(Q173)).toContain("used 2/2");
+      expect(labelBlock(Q173)).toContain("remaining 0");
+      expect(labelBlock(Q175)).toContain("used 1/2");
+      expect(labelBlock(Q175)).toContain("remaining 1");
 
-      const revoke = await runCli(h, ["consent-revoke", h.repo, "q108", "scope revised"]);
+      const revoke = await runCli(h, ["consent-revoke", h.repo, Q108, "scope revised"]);
       expect(revoke.status).toBe(0);
       // START's synchronous reserve IS reserveReviewConsent (sdd-service.ts
-      // reserveConsentForReviewStart, called by buildReviewStartOp). This
+      // reserveTreeBoundConsent, called by buildReviewStartOp). This
       // harness has a broker socket and owner credential but no provider-backed
       // START: no real git candidate, stored chain binding or sddRuntime
       // provider is provisioned, so a reviewStart operation fails before the
       // reserve. Assert at the exact entry point START calls, not a store
       // helper. Positive control first: a funded label still reserves there.
-      expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c000000000009", label: "q175" })?.slot).toBe(2);
+      expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c000000000009", label: Q175 })?.slot).toBe(2);
       // The revoked arm refuses outright at that same entry point, and the
       // refusal appends no new RESERVED event to the revoked record.
-      expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_A, label: "q108" })).toBeUndefined();
-      const revokedRecord = reviewConsentList(h.ctx, "repo").records.find((record) => record.label === "q108")!;
+      expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: CHAIN_A, label: Q108 })).toBeUndefined();
+      const revokedRecord = reviewConsentList(h.ctx, "repo").records.find((record) => record.label === Q108)!;
       expect(revokedRecord.events.filter((event) => event.event === "RESERVED")).toHaveLength(1);
-      const reArm = await runCli(h, ["consent-record", h.repo, "q108", "owner note", "--max-reviews", "2"]);
+      const reArm = await runCli(h, ["consent-record", h.repo, Q108, "owner note", "--max-reviews", "2"]);
       expect(reArm.status).toBe(0);
 
       const after = await runCli(h, ["consent-list", h.repo]);
@@ -279,7 +284,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
       expect(newArm).toContain("remaining 2");
       expect(newArm).not.toContain("not spendable");
 
-      const refused = await runCli(h, ["consent-record", h.repo, "q108", "owner note", "--max-reviews", "2"]);
+      const refused = await runCli(h, ["consent-record", h.repo, Q108, "owner note", "--max-reviews", "2"]);
       expect(refused.status).not.toBe(0);
       expect(refused.stderr).toContain("CONSENT_DUPLICATE_ACTIVE");
     } finally {
@@ -298,7 +303,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
       const cliDay = dayInZone(now, zone);
       const run = await runCli(
         h,
-        ["consent-record", h.repo, "q108", "owner note", "--max-reviews", "2"],
+        ["consent-record", h.repo, Q108, "owner note", "--max-reviews", "2"],
         { TZ: zone },
       );
       expect(run.status).not.toBe(0);
@@ -317,7 +322,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
   test("the banner day equals the day the broker persists", async () => {
     const h = await harness();
     try {
-      const run = await runCli(h, ["consent-record", h.repo, "q108", "owner note", "--max-reviews", "2"]);
+      const run = await runCli(h, ["consent-record", h.repo, Q108, "owner note", "--max-reviews", "2"]);
       expect(run.status).toBe(0);
       const bannerDay = /day (\d{4}-\d{2}-\d{2})/.exec(run.stdout)?.[1];
       const records = reviewConsentList(h.ctx, "repo").records;
@@ -339,9 +344,9 @@ describe("S1.9 real broker + CLI lifecycle", () => {
       // nonempty owner-only list below.
       const seed = await client.request("reviewConsentRecord", "sandboxctl", {
         projectDir: h.repo,
-        labels: ["q108"],
+        labels: [Q108],
         note: "owner note",
-        ownerProof: proofFor("reviewConsentRecord", ["q108"], "owner note"),
+        ownerProof: proofFor("reviewConsentRecord", [Q108], "owner note"),
       });
       expect(seed.ok).toBe(true);
 
@@ -357,7 +362,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
 
       const noRecordProof = await client.request("reviewConsentRecord", "agent-session", {
         projectDir: h.repo,
-        labels: ["q173"],
+        labels: [Q173],
         note: "agent note",
       });
       expect(noRecordProof.ok).toBe(false);
@@ -365,7 +370,7 @@ describe("S1.9 real broker + CLI lifecycle", () => {
 
       const forged = await client.request("reviewConsentRecord", "agent-session", {
         projectDir: h.repo,
-        labels: ["q173"],
+        labels: [Q173],
         note: "agent note",
         ownerProof: "agent-supplied.invalid",
       });

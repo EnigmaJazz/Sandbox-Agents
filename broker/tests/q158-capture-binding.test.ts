@@ -38,6 +38,9 @@ import {
 } from "../src/sdd-service.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
+/** Q196: the candidate tree the stub provider negotiates; the consent label names it. */
+const CANDIDATE_TREE = "f".repeat(40);
+const BASE_TREE = "e".repeat(40);
 const ORCH = "gentle-orchestrator";
 const OWNER = "ses_owner";
 const OTHER = "ses_other";
@@ -95,6 +98,12 @@ function setup() {
         },
       };
     },
+    reviewStartCandidate: async () => ({
+      target: "target-root",
+      targetEvidence: `v1:base-diff:workspace:${BASE_TREE}:${CANDIDATE_TREE}:sha256:${"c".repeat(64)}`,
+      candidateTree: CANDIDATE_TREE,
+      baseTree: BASE_TREE,
+    }),
     reviewStart: async (payload: Record<string, unknown>) => {
       calls.push({ method: "reviewStart", payload });
       return { status: 0, stderr: "", json: { lineage_id: LINEAGE, state: "reviewing" } };
@@ -131,7 +140,9 @@ function setup() {
       runnerMode: "planned",
       spawn: async (argv: string[]) => ({
         status: 0,
-        stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_COMMIT}\n` : "",
+        stdout: argv.some((arg) => arg.endsWith("^{commit}"))
+            ? `${BASE_COMMIT}\n`
+            : argv.some((arg) => arg.endsWith("^{tree}")) ? `${BASE_TREE}\n` : "",
         stderr: "",
         timedOut: false,
       }),
@@ -145,7 +156,7 @@ function setup() {
    */
   const fund = (projectID = "repo"): string => {
     const label = "change-a";
-    reviewConsentRecord(ctx, projectID, { labels: [label], note: "owner confirmed the review day" });
+    reviewConsentRecord(ctx, projectID, { labels: [`${label}:${CANDIDATE_TREE}`], note: "owner confirmed the review day" });
     return chainCreate(ctx, { projectID, lane: "feature", label }).id;
   };
   const mark = (owner = OWNER) => {

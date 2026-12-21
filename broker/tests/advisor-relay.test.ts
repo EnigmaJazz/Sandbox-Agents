@@ -16,6 +16,9 @@ import { buildReviewCaptureResultOp, buildReviewStartOp, type SddOpContext } fro
 import { chainCreate } from "../src/staging-chain.ts";
 import type { BrokerRequestEnvelope } from "../src/types.ts";
 
+/** Q196: the candidate tree the stub provider negotiates; the consent label names it. */
+const CANDIDATE_TREE = "f".repeat(40);
+const BASE_TREE = "e".repeat(40);
 const ORCH = "gentle-orchestrator";
 const ORCH_SESSION = "ses_orchestrator";
 const OTHER_SESSION = "ses_other";
@@ -101,6 +104,12 @@ function setup() {
         stderr: "",
         text: `GENTLE_AI_REVIEW_BINDING ${JSON.stringify({ subject_hash: provider.subject })}\nReview it.`,
       }),
+      reviewStartCandidate: async () => ({
+        target: "target-root",
+        targetEvidence: `v1:base-diff:workspace:${BASE_TREE}:${CANDIDATE_TREE}:sha256:${"c".repeat(64)}`,
+        candidateTree: CANDIDATE_TREE,
+        baseTree: BASE_TREE,
+      }),
       reviewStart: async (payload: Record<string, unknown>) => {
         starts.push(payload);
         return { status: 0, stderr: "", json: { lineage_id: LINEAGE, state: "reviewing", action: "created" } };
@@ -114,7 +123,9 @@ function setup() {
       runnerMode: "planned" as const,
       spawn: async (argv: string[]) => ({
         status: 0,
-        stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_REF}\n` : "",
+        stdout: argv.some((arg) => arg.endsWith("^{commit}"))
+            ? `${BASE_REF}\n`
+            : argv.some((arg) => arg.endsWith("^{tree}")) ? `${BASE_TREE}\n` : "",
         stderr: "",
         timedOut: false,
       }),
@@ -130,7 +141,7 @@ function setup() {
    */
   const fund = (): string => {
     const label = "change-a";
-    reviewConsentRecord(ctx, "repo", { labels: [label], note: "owner confirmed the review day" });
+    reviewConsentRecord(ctx, "repo", { labels: [`${label}:${CANDIDATE_TREE}`], note: "owner confirmed the review day" });
     return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
   };
   const start = (payload: Record<string, unknown>) =>

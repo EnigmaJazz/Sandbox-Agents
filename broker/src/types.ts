@@ -759,6 +759,9 @@ export type ConsentCandidate =
  * unknown/unlabelled/foreign/exhausted chain records, a moved pinned candidate,
  * and any channel the trusted plugin cannot bind. Store corruption stays a
  * StateError (hard failure), never a prompt.
+ *
+ * CONSENT_CANDIDATE_TREE_MISMATCH (Q196) is the same hard refusal for a chain
+ * start whose label has an active record, but for no tree or for another tree.
  */
 export type ConsentDecisionCode =
   | "CONSENT_OWNER_REQUIRED"
@@ -767,6 +770,7 @@ export type ConsentDecisionCode =
   | "CONSENT_APPROVAL_INVALID"
   | "CONSENT_APPROVAL_STALE"
   | "CONSENT_APPROVAL_OVERFLOW"
+  | "CONSENT_CANDIDATE_TREE_MISMATCH"
   | "CONSENT_START_REFUSED";
 
 /**
