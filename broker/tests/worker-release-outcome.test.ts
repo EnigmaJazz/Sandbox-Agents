@@ -281,6 +281,14 @@ describe("releaseWorker typed outcome", () => {
     expect(h.logs).toContainEqual({ sessionID: "s1", ...RELEASE_FAILED_LOG });
   });
 
+  test("a repeated failure is logged once; the removal is still tried each time", async () => {
+    const h = makeHarness({ initial: [workerRecord("s1")], removeThrows: true });
+    await releaseWorker(h.ctx, h.records["s1"]!);
+    await releaseWorker(h.ctx, h.records["s1"]!);
+    expect(h.removed).toHaveLength(4);
+    expect(h.logs.filter((l) => (l as { action?: string }).action === "release_worker_failed")).toHaveLength(1);
+  });
+
   test("a logger-less context does not crash a failed release", async () => {
     const h = makeHarness({
       initial: [workerRecord("s1")],
@@ -670,7 +678,8 @@ describe("failed release retains ownership on every path", () => {
       {
         sessionID: "f1",
         action: "auto_finished_retained",
-        detail: "refs/opencode-sandbox/result/f1 (worker retained for the next sweep)",
+        detail: "refs/opencode-sandbox/result/f1 (worker retained for the next sweep: removal not proven safe (dirty); worker retained)",
+        forceReleasable: true,
       },
     ]);
     expect(h.headCalls()).toBe(0);

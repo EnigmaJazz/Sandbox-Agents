@@ -161,6 +161,7 @@ import {
   readdirSync,
   unlinkSync,
 } from "node:fs";
+import { RepeatLog } from "./repeat-log.ts";
 import { dirname } from "node:path";
 import {
   assertCodexReviewPayload,
@@ -5582,6 +5583,14 @@ export interface WorkerReleaseOutcome {
   error?: string;
 }
 
+/** Written release failures, held for as long as the broker's session store. */
+const releaseFailureLogs = new WeakMap<object, RepeatLog>();
+function releaseFailures(ctx: OpContext): RepeatLog {
+  let log = releaseFailureLogs.get(ctx.store);
+  if (!log) releaseFailureLogs.set(ctx.store, (log = new RepeatLog()));
+  return log;
+}
+
 /**
  * Release a session's transient worker and its pool allocation (S22).
  *
@@ -5630,19 +5639,23 @@ export async function releaseWorker(
     // Logging must never break a release path: several test contexts pass
     // `logger: {}`, and a real logger can throw on a dead sink.
     try {
-      ctx.logger?.log?.({
-        sessionID: record.sessionID,
-        operation: "releaseWorker",
-        action: "release_worker_failed",
-        result: "error",
-        error,
-      });
+      // The sweeps retry a retained worker on every tick: log each cause once.
+      releaseFailures(ctx).once(record.sessionID, error, () =>
+        ctx.logger?.log?.({
+          sessionID: record.sessionID,
+          operation: "releaseWorker",
+          action: "release_worker_failed",
+          result: "error",
+          error,
+        }),
+      );
     } catch {
       // A logging failure must not turn a retained worker into a lost one.
     }
     return { released: false, reason: "remove-failed", error };
   }
   await (ctx.adapter as unknown as { removeConfigDir?: (name: string) => Promise<void> }).removeConfigDir?.(workerName)?.catch(() => undefined);
+  releaseFailures(ctx).clear(record.sessionID);
   removePoolAllocation(ctx, record);
   // Feature 2: a slot just freed — admit parked requests (fire-and-forget).
   drainQueue(ctx);

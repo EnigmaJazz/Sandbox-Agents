@@ -165,3 +165,35 @@ consent again for that refusal.
 If you do not record the consent again, `host_review_start` asks the owner
 through the host prompt. There is no automatic release of a used consent
 (owner decision 13/12/26, option A).
+
+## 10. A worker the reaper cannot release
+
+The reaper never removes a worker whose work is not proven exported. It logs the
+cause and the owner action once, then again after 24 hours or a broker restart.
+
+- The log names `force-release`: the result is exported, but `/work` never becomes
+  clean (for example, a nested clone). Run `sandboxctl inspect-unexported <sessionID>`,
+  then `sandboxctl force-release <sessionID>`. The result ref is kept. If either
+  command refuses, use the manual steps below.
+- The log names this section: `force-release` refuses this worker, because its work
+  is not proven exported or `msb` cannot remove it. Recover by hand:
+
+```sh
+# 1. Look at the work, and copy out what you need.
+msb exec oc-sandbox-<sessionID> -- ls -la /work
+msb copy oc-sandbox-<sessionID>:/work/<file> <destination>
+# 2. WARNING: the next command destroys the work that you did not copy.
+systemctl --user stop sandbox-broker.service
+msb remove oc-sandbox-<sessionID>
+# 3. Do this only if `msb list` completes without an error and does not show
+#    oc-sandbox-<sessionID>. If not, do not move the record: correct the msb error,
+#    then do step 2 again.
+mv ~/.local/state/opencode-sandbox/sessions/<sessionID>.json{,.recovered}
+# 4. Always start the broker again.
+systemctl --user start sandbox-broker.service
+```
+
+The reaper then removes `workers/oc-sandbox-<sessionID>`. It removes a worker
+disk only when `msb` does not list the sandbox, no session record or pool slot
+claims it, and nothing in it changed for 24 hours. If `msb list` fails, it
+removes nothing.

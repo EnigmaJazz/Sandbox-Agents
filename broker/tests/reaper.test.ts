@@ -308,6 +308,21 @@ describe("idle reaper sweep", () => {
     expect(h.logs[0]?.action).toBe("reaped_result_ready");
   });
 
+  test("a retained worker's report names its cause and whether force-release accepts it", async () => {
+    const h = makeHarness([record({ sessionID: "nested" }), record({ sessionID: "moved" }), record({ sessionID: "stuck" })]);
+    h.ctx.adapter.exec = h.execStatus((w) => (w === "worker-nested" ? dirtyStatus() : cleanStatus()));
+    h.heads.set("moved", "a".repeat(40));
+    h.ctx.adapter.remove = async () => { throw new Error("msb remove failed (status 1)"); };
+    await sweepIdle(h.ctx, 3_600_000, (e) => h.logs.push(e), undefined, async (_c, id) => `refs/opencode-sandbox/result/${id}`);
+    const by = (id: string) => h.logs.find((l) => l.sessionID === id) as { action: string; detail?: string; forceReleasable?: boolean };
+    expect(by("nested")).toMatchObject({ action: "auto_finished_retained", forceReleasable: true });
+    expect(by("nested").detail).toContain("dirty");
+    expect(by("moved")).toMatchObject({ action: "auto_finished_retained", forceReleasable: false });
+    expect(by("moved").detail).toContain("tip-mismatch");
+    expect(by("stuck").action).toBe("error");
+    expect(by("stuck").detail).toContain("msb remove failed (status 1)");
+  });
+
   test("RESULT_READY is released at age 0 on the first sweep; mid-flight states are untouched", async () => {
     const h = makeHarness([
       // Just exported: no idle wait is allowed, the result is host-side.
