@@ -727,7 +727,7 @@ characters, body at most 4096 bytes, no control characters, and no value may
 start with `-`. A field the type's argv cannot carry is refused, never dropped.
 
 Liveness (S4): before every send the broker runs
-`orca orchestration worker-show --dispatch <dispatchId> --json` (read-only: it
+`orca orchestration worker-show --dispatch <dispatchId> --full --json` (read-only: it
 reads the dispatch, its worker and its terminal and mutates nothing) and accepts
 the dispatch only when the reply — `{ ok: true, result: { dispatch, worker,
 terminal, … } }` — carries a `result.dispatch` whose `id` is that dispatch id,

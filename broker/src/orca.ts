@@ -68,10 +68,11 @@ export function assertOrcaAvailable(binary: string = ORCA_BINARY): void {
 /**
  * Read-only dispatch liveness probe (S4). Fixed argv; the caller supplies only
  * the dispatch id it already holds. `worker-show` reads the dispatch, its
- * worker and its terminal and mutates nothing.
+ * worker and its terminal and mutates nothing. `--full` is required: since Orca
+ * CLI 1.4.273 the default reply is a concise view without `result.dispatch`.
  */
 export function buildOrcaDispatchProbeArgv(binary: string, dispatchId: string): string[] {
-  return [binary, "orchestration", "worker-show", "--dispatch", dispatchId, "--json"];
+  return [binary, "orchestration", "worker-show", "--dispatch", dispatchId, "--full", "--json"];
 }
 
 export interface OrcaReportArgvInput {
@@ -208,7 +209,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Read one dispatch out of the `worker-show` probe reply (S4).
  *
  * Verified contract (installed Orca CLI, `orchestration worker-show --dispatch
- * <ctx_…> --json`):
+ * <ctx_…> --full --json`):
  *
  *   { "ok": true,
  *     "result": { "dispatch": { "id": "ctx_…", "taskId": "task_…",
@@ -1056,6 +1057,10 @@ export async function startOrcaCodexReview(
 
 // -- S14: settled dispatch and its one bound read path -----------------------
 
+/**
+ * No `--full` here, unlike the S4 liveness probe: the settlement parser reads
+ * the concise view (`result.dispatchId`, `result.state`, `result.stage`).
+ */
 export function buildOrcaCodexReviewSettleArgv(binary: string, dispatchId: string): string[] {
   return [binary, "orchestration", "worker-show", "--dispatch", dispatchId, "--json"];
 }
