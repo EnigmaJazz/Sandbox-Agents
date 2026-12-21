@@ -47,7 +47,8 @@
  * not-yet-durable record's artifact is NEVER removed - it may still be the
  * only copy (planned mode / not-yet-imported result). See artifacts.ts.
  */
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { bundlePathFor, RESULT_REF_PREFIX } from "./gitops.ts";
 import {
   durableHostRefResolves,
@@ -59,7 +60,8 @@ import {
   type ArtifactRemoval,
 } from "./artifacts.ts";
 import type { LogEntry } from "./logging.ts";
-import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot } from "./service.ts";
+import { RepeatLog } from "./repeat-log.ts";
+import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot, type VerifiedRemovalOutcome } from "./service.ts";
 import { isTerminalState, StateCorruptionError, StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
 
@@ -76,8 +78,11 @@ export interface ReaperLogEntry {
     | "release_skipped_busy"
     | "release_promotion_skipped"
     | "swept_artifact"
+    | "swept_worker_disk"
     | "error";
   detail?: string;
+  /** Set when the owner's `sandboxctl force-release` accepts this retained worker. */
+  forceReleasable?: boolean;
 }
 
 /**
@@ -107,6 +112,8 @@ export interface ReaperOptions {
    * (or file mtime, for orphans) is older than this, in ms. Default 1h.
    */
   artifactGraceMs?: number;
+  /** Remove an unused worker disk only once it is older than this, in ms. Default 24h. */
+  workerDiskGraceMs?: number;
   /**
    * Test seam: the export step used by every export-before-release path
    * (defaults to runPrepare). Threaded into sweepUnfinished and sweepIdle so a
@@ -124,6 +131,9 @@ export interface ReaperHandle {
 /** Default grace before a terminal/orphan transport artifact is removed. */
 export const DEFAULT_ARTIFACT_GRACE_MS = 3_600_000;
 
+/** Default grace before a worker disk that no sandbox uses is removed. */
+export const DEFAULT_WORKER_DISK_GRACE_MS = 24 * 3_600_000;
+
 function safeLog(
   onLog: ReaperOptions["onLog"],
   entry: ReaperLogEntry,
@@ -139,6 +149,57 @@ function safeLog(
       // Drop accounting must not interrupt cleanup or worker release.
     }
   }
+}
+
+/** Outcomes that leave a worker in place and recur unchanged on every sweep. */
+const RETAINED_ACTIONS: ReadonlySet<ReaperLogEntry["action"]> = new Set([
+  "error",
+  "release_skipped_dirty",
+  "auto_finished_retained",
+]);
+
+/** Outcomes that end the retained condition, so a later one is news again. */
+const RELEASED_ACTIONS: ReadonlySet<ReaperLogEntry["action"]> = new Set([
+  "reaped_result_ready",
+  "reaped_active",
+  "reaped_terminal",
+  "reaped_failed_cleanup",
+  "auto_finished",
+]);
+
+/**
+ * Report an unchanged retained-worker outcome once, with the owner action, and
+ * then again only after the repeat interval. This changes the log only: every sweep still
+ * retries the release, and nothing is removed on the strength of a report.
+ */
+export function reportRetainedOnce(
+  onLog: (entry: ReaperLogEntry) => void,
+  repeats: RepeatLog = new RepeatLog(),
+): (entry: ReaperLogEntry) => void {
+  return (entry) => {
+    const { sessionID, action, detail } = entry;
+    if (!sessionID || !RETAINED_ACTIONS.has(action)) {
+      if (RELEASED_ACTIONS.has(action)) repeats.clear(sessionID);
+      onLog(entry);
+      return;
+    }
+    const kept = action !== "error" || /retained/.test(detail ?? "");
+    // force-release refuses unless the worker HEAD is the exported result, so it
+    // is offered only then; every other retained worker needs manual recovery.
+    const ownerAction = entry.forceReleasable
+      ? `sandboxctl inspect-unexported ${sessionID}, then sandboxctl force-release ${sessionID} if the listed work is not needed`
+      : "recover the work by hand (docs/recovery.md, section 10)";
+    repeats.once(sessionID, `${action}\0${ownerAction}\0${detail ?? ""}`, () =>
+      onLog(
+        kept
+          ? {
+              ...entry,
+              detail: `${detail ?? "worker retained"}; owner action: ${ownerAction}; repeats are not logged`,
+            }
+          : entry,
+      ),
+    );
+  };
 }
 
 /**
@@ -323,8 +384,103 @@ export async function runArtifactSweep(
   }
 }
 
+/** Does anything in the broker still claim this session's worker or its disk? */
+function workerDiskClaimed(ctx: OpContext, sessionID: string): boolean {
+  if (ctx.queue?.find(sessionID)) return true;
+  if ((ctx.activeLocks?.get(sessionID) ?? 0) > 0) return true;
+  if (isFinishing(ctx, sessionID)) return true;
+  if (ctx.pool?.allocations?.some((a) => a.sessionID === sessionID)) return true;
+  const record = ctx.store.get(sessionID);
+  if (!record) return false;
+  if (record.state === "CREATING_SANDBOX" || record.workerState === "CREATING") return true;
+  // A named worker is owned until its removal was CONFIRMED (DESTROYED). Its
+  // disk can hold the only copy of unexported edits, so it stays even when msb
+  // no longer lists the sandbox.
+  return !!record.workerName && record.workerState !== "DESTROYED";
+}
+
+/**
+ * Newest mtime of the directory and its entries, plus the allocated bytes. The
+ * broker writes only regular files here, all at the top level. Anything else is
+ * not a worker disk it knows, so this throws and the directory is kept.
+ */
+function workerDiskUsage(dir: string): { newestMs: number; bytes: number } {
+  let newestMs = lstatSync(dir).mtimeMs;
+  let bytes = 0;
+  for (const name of readdirSync(dir)) {
+    const stat = lstatSync(join(dir, name));
+    if (!stat.isFile()) throw new Error(`unexpected entry ${name}`);
+    newestMs = Math.max(newestMs, stat.mtimeMs);
+    bytes += stat.blocks * 512; // sparse image: allocated, not apparent, size
+  }
+  return { newestMs, bytes };
+}
+
+/**
+ * Remove `<stateDir>/workers/<worker>` directories that no sandbox uses: msb
+ * does not list the name, no session record or pool slot claims it, and nothing
+ * in it changed for `graceMs`. Fails closed: when msb cannot give a complete
+ * list, nothing is removed. The claim check and the removal have no await
+ * between them, so a creation cannot start in the gap.
+ */
+export async function sweepWorkerDisks(
+  ctx: OpContext,
+  graceMs: number = DEFAULT_WORKER_DISK_GRACE_MS,
+  onLog?: (entry: ReaperLogEntry) => void,
+  onDrop?: ReaperOptions["onDrop"],
+): Promise<{ removed: number; bytesFreed: number }> {
+  const total = { removed: 0, bytesFreed: 0 };
+  const prefix = `${ctx.config.workerNamePrefix}-`;
+  const root = join(ctx.config.stateDir, "workers");
+  // lstat, not stat: a symlinked root would lead the removal outside stateDir.
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return total;
+  const stale: string[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    // A symlink is not a directory here, so it is never followed or removed.
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    try {
+      if (Date.now() - workerDiskUsage(join(root, entry.name)).newestMs > graceMs) {
+        stale.push(entry.name);
+      }
+    } catch {
+      // It vanished, is unreadable or holds an unknown entry: not provably stale, so it is kept.
+    }
+  }
+  // No candidate, no msb call: this runs on every reaper tick.
+  if (stale.length === 0) return total;
+  const listed = await ctx.adapter.listNames();
+  for (const name of stale) {
+    if (listed.has(name)) continue;
+    const sessionID = name.slice(prefix.length);
+    const dir = join(root, name);
+    try {
+      if (workerDiskClaimed(ctx, sessionID)) continue;
+      const { newestMs, bytes } = workerDiskUsage(dir);
+      if (!(Date.now() - newestMs > graceMs)) continue;
+      rmSync(dir, { recursive: true, force: true });
+      total.removed++;
+      total.bytesFreed += bytes;
+      safeLog(onLog, {
+        sessionID,
+        action: "swept_worker_disk",
+        detail: `worker_disk ${bytes} bytes ${dir}`,
+      }, onDrop);
+    } catch (err) {
+      safeLog(onLog, {
+        sessionID,
+        action: "error",
+        detail: `worker_disk: ${err instanceof Error ? err.message : String(err)}`,
+      }, onDrop);
+    }
+  }
+  return total;
+}
+
 /** Run the interval loop; returns a handle that stops it. */
-export function startReaper(ctx: OpContext, opts: ReaperOptions): ReaperHandle {
+export function startReaper(ctx: OpContext, options: ReaperOptions): ReaperHandle {
+  const opts: ReaperOptions = options.onLog
+    ? { ...options, onLog: reportRetainedOnce(options.onLog) }
+    : options;
   // Startup pass: clear the bundles/temp indexes accumulated before this
   // broker process started (the defect left one bundle per session forever).
   void runArtifactSweep(
@@ -347,7 +503,8 @@ export function startReaper(ctx: OpContext, opts: ReaperOptions): ReaperHandle {
 }
 
 /**
- * One full reaper tick: artifact GC + unfinished auto-finish + idle release.
+ * One full reaper tick: artifact GC + unfinished auto-finish + idle release +
+ * unused worker disks.
  * Exported so tests (and a caller that prefers explicit ticks) can run the
  * exact logic the interval runs. Each phase is isolated: one failing phase
  * never skips the others.
@@ -379,6 +536,11 @@ export async function runReaperSweeps(
   }
   try {
     await sweepIdle(ctx, opts.idleMs, opts.onLog, opts.onDrop, opts.prepare);
+  } catch (err) {
+    logError(err);
+  }
+  try {
+    await sweepWorkerDisks(ctx, opts.workerDiskGraceMs, opts.onLog, opts.onDrop);
   } catch (err) {
     logError(err);
   }
@@ -572,6 +734,7 @@ function releaseTerminalWorker(
         sessionID: record.sessionID,
         action: outcome.reason === "remove-failed" ? "error" : "release_skipped_dirty",
         detail: `${outcome.error ?? "removal not proven safe"}; worker retained`,
+        forceReleasable: forceReleasable(ctx, record.sessionID, outcome),
       };
     }
     ctx.store.touch(record.sessionID, {
@@ -720,14 +883,15 @@ async function finishOrReleaseGuarded(
     return {
       sessionID,
       action: "auto_finished_retained",
-      detail: `${ref} (worker retained for the next sweep)`,
+      detail: `${ref} (worker retained for the next sweep: ${removal.error ?? removal.proof.reason})`,
+      forceReleasable: forceReleasable(ctx, sessionID, removal),
     };
   }
   if (removal.reason === "remove-failed") {
     return {
       sessionID,
       action: "error",
-      detail: "worker release failed; retained for the next sweep",
+      detail: `worker release failed (${removal.error ?? "unknown cause"}); retained for the next sweep`,
     };
   }
   if (removal.error?.startsWith("export before release failed")) {
@@ -738,7 +902,23 @@ async function finishOrReleaseGuarded(
     sessionID,
     action: "release_skipped_dirty",
     detail: `worker ${fresh.workerName} is not provably exported (${removal.proof.reason}); not released`,
+    forceReleasable: forceReleasable(ctx, sessionID, removal),
   };
+}
+
+/** The `force-release` preconditions that this removal attempt already proved. */
+function forceReleasable(
+  ctx: OpContext,
+  sessionID: string,
+  { proof }: VerifiedRemovalOutcome,
+): boolean {
+  const state = ctx.store.get(sessionID)?.state;
+  return (
+    (state === "RESULT_READY" || state === "RETAINED") &&
+    proof.reason === "dirty" &&
+    !!proof.exportedCommit &&
+    proof.workerHead === proof.exportedCommit
+  );
 }
 
 /**

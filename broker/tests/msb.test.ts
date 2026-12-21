@@ -207,3 +207,39 @@ describe("test seam hygiene", () => {
     expect(typeof impl).toBe("function");
   });
 });
+
+describe("listNames", () => {
+  const respond = (stdout: string, over: { status?: number | null; timedOut?: boolean; outputTruncated?: boolean; stdoutLossy?: boolean } = {}) =>
+    setSpawnImpl(async () => ({
+      status: 0, stdout, stderr: "", timedOut: false, outputTruncated: false, stderrTruncated: false, ...over,
+    }));
+
+  test("returns every listed name, stopped sandboxes included", async () => {
+    respond(JSON.stringify([{ name: "a", status: "Stopped" }, { name: "b", status: "Running" }]));
+    expect(await adapter.listNames()).toEqual(new Set(["a", "b"]));
+    respond("[]");
+    expect(await adapter.listNames()).toEqual(new Set());
+  });
+
+  test("anything but a complete list throws", async () => {
+    for (const bad of ["", "NAME IMAGE", '[{"name":"a"},{"na', "{}", "null", "[{}]", '[{"name":""}]', "[null]"]) {
+      respond(bad);
+      await expect(adapter.listNames()).rejects.toThrow(MsbError);
+    }
+    respond("[]", { outputTruncated: true });
+    await expect(adapter.listNames()).rejects.toThrow(MsbError);
+    respond("[]", { stdoutLossy: true });
+    await expect(adapter.listNames()).rejects.toThrow(MsbError);
+    respond("[]", { status: 1 });
+    await expect(adapter.listNames()).rejects.toThrow(MsbError);
+    respond("[]", { status: null, timedOut: true });
+    await expect(adapter.listNames()).rejects.toThrow(MsbError);
+  });
+});
+
+test("a failed remove names the msb cause, so different causes stay distinct", async () => {
+  setSpawnImpl(async () => ({
+    status: 1, stdout: "", stderr: "sandbox is still running\n", timedOut: false, outputTruncated: false, stderrTruncated: false,
+  }));
+  await expect(adapter.remove("w")).rejects.toThrow("msb remove failed (status 1): sandbox is still running");
+});

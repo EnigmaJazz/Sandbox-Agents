@@ -508,7 +508,7 @@ export class MsbAdapter {
   async remove(workerName: string): Promise<void> {
     const res = await this.run(["remove", workerName], { timeoutMs: 60_000 });
     if (res.status !== 0 && !res.timedOut) {
-      throw new MsbError(`msb remove failed (status ${res.status})`);
+      throw new MsbError(`msb remove failed (status ${res.status}): ${trim(res.stderr || res.stdout)}`);
     }
   }
 
@@ -526,6 +526,38 @@ export class MsbAdapter {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
+  }
+
+  /**
+   * The exact names of every sandbox msb knows, running or stopped. Strict on
+   * purpose: callers DELETE what is missing from this answer, so a non-zero
+   * exit, a timeout, truncated output or an unknown shape throws and is never
+   * read as "no sandboxes".
+   */
+  async listNames(): Promise<Set<string>> {
+    const res = await this.run(["list", "--format", "json"], { timeoutMs: 30_000 });
+    if (res.status !== 0) {
+      throw new MsbError(`msb list failed (status ${res.status})`);
+    }
+    if (res.outputTruncated === true || res.stdoutLossy === true) {
+      throw new MsbError("msb list output is incomplete");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      throw new MsbError("msb list returned output that is not JSON");
+    }
+    if (!Array.isArray(parsed)) throw new MsbError("msb list did not return a list");
+    const names = new Set<string>();
+    for (const item of parsed) {
+      const name = (item as { name?: unknown } | null)?.name;
+      if (typeof name !== "string" || name.length === 0) {
+        throw new MsbError("msb list returned an entry without a name");
+      }
+      names.add(name);
+    }
+    return names;
   }
 
   async status(workerName: string): Promise<WorkerState> {
