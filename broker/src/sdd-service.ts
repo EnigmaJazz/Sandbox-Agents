@@ -15,10 +15,13 @@ import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRe
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
 import {
+  consentNamesOtherTree,
   finalizeReviewConsent,
   recordConsentConsumptionFailure,
   reserveDirectReviewConsent,
   reserveReviewConsent,
+  treeBoundConsentLabel,
+  type ConsentConsumeInput,
   type ConsentReservation,
 } from "./review-consent.ts";
 import { assertStageReviewEligible, chainConsentBinding, loadChainForBinding, stagePinState, stageRef } from "./staging-chain.ts";
@@ -692,24 +695,37 @@ function assertTraceOutsideProject(projectDir: string, trace: unknown): void {
 }
 
 /**
- * P1e t3: resolve the review-start chain SERVER-SIDE and reserve the day-scoped
- * consent record for its STORED label, in ONE synchronous section (the reserve
- * helper awaits nothing). The label is never read from the payload — that would
- * be a self-grant. An unknown chain, an unlabeled chain, a chain of another
- * project or a non-canonical projectDir all reserve nothing, so the interactive
- * path runs exactly as before and never becomes a reviewStart error. Only a
- * corrupt or unwritable consent store fails closed (it propagates) instead of
- * silently degrading the audit trail. The one exception is a chainID that is not
- * even a non-empty string: that is a typed CONSENT_START_REFUSED at the broker op,
- * not a silent fallback to the interactive path.
+ * Q196: reserve chain consent for ONE exact candidate tree. The caller passes the
+ * STORED chain label and the tree that the broker verified; neither may come from
+ * the request. Synchronous: the refusal and the reserve see the same store, and a
+ * refusal writes nothing, so it spends no budget.
  */
-function reserveConsentForReviewStart(
+function reserveTreeBoundConsent(
   ctx: SddOpContext,
-  payload: SddPayload,
-  projectDir: string,
+  input: Omit<ConsentConsumeInput, "label"> & { chainLabel: string; candidateTree: string },
 ): ConsentReservation | undefined {
-  const chainID = payload.chainID;
-  if (chainID === undefined) return undefined;
+  const { chainLabel, candidateTree, ...rest } = input;
+  if (consentNamesOtherTree(ctx, { projectID: input.projectID, chainLabel, candidateTree })) {
+    throw consentRefusal(
+      "CONSENT_CANDIDATE_TREE_MISMATCH",
+      `the owner's consent for "${chainLabel}" does not name candidate tree ${candidateTree}`,
+    );
+  }
+  return reserveReviewConsent(ctx, { ...rest, label: treeBoundConsentLabel(chainLabel, candidateTree) });
+}
+
+/**
+ * P1e t3: resolve the review-start chain SERVER-SIDE. The label is never read from
+ * the payload — that would be a self-grant. An unknown chain, an unlabeled chain,
+ * a chain of another project or a non-canonical projectDir resolve nothing, and
+ * the caller refuses the start. A chainID that is not even a non-empty string is a
+ * typed CONSENT_START_REFUSED here.
+ */
+function resolveChainConsent(
+  ctx: SddOpContext,
+  chainID: unknown,
+  projectDir: string,
+): { projectID: string; chainID: string; chainLabel: string } | undefined {
   if (typeof chainID !== "string" || chainID.length === 0) {
     // A chainID this malformed is still an attempted CHAIN start, so it gets the
     // same typed CONSENT_START_REFUSED as every other unusable chain — never a
@@ -721,16 +737,16 @@ function reserveConsentForReviewStart(
     // The owner-ops namespace: consent records are keyed by this exact projectID.
     projectID = resolveCanonicalProjectRoot(ctx, projectDir).projectID;
   } catch {
-    return undefined; // canonical refusal: no consumption, never a reviewStart error
+    return undefined;
   }
   let binding: { projectID: string; label?: string };
   try {
     binding = chainConsentBinding(ctx, chainID);
   } catch {
-    return undefined; // unknown or corrupt chain: interactive path
+    return undefined; // unknown or corrupt chain
   }
   if (binding.projectID !== projectID || binding.label === undefined) return undefined;
-  return reserveReviewConsent(ctx, { projectID, chainID, label: binding.label });
+  return { projectID, chainID, chainLabel: binding.label };
 }
 
 /**
@@ -1540,10 +1556,11 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       }
       // SYNCHRONOUS reserve section: no await from here through the RESERVED write.
       assertStageReviewEligible(ctx, binding.clone.chainID, binding.clone.n, binding.clone.attempt);
-      const reservation = reserveReviewConsent(ctx, {
+      const reservation = reserveTreeBoundConsent(ctx, {
         projectID: binding.projectID,
         chainID: binding.clone.chainID,
-        label: binding.label,
+        chainLabel: binding.label,
+        candidateTree: pinnedTree,
         stage: {
           n: binding.clone.n,
           attempt: binding.clone.attempt,
@@ -1635,6 +1652,7 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       : undefined;
     let reservation: ConsentReservation | undefined;
     let pinnedHead: string | undefined;
+    let approvedCandidate: ReviewStartCandidateEvidence | undefined;
     if (direct !== undefined) {
       // Pinning re-verify (F1), immediately before the dispatch: the candidate
       // the owner's record funds must still be the candidate git reports.
@@ -1661,7 +1679,26 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       // binding, unknown/unlabelled/foreign chain, or an expired/revoked/exhausted
       // record is a terminal typed refusal — never the owner-prompt branch, and
       // never an interactive fallback.
-      reservation = reserveConsentForReviewStart(ctx, payload, projectDir);
+      const chain = resolveChainConsent(ctx, payload.chainID, projectDir);
+      if (chain !== undefined) {
+        // Q196: the consent names one tree, so the broker negotiates the exact
+        // candidate first and dispatches that same evidence. An overlay start has
+        // no negotiable candidate and cannot be bound.
+        if (payload.workspaceOverlay === true) {
+          throw consentRefusal("CONSENT_START_REFUSED", "a workspace-overlay start cannot use chain consent");
+        }
+        const identity = await resolveStartIdentity(ctx, projectDir, baseRef);
+        try {
+          approvedCandidate = await negotiateStartCandidate(ctx, payload, projectDir, identity);
+        } catch (error) {
+          if (error instanceof ValidationError) throw error;
+          throw consentRefusal(
+            "CONSENT_START_REFUSED",
+            "the requested review scope has no exact provider-negotiated candidate",
+          );
+        }
+        reservation = reserveTreeBoundConsent(ctx, { ...chain, candidateTree: approvedCandidate.candidateTree });
+      }
       if (reservation === undefined) {
         throw consentRefusal(
           "CONSENT_START_REFUSED",
@@ -1670,7 +1707,6 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       }
     }
     let ownerApproved = false;
-    let approvedCandidate: ReviewStartCandidateEvidence | undefined;
     if (burned !== undefined) {
       try {
         // The burn happened above, before the awaited identity and preflight work,
@@ -1744,7 +1780,7 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       started = await ctx.sddRuntime.reviewStart({
         projectDir,
         ...reviewOptional(payload, REVIEW_START_FORWARD_KEYS),
-        // Q173 F1: the owner-approved arm dispatches the exact provider-negotiated
+        // Q173 F1: the owner-approved and chain arms dispatch the exact negotiated
         // candidate evidence, never a bare HEAD identity or an unchecked caller
         // token. The negotiated pair is byte-equal to a caller-supplied one.
         ...(approvedCandidate === undefined

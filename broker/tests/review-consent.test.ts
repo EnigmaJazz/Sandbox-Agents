@@ -313,6 +313,10 @@ describe("revoke: explicit owner revocation", () => {
   });
 });
 
+/** Q196: the candidate tree the stub provider negotiates, and the label bound to it. */
+const START_TREE = "b".repeat(40);
+const bound = (label: string, tree = START_TREE) => `${label}:${tree}`;
+
 describe("owner-only authorization: POSITIVE proof, never absence of a record", () => {
   test("refuses a forged fresh session id with no proof, and every other non-owner shape", async () => {
     const h = harness();
@@ -320,7 +324,7 @@ describe("owner-only authorization: POSITIVE proof, never absence of a record", 
     // old, absence-based check. It must now be refused exactly like a known
     // agent session, with a typed policy refusal and no store write.
     h.store.touch("agent-session", { agent: "gentle-orchestrator" });
-    const payload = { projectDir: h.repo, labels: ["change-a"], note: "owner confirmed" };
+    const payload = { projectDir: h.repo, labels: [bound("change-a")], note: "owner confirmed" };
 
     for (const sessionID of ["forged-fresh-id", "agent-session"]) {
       await expect(
@@ -343,22 +347,22 @@ describe("owner-only authorization: POSITIVE proof, never absence of a record", 
     const h = harness();
     const otherProject = join(h.base, "other-repo");
     mkdirSync(otherProject, { recursive: true });
-    const valid = proofFor(h, "reviewConsentRecord", h.repo, ["change-a"], "owner confirmed");
-    const stale = proofFor(h, "reviewConsentRecord", h.repo, ["change-a"], "owner confirmed", new Date(Date.now() - 600_000));
+    const valid = proofFor(h, "reviewConsentRecord", h.repo, [bound("change-a")], "owner confirmed");
+    const stale = proofFor(h, "reviewConsentRecord", h.repo, [bound("change-a")], "owner confirmed", new Date(Date.now() - 600_000));
     const cases: Array<[string, Record<string, unknown>, RegExp]> = [
       [
         "labels widened",
-        { projectDir: h.repo, labels: ["change-a", "change-b"], note: "owner confirmed", ownerProof: valid },
+        { projectDir: h.repo, labels: [bound("change-a"), bound("change-b")], note: "owner confirmed", ownerProof: valid },
         /OWNER_PROOF_INVALID/,
       ],
       [
         "note changed",
-        { projectDir: h.repo, labels: ["change-a"], note: "a different statement", ownerProof: valid },
+        { projectDir: h.repo, labels: [bound("change-a")], note: "a different statement", ownerProof: valid },
         /OWNER_PROOF_INVALID/,
       ],
-      ["project changed", { projectDir: otherProject, labels: ["change-a"], note: "owner confirmed", ownerProof: valid }, /OWNER_PROOF_INVALID/],
-      ["proof is garbage", { projectDir: h.repo, labels: ["change-a"], note: "owner confirmed", ownerProof: "not-a-proof" }, /OWNER_PROOF_INVALID/],
-      ["proof is stale", { projectDir: h.repo, labels: ["change-a"], note: "owner confirmed", ownerProof: stale }, /OWNER_PROOF_STALE/],
+      ["project changed", { projectDir: otherProject, labels: [bound("change-a")], note: "owner confirmed", ownerProof: valid }, /OWNER_PROOF_INVALID/],
+      ["proof is garbage", { projectDir: h.repo, labels: [bound("change-a")], note: "owner confirmed", ownerProof: "not-a-proof" }, /OWNER_PROOF_INVALID/],
+      ["proof is stale", { projectDir: h.repo, labels: [bound("change-a")], note: "owner confirmed", ownerProof: stale }, /OWNER_PROOF_STALE/],
     ];
     for (const [label, payload, pattern] of cases) {
       await expect(
@@ -368,24 +372,24 @@ describe("owner-only authorization: POSITIVE proof, never absence of a record", 
     // Same payload, different operation: the operation is inside the tag.
     await expect(
       buildReviewConsentRevokeOp(h.ctx)(
-        req("reviewConsentRevoke", "replay-op", { projectDir: h.repo, labels: ["change-a"], note: "owner confirmed", ownerProof: valid }),
+        req("reviewConsentRevoke", "replay-op", { projectDir: h.repo, labels: [bound("change-a")], note: "owner confirmed", ownerProof: valid }),
       ),
     ).rejects.toThrow(/OWNER_PROOF_INVALID/);
     // Positive control: the untouched proof does authorize its own payload.
     const recorded = (await buildReviewConsentRecordOp(h.ctx)(
       req("reviewConsentRecord", "owner", {
         projectDir: h.repo,
-        labels: ["change-a"],
+        labels: [bound("change-a")],
         note: "owner confirmed",
         ownerProof: valid,
       }),
     )) as { records: ConsentRecord[] };
-    expect(recorded.records[0]!.label).toBe("change-a");
+    expect(recorded.records[0]!.label).toBe(bound("change-a"));
   });
 
   test("the owner proof authorizes record then list from a session id that never gets a record", async () => {
     const h = harness();
-    const labels = ["change-a"];
+    const labels = [bound("change-a")];
     const note = "owner confirmed";
     const recorded = (await buildReviewConsentRecordOp(h.ctx)(
       req("reviewConsentRecord", "sandboxctl", {
@@ -396,7 +400,7 @@ describe("owner-only authorization: POSITIVE proof, never absence of a record", 
       }),
     )) as { projectID: string; records: ConsentRecord[] };
     expect(recorded.projectID).toBe("repo");
-    expect(recorded.records[0]!.label).toBe("change-a");
+    expect(recorded.records[0]!.label).toBe(bound("change-a"));
 
     const listed = (await buildReviewConsentListOp(h.ctx)(
       req("reviewConsentList", "sandboxctl", {
@@ -572,6 +576,12 @@ function startHarness(
   const sddCtx = {
     ...ctx,
     sddRuntime: {
+      reviewStartCandidate: async () => ({
+        target: "target-root",
+        targetEvidence: `v1:base-diff:workspace:${START_BASE}:${START_TREE}:sha256:${"c".repeat(64)}`,
+        candidateTree: START_TREE,
+        baseTree: START_BASE,
+      }),
       reviewStart: async (payload: Record<string, unknown>) => {
         calls.push(payload);
         return start(payload);
@@ -593,7 +603,7 @@ const chainOf = (ctx: OpContext, label?: string) =>
 
 const recordFor = (ctx: OpContext, labels: string[], now?: Date) =>
   reviewConsentRecord(ctx, "repo", {
-    labels,
+    labels: labels.map((label) => bound(label)),
     note: "owner confirmed the day's scheduled work",
     ...(now === undefined ? {} : { now }),
   });
@@ -618,7 +628,7 @@ describe("P1e t3: an active record supplies granted at review start", () => {
       event: "RESERVED",
       chainID: chain.id,
       projectID: "repo",
-      label: "change-a",
+      label: bound("change-a"),
       target: "reviewStart",
     });
     expect(reserved.lineage).toBeUndefined();
@@ -752,7 +762,7 @@ describe("P1e t3: expiry and revocation", () => {
       reserveReviewConsent(h.ctx, {
         projectID: "repo",
         chainID: "c0123456789ab",
-        label: "today-change",
+        label: bound("today-change"),
         now: new Date(Date.parse(record!.validUntil)),
       }),
     ).toBeDefined();
@@ -761,7 +771,7 @@ describe("P1e t3: expiry and revocation", () => {
   test("a revoked record is a typed refusal; a live one on the same call still is", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["void-change", "live-change"]);
-    reviewConsentRevoke(h.ctx, "repo", { labels: ["void-change"], note: "scope revised before review" });
+    reviewConsentRevoke(h.ctx, "repo", { labels: [bound("void-change")], note: "scope revised before review" });
     const voided = chainOf(h.ctx, "void-change");
     const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: voided.id, consent: "relay" }));
     expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
@@ -770,8 +780,8 @@ describe("P1e t3: expiry and revocation", () => {
     await h.dispatch({ projectDir: h.repo, chainID: live.id });
     expect(h.calls[0]).toMatchObject({ consent: "granted" });
     const events = reviewConsentList(h.ctx, "repo").records.map((record) => [record.label, record.events.map((e) => e.event)]);
-    expect(events).toContainEqual(["void-change", ["RECORDED", "REVOKED"]]);
-    expect(events).toContainEqual(["live-change", ["RECORDED", "RESERVED", "CONSUMED"]]);
+    expect(events).toContainEqual([bound("void-change"), ["RECORDED", "REVOKED"]]);
+    expect(events).toContainEqual([bound("live-change"), ["RECORDED", "RESERVED", "CONSUMED"]]);
   });
 });
 
@@ -798,17 +808,17 @@ describe("P1e t3: single-shot consumption and revoke ordering", () => {
   test("revoke before the reservation wins; a revoke AFTER it cannot retract the in-flight start", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
-    const reservation = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c0123456789ab", label: "change-a" });
+    const reservation = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c0123456789ab", label: bound("change-a") });
     expect(reservation).toBeDefined();
-    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoked while the start was in flight" });
+    reviewConsentRevoke(h.ctx, "repo", { labels: [bound("change-a")], note: "revoked while the start was in flight" });
     expect(finalizeReviewConsent(h.ctx, reservation!, "review-lineage-2")).toBe(true);
     const after = reviewConsentList(h.ctx, "repo").records[0]!;
     expect(after.events.map((e) => e.event)).toEqual(["RECORDED", "RESERVED", "REVOKED", "CONSUMED"]);
     expect(after.consumedAt).toBe(reservation!.at);
 
     recordFor(h.ctx, ["change-b"]);
-    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-b"], note: "scope revised" });
-    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c0123456789ab", label: "change-b" })).toBeUndefined();
+    reviewConsentRevoke(h.ctx, "repo", { labels: [bound("change-b")], note: "scope revised" });
+    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: "c0123456789ab", label: bound("change-b") })).toBeUndefined();
   });
 });
 
@@ -1248,7 +1258,7 @@ describe("P1e t3 F2: one arm numbering for legacy and explicit events", () => {
     day,
     chainID: "c0123456789ab",
     projectID: "repo",
-    label: "change-a",
+    label: bound("change-a"),
     target: "reviewStart",
     lineage: "review-lineage-legacy",
   });
@@ -1256,7 +1266,7 @@ describe("P1e t3 F2: one arm numbering for legacy and explicit events", () => {
     records: [
       {
         projectID: "repo",
-        label: "change-a",
+        label: bound("change-a"),
         validUntil: "2026-11-01T00:00:00.000Z",
         createdAt: at,
         note: "owner note",
@@ -1275,7 +1285,7 @@ describe("P1e t3 F2: one arm numbering for legacy and explicit events", () => {
     // Cycle-1 first arm: RESERVED and CONSUMED carry no arm number.
     writeStore(h, [
       recorded,
-      { event: "RESERVED", at, day, chainID: "c0123456789ab", projectID: "repo", label: "change-a", target: "reviewStart" },
+      { event: "RESERVED", at, day, chainID: "c0123456789ab", projectID: "repo", label: bound("change-a"), target: "reviewStart" },
       legacyConsumed(),
     ]);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(3);
@@ -1852,7 +1862,7 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
 
   test("the owner proof is bound to the candidate: X never authorizes Y, another kind, or the legacy shape", async () => {
     const h = harness();
-    const labels = ["change-a"];
+    const labels = [bound("change-a")];
     const boundToX = candidateProofFor(h, "reviewConsentRecord", labels, ownerNote, commit(SHA));
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewConsentRecordOp(h.ctx)(req("reviewConsentRecord", "owner", { projectDir: h.repo, labels, note: ownerNote, ...payload }));
@@ -1869,23 +1879,23 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
     expect(accepted.records[0]!.candidate).toEqual(commit(SHA));
 
     // Positive control 2: a legacy 6-element proof still verifies under v3.
-    const legacyProof = candidateProofFor(h, "reviewConsentRecord", ["change-b"], ownerNote);
+    const legacyProof = candidateProofFor(h, "reviewConsentRecord", [bound("change-b")], ownerNote);
     const legacy = (await buildReviewConsentRecordOp(h.ctx)(
       req("reviewConsentRecord", "owner", {
         projectDir: h.repo,
-        labels: ["change-b"],
+        labels: [bound("change-b")],
         note: ownerNote,
         ownerProof: legacyProof,
       }),
     )) as { records: ConsentRecord[] };
-    expect(legacy.records[0]!.label).toBe("change-b");
+    expect(legacy.records[0]!.label).toBe(bound("change-b"));
 
     // ... and a legacy proof does NOT authorize a candidate-bound statement.
     await expect(
       buildReviewConsentRecordOp(h.ctx)(
         req("reviewConsentRecord", "owner", {
           projectDir: h.repo,
-          labels: ["change-b"],
+          labels: [bound("change-b")],
           note: ownerNote,
           candidate: commit(SHA),
           ownerProof: legacyProof,
@@ -2876,13 +2886,13 @@ describe("S1 per-label consent budget", () => {
   /** Assign to a variable: this unit adds `maxReviews` to ConsentRecordInput. */
   const budgetRecord = (ctx: OpContext, labels: string[], maxReviews: number, now?: Date) =>
     reviewConsentRecord(ctx, "repo", {
-      labels,
+      labels: labels.map((label) => bound(label)),
       note: "owner confirmed the day's scheduled work",
       maxReviews,
       ...(now === undefined ? {} : { now }),
     });
   const budgetRecordFor = (h: StartHarness, label: string) =>
-    reviewConsentList(h.ctx, "repo").records.find((record) => record.label === label)!;
+    reviewConsentList(h.ctx, "repo").records.find((record) => record.label === bound(label))!;
 
   test("S1.1 N=2 funds two chains per label, refuses the third, and leaves q173 independent", async () => {
     const h = startHarness();
@@ -3043,7 +3053,7 @@ describe("S1 per-label consent budget", () => {
     const h = startHarness();
     budgetRecord(h.ctx, ["q108", "revoked"], 2);
     budgetRecord(h.ctx, ["old"], 2, new Date(Date.now() - 86_400_000));
-    reviewConsentRevoke(h.ctx, "repo", { labels: ["revoked"], note: "scope revised" });
+    reviewConsentRevoke(h.ctx, "repo", { labels: [bound("revoked")], note: "scope revised" });
     const valid = chainOf(h.ctx, "q108");
     const cases: Array<[string, Record<string, unknown>]> = [
       ["unknown chain", { projectDir: h.repo, chainID: "c000000000000", consent: "relay" }],
@@ -3220,8 +3230,8 @@ describe("S1 per-label consent budget", () => {
     // Both reservations on the SAME chain and lineage: each slot must still be
     // its own spend, resolved by (arm, slot), not by (arm, chainID).
     const chain = chainOf(h.ctx, "change-a");
-    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
-    const second = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a") })!;
+    const second = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a") })!;
     expect(slotOf(first)).toBe(1);
     expect(slotOf(second)).toBe(2);
     expect(finalizeReviewConsent(h.ctx, second, "lineage-2")).toBe(true);
@@ -3242,14 +3252,14 @@ describe("S1 per-label consent budget", () => {
     const h = harness();
     budgetRecord(h.ctx, ["change-a"], 2);
     const chain = chainOf(h.ctx, "change-a");
-    const failed = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    const failed = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a") })!;
     expect(recordConsentConsumptionFailure(h.ctx, failed, "provider refused")).toBe(true);
     const bytes = readFileSync(storePath(h), "utf8");
     expect(finalizeReviewConsent(h.ctx, failed, "late-lineage")).toBe(false);
     expect(recordConsentConsumptionFailure(h.ctx, failed, "again")).toBe(false);
     expect(readFileSync(storePath(h), "utf8")).toBe(bytes);
     // The second slot is independent and still funds its own terminal.
-    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a" })!;
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a") })!;
     expect(slotOf(next)).toBe(2);
     expect(finalizeReviewConsent(h.ctx, next, "lineage-2")).toBe(true);
     const record = reviewConsentList(h.ctx, "repo").records[0]!;
@@ -3263,11 +3273,11 @@ describe("S1 per-label consent budget", () => {
     const h = harness();
     budgetRecord(h.ctx, ["change-a"], 2);
     const oldChain = chainOf(h.ctx, "change-a");
-    const old = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: oldChain.id, label: "change-a" })!;
-    reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "scope revised" });
+    const old = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: oldChain.id, label: bound("change-a") })!;
+    reviewConsentRevoke(h.ctx, "repo", { labels: [bound("change-a")], note: "scope revised" });
     budgetRecord(h.ctx, ["change-a"], 2);
     const newChain = chainOf(h.ctx, "change-a");
-    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: newChain.id, label: "change-a" })!;
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: newChain.id, label: bound("change-a") })!;
     expect(next.arm).toBe(2);
     expect(slotOf(next)).toBe(1);
     expect(finalizeReviewConsent(h.ctx, old, "old-lineage")).toBe(true);
@@ -3290,10 +3300,10 @@ describe("S1 per-label consent budget", () => {
     expect([dstEnd.getDate(), dstEnd.getHours(), dstEnd.getMinutes(), dstEnd.getSeconds()]).toEqual([8, 23, 59, 59]);
 
     const chain = chainOf(h.ctx, "change-a");
-    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: DAY })!;
+    const first = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a"), now: DAY })!;
     expect(slotOf(first)).toBe(1);
     // The LAST slot is reserved just before local midnight and finalized after it.
-    const reserved = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: boundary })!;
+    const reserved = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a"), now: boundary })!;
     expect(reserved.day).toBe("2026-11-16");
     expect(slotOf(reserved)).toBe(2);
     expect(finalizeReviewConsent(h.ctx, reserved, "late-lineage", NEXT_DAY)).toBe(true);
@@ -3308,14 +3318,14 @@ describe("S1 per-label consent budget", () => {
     // label whose second slot is still open, so the refusal is about the day.
     budgetRecord(h.ctx, ["change-b"], 2, DAY);
     const other = chainOf(h.ctx, "change-b");
-    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: "change-b", now: DAY })).toBeDefined();
+    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: bound("change-b"), now: DAY })).toBeDefined();
     const openBytes = readFileSync(storePath(h), "utf8");
-    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: "change-b", now: NEXT_DAY })).toBeUndefined();
+    expect(reserveReviewConsent(h.ctx, { projectID: "repo", chainID: other.id, label: bound("change-b"), now: NEXT_DAY })).toBeUndefined();
     expect(readFileSync(storePath(h), "utf8")).toBe(openBytes);
 
     const [newArm] = budgetRecord(h.ctx, ["change-a"], 2, NEXT_DAY);
     expect(newArm!.events.filter((event) => event.event === "RECORDED")).toHaveLength(2);
-    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", now: NEXT_DAY })!;
+    const next = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a"), now: NEXT_DAY })!;
     expect(next.arm).toBe(2);
     expect(slotOf(next)).toBe(1);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.filter((event) => event.event === "CONSUMED").map((event) => [event.arm, event.slot])).toEqual([[1, 2]]);
@@ -3529,7 +3539,7 @@ describe("S1 per-label consent budget", () => {
       commit: "a".repeat(40),
       baseline: "b".repeat(40),
     };
-    const reservation = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: "change-a", stage })!;
+    const reservation = reserveReviewConsent(h.ctx, { projectID: "repo", chainID: chain.id, label: bound("change-a"), stage })!;
     const tampered = { ...reservation, stage: { ...stage, commit: "c".repeat(40) } };
     const bytes = readFileSync(storePath(h), "utf8");
     expect(finalizeReviewConsent(h.ctx, tampered, "wrong-stage-lineage")).toBe(false);
@@ -3584,7 +3594,7 @@ describe("S1 fix2: the broker owns the confirming day (expectedDay)", () => {
 
   test("the record operation admits expectedDay without binding the day into the proof", async () => {
     const h = harness();
-    const labels = ["q108"];
+    const labels = [bound("q108")];
     const note = "owner confirmed the banner day";
     // The proof covers only the legacy fields: the day is the broker's own
     // computation, never a signed element.
@@ -3599,5 +3609,125 @@ describe("S1 fix2: the broker owns the confirming day (expectedDay)", () => {
       })),
     ).rejects.toThrow(/CONSENT_DAY_CHANGED/);
     expect(existsSync(storePath(h))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Q196: chain consent names one exact candidate tree.
+// ---------------------------------------------------------------------------
+
+describe("Q196 candidate-tree consent labels", () => {
+  const OTHER_TREE = "d".repeat(40);
+  const record = (ctx: OpContext, label: string) =>
+    reviewConsentRecord(ctx, "repo", { labels: [label], note: "owner approved one tree", maxReviews: 2 });
+  const start = (h: StartHarness, label: string, extra: Record<string, unknown> = {}) =>
+    h.dispatch({ projectDir: h.repo, chainID: chainOf(h.ctx, label).id, ...extra });
+
+  test("the record operation refuses chain consent without an exact tree and writes nothing", async () => {
+    const h = harness();
+    const dispatch = (label: string, candidate?: Record<string, unknown>) => {
+      const fields = { projectDir: h.repo, labels: [label], note: "owner note", ...(candidate === undefined ? {} : { candidate }) };
+      return buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", { ...fields, ownerProof: buildOwnerProof(h.secret, "reviewConsentRecord", fields as never) }),
+      );
+    };
+    await expect(dispatch("q196")).rejects.toThrow(/CONSENT_LABEL_TREE_REQUIRED/);
+    for (const bad of ["b".repeat(39), "b".repeat(41), "B".repeat(40), "g".repeat(40), "", "b".repeat(64)]) {
+      await expect(dispatch(`q196:${bad}`), bad).rejects.toThrow(/CHAIN_LABEL_INVALID/);
+    }
+    await expect(dispatch(`:${START_TREE}`)).rejects.toThrow(/CHAIN_LABEL_REQUIRED/);
+    await expect(dispatch(`q196:${START_TREE}:${START_TREE}`)).rejects.toThrow(/CHAIN_LABEL_INVALID/);
+    expect(existsSync(storePath(h))).toBe(false);
+
+    // Positive controls: the exact form, the longest chain label, and direct consent, which pins a commit.
+    await dispatch(bound("q196"));
+    await dispatch(bound("q".repeat(120)));
+    await dispatch("q196", { kind: "commit", sha: "a".repeat(40) });
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(3);
+  });
+
+  test("a chain label cannot carry a tree", () => {
+    const h = startHarness();
+    expect(() => chainOf(h.ctx, bound("q196"))).toThrow(/CHAIN_LABEL_INVALID/);
+    expect(chainOf(h.ctx, "q196").label).toBe("q196");
+  });
+
+  test("a start on another tree, or on a stored record without a tree, spends nothing and starts nothing", async () => {
+    for (const label of [bound("q196", OTHER_TREE), "q196"]) {
+      const h = startHarness();
+      record(h.ctx, label);
+      const before = readFileSync(storePath(h), "utf8");
+      const error = await refusalOf(start(h, "q196"));
+      expect(error, label).toBeInstanceOf(ValidationError);
+      expect((error as Error).message, label).toMatch(/^CONSENT_CANDIDATE_TREE_MISMATCH: /);
+      expect(h.calls, label).toHaveLength(0);
+      expect(readFileSync(storePath(h), "utf8"), label).toBe(before);
+
+      // Positive control: the owner approves the real tree; only that record is spent.
+      record(h.ctx, bound("q196"));
+      expect((await start(h, "q196")).status, label).toBe(0);
+      const spent = reviewConsentList(h.ctx, "repo").records.map((r) => [r.label, r.events.map((e) => e.event)]);
+      expect(spent, label).toEqual([
+        [label, ["RECORDED"]],
+        [bound("q196"), ["RECORDED", "RESERVED", "CONSUMED"]],
+      ]);
+    }
+  });
+
+  test("a revoked, expired or used exact record does not hide the mismatch of active consent for another tree", async () => {
+    const inactive: Array<[string, (h: StartHarness) => Promise<void>]> = [
+      ["revoked", async (h) => {
+        recordFor(h.ctx, ["q196"]);
+        reviewConsentRevoke(h.ctx, "repo", { labels: [bound("q196")], note: "scope revised" });
+      }],
+      ["expired", async (h) => {
+        recordFor(h.ctx, ["q196"], new Date(Date.now() - 86_400_000));
+      }],
+      ["used", async (h) => {
+        recordFor(h.ctx, ["q196"]);
+        expect((await start(h, "q196")).status).toBe(0);
+      }],
+    ];
+    for (const [name, arrange] of inactive) {
+      const h = startHarness();
+      await arrange(h);
+      const calls = h.calls.length;
+      // Control: with no other active consent this is the general refusal.
+      expect(((await refusalOf(start(h, "q196"))) as Error).message, name).toMatch(/^CONSENT_START_REFUSED: /);
+      record(h.ctx, bound("q196", OTHER_TREE));
+      const before = readFileSync(storePath(h), "utf8");
+      expect(((await refusalOf(start(h, "q196"))) as Error).message, name).toMatch(/^CONSENT_CANDIDATE_TREE_MISMATCH: /);
+      expect(h.calls, name).toHaveLength(calls);
+      expect(readFileSync(storePath(h), "utf8"), name).toBe(before);
+    }
+  });
+
+  test("consent of a different label with the same tree never funds the start", async () => {
+    const h = startHarness();
+    record(h.ctx, bound("q196x"));
+    expect(((await refusalOf(start(h, "q196"))) as Error).message).toMatch(/^CONSENT_START_REFUSED: /);
+    expect(h.calls).toHaveLength(0);
+    expect((await start(h, "q196x")).status).toBe(0);
+  });
+
+  test("the provider starts on the exact evidence that names the approved tree", async () => {
+    const h = startHarness();
+    record(h.ctx, bound("q196"));
+    await start(h, "q196");
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({
+      consent: "granted",
+      target: "target-root",
+      targetEvidence: `v1:base-diff:workspace:${START_BASE}:${START_TREE}:sha256:${"c".repeat(64)}`,
+    });
+  });
+
+  test("a workspace overlay cannot use chain consent", async () => {
+    const h = startHarness();
+    record(h.ctx, bound("q196"));
+    const before = readFileSync(storePath(h), "utf8");
+    expect(((await refusalOf(start(h, "q196", { workspaceOverlay: true }))) as Error).message).toMatch(/CONSENT_START_REFUSED/);
+    expect(h.calls).toHaveLength(0);
+    expect(readFileSync(storePath(h), "utf8")).toBe(before);
   });
 });

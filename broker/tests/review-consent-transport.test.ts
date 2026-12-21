@@ -161,6 +161,9 @@ function refusal(response: TransportResponse): string {
   return response.error?.message ?? "";
 }
 
+/** Q196: chain consent is recorded for one exact candidate tree. */
+const bound = (label: string) => `${label}:${"b".repeat(40)}`;
+
 function proofFor(h: Harness, operation: string, projectDir: string, labels: string[], note: string, now?: Date): string {
   return buildOwnerProof(readOwnerCredential(h.stateDir), operation, { projectDir, labels, note }, now);
 }
@@ -170,7 +173,7 @@ describe("F1: forged fresh session ids are refused; a valid owner proof succeeds
     const h = await harness();
     const client = await connect(h.socketPath);
     try {
-      const labels = ["change-a"];
+      const labels = [bound("change-a")];
       const note = "owner confirmed";
 
       // The F1 bypass: a session id the store has never seen.
@@ -216,7 +219,7 @@ describe("F1: forged fresh session ids are refused; a valid owner proof succeeds
       });
       expect(recorded.ok).toBe(true);
       const records = (recorded.result as { records: Array<{ label: string }> }).records;
-      expect(records.map((record) => record.label)).toEqual(["change-a"]);
+      expect(records.map((record) => record.label)).toEqual([bound("change-a")]);
 
       const revoked = await client.request("reviewConsentRevoke", "sandboxctl", {
         projectDir: h.repo,
@@ -237,10 +240,10 @@ describe("F1: forged fresh session ids are refused; a valid owner proof succeeds
     const h = await harness();
     const client = await connect(h.socketPath);
     try {
-      const captured = proofFor(h, "reviewConsentRecord", h.repo, ["change-a"], "owner confirmed");
+      const captured = proofFor(h, "reviewConsentRecord", h.repo, [bound("change-a")], "owner confirmed");
       const widened = await client.request("reviewConsentRecord", "sandboxctl", {
         projectDir: h.repo,
-        labels: ["change-a", "change-b"],
+        labels: [bound("change-a"), bound("change-b")],
         note: "owner confirmed",
         ownerProof: captured,
       });
@@ -248,7 +251,7 @@ describe("F1: forged fresh session ids are refused; a valid owner proof succeeds
 
       const renoted = await client.request("reviewConsentRecord", "sandboxctl", {
         projectDir: h.repo,
-        labels: ["change-a"],
+        labels: [bound("change-a")],
         note: "a different statement",
         ownerProof: captured,
       });
@@ -258,7 +261,7 @@ describe("F1: forged fresh session ids are refused; a valid owner proof succeeds
       // are about the binding, not about a broken proof.
       const exact = await client.request("reviewConsentRecord", "sandboxctl", {
         projectDir: h.repo,
-        labels: ["change-a"],
+        labels: [bound("change-a")],
         note: "owner confirmed",
         ownerProof: captured,
       });
@@ -275,7 +278,7 @@ describe("F3: the proof timestamp is inside the HMAC and cannot be renewed", () 
     const h = await harness();
     const client = await connect(h.socketPath);
     try {
-      const labels = ["change-a"];
+      const labels = [bound("change-a")];
       const note = "owner confirmed";
       // Signed one minute ago: still inside the 120 s window, so the proof is
       // genuinely usable. Only the timestamp will be swapped below.
@@ -316,7 +319,7 @@ describe("F2: record -> list -> revoke with the fixed sandboxctl identity", () =
     const h = await harness();
     const client = await connect(h.socketPath);
     try {
-      const labels = ["change-a", "change-b"];
+      const labels = [bound("change-a"), bound("change-b")];
       const note = "owner confirmed the schedule";
       const recorded = await client.request("reviewConsentRecord", "sandboxctl", {
         projectDir: h.repo,
@@ -351,7 +354,7 @@ describe("F2: record -> list -> revoke with the fixed sandboxctl identity", () =
 
   test("the sequence succeeds across a broker restart on the same state dir", async () => {
     const h = await harness();
-    const labels = ["change-a"];
+    const labels = [bound("change-a")];
     const note = "owner confirmed";
 
     const first = await connect(h.socketPath);
@@ -382,7 +385,7 @@ describe("F2: record -> list -> revoke with the fixed sandboxctl identity", () =
         ownerProof: proofFor(h, "reviewConsentList", h.repo, [], ""),
       });
       expect(listed.ok).toBe(true);
-      expect((listed.result as { records: Array<{ label: string }> }).records.map((record) => record.label)).toEqual(["change-a"]);
+      expect((listed.result as { records: Array<{ label: string }> }).records.map((record) => record.label)).toEqual([bound("change-a")]);
 
       const revoked = await second.request("reviewConsentRevoke", "sandboxctl", {
         projectDir: h.repo,
@@ -401,7 +404,7 @@ describe("F2: record -> list -> revoke with the fixed sandboxctl identity", () =
     const h = await harness();
     const client = await connect(h.socketPath);
     try {
-      const labels = ["change-a"];
+      const labels = [bound("change-a")];
       const note = "owner confirmed";
       expect(
         (
@@ -695,18 +698,18 @@ describe("S1: the owner proof binds an explicit per-label budget", () => {
       });
       const store = () => join(h.stateDir, "review-consent", "repo.json");
 
-      const positive = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-a"], 2));
+      const positive = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor([bound("change-a")], 2));
       const recorded = await client.request("reviewConsentRecord", "sandboxctl", {
-        projectDir: h.repo, labels: ["change-a"], note, maxReviews: 2, ownerProof: positive,
+        projectDir: h.repo, labels: [bound("change-a")], note, maxReviews: 2, ownerProof: positive,
       });
       expect(recorded.ok).toBe(true);
       const events = (recorded.result as { records: Array<{ events: Array<{ event: string; maxReviews?: number }> }> }).records[0]!.events;
       expect(events[0]!.maxReviews).toBe(2);
 
       const cases: Array<[string, string, string, Record<string, unknown>]> = [
-        ["changed", "change-b", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-b"], 3)), { maxReviews: 2 }],
-        ["removed", "change-c", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-c"])), { maxReviews: 2 }],
-        ["added", "change-d", buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["change-d"], 2)), {}],
+        ["changed", bound("change-b"), buildOwnerProof(secret, "reviewConsentRecord", fieldsFor([bound("change-b")], 3)), { maxReviews: 2 }],
+        ["removed", bound("change-c"), buildOwnerProof(secret, "reviewConsentRecord", fieldsFor([bound("change-c")])), { maxReviews: 2 }],
+        ["added", bound("change-d"), buildOwnerProof(secret, "reviewConsentRecord", fieldsFor([bound("change-d")], 2)), {}],
       ];
       for (const [label, lab, proof, extra] of cases) {
         const before = readFileSync(store(), "utf8");
@@ -720,9 +723,9 @@ describe("S1: the owner proof binds an explicit per-label budget", () => {
       // Absent-budget bytes are unchanged: a legacy proof still authorizes a
       // legacy payload and carries no budget. The seven-element candidate vector
       // is pinned by the candidate suite in review-consent.test.ts.
-      const legacy = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor(["legacy"]));
+      const legacy = buildOwnerProof(secret, "reviewConsentRecord", fieldsFor([bound("legacy")]));
       const legacyRecord = await client.request("reviewConsentRecord", "sandboxctl", {
-        projectDir: h.repo, labels: ["legacy"], note, ownerProof: legacy,
+        projectDir: h.repo, labels: [bound("legacy")], note, ownerProof: legacy,
       });
       expect(legacyRecord.ok).toBe(true);
       const legacyEvents = (legacyRecord.result as { records: Array<{ events: Array<{ maxReviews?: number }> }> }).records[0]!.events;

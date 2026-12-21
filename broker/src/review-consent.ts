@@ -26,6 +26,10 @@
  * server-side against HEAD and lands in a later unit; this module owns the
  * schema, the reload gate, the record/revoke/list operations and the proof.
  *
+ * Q196 CANDIDATE TREE: a chain record's label is `<chain label>:<candidate tree>`.
+ * `reviewStart` adds the broker-verified tree of the candidate to the stored chain
+ * label and spends only that exact record, so other content cannot use the consent.
+ *
  * Q162 BRANCH PINNING RULE (AC1 fix cycle — ONE coherent rule, stated here):
  *   - `{kind:"branch",name}` is a SELECTOR, never a stored identity. The
  *     owner-facing `reviewConsentRecord` op resolves the name to its tip commit
@@ -113,7 +117,8 @@ import { resolveCanonicalProjectRoot, writeFileAtomic, type OpContext, type OpHa
 import { StateError } from "./state.ts";
 import type { ConsentCandidate } from "./types.ts";
 import {
-  assertChainLabel,
+  assertConsentLabel,
+  consentLabelNamesTree,
   assertNoControlChars,
   assertPayloadKeys,
   assertProjectID,
@@ -291,7 +296,11 @@ export interface ConsentReservation {
 export interface ConsentConsumeInput {
   projectID: string;
   chainID: string;
-  /** The label read from the STORED chain record, never from a request. */
+  /**
+   * Q196: the full record label, `<chain label>:<candidate tree>`. The chain part
+   * is read from the STORED chain record and the tree is broker-verified; neither
+   * comes from a request.
+   */
   label: string;
   /** D7: broker-derived staged audit; echo-only, never read from a payload. */
   stage?: ConsentStageAudit;
@@ -381,7 +390,7 @@ export function assertConsentLabels(value: unknown): string[] {
   }
   const labels: string[] = [];
   for (const entry of value) {
-    assertChainLabel(entry);
+    assertConsentLabel(entry);
     if (labels.includes(entry)) {
       throw new ValidationError(`duplicate label "${entry}" in one call (CONSENT_LABEL_DUPLICATE_REQUEST)`);
     }
@@ -747,7 +756,7 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   if (typeof event.projectID !== "string" || event.projectID.length === 0) return false;
   if (typeof event.label !== "string") return false;
   try {
-    assertChainLabel(event.label);
+    assertConsentLabel(event.label);
   } catch {
     return false;
   }
@@ -1248,6 +1257,31 @@ export function reviewConsentList(
 // these; no operation accepts a consumption from a payload.
 // ---------------------------------------------------------------------------
 
+/** Q196: the one record label that can fund a chain start of this exact candidate tree. */
+export function treeBoundConsentLabel(chainLabel: string, candidateTree: string): string {
+  return `${chainLabel}:${candidateTree}`;
+}
+
+/**
+ * Q196: true when the owner has active chain consent for this label, but none of it
+ * names `candidateTree` (another tree, or a record without a tree). It only selects
+ * the refusal code; it never funds a start.
+ */
+export function consentNamesOtherTree(
+  ctx: OpContext,
+  input: { projectID: string; chainLabel: string; candidateTree: string; now?: Date },
+): boolean {
+  const now = input.now ?? new Date();
+  const active = loadConsent(ctx, input.projectID).filter(
+    (record) => record.candidate === undefined && consentActive(record, now),
+  );
+  const exact = treeBoundConsentLabel(input.chainLabel, input.candidateTree);
+  if (active.some((record) => record.label === exact)) return false;
+  return active.some(
+    (record) => record.label === input.chainLabel || record.label.startsWith(`${input.chainLabel}:`),
+  );
+}
+
 /**
  * Phase 1: burn one active, unspent, unrevoked, unexpired record for the stored
  * chain label and append RESERVED before any start is dispatched. Returns
@@ -1510,6 +1544,13 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
     const note = assertConsentNote(payload.note);
     const maxReviews = assertMaxReviews(payload.maxReviews);
     const selector = assertConsentCandidate(payload.candidate);
+    // Q196: chain consent must name one exact tree; without it no start can spend it.
+    const unbound = selector === undefined ? labels.find((label) => !consentLabelNamesTree(label)) : undefined;
+    if (unbound !== undefined) {
+      throw new ValidationError(
+        `label "${unbound}" must be <label>:<40-hex candidate tree id> (CONSENT_LABEL_TREE_REQUIRED)`,
+      );
+    }
     // S1: validate the budget and refuse a budget/candidate pair BEFORE the
     // owner proof and before any store write.
     if (maxReviews !== undefined && selector !== undefined) {

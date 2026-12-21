@@ -571,7 +571,9 @@ Commands:
                  [--commit <sha40> | --branch <name>] [--max-reviews <N>]
                          Owner only: record native-review consent for the named
                          changes for the rest of today. With no selector the
-                         consent covers the staging chain (P1e t2). --commit
+                         consent covers the staging chain, and each label must
+                         be <chain label>:<candidate tree id> (40 lowercase hex);
+                         a start on another tree is refused (Q196). --commit
                          binds one full lowercase commit id; --branch names a
                          branch whose CURRENT tip is resolved and pinned at
                          recording, so a later moved tip can never consume it.

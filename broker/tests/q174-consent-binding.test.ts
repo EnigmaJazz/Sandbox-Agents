@@ -171,13 +171,16 @@ function stagedPayload(s: { clonePath: string; chainID: string; baseline: string
   // B5: a staged START needs a runtime agent; every staged row uses one.
   return { projectDir: s.clonePath, baseRef: s.baseline, chainID: s.chainID, projection: "staged", committedOnly: true, agent: "opencode" };
 }
+/** Q196: the daily label for the exact tree of this stage result. */
+const treeLabel = (s: { repo: string; result: string }): string =>
+  `q174:${gitIn(s.repo, ["rev-parse", "--verify", `${s.result}^{tree}`]).stdout.trim()}`;
 const auditFor = (s: { chainID: string; result: string; baseline: string }, attempt: number) => ({
   n: 1, attempt, ref: stageRef(s.chainID, 1, attempt), commit: s.result, baseline: s.baseline,
 });
 
 async function startStaged(options: StageOptions = {}, lineage = "review-s0b") {
   const s = await staged(options);
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const baseTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.baseline}^{tree}`]).stdout.trim();
   const resultTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.result}^{tree}`]).stdout.trim();
   const calls: StartCall[] = [];
@@ -229,7 +232,7 @@ test("Q192: an inexact staged review base ref refuses before consent is reserved
   const refusalMessage = "CONSENT_START_REFUSED: the review base ref must be a full 40-hex commit id";
   for (const [name, refOf] of cases) {
     const s = await staged();
-    reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q192" });
+    reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q192" });
     const calls: StartCall[] = [];
     const sddCtx = {
       ...s.ctx,
@@ -638,7 +641,7 @@ test("S0.4 an N.2 rebuild audits /stage/1.2 without adopting the N.1 reservation
 
 test("S0.4b an off-baseline baseRef refuses before any reserve or provider call", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174" });
   const calls: StartCall[] = [];
   const sddCtx = {
     ...s.ctx,
@@ -687,7 +690,7 @@ test("S0.7 an external-lens capture with a verified binding is refused by the gu
 
 test("a REJECTED event written after base negotiation refuses at the synchronous reserve", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174" });
   const decisionPath = join(s.stateDir, "chains", `${s.chainID}.decisions.json`);
   let wrote = false;
   const spawn: OpContext["git"]["spawn"] = async (argv, opts) => {
@@ -751,7 +754,7 @@ test("a staged start with no usable consent throws instead of returning an owner
 
 test("a staged START with externalLenses refuses before any resolution or reserve", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const calls: StartCall[] = [];
   const sddCtx = {
     ...s.ctx,
@@ -829,7 +832,7 @@ const bindingError = async (fn: () => Promise<unknown>): Promise<string> => {
 
 test("B1a a staged START without caller evidence negotiates and dispatches the pinned candidate", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const { baseTree, resultTree } = treesAt(s);
   const candidate = candidateFor(baseTree, resultTree);
   const candidateCalls: Array<{ payload: Record<string, unknown>; options?: unknown }> = [];
@@ -900,7 +903,7 @@ test("B1b reviewStartCandidate reaches the clone through per-call options on a p
 
 test("B1c a negotiated candidate tree different from the pinned result tree refuses with no provider START", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const { baseTree } = treesAt(s);
   const wrongTree = "b".repeat(40);
   const calls: StartCall[] = [];
@@ -1008,7 +1011,7 @@ test("B3d a same-session record with a different clone refuses and never rewrite
 
 test("B4 a raw namespace claim that escapes to an approved root refuses, and a symlink alias refuses too", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const calls: StartCall[] = [];
   const sddCtx = {
     ...s.ctx,
@@ -1035,7 +1038,7 @@ test("B4 a raw namespace claim that escapes to an approved root refuses, and a s
 
 test("B5 an agentless staged START refuses before any reserve or provider call", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const calls: StartCall[] = [];
   const sddCtx = {
     ...s.ctx,
@@ -1073,7 +1076,7 @@ test("NON-BLOCKING bound STATUS, capture-result and acknowledge still reach the 
 
 test("a staged START without committedOnly refuses before the reserve", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const baseTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.baseline}^{tree}`]).stdout.trim();
   const resultTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.result}^{tree}`]).stdout.trim();
   const calls: StartCall[] = [];
@@ -1103,7 +1106,7 @@ test("a staged START without committedOnly refuses before the reserve", async ()
 
 test("B1 a valid Q177 staged envelope runs START through the real runtime once and consumes consent once", async () => {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const { baseTree, resultTree } = treesAt(s);
   const spawns: Array<{ argv: string[]; cwd?: string }> = [];
   const envelope = {
@@ -1208,7 +1211,7 @@ test("B3 materialize adds no HEAD read after the provider call and keeps the ver
 
 async function namespaceBypassRow(spellingOf: (s: Awaited<ReturnType<typeof staged>>) => string) {
   const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: ["q174"], note: "q174 s0b" });
+  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
   const spelling = spellingOf(s);
   const calls: StartCall[] = [];
   const sddCtx = {
@@ -1246,10 +1249,10 @@ test("B4 fix2 a dot segment before the namespace root refuses", async () => {
 // Q175 U1 / S1: S0.4 repeat with N=2 budget on one arm.
 // ---------------------------------------------------------------------------
 
-test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independent slots", async () => {
+test("S1 S0.4 repeat: a rebuilt N.2 needs its own tree-bound record; N.1 consent never funds it", async () => {
   const s = await staged();
-  const input = { labels: ["q174"], note: "q174 S1 budget", maxReviews: 2 };
-  reviewConsentRecord(s.ctx, "repo", input);
+  const input = { note: "q174 S1 budget", maxReviews: 2 };
+  reviewConsentRecord(s.ctx, "repo", { ...input, labels: [treeLabel(s)] });
   const audit1 = auditFor(s, 1);
 
   let release1: () => void = () => {};
@@ -1261,6 +1264,7 @@ test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independe
     entered1 = resolve;
   });
 
+  let providerStarts = 0;
   async function runStage(
     stage: { clonePath: string; chainID: string; baseline: string; result: string },
     lineage: string,
@@ -1274,6 +1278,7 @@ test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independe
       sddRuntime: {
         reviewStartCandidate: async () => candidateFor(baseTree, resultTree),
         reviewStart: async (payload: Record<string, unknown>, opts?: unknown) => {
+          providerStarts += 1;
           signal?.();
           if (hold !== undefined) await hold;
           calls.push({ op: "reviewStart", payload, options: opts });
@@ -1293,7 +1298,7 @@ test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independe
   await entered;
   expect(consentFile(s).records[0]!.events.filter((event) => event.event === "RESERVED")).toHaveLength(1);
 
-  // Rebuild attempt 2 on the SAME chain; the owner arm is still the only arm.
+  // Rebuild attempt 2 on the SAME chain; its tree differs from the approved one.
   writeFileSync(join(s.repo, "feature2.txt"), "feature 2\n");
   const result2 = commitAll(s.repo, "result 2");
   expect(gitIn(s.repo, ["update-ref", "refs/heads/main", s.baseline]).status).toBe(0);
@@ -1306,21 +1311,31 @@ test("S1 S0.4 repeat: one N=2 arm funds stage N.1 and rebuilt N.2 with independe
   const s2 = { clonePath: clone2.path, chainID: s.chainID, baseline: s.baseline, result: result2 };
 
   try {
-    await runStage(s2, "review-s1n2");
+    // One N.1 slot is still free, but the owner did not approve this tree.
+    const before = JSON.stringify(consentFile(s));
+    expect(await refusal(() => runStage(s2, "review-s1n2"))).toContain("CONSENT_CANDIDATE_TREE_MISMATCH");
+    expect(JSON.stringify(consentFile(s))).toBe(before);
+    expect(providerStarts).toBe(1); // N.1 only
+    reviewConsentRecord(s.ctx, "repo", { ...input, labels: [treeLabel({ repo: s.repo, result: result2 })] });
+    const second = await runStage(s2, "review-s1n2");
+    expect(second.calls).toHaveLength(1);
+    expect(second.calls[0]!.payload).toMatchObject({ consent: "granted", projectDir: clone2.path });
+    expect(providerStarts).toBe(2);
   } finally {
     release1();
   }
   const first = await pending1;
   expect((first.started as { status: number }).status).toBe(0);
 
-  const events = consentFile(s).records[0]!.events as Array<AuditEvent & { slot?: number }>;
-  expect(events.filter((event) => event.event === "RESERVED").map((event) => [event.slot, event.stage?.ref])).toEqual([
-    [1, audit1.ref],
-    [2, stageRef(s.chainID, 1, 2)],
-  ]);
-  // The late finalize for N.1 keeps its own slot and stage; it never adopts N.2.
-  expect(events.filter((event) => event.event === "CONSUMED").map((event) => [event.slot, event.stage?.ref, event.stage?.commit])).toEqual([
-    [2, stageRef(s.chainID, 1, 2), result2],
-    [1, audit1.ref, s.result],
+  // The late finalize for N.1 keeps its own record, slot and stage.
+  const spent = (consentFile(s).records as Array<{ events: Array<AuditEvent & { slot?: number }> }>).map((record) =>
+    record.events
+      .filter((event) => event.event !== "RECORDED")
+      .map((event) => [event.event, event.slot, event.stage?.ref, event.stage?.commit]),
+  );
+  const ref2 = stageRef(s.chainID, 1, 2);
+  expect(spent).toEqual([
+    [["RESERVED", 1, audit1.ref, s.result], ["CONSUMED", 1, audit1.ref, s.result]],
+    [["RESERVED", 1, ref2, result2], ["CONSUMED", 1, ref2, result2]],
   ]);
 });

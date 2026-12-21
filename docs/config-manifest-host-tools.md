@@ -383,6 +383,20 @@ exhausted chain and a moved pinned candidate are terminal typed refusals
 (`CONSENT_START_REFUSED`), never an interactive fallback and never an owner
 prompt. Store corruption remains a hard failure.
 
+**Q196 — chain consent names one candidate tree.** A chain consent label is
+`<chain label>:<candidate tree id>` (40 lowercase hex). The chain keeps its bare
+label; `chainCreate` refuses a `:`. At START the broker gets the candidate tree
+itself (the pinned stage result, or the provider-negotiated candidate that it then
+dispatches), adds it to the STORED chain label and spends only that exact record.
+No payload field supplies the tree. Active consent for another tree, or a stored
+record without a tree, is `CONSENT_CANDIDATE_TREE_MISMATCH`: no slot is spent and
+no provider START runs. `consent-record` refuses a chain label without a tree with
+`CONSENT_LABEL_TREE_REQUIRED`. A correction changes the tree, so the owner must
+record the new tree. If the content changes after the slot is reserved, the
+provider refuses the START (`stale_target_identity`); no review starts, but that slot
+stays used, because capacity is never refunded. A `workspaceOverlay` start cannot use chain consent. Direct
+consent (`--commit`/`--branch`) is unchanged, because it already pins a commit.
+
 The pending approval is a process-memory-only correlation record (10-minute
 expiry, at most 256, never persisted; a restart invalidates every ID). It is NOT
 a bearer credential: a foreign session/agent cannot spend it, and the exact

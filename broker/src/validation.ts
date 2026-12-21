@@ -140,6 +140,22 @@ export function assertChainLabel(value: unknown): asserts value is string {
   }
 }
 
+/** Q196: the tree-bound part of a daily consent label, `<chain label>:<candidate tree id>`. */
+const CONSENT_LABEL_TREE_RE = /:[0-9a-f]{40}$/;
+
+/** Q196: true when a consent label names one exact candidate tree. */
+export function consentLabelNamesTree(label: string): boolean {
+  return CONSENT_LABEL_TREE_RE.test(label);
+}
+
+/**
+ * Q196: a consent label is a chain label, optionally bound to one candidate tree.
+ * A chain label itself never contains `:`, so the two parts cannot be confused.
+ */
+export function assertConsentLabel(value: unknown): asserts value is string {
+  assertChainLabel(typeof value === "string" ? value.replace(CONSENT_LABEL_TREE_RE, "") : value);
+}
+
 // ---------------------------------------------------------------------------
 // Shell metacharacter rejection (argv, query, service/container names)
 // ---------------------------------------------------------------------------

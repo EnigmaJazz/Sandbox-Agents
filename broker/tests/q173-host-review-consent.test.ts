@@ -229,9 +229,12 @@ function harness(overrides: RuntimeStub = {}): Harness {
 
 const consentFile = (h: Harness) => join(h.stateDir, "review-consent", "repo.json");
 const startPayload = (h: Harness, extra: Record<string, unknown> = {}) => ({ projectDir: h.repo, ...extra });
+/** Q196: a daily label names the exact tree that the stub provider negotiates. */
+const treeLabel = (h: Harness, label: string) =>
+  `${label}:${gitIn(h.repo, ["rev-parse", "--verify", "HEAD^{tree}"]).stdout.trim()}`;
 const recordLabel = (h: Harness, labels: string[], now?: Date) =>
   reviewConsentRecord(h.ctx, "repo", {
-    labels,
+    labels: labels.map((label) => treeLabel(h, label)),
     note: "owner confirmed the day's review",
     ...(now === undefined ? {} : { now }),
   });
@@ -592,21 +595,25 @@ test("R6: unlabelled, foreign and unknown chains are typed refusals with zero pr
   }
 });
 
-test("R6: revoked and expired chain records refuse with zero provider calls", async () => {
+test("R6: revoked and expired chain records refuse with zero provider STARTs", async () => {
   const revoked = harness();
   recordLabel(revoked, ["change-a"]);
   const revokedChain = chainWith(revoked, "repo", "change-a");
-  reviewConsentRevoke(revoked.ctx, "repo", { labels: ["change-a"], note: "scope revised" });
+  reviewConsentRevoke(revoked.ctx, "repo", { labels: [treeLabel(revoked, "change-a")], note: "scope revised" });
+  const revokedStore = readFileSync(consentFile(revoked), "utf8");
   let error = await refusalOf(revoked.dispatch(startPayload(revoked, { chainID: revokedChain.id })));
-  expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+  expect((error as Error).message).toMatch(/^CONSENT_START_REFUSED: the chain's stored consent cannot fund this start/);
   expect(revoked.calls).toHaveLength(0);
+  expect(readFileSync(consentFile(revoked), "utf8")).toBe(revokedStore);
 
   const expired = harness();
   recordLabel(expired, ["change-a"], new Date(Date.now() - 24 * 60 * 60 * 1000));
   const expiredChain = chainWith(expired, "repo", "change-a");
+  const expiredStore = readFileSync(consentFile(expired), "utf8");
   error = await refusalOf(expired.dispatch(startPayload(expired, { chainID: expiredChain.id })));
-  expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
+  expect((error as Error).message).toMatch(/^CONSENT_START_REFUSED: the chain's stored consent cannot fund this start/);
   expect(expired.calls).toHaveLength(0);
+  expect(readFileSync(consentFile(expired), "utf8")).toBe(expiredStore);
 
   // Positive control: an active record on the same fixture starts once.
   const live = harness();

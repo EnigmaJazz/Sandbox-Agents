@@ -37,6 +37,9 @@ import { ALLOWED_PAYLOAD_KEYS, baseProjectID, HOST_MUTATION_OPERATIONS, HOST_REA
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { parseReleaseArgs } from "../../cli/sandboxctl";
 
+/** Q196: the candidate tree the stub provider negotiates; the consent label names it. */
+const CANDIDATE_TREE = "f".repeat(40);
+const BASE_TREE = "e".repeat(40);
 const LINEAGE = "review-d9dc8d39a643d727";
 const OTHER = "review-aaaa1111bbbb2222";
 const TARGET = `sha256:${"b".repeat(64)}`;
@@ -709,6 +712,12 @@ describe("S5 quarantine", () => {
       store: { get: (sid: string) => (sid === OWNER || sid === OTHER_SESSION ? session(sid) : undefined) },
       logger: { log: (e: unknown) => logs.push(e) },
       sddRuntime: {
+        reviewStartCandidate: async () => ({
+          target: "target-root",
+          targetEvidence: `v1:base-diff:workspace:${BASE_TREE}:${CANDIDATE_TREE}:sha256:${"c".repeat(64)}`,
+          candidateTree: CANDIDATE_TREE,
+          baseTree: BASE_TREE,
+        }),
         reviewStart: async () => ({ status: 0, json: { lineage_id: LINEAGE, state: "reviewing" }, stderr: "" }),
         reviewRecover: async () => ({ status: 0, json: { lineage_id: OTHER, recovery: { predecessor_lineage_id: LINEAGE } }, stderr: "" }),
       },
@@ -718,7 +727,9 @@ describe("S5 quarantine", () => {
         runnerMode: "planned",
         spawn: async (argv: string[]) => ({
           status: 0,
-          stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_COMMIT}\n` : "",
+          stdout: argv.some((arg) => arg.endsWith("^{commit}"))
+            ? `${BASE_COMMIT}\n`
+            : argv.some((arg) => arg.endsWith("^{tree}")) ? `${BASE_TREE}\n` : "",
           stderr: "", timedOut: false,
         }),
       },
@@ -727,7 +738,7 @@ describe("S5 quarantine", () => {
       ({ version: 1, id: `two-${sid}-${operation}`, operation, sessionID: sid, payload }) as BrokerRequestEnvelope;
     const fund = (): string => {
       const label = "change-a";
-      reviewConsentRecord(ctx, "repo", { labels: [label], note: "owner confirmed the review day" });
+      reviewConsentRecord(ctx, "repo", { labels: [`${label}:${CANDIDATE_TREE}`], note: "owner confirmed the review day" });
       return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
     };
     const start = (sid: string) => buildReviewStartOp(ctx)(req("reviewStart", sid, {
@@ -836,6 +847,12 @@ describe("S6 ownership and recovery", () => {
       store: { get: (sid: string) => (sid === OWNER || sid === OTHER_SESSION ? session(sid) : undefined) },
       logger: { log: () => {} },
       sddRuntime: {
+        reviewStartCandidate: async () => ({
+          target: "target-root",
+          targetEvidence: `v1:base-diff:workspace:${BASE_TREE}:${CANDIDATE_TREE}:sha256:${"c".repeat(64)}`,
+          candidateTree: CANDIDATE_TREE,
+          baseTree: BASE_TREE,
+        }),
         reviewStart: async () => ({ status: 0, json: { lineage_id: LINEAGE, state: "reviewing" }, stderr: "" }),
         reviewRecover: async () => ({ status: 0, json: { lineage_id: OTHER, recovery: { predecessor_lineage_id: LINEAGE } }, stderr: "" }),
       },
@@ -845,7 +862,9 @@ describe("S6 ownership and recovery", () => {
         runnerMode: "planned",
         spawn: async (argv: string[]) => ({
           status: 0,
-          stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${BASE_COMMIT}\n` : "",
+          stdout: argv.some((arg) => arg.endsWith("^{commit}"))
+            ? `${BASE_COMMIT}\n`
+            : argv.some((arg) => arg.endsWith("^{tree}")) ? `${BASE_TREE}\n` : "",
           stderr: "", timedOut: false,
         }),
       },
@@ -854,7 +873,7 @@ describe("S6 ownership and recovery", () => {
       ({ version: 1, id: `start-${sid}`, operation, sessionID: sid, payload }) as BrokerRequestEnvelope;
     const fund = (): string => {
       const label = "change-a";
-      reviewConsentRecord(ctx, "repo", { labels: [label], note: "owner confirmed the review day" });
+      reviewConsentRecord(ctx, "repo", { labels: [`${label}:${CANDIDATE_TREE}`], note: "owner confirmed the review day" });
       return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
     };
     const start = (sid: string) => buildReviewStartOp(ctx)(req("reviewStart", sid, {

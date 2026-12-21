@@ -55,6 +55,8 @@ import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 const ORCHESTRATOR = "gentle-orchestrator";
 /** Q192: START names a full 40-hex commit id that the setup git seam resolves. */
 const START_BASE = "a".repeat(40);
+const BASE_TREE = "e".repeat(40);
+const CANDIDATE_TREE = "f".repeat(40);
 
 interface RuntimeCall {
   method: string;
@@ -81,6 +83,13 @@ function makeRuntime() {
     reviewStatus: record("reviewStatus"),
     reviewLensContext: record("reviewLensContext"),
     attemptGrant: record("attemptGrant"),
+    // Q196: chain consent negotiates the candidate first; the tree is in the consent label.
+    reviewStartCandidate: async (payload: Record<string, unknown>) => ({
+      target: typeof payload.target === "string" ? payload.target : "target-root",
+      targetEvidence: `v1:base-diff:workspace:${BASE_TREE}:${CANDIDATE_TREE}:sha256:${"c".repeat(64)}`,
+      candidateTree: CANDIDATE_TREE,
+      baseTree: BASE_TREE,
+    }),
     reviewStart: record("reviewStart"),
     reviewCaptureResult: record("reviewCaptureResult"),
     reviewCaptureUnachievable: record("reviewCaptureUnachievable"),
@@ -125,7 +134,9 @@ function makeCtx(options: { recordAgent?: string; readOnlyAgents?: string[] } = 
       runnerMode: "planned",
       spawn: async (argv: string[]) => ({
         status: 0,
-        stdout: argv.some((arg) => arg.endsWith("^{commit}")) ? `${START_BASE}\n` : "",
+        stdout: argv.some((arg) => arg.endsWith("^{commit}"))
+          ? `${START_BASE}\n`
+          : argv.some((arg) => arg.endsWith("^{tree}")) ? `${BASE_TREE}\n` : "",
         stderr: "",
         timedOut: false,
       }),
@@ -141,7 +152,7 @@ function makeCtx(options: { recordAgent?: string; readOnlyAgents?: string[] } = 
  */
 function fundStart(ctx: SddOpContext, projectID: string): string {
   const label = "change-a";
-  reviewConsentRecord(ctx, projectID, { labels: [label], note: "owner confirmed the review day" });
+  reviewConsentRecord(ctx, projectID, { labels: [`${label}:${CANDIDATE_TREE}`], note: "owner confirmed the review day" });
   return chainCreate(ctx, { projectID, lane: "feature", label }).id;
 }
 
