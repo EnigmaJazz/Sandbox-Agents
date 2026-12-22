@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run broker/tests/v2-reviewer-server.test.ts while the live reviewer service keeps port 4198.
+#
+#   scripts/test-v2-reviewer [umask ...]      (default: 0002 0022)
+#
+# The launcher, the client and the nono profile pin 4198 on purpose, so the port is not configurable. This
+# script copies the tree once for each group of tests, replaces the literal 4198 in the copy only, and runs
+# the groups in parallel, each on its own port. The repository and the live service are not touched.
+set -uo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+test_file=tests/v2-reviewer-server.test.ts
+base_port=4290
+# Prefixes of the top-level describe blocks. The count check below fails if a block is in no group.
+groups=('[A-H]|L' 'I|J|K|M|N' 'O' 'P|Q|Q17|R|W|Z3' 'X' 'Y|Z|Z0' 'Z1' 'Z2')
+umasks=("$@"); ((${#umasks[@]})) || umasks=(0002 0022)
+
+mkdir -p "$HOME/.cache"
+work=$(mktemp -d "$HOME/.cache/asi-test-v2-reviewer.XXXXXX") || exit 2
+pids=()
+cleanup() {
+  ((${#pids[@]})) && kill "${pids[@]}" 2>/dev/null
+  wait
+  rm -rf -- "${work:?}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+count() { awk -v k="$2" '$2 == k && NF == 2 && $1 ~ /^[0-9]+$/ { n = $1 } END { print n + 0 }' "$1"; }
+
+for i in "${!groups[@]}"; do
+  port=$((base_port + i)); copy=$work/$i; mkdir "$copy" || exit 2
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is in use" >&2; exit 2; fi
+  (cd "$repo" && git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf -) | tar -xpf - -C "$copy" || exit 2
+  # Word match only: a digest that contains these digits stays unchanged.
+  (cd "$copy" && grep -rlIwZ 4198 . | xargs -0 sed -i "s/\b4198\b/$port/g") || exit 2
+done
+
+(cd "$work/0/broker" && bun test "$test_file" -t '^no-such-test$') > "$work/total.log" 2>&1
+total=$(sed -nE 's/.*\(skipping ([0-9]+) tests\).*/\1/p' "$work/total.log")
+status=0
+for um in "${umasks[@]}"; do
+  pids=(); ran=0; start=$SECONDS
+  for i in "${!groups[@]}"; do
+    (cd "$work/$i/broker" && umask "$um" && exec bun test --timeout 60000 "$test_file" -t "^(${groups[i]})\\. ") > "$work/$um-$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for i in "${!groups[@]}"; do
+    log=$work/$um-$i.log
+    if ! wait "${pids[i]}"; then status=1; echo "== FAILED: umask $um group ${groups[i]}"; cat "$log"; fi
+    ran=$((ran + $(count "$log" pass) + $(count "$log" skip) + $(count "$log" fail)))
+  done
+  pids=()
+  echo "umask $um: $ran of ${total:-unknown} tests ran in $((SECONDS - start)) s"
+  if [[ "$ran" != "${total:-}" ]]; then status=1; echo "test count mismatch: add the missing describe prefix to groups" >&2; fi
+done
+((status == 0)) && echo "PASS" || echo "FAIL"
+exit "$status"
