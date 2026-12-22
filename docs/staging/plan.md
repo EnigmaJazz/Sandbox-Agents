@@ -40,6 +40,16 @@ Implemented at the D24 scope (no merge-tree replay, no conflict hand-back):
   paths is refused). It
   never writes the host; a mismatch records nothing and returns the differences.
 
+## Update 2026-12-22: chain tools for the orchestrator (Q108)
+
+`host_chain_create`, `host_chain_attach` and `host_chain_status` let the read-only orchestrator
+(`gentle-orchestrator`) run a chain (`docs/specs/chain-tools-spec.md`). Order: create the chain;
+start the writer with a prompt that asks only for `READY`; attach its `sessionID`; continue the same
+writer with the real brief. The attach of a writer with no worker is **pending** (`chainPending` on
+the session record): at worker creation the broker derives the snapshot from `chainStatus` and binds
+the session to the stage, or closes the session (`FAILED_CLOSED`). A chain continues after an `APPROVED` or `APPLIED` tip:
+`nextSnapshot` is then the tip's pinned commit. Stage decisions stay with the owner.
+
 ## Update 2026-11-06: stage-bound test evidence (unit U4d, owner decision D30)
 
 At stage finish the broker runs its configured test runners (`BROKER_TEST_RUNNERS`) inside the

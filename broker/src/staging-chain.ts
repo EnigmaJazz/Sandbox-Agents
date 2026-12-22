@@ -35,7 +35,7 @@ import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
-import { isStageReviewAgent } from "./role-policy.ts";
+import { isGateRouterAgent, isStageReviewAgent } from "./role-policy.ts";
 import { buildStagePatchArgv, stripBinaryBodies } from "./sandbox-result.ts";
 import { removeCreatedReviewClone } from "./review-clone.ts";
 import {
@@ -447,12 +447,32 @@ export async function chainStatus(ctx: OpContext, id: string): Promise<ChainStat
   const target = nextTarget(chain, stages);
   if ("refuse" in target) return { chain, stages, nextSnapshot: null };
   if (!target.prev) return { chain, stages, nextSnapshot: { worktree: true } };
-  // A rebuild starts from the previous stage's pinned commit (its session result ref may be gone).
-  if (target.rebuild) return { chain, stages, nextSnapshot: { commit: target.prev.result! } };
+  // A rebuild, and a stage after a decided tip, start from the previous stage's pinned commit (its session result ref may be gone).
+  if (target.rebuild || target.prev.state === "APPROVED" || target.prev.state === "APPLIED") return { chain, stages, nextSnapshot: { commit: target.prev.result! } };
   // Offer the session's result ref only while it still IS the pinned stage commit (a refused re-finish or a discard moves/deletes it).
   const offered = target.prev.state === "READY" ? resultRef(target.prev.sessionID) : undefined;
   const stillPinned = offered !== undefined && (await commitOf(git, offered)) === target.prev.result;
   return { chain, stages, nextSnapshot: stillPinned ? { resultRef: offered! } : null };
+}
+
+/** The snapshot the next stage of a chain starts from; refuses a chain that has none (fail closed, no fallback). */
+export async function nextStageSnapshot(ctx: OpContext, id: string): Promise<NonNullable<ChainStatus["nextSnapshot"]>> {
+  const { chain, stages, nextSnapshot } = await chainStatus(ctx, id);
+  if (nextSnapshot) return nextSnapshot;
+  const target = nextTarget(chain, stages);
+  throw new StateError(`chain ${id} has no next snapshot${"refuse" in target ? `: ${target.refuse}` : ""}`);
+}
+
+/** Refuse unless this record can be put on a chain before it has a worker. */
+function assertPendingEligible(ctx: OpContext, chain: ChainRecord, session: SessionRecord | undefined, sessionID: string): void {
+  if (!session || session.state !== "HOST_READ_ONLY" || !session.agent) throw new StateError(`no active session ${sessionID}`);
+  if (ctx.config.readOnlyAgents.includes(session.agent) || isStageReviewAgent(session.agent, ctx.config) || isGateRouterAgent(session.agent, ctx.config)) {
+    throw new StateError(`session ${sessionID} is bound to an agent that may not hold a worker`);
+  }
+  if (session.workerName) throw new StateError(`session ${sessionID} already has a worker`);
+  if (session.chain) throw new StateError(`session ${sessionID} is already in a chain`);
+  if (session.chainPending) throw new StateError(`session ${sessionID} is already pending on a chain`);
+  if (session.projectID !== undefined && session.projectID !== chain.projectID) throw new StateError("session does not belong to the chain's project");
 }
 
 /**
@@ -461,14 +481,28 @@ export async function chainStatus(ctx: OpContext, id: string): Promise<ChainStat
  * broker checks that its pinned baseline IS the derived one and refuses
  * otherwise (fail closed, no fallback). After a rejection the stage number is
  * reused as a new attempt (see nextTarget); the older attempt keeps its ref.
+ *
+ * A session with no worker yet is recorded as `chainPending` instead. The worker
+ * creation then derives the snapshot and calls this again with `bind`, the only
+ * caller that may consume a pending chain.
  */
-export async function chainAttach(ctx: OpContext, id: string, sessionID: string): Promise<void> {
+export async function chainAttach(ctx: OpContext, id: string, sessionID: string, opts: { bind?: boolean } = {}): Promise<{ pending: true } | undefined> {
   assertSessionID(sessionID);
   if (ctx.git.runnerMode !== "real") throw new StateError("chain staging requires the real git runner");
   const chain = loadChain(ctx, id);
   const session = ctx.store.get(sessionID);
+  if (session?.state === "HOST_READ_ONLY" && !opts.bind) {
+    assertPendingEligible(ctx, chain, session, sessionID);
+    await nextStageSnapshot(ctx, id);
+    // Re-read after the await: the session can have started its creation. Check and write without a further await.
+    assertPendingEligible(ctx, chain, ctx.store.get(sessionID), sessionID);
+    ctx.store.touch(sessionID, { chainPending: { id } }, "chainAttach");
+    return { pending: true };
+  }
   if (!session || session.state !== "SANDBOX_ACTIVE") throw new StateError(`no active session ${sessionID}`);
   if (session.chain) throw new StateError(`session ${sessionID} is already in a chain`);
+  // A pending session is bound by its own worker creation only.
+  if (session.chainPending?.id !== (opts.bind ? id : undefined)) throw new StateError(`session ${sessionID} is pending on a chain`);
   if (session.projectID !== chain.projectID || !session.baselineRef) throw new StateError("session does not belong to the chain's project");
   const git = gitFor(ctx, chain);
   const baseline = await commitOf(git, session.baselineRef);
@@ -495,7 +529,9 @@ export async function chainAttach(ctx: OpContext, id: string, sessionID: string)
       throw new StateError(`stage ${target.n} was claimed by another session while this session was attaching`);
     }
   }
-  ctx.store.touch(sessionID, { chain: { id, n: target.n, baseline, ...attemptField(target) } }, "chainAttach");
+  const live = ctx.store.get(sessionID);
+  if (live?.state !== "SANDBOX_ACTIVE" || live.chain) throw new StateError(`session ${sessionID} changed while it was attaching`);
+  ctx.store.touch(sessionID, { chain: { id, n: target.n, baseline, ...attemptField(target) }, chainPending: undefined }, "chainAttach");
 }
 
 /**
@@ -1121,7 +1157,8 @@ export function buildChainAttachOp(ctx: OpContext): OpHandler {
   return async (req) => {
     authorizeHostDispatch(ctx, "chainAttach", req.sessionID, req.agent);
     const p = payloadFor("chainAttach", req.payload);
-    await chainAttach(ctx, strictString(p.chainID, "chainID"), strictString(p.sessionID, "sessionID"));
+    const pending = await chainAttach(ctx, strictString(p.chainID, "chainID"), strictString(p.sessionID, "sessionID"));
+    if (pending) return { chainID: p.chainID, sessionID: p.sessionID, ...pending };
     return { chainID: p.chainID, sessionID: p.sessionID, n: ctx.store.get(p.sessionID as string)?.chain?.n };
   };
 }

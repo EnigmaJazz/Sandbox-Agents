@@ -240,11 +240,11 @@ default.
 
 ## 5. Tool inventory + authority matrix
 
-By default, `opencode/plugins/sandbox-tools.ts` registers **56 tools**: **13
-`sandbox_*`** and **43 host tools**. Across both groups **26** tools call
+By default, `opencode/plugins/sandbox-tools.ts` registers **59 tools**: **13
+`sandbox_*`** and **46 host tools**. Across both groups **26** tools call
 `ctx.ask` before they act: **23 host tools** (including `host_codex_review`,
 section 5k) and the **3 sandbox tools** `sandbox_apply`, `sandbox_copy_out` and
-`sandbox_copy_in`. The 56 count is pinned by
+`sandbox_copy_in`. The 59 count is pinned by
 `broker/tests/sandbox-tools-surface.test.ts` (tool count at `:53`, `ctx.ask`
 total at `:85-91`) and its fixture
 `broker/tests/fixtures/sandbox-tools-surface.json`; the count is also asserted
@@ -777,13 +777,24 @@ The approve, reject and apply tools are a later unit.
 | Aspect | Value |
 |---|---|
 | Tools | `host_stage_list` (`chainID`), `host_stage_show` (`chainID`, `n`) in `opencode/plugins/lib/tool-specs-host-ops.ts` |
-| Broker operations | `stageList`, `stageShow` (and `chainCreate`, `chainStatus`, `chainAttach`, which have no tool yet), built in `broker/src/staging-chain.ts` |
+| Broker operations | `stageList`, `stageShow` (and `chainCreate`, `chainStatus`, `chainAttach`, whose tools are described at the end of this section), built in `broker/src/staging-chain.ts` |
 | Fragment | `deny` in both permission fragments: the stage-review agent's own block must enable them (agent definition and workflow_optimisation task-deny override come later) |
 | Broker gate | `stageList`/`stageShow` are refused unless the broker-bound session agent is in `stageReviewAgents` (`BROKER_STAGE_REVIEW_AGENTS`, default `stage-review`; names are trimmed and deduplicated on read, and the broker refuses to start if a name repeats, is not a plain agent name, or overlaps `readOnlyAgents`, a plan writer, a known role or an orchestrator identity); `STAGE_REVIEW_ONLY` |
 | Role | tool admission allows exactly `host_stage_list` and `host_stage_show` (as reads) and the four stage decision tools (as admin), and denies every other tool, whatever its class; every worker operation and `ensureWorker` are refused (`STAGE_REVIEW_NO_WORKER`); it is not in `readOnlyAgents`, so it holds no host mutation |
 | Access class | `stageList`, `stageShow`, `chainStatus` are `HOST_READ_OPERATIONS` (`chainStatus` is additionally refused unless the caller may `chainCreate`, so the stage-review role, workers and unbound sessions cannot read chain internals); `chainCreate`, `chainAttach` are `HOST_MUTATION_OPERATIONS` (orchestrator identities) |
 | Data | read from `refs/opencode-sandbox/chain/<id>/stage/<n>`, never the session result ref; no approval prompt |
 | Payload and view | `chainID`, `lane` and `sessionID` must be strings (an array or object that stringifies to a valid id is refused). `changedPaths` are worker-authored, so the reviewer's view escapes backslashes, control, zero-width and bidi characters (`\\`, `\uXXXX`), cuts each name to 300 characters (at a whole code point) and lists at most 200, reporting `changedPathsOmitted`; the broker's own checks use the full list. `stageApprove` and `stageApply` refuse a stage whose view was cut (over 200 paths or a name over 300 characters): reject it and rebuild it smaller |
+
+Chain tools for the orchestrator (Q108, `docs/specs/chain-tools-spec.md`; NOT INSTALLED: S17 paths):
+
+| Aspect | Value |
+|---|---|
+| Tools | `host_chain_create` (`lane` = `feature` or `fix`, optional `label`, the part before the colon; the plugin supplies the project directory), `host_chain_attach` (`chainID`, `sessionID`), `host_chain_status` (`chainID`); no `ctx.ask`: they change broker records only |
+| Admission | only the broker-stored `gentle-orchestrator`; every other identity is denied (`CHAIN_TOOLS_ORCHESTRATOR_ONLY`, or `UNBOUND_SESSION_CHAIN_TOOL_DENIED` for an unbound session). The broker operations keep their checks |
+| Fragment | `deny` in both permission fragments; the orchestrator's own block in the workflow repository enables them (a separate change) |
+| Order of use | create the chain; start the writer with a prompt that asks only for `READY` and read the child `sessionID`; attach; continue the same writer with the real brief |
+| Pending step | `chainAttach` on a session with no worker records `chainPending` and returns `pending: true`. When the worker is created the broker derives the snapshot (a request `snapshot` is refused) and binds the session to the stage before `ensureWorker` returns. A failed derivation or bind leaves the session `FAILED_CLOSED`; it never becomes an ordinary worker |
+| Owner | stage decisions stay with the owner in a `stage-review` session |
 
 ### 5h. Staging chains, decision half (`host_stage_approve`, `host_stage_reject`, `host_stage_apply`)
 

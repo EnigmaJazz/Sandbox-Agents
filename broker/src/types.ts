@@ -1109,6 +1109,8 @@ export interface SessionRecord {
   resultRef?: string;
   /** Staging-chain membership (staging-chain.ts); `baseline` is broker-derived, never worker-supplied. `testRunRefs`: ids of the broker's stage-bound testRun logs (D30), a pointer only. */
   chain?: { id: string; n: number; baseline: string; attempt?: number; testRunRefs?: string[] };
+  /** Set only by `chainAttach` on a session with no worker yet; the broker binds it to the chain's next stage when the worker is created. */
+  chainPending?: { id: string };
   /** Exact result-ref commit installed into the host worktree. */
   installedCommit?: string;
   /** Host commit intent persisted before git commit; retries if HEAD is unchanged and recovers a proven commit transition. */

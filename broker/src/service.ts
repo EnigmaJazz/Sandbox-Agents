@@ -29,7 +29,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { collectStageTestEvidence, registerChainStage, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
+import { chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
@@ -389,6 +389,16 @@ export function buildBindSessionAgentOp(ctx: OpContext): OpHandler {
   return async (req) => bindSessionAgent(ctx, req.sessionID, req.payload);
 }
 
+/**
+ * A worker is bound to its chain stage before `ensureWorker` returns. A live worker still pending means the
+ * broker stopped between those two writes: it must never serve as an ordinary worker.
+ */
+function assertNotChainPending(record: SessionRecord): void {
+  if (record.chainPending) {
+    throw new StateError(`session ${record.sessionID} is pending on a chain but was never bound to its stage — fail closed`);
+  }
+}
+
 /** Worker ops require an ACTIVE worker; state/workerState are authoritative (§10). */
 function requireActiveWorker(record: SessionRecord): string {
   if (record.state !== "SANDBOX_ACTIVE" && record.state !== "RESULT_READY") {
@@ -396,6 +406,7 @@ function requireActiveWorker(record: SessionRecord): string {
       `session ${record.sessionID} is not sandbox-active (state=${record.state})`,
     );
   }
+  assertNotChainPending(record);
   if (!record.workerName) {
     throw new StateError(
       `session ${record.sessionID} has no worker recorded — fail closed`,
@@ -438,7 +449,33 @@ export const FAILED_CLEANUP_STATES: readonly SessionState[] = [
   "RESULT_READY",
   "APPLIED",
   "RETAINED",
+  // A failed creation whose worker removal was not confirmed.
+  "FAILED_CLOSED",
 ];
+
+/**
+ * The pool starts empty on a broker start. A worker that waits for a cleanup, or that a broker stop left unbound to
+ * its chain, can still run: count its slot before the first admission. The sweeps free it with the removal.
+ */
+export function restoreCleanupAllocations(ctx: Pick<OpContext, "store" | "pool" | "budget" | "logger">): void {
+  const hold = (sessionID: string) =>
+    void ctx.pool.allocations.push({ cpu: ctx.budget.perWorkerCpu, memBytes: ctx.budget.perWorkerMemBytes, sessionID });
+  const records = ctx.store.list((sessionID, err) => {
+    // An unreadable record can hide a live worker: hold a slot for it until the owner repairs it and restarts.
+    hold(sessionID);
+    safeLogEntry(ctx, {
+      sessionID,
+      operation: "broker.start",
+      action: "unreadable_record_holds_slot",
+      result: "error",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+  for (const record of records) {
+    const unbound = record.state === "SANDBOX_ACTIVE" && !!record.chainPending && !!record.workerName && record.workerState !== "DESTROYED";
+    if (unbound || hasPendingFailedCleanup(record)) hold(record.sessionID);
+  }
+}
 
 /** Log without letting telemetry break a release or a rollback. */
 function safeLogEntry(
@@ -518,6 +555,7 @@ export function buildEnsureWorkerOp(ctx: OpContext): (req: BrokerRequestEnvelope
           record.workerState !== "DESTROYED" &&
           record.workerState !== "FAILED"
         ) {
+          assertNotChainPending(record);
           if (payload.snapshot !== undefined) {
             await assertPinnedSnapshotCompatible(ctx, projectID, record, payload.snapshot);
           }
@@ -624,6 +662,7 @@ async function createWorkerForSession(
         record.workerState !== "DESTROYED" &&
         record.workerState !== "FAILED"
       ) {
+        assertNotChainPending(record);
         return { worker: record.workerName, state: record.state, reused: true };
       }
       break;
@@ -642,6 +681,12 @@ async function createWorkerForSession(
       break;
   }
 
+  // Read from the record as it leaves its state (queued creations too): `chainAttach` sets it only before this.
+  const pendingChain = record.chainPending?.id;
+  if (pendingChain !== undefined && payloadOf(req)?.snapshot !== undefined) {
+    throw new ValidationError("a session pending on a chain takes no snapshot: the broker derives it");
+  }
+
   store.transition(sessionID, record.state, "CREATING_SANDBOX", {
     projectID,
     agent: req.agent,
@@ -649,6 +694,8 @@ async function createWorkerForSession(
   });
 
   const workerName = ctx.adapter.workerNameFor(sessionID);
+  let activated = false;
+  let createAttempted = false;
   try {
     const repoDir = projectDirFor(ctx, projectID);
     ensureGitRepo(ctx, repoDir);
@@ -656,10 +703,13 @@ async function createWorkerForSession(
     // Snapshot: synthetic baseline B under refs/opencode-sandbox/baseline/<id>.
     // MUST be awaited — the bundle is required before createWorker/copyIn.
     const bundle = bundlePathFor(ctx.config.stateDir, sessionID);
-    const snapshotSelection = snapshotFromPayload(payloadOf(req)?.snapshot);
+    const snapshotSelection = pendingChain === undefined
+      ? snapshotFromPayload(payloadOf(req)?.snapshot)
+      : await nextStageSnapshot(ctx, pendingChain);
     const snapshot = await runSnapshot(ctx, repoDir, sessionID, bundle, snapshotSelection);
 
     // Create the worker from the TRUSTED image with policy-derived resources.
+    createAttempted = true;
     await ctx.adapter.createWorker({
       name: workerName,
       cpu: ctx.budget.perWorkerCpu,
@@ -731,26 +781,38 @@ async function createWorkerForSession(
         },
       } as Partial<SessionRecord> & { snapshotIdentity: SnapshotIdentity },
     );
+    activated = true;
+    // Bound under the same lifecycle claim: no worker operation of this session runs between the two writes.
+    if (pendingChain !== undefined) await chainAttach(ctx, pendingChain, sessionID, { bind: true });
     return { worker: workerName, state: next.state, reused: false, snapshot };
   } catch (err) {
     // §10: creation failure -> FAILED_CLOSED. Never fall back to host (S14).
-    // Gate 5 live finding: a partially created worker must not be left
-    // running (resource leak) — stop + remove it best-effort.
-    if (workerName) {
-      try {
-        await ctx.adapter.stop(workerName);
-        await ctx.adapter.remove(workerName);
-      } catch {
-        /* cleanup is best-effort; the session is closed regardless */
-      }
+    // Gate 5 live finding: a partially created worker must not be left running.
+    const removeError = createAttempted ? await removeFailedCreation(ctx, workerName) : undefined;
+    const confirmedRemoval = removeError === undefined;
+    if (confirmedRemoval) {
+      // The slot is released exactly once and offered to the FIFO queue. A failed
+      // chain bind comes after the reservation became a held allocation.
+      if (activated) releaseAllocationForSession(ctx, sessionID);
+      else releaseReservation(ctx, sessionID);
+      drainQueue(ctx);
+    } else {
+      // The VM may still run: keep its slot as a held allocation, which neither the
+      // direct catch nor the queued `finally` drops, and let the sweeps retry.
+      ensureAllocationForSession(ctx, sessionID);
+      safeLogEntry(ctx, {
+        sessionID,
+        operation: "ensureWorker",
+        action: "release_failed_creation_worker_failed",
+        result: "error",
+        error: removeError,
+        detail: `worker ${workerName} retained for the next sweep`,
+      });
     }
-    // The reserved slot is released exactly once: a failed creation must not
-    // hold capacity, and the freed slot is offered to the FIFO queue.
-    releaseReservation(ctx, sessionID);
-    drainQueue(ctx);
     try {
-      store.transition(sessionID, "CREATING_SANDBOX", "FAILED_CLOSED", {
+      store.transition(sessionID, activated ? "SANDBOX_ACTIVE" : "CREATING_SANDBOX", "FAILED_CLOSED", {
         error: err instanceof Error ? err.message : String(err),
+        workerName: confirmedRemoval ? undefined : workerName,
         workerState: "FAILED",
       });
       // Terminal: the transport bundle/temp index are consumed.
@@ -761,6 +823,54 @@ async function createWorkerForSession(
     if (err instanceof MsbError || err instanceof ValidationError) throw err;
     throw err;
   }
+}
+
+/** True only when the exact sandbox list was read and does not hold the name. An unreadable list proves nothing. */
+async function provenAbsent(ctx: OpContext, workerName: string): Promise<boolean> {
+  try {
+    return !(await ctx.adapter.listNames()).has(workerName);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the worker of a failed creation. Returns undefined only when the VM is proven gone, else the cause.
+ * stop and remove are independent: a failed stop must not hide a removal that would prove it. A creation that
+ * failed before the VM existed also fails the removal, so the exact sandbox list is the second proof.
+ */
+async function removeFailedCreation(ctx: OpContext, workerName: string): Promise<string | undefined> {
+  try {
+    await ctx.adapter.stop(workerName);
+  } catch {
+    // The removal is the proof, not the stop.
+  }
+  try {
+    await ctx.adapter.remove(workerName);
+    return undefined;
+  } catch (err) {
+    if (await provenAbsent(ctx, workerName)) return undefined;
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+/**
+ * Close a worker that a broker stop left between SANDBOX_ACTIVE and its chain bind. No operation ever ran in it,
+ * so there is nothing to export, and an export would publish an unbound result. The caller holds the lifecycle
+ * claim. The state is written first: if the removal fails, the sweeps retry it as a failed cleanup.
+ */
+export async function closePendingWorker(ctx: OpContext, record: SessionRecord): Promise<WorkerReleaseOutcome> {
+  const { sessionID } = record;
+  const closed = ctx.store.transition(sessionID, "SANDBOX_ACTIVE", "FAILED_CLOSED", {
+    error: `the worker was never bound to chain ${record.chainPending?.id}`,
+    workerState: "FAILED",
+  });
+  const outcome = await releaseWorker(ctx, closed);
+  if (outcome.released) {
+    ctx.store.touch(sessionID, { workerName: undefined, workerState: "DESTROYED", reapedAt: new Date().toISOString() });
+    await gcSessionArtifacts(ctx, sessionID, "closePendingWorker");
+  }
+  return outcome;
 }
 
 /**
@@ -785,6 +895,8 @@ async function rehydrateReleasedWorker(
   projectID: string,
   record: SessionRecord,
 ): Promise<unknown> {
+  // A released record that is still pending was never bound: it gets no ordinary worker back.
+  assertNotChainPending(record);
   const store = ctx.store;
   const resultRefName = record.resultRef;
   if (!resultRefName) throw new StateError("cannot rehydrate: the session has no result ref");
@@ -2718,6 +2830,7 @@ export function buildPrepareResultOp(ctx: OpContext): OpHandler {
     // Always re-export: runPrepare commits only new changes, so a retained
     // result after a failed apply is refreshed, not frozen (Gate 6 finding).
     return withFinishGuard(ctx, req.sessionID, async () => {
+      assertNotChainPending(record);
       // A finish releases its worker once the result is host-side (T5). A
       // re-finish of that RESULT_READY record has no worker to export from and
       // nothing new to export: the result ref is the durable copy. Return it
@@ -2990,6 +3103,7 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
     if (record.state !== "RESULT_READY") {
       throw new StateError(`cannot apply result from state ${record.state}`);
     }
+    assertNotChainPending(record);
     if (record.projectID === undefined)
       throw new StateError("project not in allowlist");
     const projectID: string = record.projectID;
@@ -3506,6 +3620,7 @@ async function keepResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promise
       throw new ValidationError('keepResult requires confirm: "KEEP"');
     }
     let record = recordOr404(ctx.store, req.sessionID);
+    assertNotChainPending(record);
     if (record.state === "SANDBOX_ACTIVE") {
       // §20 KEEP: prepare the result first, then retire the transient worker.
       // The lifecycle claim is already held by this operation (no reentrancy).
@@ -3568,6 +3683,11 @@ async function discardResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Prom
     // the result ref (the old code mutated first and threw afterwards).
     if (record.state !== "RESULT_READY" && record.state !== "SANDBOX_ACTIVE") {
       throw new StateError(`cannot discard result from state ${record.state}`);
+    }
+    if (record.state === "SANDBOX_ACTIVE" && record.chainPending) {
+      const outcome = await closePendingWorker(ctx, record);
+      if (!outcome.released) throw new MsbError(`worker removal failed (${outcome.error ?? outcome.reason}); the sweeps retry it`);
+      return { state: "FAILED_CLOSED" };
     }
     if (record.state === "SANDBOX_ACTIVE") requireActiveWorker(record);
     // The result ref lives in the PROJECT repository, not in the broker's own
@@ -4103,6 +4223,8 @@ export function buildMetricsOp(ctx: OpContext): OpHandler {
   };
 }
 
+const CHAIN_TOOLS: readonly string[] = ["host_chain_create", "host_chain_attach", "host_chain_status"];
+
 export function buildToolAdmissionOp(ctx: OpContext): OpHandler {
   return async (req) => {
     const payload = payloadOf(req) as { projectDir?: unknown; tool?: unknown };
@@ -4133,6 +4255,16 @@ export function buildToolAdmissionOp(ctx: OpContext): OpHandler {
           reason: "codex_review_orchestrator_only",
         };
       }
+    }
+    // S9: the chain tools are for the broker-stored read-only orchestrator only, unbound reads included.
+    if (CHAIN_TOOLS.includes(payload.tool as string) && !isReadOnlyOrchestratorAgent(record?.agent, ctx.config)) {
+      return {
+        schema,
+        tool: payload.tool,
+        classification: capability,
+        decision: "deny",
+        reason: record?.agent ? "CHAIN_TOOLS_ORCHESTRATOR_ONLY" : "UNBOUND_SESSION_CHAIN_TOOL_DENIED",
+      };
     }
     if (!record?.agent) {
       const state = record?.state ?? "HOST_READ_ONLY";
@@ -5975,6 +6107,8 @@ export async function releaseWorker(
       if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
     }
   }
+  // A failed cleanup is retried until the VM is gone; a VM that is already gone fails every removal.
+  if (!removed && record.workerState === "FAILED") removed = await provenAbsent(ctx, workerName);
   if (!removed) {
     const error = lastError ?? "worker removal failed";
     // Logging must never break a release path: several test contexts pass

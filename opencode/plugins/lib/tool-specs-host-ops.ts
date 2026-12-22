@@ -513,6 +513,51 @@ export const hostOpsToolSpecs = {
     },
   }),
 
+  host_chain_create: defineTool({
+    description:
+      "Create a staging chain for the current project (gentle-orchestrator only; no approval; broker records only). " +
+      "`lane` sets the stage limit. `label` is the part before the colon of a consent label. Order of use: " +
+      "1. create the chain; 2. start the writer with a prompt that asks only for the reply READY, and read its " +
+      "child sessionID; 3. host_chain_attach; 4. continue the same writer session with the real brief. " +
+      "Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
+    args: { lane: z.enum(["feature", "fix"]), label: z.string().min(1).optional() },
+    execute: async (args, ctx) => {
+      const c = await client();
+      const result = await c.request("chainCreate", ctx.sessionID, {
+        projectDir: currentProjectDirectory(ctx.directory),
+        lane: args.lane,
+        ...(args.label !== undefined ? { label: args.label } : {}),
+      }, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
+  host_chain_attach: defineTool({
+    description:
+      "Put a writer session on the next stage of a staging chain (gentle-orchestrator only; no approval). " +
+      "Call it after the writer replied READY and before its real brief: the first sandbox write then starts " +
+      "its worker from the baseline that the broker derives, and binds it to the stage. The reply says " +
+      "`pending: true` until then. Stage decisions belong to the owner. Returns JSON.",
+    args: { chainID: z.string().regex(/^c[0-9a-f]{12}$/), sessionID: sessionIdArg },
+    execute: async (args, ctx) => {
+      const c = await client();
+      const result = await c.request("chainAttach", ctx.sessionID, { chainID: args.chainID, sessionID: args.sessionID }, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
+  host_chain_status: defineTool({
+    description:
+      "Read the status of one staging chain: its stages and the next snapshot (gentle-orchestrator only; " +
+      "read-only, no approval). Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
+    args: { chainID: z.string().regex(/^c[0-9a-f]{12}$/) },
+    execute: async (args, ctx) => {
+      const c = await client();
+      const result = await c.request("chainStatus", ctx.sessionID, { chainID: args.chainID }, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
   host_stage_approve: defineTool({
     description:
       "Approve one READY stage of a staging chain (stage-review agent only; owner decision, requires human approval). " +

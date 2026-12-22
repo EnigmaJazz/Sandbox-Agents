@@ -66,7 +66,7 @@ import { isRole, normalizeRoleKey } from "./role-policy.ts";
 import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
-import { cancelQueuedEntry, drainQueue, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
+import { cancelQueuedEntry, drainQueue, restoreCleanupAllocations, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildCodexReviewHandler, type CodexReviewDeps } from "./codex-review.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
@@ -523,6 +523,7 @@ export class BrokerServer {
         runnerMode: process.env.BROKER_GIT_MODE === "real" ? "real" : "planned",
       },
     };
+    restoreCleanupAllocations(this.ctx);
   }
 
   /** Bind the Unix socket and start serving. Resolves once listening. */

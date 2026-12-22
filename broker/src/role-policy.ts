@@ -190,6 +190,8 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   host_sdd_attempt_grant: "HOST_APPROVED_MUTATION",
   // Staging chains: the review tools are structured reads; the chain operations change state.
   host_stage_list: "HOST_READ_STRUCTURED", host_stage_show: "HOST_READ_STRUCTURED",
+  // Orchestrator only (tool admission narrows these by name): they change broker records, never the project.
+  host_chain_create: "HOST_APPROVED_MUTATION", host_chain_attach: "HOST_APPROVED_MUTATION", host_chain_status: "HOST_READ_STRUCTURED",
   chainCreate: "MUTATE_PROJECT", chainAttach: "MUTATE_PROJECT", chainStatus: "HOST_READ_STRUCTURED",
   stageList: "HOST_READ_STRUCTURED", stageShow: "HOST_READ_STRUCTURED",
   // The owner's decisions are classed HOST_ADMIN_STRUCTURED so every identity but the stage-review role (decideStageReview, by tool name) is denied.
