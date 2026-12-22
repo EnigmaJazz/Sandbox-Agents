@@ -24,6 +24,7 @@ import {
   realpathSync,
   type Stats,
 } from "node:fs";
+import { copyFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
@@ -1779,8 +1780,6 @@ export function buildWriteFileOp(ctx: OpContext): OpHandler {
       "tmp",
       `write-${req.sessionID}-${randomUUID()}.tmp`,
     );
-    const workerTmp = `/work/.broker-tmp/write-${randomUUID()}.tmp`;
-    let stageTmp: string | null = null;
     try {
       mkdirSync(join(ctx.config.stateDir, "tmp"), {
         recursive: true,
@@ -1801,54 +1800,10 @@ export function buildWriteFileOp(ctx: OpContext): OpHandler {
       // masks 0644 down to 0600, which becomes root-owned 0600 in the guest
       // and unreadable by the non-root worker user (Gate 5 live finding).
       chmodSync(hostTmp, 0o644);
-      // mkdir the worker tmp dir BEFORE the copy (copy of a missing parent
-      // fails with ENOENT — Gate 5 finding); argv vectors, no shell.
-      const mkdirRes = await ctx.adapter.exec(
-        worker,
-        ["mkdir", "-p", workerDirOf(workerTmp)],
-        { timeoutMs: 30_000 },
-      );
-      if (mkdirRes.status !== 0) {
-        throw new MsbError(
-          `writeFile mkdir failed in worker (status ${mkdirRes.status}): ${mkdirRes.stderr.trim()}`,
-        );
-      }
-      // Read the target's mode BEFORE replacing it: the replacement must keep
-      // it (an executable script must stay executable).
-      const targetMode = await existingTargetMode(ctx, worker, targetPath);
-      await ctx.adapter.copyIn(worker, hostTmp, workerTmp);
-      const targetDir = workerDirOf(targetPath);
-      const targetMkdir = await ctx.adapter.exec(
-        worker,
-        ["mkdir", "-p", "--", targetDir],
-        { timeoutMs: 30_000 },
-      );
-      if (targetMkdir.status !== 0) {
-        throw new MsbError(
-          `writeFile target mkdir failed in worker (status ${targetMkdir.status}): ${targetMkdir.stderr.trim()}`,
-        );
-      }
-      // The copied-in temp is root-owned, so the worker user cannot chmod it.
-      // Stage a worker-owned copy beside the target (same filesystem, so the
-      // final mv stays an atomic rename), set its mode, then replace.
-      stageTmp = `${targetDir}/.broker-write-${randomUUID()}.tmp`;
-      await execOrThrow(ctx, worker, ["cp", "--", workerTmp, stageTmp], "writeFile stage");
-      await execOrThrow(
-        ctx,
-        worker,
-        ["chmod", targetMode ?? "644", "--", stageTmp],
-        "writeFile chmod",
-      );
-      await execOrThrow(ctx, worker, ["mv", "-f", "--", stageTmp, targetPath], "writeFile");
-      stageTmp = null;
+      await publishWorkerFile(ctx, worker, hostTmp, targetPath, "write");
       return { path: payload.path };
     } finally {
       rmSync(hostTmp, { force: true });
-      // Best-effort worker cleanup; a failure here must not mask the result.
-      const leftovers = stageTmp ? [workerTmp, stageTmp] : [workerTmp];
-      await ctx.adapter
-        .exec(worker, ["rm", "-f", "--", ...leftovers], { timeoutMs: 30_000 })
-        .catch(() => undefined);
     }
   };
 }
@@ -1998,35 +1953,86 @@ export function buildCopyInOp(ctx: OpContext): OpHandler {
     const record = recordOr404(ctx.store, req.sessionID);
     const worker = requireActiveWorker(record);
 
-    const workerTmp = `/work/.broker-tmp/copy-${randomUUID()}.tmp`;
-    const mkdirRes = await ctx.adapter.exec(
-      worker,
-      ["mkdir", "-p", workerDirOf(workerTmp)],
-      {
-        timeoutMs: 30_000,
-      },
-    );
-    if (mkdirRes.status !== 0) {
-      throw new MsbError(
-        `copyIn mkdir failed in worker (status ${mkdirRes.status}): ${mkdirRes.stderr.trim()}`,
-      );
+    const source = statSync(canonicalSource, { throwIfNoEntry: false });
+    if (!source?.isFile()) {
+      throw new ValidationError("copy source must be an existing regular file");
     }
-    // copyIn throws MsbError on failure (msb.ts).
-    await ctx.adapter.copyIn(worker, canonicalSource, workerTmp);
-    const moved = await ctx.adapter.exec(
-      worker,
-      ["mv", "-f", workerTmp, payload.workerPath as string],
-      {
-        timeoutMs: 30_000,
-      },
+
+    const hostTmp = join(
+      ctx.config.stateDir,
+      "tmp",
+      `copy-${req.sessionID}-${randomUUID()}.tmp`,
     );
-    if (moved.status !== 0) {
-      throw new MsbError(
-        `copyIn failed in worker (status ${moved.status}): ${moved.stderr.trim()}`,
+    try {
+      mkdirSync(join(ctx.config.stateDir, "tmp"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      // Copy through a broker temp: the guest file keeps the host mode, and the
+      // worker user cannot read a root-owned 0600 file. The source stays as is.
+      await copyFile(canonicalSource, hostTmp);
+      chmodSync(hostTmp, 0o644);
+      await publishWorkerFile(
+        ctx,
+        worker,
+        hostTmp,
+        payload.workerPath as string,
+        "copy",
+        (source.mode & 0o100) !== 0 ? "755" : "644",
       );
+      return { path: payload.workerPath };
+    } finally {
+      rmSync(hostTmp, { force: true });
     }
-    return { path: payload.workerPath };
   };
+}
+
+/**
+ * Put a host temp file (mode 0644) at a worker path, owned by the worker user.
+ * An existing regular target keeps its mode; a new one gets `newFileMode`. The
+ * replacement is an atomic rename, so a failure leaves the target unchanged.
+ */
+async function publishWorkerFile(
+  ctx: OpContext,
+  worker: string,
+  hostTmp: string,
+  targetPath: string,
+  kind: "write" | "copy",
+  newFileMode = "644",
+): Promise<void> {
+  const what = kind === "write" ? "writeFile" : "copyIn";
+  const workerTmp = `/work/.broker-tmp/${kind}-${randomUUID()}.tmp`;
+  let stageTmp: string | null = null;
+  try {
+    // mkdir the worker tmp dir BEFORE the copy (copy of a missing parent
+    // fails with ENOENT — Gate 5 finding); argv vectors, no shell.
+    await execOrThrow(ctx, worker, ["mkdir", "-p", workerDirOf(workerTmp)], `${what} mkdir`);
+    // Read the target's mode BEFORE replacing it: the replacement must keep
+    // it (an executable script must stay executable).
+    const targetMode = await existingTargetMode(ctx, worker, targetPath, what);
+    await ctx.adapter.copyIn(worker, hostTmp, workerTmp);
+    const targetDir = workerDirOf(targetPath);
+    await execOrThrow(ctx, worker, ["mkdir", "-p", "--", targetDir], `${what} target mkdir`);
+    // The copied-in temp is root-owned, so the worker user cannot chmod it.
+    // Stage a worker-owned copy beside the target (same filesystem, so the
+    // final mv stays an atomic rename), set its mode, then replace.
+    stageTmp = `${targetDir}/.broker-${kind}-${randomUUID()}.tmp`;
+    await execOrThrow(ctx, worker, ["cp", "--", workerTmp, stageTmp], `${what} stage`);
+    await execOrThrow(
+      ctx,
+      worker,
+      ["chmod", targetMode ?? newFileMode, "--", stageTmp],
+      `${what} chmod`,
+    );
+    await execOrThrow(ctx, worker, ["mv", "-f", "--", stageTmp, targetPath], what);
+    stageTmp = null;
+  } finally {
+    // Best-effort worker cleanup; a failure here must not mask the result.
+    const leftovers = stageTmp ? [workerTmp, stageTmp] : [workerTmp];
+    await ctx.adapter
+      .exec(worker, ["rm", "-f", "--", ...leftovers], { timeoutMs: 30_000 })
+      .catch(() => undefined);
+  }
 }
 
 /** Run a worker command; any non-zero status fails closed with its stderr. */
@@ -2051,6 +2057,7 @@ async function existingTargetMode(
   ctx: OpContext,
   worker: string,
   path: string,
+  what: string,
 ): Promise<string | null> {
   const stat = await ctx.adapter.exec(
     worker,
@@ -2059,13 +2066,13 @@ async function existingTargetMode(
   );
   if (stat.status === 0) {
     const m = /^([0-7]{3,4}):(regular file|regular empty file)\s*$/.exec(stat.stdout);
-    if (!m) throw new ValidationError(`writeFile target is not a regular file: ${path}`);
+    if (!m) throw new ValidationError(`${what} target is not a regular file: ${path}`);
     return m[1]!;
   }
   const exists = await ctx.adapter.exec(worker, ["test", "-e", path], { timeoutMs: 30_000 });
   if (exists.status === 0) {
     throw new MsbError(
-      `writeFile could not read the existing mode of ${path}: ${stat.stderr.trim()}`,
+      `${what} could not read the existing mode of ${path}: ${stat.stderr.trim()}`,
     );
   }
   return null;

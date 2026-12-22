@@ -1,16 +1,17 @@
 /**
- * readFile / writeFile byte and mode integrity (TODO Tier 1 items 2 and 3).
+ * readFile / writeFile / copyIn byte and mode integrity (TODO Tier 1 items 2
+ * and 3, Tier 3 item 6).
  *
  * A small in-memory worker filesystem stands in for the microVM so the tests
  * assert outcomes (bytes, modes, owners, leftovers), not just argv shapes.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { MsbAdapter, getSpawnImpl, setSpawnImpl } from "../src/msb.ts";
-import { buildEnsureWorkerOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
+import { buildCopyInOp, buildEnsureWorkerOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
@@ -82,13 +83,17 @@ class FakeWorker {
         return this.get(args.at(-1)!) ? ok() : fail("", 1);
       case "mkdir": {
         const dir = this.abs(args.at(-1)!);
-        if (!this.fs.has(dir)) this.fs.set(dir, { kind: "dir", bytes: Buffer.alloc(0), mode: "755", owner: "worker" });
+        for (let d = dir; d !== "/" && !this.fs.has(d); d = dirname(d)) {
+          this.fs.set(d, { kind: "dir", bytes: Buffer.alloc(0), mode: "755", owner: "worker" });
+        }
         return ok();
       }
       case "cp": {
         const [src, dst] = args.slice(-2) as [string, string];
         const node = this.get(src);
-        if (!node) return fail("cp: No such file or directory");
+        if (!node || !this.hasParent(dst)) return fail("cp: No such file or directory");
+        // The worker user reads a root-owned file only through its "other" bits.
+        if (node.owner === "root" && (Number(node.mode.at(-1)) & 4) === 0) return fail("cp: Permission denied");
         // cp without -p creates a new file owned by the caller.
         this.fs.set(this.abs(dst), { kind: "file", bytes: Buffer.from(node.bytes), mode: node.mode, owner: "worker" });
         return ok();
@@ -104,7 +109,7 @@ class FakeWorker {
       case "mv": {
         const [src, dst] = args.slice(-2) as [string, string];
         const node = this.get(src);
-        if (!node) return fail("mv: No such file or directory");
+        if (!node || !this.hasParent(dst)) return fail("mv: No such file or directory");
         this.fs.delete(this.abs(src));
         this.fs.set(this.abs(dst), node);
         return ok();
@@ -117,13 +122,17 @@ class FakeWorker {
     }
   }
 
-  /** msb copy: the guest file is root-owned and keeps the host mode (0644). */
+  hasParent(p: string): boolean {
+    return this.fs.get(dirname(this.abs(p)))?.kind === "dir";
+  }
+
+  /** msb copy: the guest file is root-owned and keeps the host mode. */
   copyIn(hostSrc: string, dest: string): void {
-    this.file(dest, readFileSync(hostSrc), "644", "root");
+    this.file(dest, readFileSync(hostSrc), (statSync(hostSrc).mode & 0o777).toString(8), "root");
   }
 
   leftovers(): string[] {
-    return [...this.fs.keys()].filter((p) => /\.broker-write-|\/\.broker-tmp\/write-/.test(p));
+    return [...this.fs.keys()].filter((p) => /\.broker-(write|copy)-|\/\.broker-tmp\/(write|copy)-/.test(p));
   }
 }
 
@@ -154,7 +163,7 @@ function session(): SessionRecord {
   };
 }
 
-function request(operation: "readFile" | "writeFile", payload: Record<string, unknown>): BrokerRequestEnvelope {
+function request(operation: "readFile" | "writeFile" | "copyIn", payload: Record<string, unknown>): BrokerRequestEnvelope {
   return { version: 1, id: `req-${operation}`, operation, sessionID: "integrity-session", payload } as BrokerRequestEnvelope;
 }
 
@@ -294,6 +303,88 @@ describe("writeFile keeps the target's mode and leaves it worker-owned", () => {
     const node = worker.get("big.sh")!;
     expect(node.bytes.toString()).toBe(edited);
     expect(node.mode).toBe("755");
+  });
+});
+
+describe("copyIn creates the parent and leaves the file worker-owned", () => {
+  function hostFile(content: string | Buffer, mode = 0o644): string {
+    const dir = mkdtempSync(join(tmpdir(), "copy-in-source-"));
+    roots.push(dir);
+    const path = join(dir, "source.bin");
+    writeFileSync(path, content);
+    chmodSync(path, mode);
+    return path;
+  }
+
+  function copy(worker: FakeWorker, hostSource: string, workerPath: string) {
+    const ctx = makeContext(worker);
+    ctx.config.externalCopyTargets = [hostSource];
+    return {
+      stateDir: ctx.config.stateDir,
+      done: buildCopyInOp(ctx)(request("copyIn", { hostSource, workerPath, confirm: "COPY" })),
+    };
+  }
+
+  test("a target in a new nested directory is created, 644 and worker-owned", async () => {
+    const worker = new FakeWorker();
+    await expect(copy(worker, hostFile("data\n"), "a/b/new.txt").done).resolves.toEqual({ path: "a/b/new.txt" });
+    expect(worker.get("a/b/new.txt")).toMatchObject({ mode: "644", owner: "worker" });
+    expect(worker.get("a/b/new.txt")!.bytes.toString()).toBe("data\n");
+  });
+
+  test("bytes are copied exactly: no added newline, binary content kept", async () => {
+    const worker = new FakeWorker();
+    const bytes = Buffer.from([0xff, 0x00, 0x0d, 0x0a, 0x80]);
+    await copy(worker, hostFile(bytes), "blob.bin").done;
+    expect(worker.get("blob.bin")!.bytes.equals(bytes)).toBe(true);
+  });
+
+  test("an existing target keeps its mode and becomes worker-owned", async () => {
+    const worker = new FakeWorker();
+    worker.file("tool.sh", "old\n", "755", "root");
+    await copy(worker, hostFile("new\n"), "tool.sh").done;
+    expect(worker.get("tool.sh")).toMatchObject({ mode: "755", owner: "worker" });
+    expect(worker.get("tool.sh")!.bytes.toString()).toBe("new\n");
+  });
+
+  test("a new file from an executable source stays executable", async () => {
+    const worker = new FakeWorker();
+    await copy(worker, hostFile("#!/bin/sh\n", 0o755), "run.sh").done;
+    expect(worker.get("run.sh")).toMatchObject({ mode: "755", owner: "worker" });
+  });
+
+  test("an owner-only host source is readable in the worker and its host mode does not change", async () => {
+    const worker = new FakeWorker();
+    const source = hostFile("private\n", 0o600);
+    await copy(worker, source, "private.txt").done;
+    expect(worker.get("private.txt")).toMatchObject({ mode: "644", owner: "worker" });
+    expect(statSync(source).mode & 0o777).toBe(0o600);
+  });
+
+  test("a directory target is refused before anything is copied in", async () => {
+    const worker = new FakeWorker();
+    worker.exec(["mkdir", "-p", "--", "docs"]);
+    await expect(copy(worker, hostFile("x"), "docs").done).rejects.toThrow("copyIn target is not a regular file");
+    expect(worker.commands.some((c) => c[0] === "cp" || c[0] === "mv")).toBe(false);
+  });
+
+  test("no temporary files stay in the worker or on the host", async () => {
+    const worker = new FakeWorker();
+    const { stateDir, done } = copy(worker, hostFile("x"), "a.txt");
+    await done;
+    expect(worker.leftovers()).toEqual([]);
+    expect(readdirSync(join(stateDir, "tmp"))).toEqual([]);
+  });
+
+  test("a failed replace leaves the original intact and cleans up its temps", async () => {
+    const worker = new FakeWorker();
+    worker.file("keep.sh", "original\n", "755");
+    worker.override = (argv) => (argv[0] === "mv" ? fail("mv: disk full") : undefined);
+    const { stateDir, done } = copy(worker, hostFile("replacement\n"), "keep.sh");
+    await expect(done).rejects.toThrow("copyIn failed in worker (status 1): mv: disk full");
+    expect(worker.get("keep.sh")!.bytes.toString()).toBe("original\n");
+    expect(worker.leftovers()).toEqual([]);
+    expect(readdirSync(join(stateDir, "tmp"))).toEqual([]);
   });
 });
 
