@@ -1093,4 +1093,55 @@ describe("gitCommit refuses a worktree that differs from the result", () => {
       expect(existsSync(join(e.repo, "gone.ts"))).toBe(false);
     });
   });
+
+  /** Replace the result with the content that `edit` makes from the baseline, and install it. */
+  function replaceResult(e: Env, edit: () => void): void {
+    e.git("checkout", "-q", "-f", "-B", "result", "main");
+    rmSync(join(e.repo, "new.ts"), { force: true });
+    edit();
+    e.git("add", "-A");
+    e.git("commit", "-q", "-m", "result");
+    e.git("update-ref", "refs/opencode-sandbox/result/worker-7", "HEAD");
+    e.records["worker-7"]!.installedCommit = e.git("rev-parse", "HEAD");
+    e.git("checkout", "-q", "-f", "main");
+    e.git("restore", "--source=result", "--worktree", "--", ".");
+  }
+
+  test.each([
+    ["changes and deletes files", () => {}],
+    ["only deletes files", (e: Env) => replaceResult(e, () => rmSync(join(e.repo, "gone.ts")))],
+  ])("a retry with no manual reset commits a result that %s (Tier 4 item 89)", async (_name, prepare) => {
+    await withInstalledResult(async (e) => {
+      prepare(e);
+      const hook = join(e.repo, ".git", "hooks", "pre-commit");
+      mkdirSync(join(e.repo, ".git", "hooks"), { recursive: true });
+      writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+      chmodSync(hook, 0o755);
+      await expect(e.commit()).rejects.toThrow("git commit failed (commit)");
+      // A broker from before the fix staged the deletion.
+      e.git("rm", "-q", "--cached", "--ignore-unmatch", "--", "gone.ts");
+      rmSync(hook);
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("diff", "--name-only", "refs/opencode-sandbox/result/worker-7", "HEAD")).toBe("");
+      expect(e.git("status", "--porcelain")).toBe("");
+    });
+  });
+
+  test("commits a result that replaces a directory with a file", async () => {
+    await withInstalledResult(async (e) => {
+      e.git("checkout", "-q", "-f", "main");
+      mkdirSync(join(e.repo, "dir"));
+      writeFileSync(join(e.repo, "dir", "a.ts"), "a\n");
+      e.git("add", "dir");
+      e.git("commit", "-q", "-m", "baseline 2");
+      e.git("update-ref", "refs/opencode-sandbox/baseline/worker-7", "HEAD");
+      replaceResult(e, () => {
+        rmSync(join(e.repo, "dir"), { recursive: true });
+        writeFileSync(join(e.repo, "dir"), "a file now\n");
+      });
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("diff", "--name-only", "refs/opencode-sandbox/result/worker-7", "HEAD")).toBe("");
+      expect(e.git("status", "--porcelain")).toBe("");
+    });
+  });
 });

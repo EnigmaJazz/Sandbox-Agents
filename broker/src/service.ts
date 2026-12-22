@@ -4623,12 +4623,13 @@ export function buildGitCommitOp(ctx: OpContext): OpHandler {
       }
       return parent;
     })();
-    await assertWorktreeMatchesResult(ctx, projectID, projectRoot, baseline, result, changed);
+    const deleted = await assertWorktreeMatchesResult(ctx, projectID, projectRoot, baseline, result, changed);
     ctx.store.touch(resultSessionID, {
       pendingCommit: { resultCommit, parentCommit },
     });
     const steps = buildGitCommitArgv({
       paths: changed,
+      deleted,
       message: payload.message as string,
     });
     const results: HostStepResult[] = [];
@@ -4928,6 +4929,7 @@ function deletedPathIsPresent(projectRoot: string, path: string, prefix: string)
  * Refuse a commit when the worktree does not hold the reviewed result at every
  * result path: `git commit -- <paths>` takes the worktree content, so a later
  * edit would land under the result's record. Writes nothing to the repository.
+ * Returns the paths that the result deletes.
  */
 async function assertWorktreeMatchesResult(
   ctx: OpContext,
@@ -4936,7 +4938,7 @@ async function assertWorktreeMatchesResult(
   baseline: string,
   result: string,
   changed: readonly string[],
-): Promise<void> {
+): Promise<string[]> {
   const prefix = "cannot commit";
   const deletePaths = await changedPathsBetween(ctx, projectID, baseline, result, true);
   const differing = await diffWorktreeWithResult(ctx, projectRoot, result, ["--name-only", "-z"], changed.map(literalPathspec), prefix);
@@ -4945,7 +4947,7 @@ async function assertWorktreeMatchesResult(
     throw new StateError(`${prefix}: cannot compare the worktree with the result`);
   }
   const named = [...new Set([...parsed.paths, ...deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix))])].sort();
-  if (named.length === 0) return;
+  if (named.length === 0) return deletePaths;
   const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
   throw new StateError(
     `${prefix}: the worktree differs from the result at: ${named.slice(0, 10).join(", ")}${more}. ` +

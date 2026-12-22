@@ -458,6 +458,8 @@ export function capAndRedact(text: string, maxBytes = GIT_OUTPUT_MAX_BYTES): str
 
 export interface GitCommitArgvInput {
   paths: readonly string[];
+  /** The members of `paths` that the result deletes; never given to `git add`. */
+  deleted?: readonly string[];
   message: string;
 }
 
@@ -492,8 +494,12 @@ export function buildGitCommitArgv(input: GitCommitArgvInput): string[][] {
   assertGitCommitMessage(input.message);
   assertGitPathList(input.paths);
   const paths = input.paths.map(literalPathspec);
+  // `git add` stops on a path whose deletion is already staged, so a retry after a
+  // failed commit could never succeed. `git commit -- <paths>` records the deletion.
+  const deleted = new Set(input.deleted);
+  const present = input.paths.filter((path) => !deleted.has(path)).map(literalPathspec);
   return [
-    ["git", "add", "--", ...paths],
+    ...(present.length > 0 ? [["git", "add", "--", ...present]] : []),
     ["git", ...GIT_COMMIT_IDENTITY, "commit", "-m", input.message, "--", ...paths],
   ];
 }
