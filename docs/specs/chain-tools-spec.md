@@ -16,6 +16,9 @@ Risk: high (broker lifecycle, permission surface). Codex reviews the diff before
 - The V2 `subagent` tool returns the child `sessionID` at once and can continue the same session later (seen in the
   live session records, 47 calls). The broker binds the agent name of a child before its first model turn, so a child
   that used no sandbox tool has a record in state `HOST_READ_ONLY` with its agent name and no worker.
+  **Correction (22/12/26, first live use):** this is false on V2. The V2 plugin binds at a tool call, not at a model turn,
+  and the broker refuses to bind a writer name (`gentle-ai-worker` is not a known role). A writer that only replied
+  `READY` has no broker record, and `host_chain_attach` refused it with `no active session`. S14 to S17 correct this.
 
 ## Use
 
@@ -73,6 +76,25 @@ Risk: high (broker lifecycle, permission surface). Codex reviews the diff before
 - **S12** The descriptions state the order in "Use", that `label` is the part before the colon, and that stage decisions
   belong to the owner.
 - **S13** `docs/config-manifest-host-tools.md` section 5g and `docs/staging/plan.md` describe the tools and the pending step.
+
+### Fresh writer (amendment, 22/12/26)
+
+- **S14** The V2 plugin reads the target session from the OpenCode host (`ctx.session.get`) when the orchestrator calls
+  `host_chain_attach`. If the target's `parentID` is the calling session and its `agent` is a non-empty string, the plugin
+  sends that name as `childAgent`. If the read fails, or the target is not a direct child, or it has no agent name, the
+  plugin sends no `childAgent` and the broker decides as before. The model cannot supply `childAgent`.
+- **S15** `chainAttach` accepts an optional `childAgent` (non-empty string, 128 characters maximum; other values are
+  refused). For a session with no record, or a `HOST_READ_ONLY` record with no bound agent, the broker uses `childAgent`
+  as the agent name in the S1 checks. If the checks pass, it records `chainPending`. All other S1 refusals stay the same.
+  Without `childAgent`, an unknown or unbound session is refused as before, and no record is created.
+- **S16** A bound agent name in the record always wins. If `childAgent` differs from it, the attach is refused.
+  `childAgent` is never stored as the record's `agent`: only `bindSessionAgent` and the worker creation write that field.
+- **S17** A refused attach creates no record and changes no record. The S1 checks run again after the await, as before.
+  `childAgent` has no effect on the `SANDBOX_ACTIVE` path. S2 to S7 apply without change to a session attached this way.
+
+Allowed files for this amendment: `broker/src/staging-chain.ts`, `broker/src/validation.ts`,
+`opencode/plugins/lib/tool-specs-host-ops.ts`, `opencode/plugins-v2/sandbox-tools.ts`,
+`opencode/plugins-v2/lib/v2-adapter.ts`, `docs/config-manifest-host-tools.md`, and their tests.
 
 ## Allowed files
 
