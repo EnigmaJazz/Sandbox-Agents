@@ -97,6 +97,7 @@ import {
   buildGitWorktreeOp,
   buildGitHeadOp,
   buildGitReadOp,
+  buildServiceLogsOp,
   buildGitClearCommitIntentOp,
   buildGitPushOp,
   buildHostOp,
@@ -1030,11 +1031,12 @@ export class BrokerServer {
       case "hostNetworkListeners":
       case "hostProcessList":
       case "hostServiceStatus":
-      case "hostServiceLogs":
       case "hostTailscaleStatus":
       case "hostDockerList":
       case "hostDockerLogs":
         return buildHostOp(this.ctx)(req);
+      case "hostServiceLogs":
+        return buildServiceLogsOp(this.ctx)(req);
       case "metrics":
         return buildMetricsOp(this.ctx)(req);
       case "sddStatus":

@@ -14,6 +14,7 @@
  */
 import { assertRepositoryLocalConfigSafe } from "./gitguard.ts";
 import { capAndRedactWithFlag, isGitHeadBranchOutput } from "./gitops.ts";
+import { redactOutput } from "./logging.ts";
 import type { SpawnFn } from "./msb.ts";
 import { StateError } from "./state.ts";
 import { assertGitPathList, assertMaxBytes, assertNoControlChars, gitDirFor, ValidationError } from "./validation.ts";
@@ -67,11 +68,8 @@ export interface GitReadFile {
 
 type Git = (args: string[], what: string, maxOutputBytes?: number) => Promise<{ stdout: string; truncated: boolean }>;
 
-/** A quoted secret key, as in JSON. The shared redactor sees only `key=value` and `key: value`. */
-const QUOTED_SECRET_RE = /((["'])[^"'\n]*(?:token|secret|password|credential|api[_-]?key|authorization)\2\s*:\s*)(["'])(?:\\.|(?!\3)[^\\\n])*\3/gi;
-
 function redactAndCap(text: string, maxBytes?: number) {
-  return capAndRedactWithFlag(text.replace(QUOTED_SECRET_RE, "$1$3REDACTED$3"), maxBytes);
+  return capAndRedactWithFlag(redactOutput(text), maxBytes);
 }
 
 /** Redact one short value. A value that is too long is refused, not cut silently. */

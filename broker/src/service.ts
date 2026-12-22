@@ -34,6 +34,7 @@ import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
 import { readGitView } from "./git-read.ts";
+import { readServiceLogs } from "./service-logs.ts";
 import type { SessionStore } from "./state.ts";
 import type { MsbAdapter } from "./msb.ts";
 import type { HostReadExecutor } from "./hostread.ts";
@@ -5783,6 +5784,19 @@ export function buildOrcaReportOp(
     };
     if (classification) return { ...base, ...classification };
     return { ...base, delivered: result.status === 0 && !result.timedOut };
+  };
+}
+
+/** Read-only logs of the listed user services; the argv, limits and redaction are in service-logs.ts. */
+export function buildServiceLogsOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    authorizeHostDispatch(ctx, "hostServiceLogs", req.sessionID, req.agent);
+    const payload = payloadOf(req) as Record<string, unknown>;
+    const { serviceLogs, serviceStatus } = ctx.config.hostRead;
+    for (const program of [serviceLogs, serviceStatus]) {
+      if (!program.enabled || !existsSync(program.binary)) throw new StateError("host read 'hostServiceLogs' is not enabled");
+    }
+    return readServiceLogs(payload, { journalctl: serviceLogs.binary, systemctl: serviceStatus.binary, spawn: ctx.git.spawn });
   };
 }
 
