@@ -445,7 +445,8 @@ export function capAndRedactWithFlag(
   const redacted = redact(text);
   if (Buffer.byteLength(redacted, "utf8") <= maxBytes) return { text: redacted, truncated: false };
   return {
-    text: Buffer.from(redacted, "utf8").subarray(0, maxBytes).toString("utf8"),
+    // `stream` drops a character that the cap splits; a replacement character could exceed the cap.
+    text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(Buffer.from(redacted, "utf8").subarray(0, maxBytes), { stream: true }),
     truncated: true,
   };
 }

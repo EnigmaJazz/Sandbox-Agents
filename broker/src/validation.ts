@@ -1065,8 +1065,9 @@ export const HOST_READ_OPERATIONS: readonly string[] = [
   "reviewStatus",
   "reviewLensContext",
   "reviewDiffRead",
-  // Host git HEAD read: fixed argv, validated GIT_DIR, never mutation.
+  // Host git reads: fixed argv, validated GIT_DIR, never mutation.
   "gitHead",
+  "gitRead",
   "reviewPersistPreflight",
   "sandboxResult",
   "advisorGet",
@@ -1381,6 +1382,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   gitBranch: ["projectDir", "name", "base", "switch"],
   gitWorktree: ["repoDir", "rootDir", "project", "name", "branch", "base"],
   gitHead: ["projectDir"],
+  gitRead: ["projectDir", "view", "rev", "base", "head", "staged", "paths", "limit"],
   gitClearCommitIntent: ["projectDir", "sandboxSessionID"],
   gitPush: ["projectDir", "remote", "setUpstream", "allowProtectedBranch"],
   ghIssueCreate: ["projectDir", "repo", "title", "body"],

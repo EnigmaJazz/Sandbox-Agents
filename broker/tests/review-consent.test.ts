@@ -1689,7 +1689,7 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
       )) as { records: ConsentRecord[] };
 
     const h = harness();
-    initRepo(h.repo);
+    const recordedTip = initRepo(h.repo);
     // Unknown branch.
     await expect(recordViaOp(h, "feat/nope")).rejects.toThrow(/CONSENT_BRANCH_UNRESOLVED/);
     expect(existsSync(storePath(h))).toBe(false);
@@ -1722,7 +1722,7 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
 
     // POSITIVE CONTROL: the same op, a branch that DOES resolve, records.
     const recorded = await recordViaOp(h, "main");
-    expect(recorded.records[0]!.candidate).toEqual(commit(tip));
+    expect(recorded.records[0]!.candidate).toEqual(commit(recordedTip));
     expect(recorded.records[0]!.branchName).toBe("main");
   });
 

@@ -4,7 +4,7 @@ import { reviewConsentRecord } from "../src/review-consent.ts";
 import { recordLineageOwner } from "../src/advisor-lineages.ts";
 import { PolicyError } from "../src/policy.ts";
 import { authorizeHostDispatch, reviewStageAtClone } from "../src/service.ts";
-import { buildGhIssueCreateOp, buildGitBranchOp, buildGitHeadOp, buildGitWorktreeOp, buildGitCommitOp, buildGitPushOp, buildRegisterProjectOp } from "../src/service.ts";
+import { buildGhIssueCreateOp, buildGitBranchOp, buildGitReadOp, buildGitHeadOp, buildGitWorktreeOp, buildGitCommitOp, buildGitPushOp, buildRegisterProjectOp } from "../src/service.ts";
 import { MsbError } from "../src/msb.ts";
 import type { SpawnFn } from "../src/msb.ts";
 import { SddRuntimeExecutor } from "../src/sdd-runtime.ts";
@@ -836,6 +836,22 @@ describe("host git/GH handlers", () => {
       await expect(buildGitHeadOp(makeGitCtx(spawn, projectDir))(request("gitHead", { projectDir, force: true }, ORCHESTRATOR)))
         .rejects.toThrow(ValidationError);
       expect(calls).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("gitRead is open to every agent, uses the project root and refuses an unapproved project", async () => {
+    const { root, projectDir } = headProject();
+    try {
+      const { calls, spawn } = headSpawn();
+      const ctx = makeGitCtx(spawn, projectDir);
+      const result = await buildGitReadOp(ctx)(request("gitRead", { projectDir, view: "branches" }, "general"));
+      expect(result).toEqual({ view: "branches", branches: [], branchesTruncated: false });
+      expect(calls[0]?.env).toMatchObject({ GIT_DIR: join(projectDir, ".git"), GIT_WORK_TREE: projectDir });
+      await expect(buildGitReadOp(ctx)(request("gitRead", { projectDir: root, view: "branches" }, "general"))).rejects.toThrow(ValidationError);
+      await expect(buildGitReadOp(ctx)(request("gitRead", { projectDir, view: "branches", argv: ["x"] }, "general"))).rejects.toThrow(ValidationError);
+      expect(calls.length).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

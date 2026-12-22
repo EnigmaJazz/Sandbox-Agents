@@ -47,10 +47,10 @@ test("positive control: the surface check can see a changed tool", async () => {
 
 test("the recorded baseline lists every expected tool group", () => {
   const names = JSON.parse(readFileSync(FIXTURE, "utf-8")).tools.map((t: { name: string }) => t.name);
-  for (const required of ["sandbox_read", "sandbox_apply", "host_git_commit", "host_git_branch", "host_git_head", "host_review_start", "host_register_project", "host_orca_report", "host_stage_list", "host_stage_show", "host_stage_approve", "host_stage_reject", "host_stage_apply", "host_stage_reconcile", "host_gate_verdict_auto", "host_codex_review"]) {
+  for (const required of ["sandbox_read", "sandbox_apply", "host_git_commit", "host_git_branch", "host_git_head", "host_git_read", "host_review_start", "host_register_project", "host_orca_report", "host_stage_list", "host_stage_show", "host_stage_approve", "host_stage_reject", "host_stage_apply", "host_stage_reconcile", "host_gate_verdict_auto", "host_codex_review"]) {
     expect(names).toContain(required);
   }
-  expect(names.length).toBe(54);
+  expect(names.length).toBe(55);
   const fixture = JSON.parse(readFileSync(FIXTURE, "utf-8")).tools.find((t: { name: string }) => t.name === "host_git_head");
   expect(fixture).toBeDefined();
   expect(fixture.args).toEqual([]);

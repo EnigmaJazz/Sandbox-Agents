@@ -38,8 +38,8 @@ const v1 = parseJsonc(resolve(V1_DIR, "sandbox-permissions.jsonc")).permission a
 const v2 = parseJsonc(resolve(V2_DIR, "sandbox-permissions.jsonc")).permission as Record<string, unknown>;
 
 describe("tool table scan (positive control: the checks below are not vacuous)", () => {
-  test("finds the 54 tools and the 26 that ask for approval", () => {
-    expect(tools.size).toBe(54);
+  test("finds the 55 tools and the 26 that ask for approval", () => {
+    expect(tools.size).toBe(55);
     expect([...tools.values()].filter(Boolean).length).toBe(26);
   });
   test("the V1 fragment is known to lack rules for three asking tools", () => {
@@ -54,9 +54,12 @@ describe("V2 permission fragment", () => {
     expect(missing).toEqual([]);
   });
 
-  test("the git HEAD tool is allow in both fragments", () => {
-    expect(v1.host_git_head).toBe("allow");
-    expect(v2.host_git_head).toBe("allow");
+  test("the git read tools are allow in both fragments", () => {
+    for (const name of ["host_git_head", "host_git_read"]) {
+      expect(v1[name]).toBe("allow");
+      expect(v2[name]).toBe("allow");
+    }
+    expect(tools.get("host_git_read")).toBe(tools.get("host_git_head"));
   });
 
   test("the git branch tool is ask in both fragments", () => {

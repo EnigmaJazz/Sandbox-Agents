@@ -103,6 +103,7 @@ export type Operation =
   | "gitBranch"
   | "gitWorktree"
   | "gitHead"
+  | "gitRead"
   | "gitClearCommitIntent"
   | "gitPush"
   | "ghIssueCreate"
@@ -219,6 +220,7 @@ export const SANDBOX_GUARD_CLASS = {
   gitBranch: "exempt-from-sandbox-guard",
   gitWorktree: "exempt-from-sandbox-guard",
   gitHead: "exempt-from-sandbox-guard",
+  gitRead: "exempt-from-sandbox-guard",
   gitClearCommitIntent: "exempt-from-sandbox-guard",
   gitPush: "exempt-from-sandbox-guard",
   ghIssueCreate: "exempt-from-sandbox-guard",
@@ -324,6 +326,7 @@ export const OPERATIONS: readonly Operation[] = [
   "gitBranch",
   "gitWorktree",
   "gitHead",
+  "gitRead",
   "gitClearCommitIntent",
   "gitPush",
   "ghIssueCreate",

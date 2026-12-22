@@ -133,6 +133,34 @@ export const hostOpsToolSpecs = {
     },
   }),
 
+  host_git_read: defineTool({
+    description:
+      "Read host git state of the current project path (read-only; no approval). Views: `status`; " +
+      "`diff` (default HEAD against the working tree; `staged`, or `base` with optional `head`); " +
+      "`log` (`rev`, `limit` up to 50); `show` (one commit, `rev`); `branches` (local). `paths` " +
+      "limits diff, log and show to repo-relative files or folders. Diff does not contain untracked " +
+      "files; `status` lists them. Submodules are ignored. Secret files show their name with " +
+      "`contentOmitted`, and secret-shaped text is REDACTED. A `*Truncated` flag marks cut output: " +
+      "use `paths` to read less. Returns JSON.",
+    args: {
+      view: z.enum(["status", "diff", "log", "show", "branches"]),
+      rev: z.string().min(1).max(255).optional(),
+      base: z.string().min(1).max(255).optional(),
+      head: z.string().min(1).max(255).optional(),
+      staged: z.boolean().optional(),
+      paths: z.array(z.string().min(1).max(4096)).min(1).max(100).optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    },
+    execute: async (args, ctx) => {
+      const c = await client();
+      const result = await c.request("gitRead", ctx.sessionID, {
+        projectDir: currentProjectDirectory(ctx.directory),
+        ...args,
+      }, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
   host_git_clear_commit_intent: defineTool({
     description:
       "Clear only a pending host-commit intent for the current session or the selected delegated session (orchestrator-only; requires human approval). " +

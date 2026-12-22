@@ -199,7 +199,7 @@ collapses that map to a single `deny`.
   `host_service_logs`, `host_tailscale_status`, `host_memory`,
   `host_disk_usage`, `host_network_listeners`, `host_process_list`,
   `host_docker_list`, `host_docker_logs` (`sandbox-permissions.jsonc:64-73`)
-- Host read-only git: `host_git_head` (`sandbox-permissions.jsonc`)
+- Host read-only git: `host_git_head`, `host_git_read` (`sandbox-permissions.jsonc`)
 - Host read-only review tools: `host_review_assess`,
   `host_review_mode_status`, `host_review_status`, `host_review_lens_context`
   (`sandbox-permissions.jsonc:79-82)
@@ -240,11 +240,11 @@ default.
 
 ## 5. Tool inventory + authority matrix
 
-By default, `opencode/plugins/sandbox-tools.ts` registers **54 tools**: **13
-`sandbox_*`** and **41 host tools**. Across both groups **26** tools call
+By default, `opencode/plugins/sandbox-tools.ts` registers **55 tools**: **13
+`sandbox_*`** and **42 host tools**. Across both groups **26** tools call
 `ctx.ask` before they act: **23 host tools** (including `host_codex_review`,
 section 5k) and the **3 sandbox tools** `sandbox_apply`, `sandbox_copy_out` and
-`sandbox_copy_in`. The 54 count is pinned by
+`sandbox_copy_in`. The 55 count is pinned by
 `broker/tests/sandbox-tools-surface.test.ts` (tool count at `:53`, `ctx.ask`
 total at `:85-91`) and its fixture
 `broker/tests/fixtures/sandbox-tools-surface.json`; the count is also asserted
@@ -286,6 +286,7 @@ independently gates their operations.
 | `host_git_push` | mutation | ask | `gentle-orchestrator` only | plugin `sandbox-tools.ts:949`; op `gitPush` `service.ts:1874`; `validation.ts:768`; fragment `sandbox-permissions.jsonc:91` |
 | `host_git_branch` | mutation | ask | `gentle-orchestrator` only (broker `readOnlyAgents`) | plugin `tool-specs-host-ops.ts`; op `gitBranch` `service.ts`; mutation list `validation.ts`; fragment `sandbox-permissions.jsonc` |
 | `host_git_head` | read-only | allow | every agent (broker `HOST_READ_OPERATIONS`); tool admission `READ_PROJECT`, so pm-odd, pm-systematic and the orchestrator | plugin `tool-specs-host-ops.ts`; op `gitHead` `service.ts`; read list `validation.ts`; fragment `sandbox-permissions.jsonc` |
+| `host_git_read` | read-only | allow | same as `host_git_head` | plugin `tool-specs-host-ops.ts`; op `gitRead` `service.ts` and `git-read.ts` (views `status`, `diff`, `log`, `show`, `branches`; content of S7 `protectedPaths` is never returned); read list `validation.ts`; fragment `sandbox-permissions.jsonc` |
 
 ### 5b. host review
 
@@ -807,7 +808,7 @@ Added with unit U4b of the multi-tier orchestration spec (the tool table now reg
 
 ### 5k. Run-bound Codex review (`host_codex_review`, Q195)
 
-This is the 54th tool: section 5 now registers **54 tools** (13 `sandbox_*`,
+This is the 54th tool. When it was added, section 5 registered **54 tools** (13 `sandbox_*`,
 41 host tools), of which **26** call `ctx.ask`. NOT INSTALLED: the tool row and
 both permission rows are a manual S17/workflow handoff, not installed until the
 owner merges and restarts.
