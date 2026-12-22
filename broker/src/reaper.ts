@@ -61,7 +61,7 @@ import {
 } from "./artifacts.ts";
 import type { LogEntry } from "./logging.ts";
 import { RepeatLog } from "./repeat-log.ts";
-import { describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot, type VerifiedRemovalOutcome } from "./service.ts";
+import { closePendingWorker, describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot, type VerifiedRemovalOutcome } from "./service.ts";
 import { isTerminalState, StateCorruptionError, StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
 
@@ -546,6 +546,15 @@ export async function runReaperSweeps(
   }
 }
 
+/** One unreadable record is reported and never stops a release sweep for the other sessions. */
+function logUnreadable(
+  onLog?: (entry: ReaperLogEntry) => void,
+  onDrop?: ReaperOptions["onDrop"],
+): (sessionID: string, err: unknown) => void {
+  return (sessionID, err) =>
+    safeLog(onLog, { sessionID, action: "error", detail: err instanceof Error ? err.message : String(err) }, onDrop);
+}
+
 /**
  * One sweep over all session records. Exported for tests and for callers that
  * prefer explicit sweeps over the interval loop.
@@ -559,7 +568,7 @@ export async function sweepIdle(
 ): Promise<{ reaped: number }> {
   const now = Date.now();
   let reaped = 0;
-  for (const record of ctx.store.list()) {
+  for (const record of ctx.store.list(logUnreadable(onLog, onDrop))) {
     try {
       // Skip truly-not-idle: parked in queue, waiting for permission, or exec in-flight
       if (ctx.queue?.find(record.sessionID)) continue;
@@ -844,6 +853,13 @@ async function finishOrReleaseGuarded(
   if (!fresh) {
     return skippedBusy(sessionID, "another operation owns this session");
   }
+  // A worker that a broker stop left unbound to its chain has no work to export: close it, never promote it.
+  if (fresh.state === "SANDBOX_ACTIVE" && fresh.chainPending) {
+    const outcome = await closePendingWorker(ctx, fresh);
+    return outcome.released
+      ? { sessionID, action: "reaped_active", detail: "worker never bound to its chain; session closed" }
+      : { sessionID, action: "error", detail: `${outcome.error ?? outcome.reason}; failed-cleanup worker retained` };
+  }
   // Re-export churn guard (idle sweep): only a CLEAN tree at exactly the exported
   // tip has nothing left to publish. Uncommitted edits ARE unpublished work and
   // are exported; that export commits them, so a later sweep sees clean-at-new-tip
@@ -1079,7 +1095,11 @@ export async function releaseUnderPressure(
     phase: "before",
     occupancy: safeOccupancy(ctx),
   });
-  for (const record of ctx.store.list()) {
+  const records = ctx.store.list((sessionID, err) => {
+    skipped++;
+    logPressure(ctx, { action: "error", sessionID, detail: err instanceof Error ? err.message : String(err) });
+  });
+  for (const record of records) {
     try {
       const sessionID = record.sessionID;
       const skip = (detail: string, dirty = false): void => {
@@ -1214,7 +1234,7 @@ export async function sweepUnfinished(
 ): Promise<{ finished: number }> {
   const now = Date.now();
   let finished = 0;
-  for (const record of ctx.store.list()) {
+  for (const record of ctx.store.list(logUnreadable(onLog, onDrop))) {
     try {
       // Skip truly-not-idle: parked, waiting for permission, or exec in-flight
       if (ctx.queue?.find(record.sessionID)) continue;

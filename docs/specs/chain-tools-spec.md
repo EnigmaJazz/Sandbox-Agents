@@ -36,13 +36,26 @@ Risk: high (broker lifecycle, permission surface). Codex reviews the diff before
   project), and a chain whose next target is refused or has no next snapshot. The `SANDBOX_ACTIVE` path does not change.
 - **S2** When a worker is created for a session with `chainPending`, the broker derives the snapshot itself from
   `chainStatus(...).nextSnapshot`. If the request carries a `snapshot`, the creation is refused.
+  After an `APPROVED` or `APPLIED` tip, `nextSnapshot` is the pinned commit of that tip, as for a rebuild. Before this
+  change it was null, so a chain could not continue after the owner's decision.
 - **S3** After the worker is `SANDBOX_ACTIVE` and before `ensureWorker` returns, the broker binds the session with
   the existing `chainAttach` checks, and clears `chainPending`. No worker operation of that session can run between
   the two steps.
 - **S4** If the derivation or the bind fails, the creation fails closed as other creation failures do: the worker is
   removed, the slot is released one time, and the session is `FAILED_CLOSED`. It never becomes an ordinary worker.
+  - **S4a** The slot is released and the worker name is cleared only after a confirmed removal: the removal succeeded, no
+    worker was created, or the exact sandbox list does not hold the name. A failed stop does not skip the removal. If the
+    removal is not confirmed, the record keeps the worker name (`FAILED`) and the slot, and the sweeps retry the removal.
+    This applies to each failed creation, with or without `chainPending`. Each retry accepts the same proof of absence.
+    After a broker start, a record that waits for this cleanup, or that is `SANDBOX_ACTIVE` with `chainPending`, holds its
+    slot before the first admission. An unreadable record also holds one slot, because it can hide such a worker.
+    It does not stop the release sweeps for the other records. Other workers that survive a broker stop stay uncounted, as before this change
+    (`docs/TODO.md`, "Worker release gaps").
+  - **S4b** If a broker stop leaves a `SANDBOX_ACTIVE` record with `chainPending`, each sweep and `discardResult` close it
+    as `FAILED_CLOSED` and remove the worker without an export. No result is published. Prepare, keep and apply refuse a
+    record that has `chainPending` in any state.
 - **S5** S2 to S4 apply also to a creation that waited in the pool queue. A session without `chainPending` keeps its
-  current behaviour exactly.
+  current behaviour exactly, except S4a.
 - **S6** If two sessions are pending on one chain, the first bind wins. The second fails as in S4, or is refused in S1.
 - **S7** No model input can set or clear `chainPending` except through `chainAttach`.
 
@@ -63,7 +76,7 @@ Risk: high (broker lifecycle, permission surface). Codex reviews the diff before
 
 ## Allowed files
 
-`broker/src/staging-chain.ts`, `broker/src/service.ts`, `broker/src/types.ts`, `broker/src/state.ts`,
+`broker/src/staging-chain.ts`, `broker/src/service.ts`, `broker/src/reaper.ts`, `broker/src/server.ts`, `broker/src/types.ts`, `broker/src/state.ts`,
 `broker/src/role-policy.ts`, `broker/src/validation.ts`, `opencode/plugins/lib/tool-specs-host-ops.ts`,
 `opencode/config-fragments/sandbox-permissions.jsonc`, `opencode/plugins-v2/config-fragments/sandbox-permissions.jsonc`,
 the two documents in S13, the tests for these files, and tests or fixtures that pin their tool lists.

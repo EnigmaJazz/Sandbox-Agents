@@ -125,14 +125,22 @@ export class SessionStore {
     return parsed;
   }
 
-  /** All persisted sessions (broker restart recovery). */
-  list(): SessionRecord[] {
+  /**
+   * All persisted sessions (broker restart recovery). One unreadable record throws (fail closed), unless the
+   * caller takes `onUnreadable`: then that record is reported and the readable ones are returned.
+   */
+  list(onUnreadable?: (sessionID: string, err: unknown) => void): SessionRecord[] {
     const out: SessionRecord[] = [];
     for (const f of readdirSync(this.sessionsDir)) {
       if (!f.endsWith(".json")) continue;
       const sessionID = f.slice(0, -".json".length);
-      const rec = this.get(sessionID); // may throw on corruption — fail closed at startup
-      if (rec) out.push(rec);
+      try {
+        const rec = this.get(sessionID);
+        if (rec) out.push(rec);
+      } catch (err) {
+        if (!onUnreadable) throw err;
+        onUnreadable(sessionID, err);
+      }
     }
     return out;
   }

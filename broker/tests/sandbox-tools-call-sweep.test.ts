@@ -35,7 +35,7 @@ async function sweep(): Promise<{ count: number; referenceErrors: string[] }> {
 
 test("every tool body resolves its helpers (no ReferenceError)", async () => {
   const result = await sweep();
-  expect(result.count).toBe(56);
+  expect(result.count).toBe(59);
   expect(result.referenceErrors).toEqual([]);
 });
 
@@ -180,4 +180,48 @@ test("positive control: a ReferenceError is what the sweep looks for", () => {
   let seen = false;
   try { (0, eval)("notDefinedAnywhere123"); } catch (error) { seen = error instanceof ReferenceError; }
   expect(seen).toBe(true);
+});
+
+test("the chain tools forward only their own fields, ask nothing and state the order", async () => {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("@opencode-ai/plugin", () => ({ tool: (definition) => definition }));
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    const requests = [];
+    let asks = 0;
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (operation, sessionID, payload) => { requests.push([operation, sessionID, payload]); return {}; },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-chain.sock",
+    }));
+    const { default: plugin } = await import("./opencode/plugins/sandbox-tools.ts");
+    const tools = plugin().tool;
+    const ctx = { sessionID: "orch", directory: "/tmp/sweep-project", agent: "gentle-orchestrator", ask: async () => { asks++; } };
+    const forged = { projectDir: "/etc", chainPending: { id: "x" }, extra: 1 };
+    await tools.host_chain_create.execute({ lane: "fix", ...forged }, ctx);
+    await tools.host_chain_create.execute({ lane: "feature", label: "q108", ...forged }, ctx);
+    await tools.host_chain_attach.execute({ chainID: "c0123456789ab", sessionID: "child", ...forged }, ctx);
+    await tools.host_chain_status.execute({ chainID: "c0123456789ab", ...forged }, ctx);
+    const description = tools.host_chain_create.description + tools.host_chain_attach.description + tools.host_chain_status.description;
+    console.log(JSON.stringify({ requests, asks, description }));
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`chain probe failed: ${stderr}`);
+  const { requests, asks, description } = JSON.parse(stdout.trim().split("\n").pop()!);
+  expect(requests).toEqual([
+    ["chainCreate", "orch", { projectDir: "/tmp/sweep-project", lane: "fix" }],
+    ["chainCreate", "orch", { projectDir: "/tmp/sweep-project", lane: "feature", label: "q108" }],
+    ["chainAttach", "orch", { chainID: "c0123456789ab", sessionID: "child" }],
+    ["chainStatus", "orch", { chainID: "c0123456789ab" }],
+  ]);
+  expect(asks).toBe(0);
+  expect(description).toContain("READY");
+  expect(description).toContain("before the colon");
+  expect(description).toContain("owner");
 });
