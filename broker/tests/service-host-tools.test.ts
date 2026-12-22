@@ -873,13 +873,16 @@ describe("host git/GH handlers", () => {
 
   test("gitCommit stages/commits exactly the derived B→C paths", async () => {
     const { calls, spawn } = spawnStub([[
-      /diff --name-only/,
+      /diff --name-only --no-renames/,
       { status: 0, stdout: "a.ts\u0000", stderr: "" },
     ]]);
     const ctx = makeGitCtx(spawn);
+    const stateDir = mkdtempSync(join(tmpdir(), "git-commit-state-"));
+    ctx.config.stateDir = stateDir;
     const result = (await buildGitCommitOp(ctx)(
       request("gitCommit", { projectDir: projectRoot, message: "fix: scoped" }, ORCHESTRATOR),
     )) as { committed?: boolean; paths?: string[] };
+    rmSync(stateDir, { recursive: true, force: true });
     expect(result.committed).toBe(true);
     expect(result.paths).toEqual(["a.ts"]);
     expect(calls).toContainEqual(["git", "add", "--", "a.ts"]);

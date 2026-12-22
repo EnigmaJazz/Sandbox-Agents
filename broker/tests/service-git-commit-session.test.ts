@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { buildGitClearCommitIntentOp, buildGitCommitOp, withLifecycleClaim, type OpContext } from "../src/service.ts";
 import { sweepIdle } from "../src/reaper.ts";
@@ -10,6 +14,9 @@ import { gitSubcommand } from "../src/gitguard.ts";
 
 const ORCHESTRATOR = "gentle-orchestrator";
 const projectRoot = process.cwd();
+/** The commit check writes its throwaway index here, never in the live broker state. */
+const testStateDir = mkdtempSync(join(tmpdir(), "commit-session-state-"));
+afterAll(() => rmSync(testStateDir, { recursive: true, force: true }));
 
 function request(payload: Record<string, unknown>): BrokerRequestEnvelope {
   return {
@@ -56,6 +63,7 @@ function makeCtx(
     readOnlyAgents: [ORCHESTRATOR],
     projects: [{ id: "test", path: projectRoot }],
   });
+  config.stateDir = testStateDir;
   return {
     config,
     store: {
@@ -126,7 +134,8 @@ function spawnStub(
   return { calls, spawn };
 }
 
-const NAME_ONLY = /diff --name-only/;
+// Only the B→C path list; the later worktree comparison answers "no difference".
+const NAME_ONLY = /diff --name-only --no-renames/;
 
 describe("gitClearCommitIntent", () => {
   test("clears a cross-session wedge without changing commit markers or state", async () => {
@@ -395,7 +404,7 @@ describe("gitCommit cross-session applied result", () => {
       calls.push(argv);
       let stdout = "";
       let status = 0;
-      if (argv.includes("--name-only")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[3]?.includes("result/") && argv[3]?.endsWith("^{commit}")) stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = `${commitSucceeded ? committedCommit : parentCommit}\n`;
       else if (gitSubcommand(argv) === "commit") {
@@ -432,7 +441,7 @@ describe("gitCommit cross-session applied result", () => {
     const spawn: OpContext["git"]["spawn"] = async (argv) => {
       calls.push(argv);
       let stdout = "";
-      if (argv.includes("--name-only")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[3]?.includes("result/") && argv[3]?.endsWith("^{commit}")) stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (gitSubcommand(argv) === "commit") commitRan = true;
@@ -584,7 +593,7 @@ describe("gitCommit releases the committed result's worker", () => {
     const h = workerHarness({ pendingCommit: { resultCommit: installedCommit, parentCommit: baseCommit } });
     const spawn: OpContext["git"]["spawn"] = async (argv) => {
       let stdout = "";
-      if (argv.includes("--name-only")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[2] === "--verify") stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = "abcdef0123456789abcdef0123456789abcdef01\n";
@@ -810,7 +819,7 @@ describe("gitCommit owns the target session's release (T11/C1)", () => {
     });
     h.ctx.git.spawn = async (argv) => {
       let stdout = "";
-      if (argv.includes("--name-only")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[2] === "--verify") stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = `${committedCommit}\n`;
@@ -923,5 +932,165 @@ describe("gitCommit owns the target session's release (T11/C1)", () => {
     expect(h.ctx.pool.allocations).toEqual([]);
     release();
     await held;
+  });
+});
+
+/** Real git: the commit must carry the reviewed result, not later edits (Tier 4 item 31). */
+describe("gitCommit refuses a worktree that differs from the result", () => {
+  interface Env {
+    repo: string;
+    git: (...args: string[]) => string;
+    records: Record<string, SessionRecord>;
+    commit: () => Promise<{ committed?: boolean; committedCommit?: string }>;
+    calls: string[][];
+    stateDir: string;
+  }
+
+  /** The result changes mod.ts, adds new.ts and deletes gone.ts; the worktree starts with it installed. */
+  async function withInstalledResult(
+    body: (env: Env) => Promise<void>,
+    names = { mod: "mod.ts", gone: "gone.ts" },
+    truncate: (argv: string[]) => boolean = () => false,
+  ): Promise<void> {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "commit-result-")));
+    try {
+      const repo = join(root, "repo");
+      const stateDir = join(root, "state");
+      mkdirSync(repo);
+      const git = (...args: string[]): string => {
+        const res = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      git("init", "-q", "-b", "main");
+      git("config", "user.name", "Commit Test");
+      git("config", "user.email", "commit@example.invalid");
+      git("config", "commit.gpgsign", "false");
+      writeFileSync(join(repo, names.mod), "baseline\n");
+      writeFileSync(join(repo, names.gone), "delete me\n");
+      writeFileSync(join(repo, "other.ts"), "other\n");
+      git("add", "-A");
+      git("commit", "-q", "-m", "baseline");
+      git("update-ref", "refs/opencode-sandbox/baseline/worker-7", "HEAD");
+      git("checkout", "-q", "-b", "result");
+      writeFileSync(join(repo, names.mod), "result\n");
+      writeFileSync(join(repo, "new.ts"), "fresh\n");
+      rmSync(join(repo, names.gone));
+      git("add", "-A");
+      git("commit", "-q", "-m", "result");
+      git("update-ref", "refs/opencode-sandbox/result/worker-7", "HEAD");
+      const installedCommit = git("rev-parse", "HEAD");
+      git("checkout", "-q", "main");
+      writeFileSync(join(repo, names.mod), "result\n");
+      writeFileSync(join(repo, "new.ts"), "fresh\n");
+      rmSync(join(repo, names.gone));
+
+      const calls: string[][] = [];
+      const spawn: OpContext["git"]["spawn"] = async (argv, opts) => {
+        calls.push(argv);
+        const res = spawnSync(argv[0]!, argv.slice(1), {
+          cwd: opts.cwd ?? repo,
+          env: { ...process.env, ...opts.env },
+          encoding: "utf8",
+        });
+        return { status: res.status, stdout: res.stdout, stderr: res.stderr, timedOut: false, outputTruncated: truncate(argv) };
+      };
+      const records: Record<string, SessionRecord> = {
+        "session-1": orchestratorRecord,
+        "worker-7": appliedResultRecord("worker-7", { state: "RESULT_READY", installedCommit }),
+      };
+      const ctx = makeCtx(spawn, records);
+      ctx.config.projects = [{ id: "test", path: repo }];
+      ctx.config.stateDir = stateDir;
+      await body({
+        repo, git, records, calls, stateDir,
+        commit: async () =>
+          (await buildGitCommitOp(ctx)(
+            request({ projectDir: repo, message: "fix: delegated", sandboxSessionID: "worker-7" }),
+          )) as { committed?: boolean; committedCommit?: string },
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("commits the installed result, and the commit carries the same content", async () => {
+    await withInstalledResult(async (e) => {
+      writeFileSync(join(e.repo, "other.ts"), "an edit outside the result\n");
+      const result = await e.commit();
+      expect(result.committed).toBe(true);
+      expect(e.git("diff", "--name-only", "refs/opencode-sandbox/result/worker-7", "HEAD")).toBe("");
+      expect(e.git("status", "--porcelain")).toBe("M other.ts");
+      expect(readdirSync(join(e.stateDir, "tmp"))).toEqual([]);
+    });
+  });
+
+  test.each([
+    ["an edited file", "mod.ts", (repo: string) => writeFileSync(join(repo, "mod.ts"), "later edit\n")],
+    ["an edited new file", "new.ts", (repo: string) => writeFileSync(join(repo, "new.ts"), "later edit\n")],
+    ["a removed file", "new.ts", (repo: string) => rmSync(join(repo, "new.ts"))],
+    ["a deleted file that is back", "gone.ts", (repo: string) => writeFileSync(join(repo, "gone.ts"), "delete me\n")],
+    ["a changed file mode", "mod.ts", (repo: string) => chmodSync(join(repo, "mod.ts"), 0o755)],
+  ])("refuses %s, names it and changes nothing", async (_name, path, edit) => {
+    await withInstalledResult(async (e) => {
+      edit(e.repo);
+      const head = e.git("rev-parse", "HEAD");
+      const status = e.git("status", "--porcelain");
+      const refused = e.commit();
+      await expect(refused).rejects.toThrow(StateError);
+      await expect(refused).rejects.toThrow(`cannot commit: the worktree differs from the result at: ${path}.`);
+      expect(e.git("rev-parse", "HEAD")).toBe(head);
+      expect(e.git("status", "--porcelain")).toBe(status);
+      expect(e.records["worker-7"]?.pendingCommit).toBeUndefined();
+      expect(e.calls.some((argv) => argv.includes("add") || gitSubcommand(argv) === "commit")).toBe(false);
+    });
+  });
+
+  test("refuses a deleted file that is back when git quotes its name", async () => {
+    const names = { mod: "mod.ts", gone: "suppressé \"x\".ts" };
+    await withInstalledResult(async (e) => {
+      writeFileSync(join(e.repo, names.gone), "delete me\n");
+      await expect(e.commit()).rejects.toThrow(`differs from the result at: ${names.gone}.`);
+    }, names);
+  });
+
+  test("a result file with glob characters selects only itself", async () => {
+    const names = { mod: "[ot]*.ts", gone: "gone.ts" };
+    await withInstalledResult(async (e) => {
+      writeFileSync(join(e.repo, "other.ts"), "an edit outside the result\n");
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("status", "--porcelain")).toBe("M other.ts");
+    }, names);
+  });
+
+  test.each(["--diff-filter=D", "GIT-COMPARE"])("refuses when the comparison output is truncated (%s)", async (which) => {
+    await withInstalledResult(
+      async (e) => {
+        await expect(e.commit()).rejects.toThrow(StateError);
+        expect(e.records["worker-7"]?.pendingCommit).toBeUndefined();
+        expect(e.calls.some((argv) => gitSubcommand(argv) === "commit")).toBe(false);
+      },
+      undefined,
+      (argv) => argv.includes("--name-only") &&
+        (which === "GIT-COMPARE" ? !argv.includes("--no-renames") : argv.includes(which)),
+    );
+  });
+
+  test("a retry after a failed commit also refuses a later edit", async () => {
+    await withInstalledResult(async (e) => {
+      const hook = join(e.repo, ".git", "hooks", "pre-commit");
+      mkdirSync(join(e.repo, ".git", "hooks"), { recursive: true });
+      writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+      chmodSync(hook, 0o755);
+      await expect(e.commit()).rejects.toThrow("git commit failed (commit)");
+      expect(e.records["worker-7"]?.pendingCommit).toBeDefined();
+      rmSync(hook);
+      e.git("reset", "-q");
+      writeFileSync(join(e.repo, "mod.ts"), "later edit\n");
+      await expect(e.commit()).rejects.toThrow("differs from the result at: mod.ts");
+      writeFileSync(join(e.repo, "mod.ts"), "result\n");
+      expect((await e.commit()).committed).toBe(true);
+      expect(existsSync(join(e.repo, "gone.ts"))).toBe(false);
+    });
   });
 });

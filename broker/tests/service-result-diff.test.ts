@@ -87,6 +87,22 @@ describe("resultDiff advisor read", () => {
     expect(calls).toHaveLength(0);
   });
 
+  // Each record differs from a readable one in a single field, so each check is
+  // proved alone: removing it makes the matching case read the result.
+  test.each([
+    ["a result of another project", { projectID: "other" }, "is not bound to this project"],
+    ["a result with no project", { projectID: undefined }, "is not bound to this project"],
+    ["a session whose state is not readable", { state: "SANDBOX_ACTIVE" }, "has no resolvable B→C result"],
+    ["a session with a different result ref", { resultRef: "refs/opencode-sandbox/result/worker-8" }, "has no resolvable B→C result"],
+    ["a session with no result ref", { resultRef: undefined }, "has no resolvable B→C result"],
+  ] as Array<[string, Partial<SessionRecord>, string]>)("refuses %s before any git command", async (_name, overrides, message) => {
+    const { calls, spawn } = spawnStub("secret diff");
+    const refused = buildResultDiffOp!(makeCtx(spawn, { "worker-7": record(overrides) }))(request(RESULT_REF));
+    await expect(refused).rejects.toThrow(StateError);
+    await expect(refused).rejects.toThrow(message);
+    expect(calls).toHaveLength(0);
+  });
+
   test("refuses arbitrary branches, revision expressions, short SHAs, and absent refs", async () => {
     const { calls, spawn } = spawnStub("");
     const handler = buildResultDiffOp!(makeCtx(spawn, { "worker-7": record() }));
