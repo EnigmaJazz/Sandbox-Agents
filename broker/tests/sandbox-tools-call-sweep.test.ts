@@ -35,7 +35,7 @@ async function sweep(): Promise<{ count: number; referenceErrors: string[] }> {
 
 test("every tool body resolves its helpers (no ReferenceError)", async () => {
   const result = await sweep();
-  expect(result.count).toBe(55);
+  expect(result.count).toBe(56);
   expect(result.referenceErrors).toEqual([]);
 });
 

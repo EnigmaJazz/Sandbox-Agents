@@ -21,7 +21,6 @@ import {
   assertProcessFilter,
   assertSandboxPath,
   assertServiceOrContainerName,
-  assertSince,
   canonicalizeWithinRoots,
   ValidationError,
 } from "./validation.ts";
@@ -67,7 +66,6 @@ export function buildHostReadOps(cfg: HostReadConfig): HostReadOp[] {
   add("hostNetworkListeners", cfg.networkListeners, ["-lntup"], [], 64 * 1024);
   add("hostProcessList", cfg.processList, ["-eo", "pid,ppid,user,comm,args"], ["filter"], 256 * 1024);
   add("hostServiceStatus", cfg.serviceStatus, ["status"], ["service"], 64 * 1024);
-  add("hostServiceLogs", cfg.serviceLogs, ["-u"], ["service", "lines", "since"], 512 * 1024);
   add("hostTailscaleStatus", cfg.tailscaleStatus, ["status"], [], 64 * 1024);
   add("hostDockerList", cfg.dockerList, ["ps", "-a"], [], 128 * 1024);
   add("hostDockerLogs", cfg.dockerLogs, ["logs"], ["container", "lines"], 512 * 1024);
@@ -129,7 +127,7 @@ export class HostReadExecutor {
     const argv = [op.binary, ...op.baseArgv];
     for (const key of op.payloadKeys) {
       if (payload === undefined || payload[key] === undefined) {
-        // journalctl -u <service> and systemctl status <service> require a service.
+        // systemctl status <service> and docker logs <container> require a name.
         if (key === "service" || key === "container") {
           throw new ValidationError(`${op.operation} requires '${key}'`);
         }
@@ -144,12 +142,6 @@ export class HostReadExecutor {
         case "lines": {
           assertPositiveInt(payload[key], this.opts.logLinesMax, "lines");
           argv.push("-n", String(payload[key]));
-          break;
-        }
-        case "since": {
-          assertSince(payload[key]);
-          const since = payload[key] as string;
-          if (since.length > 0) argv.push("--since", since);
           break;
         }
         case "path": {

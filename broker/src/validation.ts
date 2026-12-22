@@ -256,13 +256,6 @@ export function hasPathSegmentPrefix(candidate: string, prefix: string): boolean
 }
 
 /** Length + charset guard for `since` values passed to journalctl. */
-export function assertSince(since: unknown): asserts since is string | undefined {
-  if (since === undefined || since === null) return;
-  if (typeof since !== "string" || !/^[0-9A-Za-z :.+-]{1,64}$/.test(since)) {
-    throw new ValidationError("invalid 'since' value");
-  }
-}
-
 export function assertPositiveInt(value: unknown, max: number, what: string): void {
   if (value === undefined || value === null) return;
   if (
@@ -1068,6 +1061,8 @@ export const HOST_READ_OPERATIONS: readonly string[] = [
   // Host git reads: fixed argv, validated GIT_DIR, never mutation.
   "gitHead",
   "gitRead",
+  // Logs of a fixed list of user services: fixed argv, redacted, never mutation.
+  "hostServiceLogs",
   "reviewPersistPreflight",
   "sandboxResult",
   "advisorGet",
@@ -1398,7 +1393,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   hostDiskUsage: ["path"],
   hostProcessList: ["filter"],
   hostServiceStatus: ["service"],
-  hostServiceLogs: ["service", "lines", "since"],
+  hostServiceLogs: ["service", "since", "lines", "contains"],
   hostDockerLogs: ["container", "lines"],
   copyOutInfo: ["workerPath", "hostTarget"],
   copyOut: ["workerPath", "hostTarget", "confirm"],

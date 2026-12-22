@@ -240,11 +240,11 @@ default.
 
 ## 5. Tool inventory + authority matrix
 
-By default, `opencode/plugins/sandbox-tools.ts` registers **55 tools**: **13
-`sandbox_*`** and **42 host tools**. Across both groups **26** tools call
+By default, `opencode/plugins/sandbox-tools.ts` registers **56 tools**: **13
+`sandbox_*`** and **43 host tools**. Across both groups **26** tools call
 `ctx.ask` before they act: **23 host tools** (including `host_codex_review`,
 section 5k) and the **3 sandbox tools** `sandbox_apply`, `sandbox_copy_out` and
-`sandbox_copy_in`. The 55 count is pinned by
+`sandbox_copy_in`. The 56 count is pinned by
 `broker/tests/sandbox-tools-surface.test.ts` (tool count at `:53`, `ctx.ask`
 total at `:85-91`) and its fixture
 `broker/tests/fixtures/sandbox-tools-surface.json`; the count is also asserted
@@ -287,6 +287,7 @@ independently gates their operations.
 | `host_git_branch` | mutation | ask | `gentle-orchestrator` only (broker `readOnlyAgents`) | plugin `tool-specs-host-ops.ts`; op `gitBranch` `service.ts`; mutation list `validation.ts`; fragment `sandbox-permissions.jsonc` |
 | `host_git_head` | read-only | allow | every agent (broker `HOST_READ_OPERATIONS`); tool admission `READ_PROJECT`, so pm-odd, pm-systematic and the orchestrator | plugin `tool-specs-host-ops.ts`; op `gitHead` `service.ts`; read list `validation.ts`; fragment `sandbox-permissions.jsonc` |
 | `host_git_read` | read-only | allow | same as `host_git_head` | plugin `tool-specs-host-ops.ts`; op `gitRead` `service.ts` and `git-read.ts` (views `status`, `diff`, `log`, `show`, `branches`; content of S7 `protectedPaths` is never returned); read list `validation.ts`; fragment `sandbox-permissions.jsonc` |
+| `host_service_logs` | read-only | allow | every agent (broker `HOST_READ_OPERATIONS`); the workflow repository denies it to all agents except `gentle-orchestrator` | plugin `tool-specs-host-ops.ts`; op `hostServiceLogs` `service.ts` and `service-logs.ts` (user units `sandbox-broker`, `secure-opencode-v2`, `secure-opencode-v2-reviewer`, `opencode-go-proxy` only; fixed argv; redacted before the filter); read list `validation.ts`; fragment `sandbox-permissions.jsonc` |
 
 ### 5b. host review
 
@@ -905,10 +906,10 @@ candidate.
    config defaults to — a genuine configuration gap to close when the fragment is
    merged.
 2. **In the permission fragment, no registering plugin found in this repo:**
-   `host_system`, `host_service_status`, `host_service_logs`,
+   `host_system`, `host_service_status`,
    `host_tailscale_status`, `host_memory`, `host_disk_usage`,
    `host_network_listeners`, `host_process_list`, `host_docker_list`,
-   `host_docker_logs` (`sandbox-permissions.jsonc:64-73`). A repo-wide search
+   `host_docker_logs` (`host_service_logs` has a tool since 22/12/26, see 5a). A repo-wide search
    finds these names only in that fragment and in `SYSTEM_PROMPT.md:648-651`;
    they do not appear in `opencode/plugins/**` or in the installed
    `~/.config/opencode/plugins/**`. Their broker read config exists
@@ -916,7 +917,7 @@ candidate.
    registering plugin was not found — see section 8.
 3. The 20 default-registered host tools are represented in active tables 5a,
    5b, and 5d. The 13 SDD entries are denied and retained only in the dormant
-   table (5c); they are not part of the default tool count. The ten `host_*`
+   table (5c); they are not part of the default tool count. The nine `host_*`
    read names in item 2 still have no registering plugin identified.
 
 ---
@@ -1043,9 +1044,9 @@ host files in this session. It is stated as unconfirmed, not guessed.
    copies was not verified. The host directory also contains multiple
    `sandbox-tools.ts.bak-*` backups, so the active file's provenance is
    unconfirmed.
-4. **Registering plugin for the ten `host_*` read tools.** No plugin in this
+4. **Registering plugin for the nine `host_*` read tools.** No plugin in this
    repo or in the readable installed plugins directory registers `host_system`,
-   `host_service_status`, `host_service_logs`, `host_tailscale_status`,
+   `host_service_status`, `host_tailscale_status`,
    `host_memory`, `host_disk_usage`, `host_network_listeners`,
    `host_process_list`, `host_docker_list`, or `host_docker_logs`. They appear
    only in `sandbox-permissions.jsonc:64-73` and `SYSTEM_PROMPT.md:648-651`.

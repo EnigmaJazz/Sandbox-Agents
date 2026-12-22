@@ -56,6 +56,19 @@ export function redact(text: string): string {
   );
 }
 
+/**
+ * A secret key with a quoted value: `"apiKey": "a b"`, `password='a b'`. `redact` does not see a
+ * quoted key, and it stops at the first space of a value. No end quote: the rest of the line goes.
+ */
+const QUOTED_SECRET_RE = /((?:token|secret|password|credential|api[_-]?key|authorization)["']?\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\\\n])*(\2|\\?(?=\n|$))/gi;
+/** The same inside a JSON string, where each quote has one or more backslashes. */
+const ESCAPED_QUOTED_SECRET_RE = /((?:token|secret|password|credential|api[_-]?key|authorization)(?:\\*["'])?\s*[=:]\s*)(\\+["'])[^\n]*?((?<!\\)\2|(?=\n|$))/gi;
+
+/** Redact program output that a tool returns to a model: `redact` plus complete quoted values. */
+export function redactOutput(text: string): string {
+  return redact(text.replace(ESCAPED_QUOTED_SECRET_RE, "$1$2REDACTED$3").replace(QUOTED_SECRET_RE, "$1$2REDACTED$3"));
+}
+
 export class Logger {
   private static readonly stdoutLoggers = new Set<Logger>();
   private static readonly handleStdoutError = (): void => {

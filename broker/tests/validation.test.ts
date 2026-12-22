@@ -61,7 +61,6 @@ import {
   assertSddOutcome,
   assertServiceOrContainerName,
   assertSessionID,
-  assertSince,
   canonicalizeWithinRoots,
   HOST_MUTATION_OPERATIONS,
   HOST_READ_OPERATIONS,
@@ -360,14 +359,6 @@ describe("§28 attack table — misc", () => {
     }
     expect(() => assertServiceOrContainerName("tailscaled", "service")).not.toThrow();
     expect(() => assertServiceOrContainerName("my-svc_1", "service")).not.toThrow();
-  });
-
-  test("rejects malicious 'since' values for journalctl", () => {
-    for (const evil of ["today; rm -rf /", "a".repeat(65), "x\u0000y"]) {
-      expect(() => assertSince(evil)).toThrow(ValidationError);
-    }
-    expect(() => assertSince("2026-08-15 12:00:00")).not.toThrow();
-    expect(() => assertSince(undefined)).not.toThrow();
   });
 
   test("rejects unknown workers via broker state (fail closed)", () => {
