@@ -19,7 +19,7 @@
  * outcome or the identity-keyed allocation removal is reverted.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -191,10 +191,12 @@ function makeHarness(opts: {
 
   const allocations = opts.allocations ?? opts.initial.map((r) => alloc(r.sessionID));
 
+  const projectDir = tempDir("proj");
+  mkdirSync(join(projectDir, ".git"));
   const ctx = {
     config: defaultConfig({
       stateDir: tempDir("state"),
-      projects: [{ id: "repo", path: tempDir("proj") }],
+      projects: [{ id: "repo", path: projectDir }],
     }),
     store,
     adapter,

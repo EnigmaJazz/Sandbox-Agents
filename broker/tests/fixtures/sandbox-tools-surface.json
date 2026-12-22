@@ -117,7 +117,7 @@
     },
     {
       "name": "sandbox_discard",
-      "description": "Discard only a prepared or retained sandbox result. No approval is required; destroys the result and worker, leaves the host unchanged, and ends in terminal REJECTED.",
+      "description": "Discard the sandbox work of this session: an active session or a prepared result. No approval is required. An active session is exported first; if that export fails, the worker is kept. Destroys the result and worker, leaves the host unchanged, and ends in terminal REJECTED.",
       "args": [],
       "execute": "function",
       "asks": 0

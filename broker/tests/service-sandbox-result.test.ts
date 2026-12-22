@@ -13,7 +13,6 @@ import { defaultConfig } from "../src/config.ts";
 import { bundlePathFor, GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
 import {
   buildApplyResultOp,
-  buildDiscardResultOp,
   buildEnsureWorkerOp,
   buildGitCommitOp,
   buildKeepResultOp,
@@ -698,7 +697,7 @@ describe("protected-path result readback after a refused apply", () => {
     }
   });
 
-  test("NC4: after reactivation with the ref retained, install/commit/apply/discard still refuse on state", async () => {
+  test("NC4: after reactivation with the ref retained, install/commit/apply still refuse on state", async () => {
     const activated = () =>
       readableRecord("worker-7", {
         state: "SANDBOX_ACTIVE",
@@ -733,11 +732,6 @@ describe("protected-path result readback after a refused apply", () => {
         run: (ctx) =>
           buildApplyResultOp(ctx)(envelope("applyResult", "worker-7", { confirm: "APPLY" })),
         message: "cannot apply result from state SANDBOX_ACTIVE",
-      },
-      {
-        run: (ctx) =>
-          buildDiscardResultOp(ctx)(envelope("discardResult", "worker-7", { confirm: "REJECT" })),
-        message: "cannot discard result from state SANDBOX_ACTIVE",
       },
     ];
     for (const { run, message } of cases) {
