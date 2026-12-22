@@ -36,9 +36,6 @@ const grants = (profile: any): string[] => [
  */
 const ADDED_READINESS_READ = "$HOME/.local/share/opencode-v2-reviewer/readiness";
 const ADDED_SEED_READ_FILE = "$HOME/.local/share/opencode-v2-reviewer/secrets/server-password";
-/** Q199: the one canonical recipe file that the V2 orchestrator reads on each request; exact file, never its checkout. */
-const ADDED_WORKFLOW_READ_FILE = "$HOME/ai-workspace/workflow_optimisation-main/WORKFLOW.md";
-const ADDED_READ_FILES = [ADDED_SEED_READ_FILE, ADDED_WORKFLOW_READ_FILE];
 const ADDED_OPEN_PORT = 4198;
 const BASE_VERSION = "0.1.3";
 const PROFILE_VERSION = "0.2.0";
@@ -62,7 +59,7 @@ function subtractAdditions(profile: any): any {
   const base = JSON.parse(JSON.stringify(profile));
   base.filesystem.read = base.filesystem.read.filter((path: string) => path !== ADDED_READINESS_READ);
   if (base.filesystem.read_file !== undefined) {
-    base.filesystem.read_file = base.filesystem.read_file.filter((path: string) => !ADDED_READ_FILES.includes(path));
+    base.filesystem.read_file = base.filesystem.read_file.filter((path: string) => path !== ADDED_SEED_READ_FILE);
     if (base.filesystem.read_file.length === 0) delete base.filesystem.read_file;
   }
   base.network.open_port = base.network.open_port.filter((port: number) => port !== ADDED_OPEN_PORT);
@@ -187,8 +184,8 @@ describe("V2 nono profile", () => {
     expect(v2.filesystem.read).not.toContain(`${ADDED_READINESS_READ}/ready.json`);
   });
 
-  test("P2: main read_file is exactly the reviewer seed path and the workflow recipe file", () => {
-    expect(v2.filesystem.read_file).toEqual(ADDED_READ_FILES);
+  test("P2: main read_file is exactly the one reviewer seed path", () => {
+    expect(v2.filesystem.read_file).toEqual([ADDED_SEED_READ_FILE]);
     // The secrets DIRECTORY is never granted in any form, so nothing else under it is reachable.
     const secretsDir = "$HOME/.local/share/opencode-v2-reviewer/secrets";
     for (const granted of grants(v2)) expect({ granted, isSecretsDir: granted === secretsDir }).toEqual({ granted, isSecretsDir: false });
@@ -214,7 +211,7 @@ describe("V2 nono profile", () => {
       key: "read_file",
       count: asList(v2.filesystem.read_file).filter((path: string) => path === ADDED_SEED_READ_FILE).length,
     }).toEqual({ key: "read_file", count: 1 });
-    // The pre-slice profile had no read_file key at all, so subtracting its two entries removes the key.
+    // The pre-slice profile had no read_file key at all, so subtracting its one entry removes the key.
     expect({ key: "read_file-base", present: Object.hasOwn(base.filesystem, "read_file") })
       .toEqual({ key: "read_file-base", present: false });
     expect({
@@ -237,7 +234,7 @@ describe("V2 nono profile", () => {
     for (const [key, after, before] of pairs) {
       expect(`${key}:added:${JSON.stringify(added(after, before))}`).toBe(`${key}:added:${JSON.stringify(
         key === "read" ? [ADDED_READINESS_READ]
-          : key === "read_file" ? ADDED_READ_FILES
+          : key === "read_file" ? [ADDED_SEED_READ_FILE]
           : key === "open_port" ? [String(ADDED_OPEN_PORT)]
           : [],
       )}`);
@@ -249,17 +246,6 @@ describe("V2 nono profile", () => {
     const widened = JSON.parse(JSON.stringify(v2));
     widened.filesystem.allow.push("$HOME/.local/share/opencode-v2-reviewer/data");
     expect(added(asList(widened.filesystem.allow), asList(base.filesystem.allow))).toEqual(["$HOME/.local/share/opencode-v2-reviewer/data"]);
-  });
-
-  test("Q199: the workflow recipe is a read-only exact-file grant, and its checkout is not granted", () => {
-    const checkout = ADDED_WORKFLOW_READ_FILE.replace(/\/WORKFLOW\.md$/, "");
-    const same = (path: string) => path.replace(/^(\$HOME|~|\/home\/james)(?=\/)/, "$HOME");
-    const touching = (list: unknown) => asList(list).map(same).filter((p) => p === checkout || p.startsWith(`${checkout}/`) || checkout.startsWith(`${p}/`));
-    expect(touching(v2.filesystem.read_file)).toEqual([ADDED_WORKFLOW_READ_FILE]);
-    for (const key of ["allow", "allow_file", "write", "write_file", "read"]) expect({ key, hits: touching(v2.filesystem[key]) }).toEqual({ key, hits: [] });
-    // Control: a checkout or ancestor grant in each spelling is visible to the predicate.
-    expect(touching(["/home/james/ai-workspace/workflow_optimisation-main"])).toEqual([checkout]);
-    expect(touching(["/home/james/ai-workspace", "~/ai-workspace/workflow_optimisation"])).toEqual(["$HOME/ai-workspace"]);
   });
 
   test("P5: the profile version is 0.2.0", () => {
@@ -319,7 +305,7 @@ describe("V2 nono profile", () => {
     // Documented delta on reads: the four v2-only roots plus the readiness addition.
     expect(asList(v2.filesystem.read).filter((path: string) => !V2_ONLY_READS.includes(path) && path !== ADDED_READINESS_READ).sort())
       .toEqual(asList(V1_PROFILE.filesystem.read).filter((path: string) => path !== "$HOME/.agents/skills").sort());
-    expect(asList(v2.filesystem.read_file).filter((path: string) => !ADDED_READ_FILES.includes(path))).toEqual([]);
+    expect(asList(v2.filesystem.read_file).filter((path: string) => path !== ADDED_SEED_READ_FILE)).toEqual([]);
     // Ports: V1's documented 4096 becomes 4097 on V2, and 4198 is the only further addition.
     const v1PortsMapped = asList(V1_PROFILE.network.open_port).map((port: number) => (port === 4096 ? 4097 : port));
     expect(asList(v2.network.open_port).filter((port: number) => port !== ADDED_OPEN_PORT)).toEqual(v1PortsMapped);
@@ -340,7 +326,7 @@ describe("V2 nono profile", () => {
     const base = subtractAdditions(v2);
     const restored = JSON.parse(JSON.stringify(base));
     restored.filesystem.read.push(ADDED_READINESS_READ);
-    restored.filesystem.read_file = [...ADDED_READ_FILES];
+    restored.filesystem.read_file = [ADDED_SEED_READ_FILE];
     restored.network.open_port.push(ADDED_OPEN_PORT);
     restored.meta.version = PROFILE_VERSION;
     const norm = (p: any) => ({
