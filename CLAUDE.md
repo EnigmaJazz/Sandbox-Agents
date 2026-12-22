@@ -16,6 +16,7 @@ All tests run from `broker/` with Bun (>= 1.3). The broker has no dependencies, 
 cd broker && bun test                                  # full offline suite
 cd broker && bun test tests/advisor-relay.test.ts      # one file
 cd broker && bun test tests/policy.test.ts -t "name"   # one test by name pattern
+scripts/test-v2-reviewer                               # v2-reviewer-server.test.ts while the live reviewer holds port 4198
 cd broker && bun build src/main.ts --target=bun --outfile <path outside the repo>   # compile check
 ```
 
