@@ -1,5 +1,7 @@
 ## Planned host operation — workflow router ledger append
 
+**CLOSED 22/12/26 (owner): not necessary. See `docs/TODO.md` Tier 2 items 7 and 8. Do not implement.**
+
 `ROUTER-LOG.md` is the workflow decision ledger: each routed work unit in every project should record its date, change or feature, unit class, route, specialist, evidence, and outcome. The ledger lives at `/home/james/ai-workspace/workflow_optimisation/ROUTER-LOG.md`, outside every project that produces the work. In the observed case, seven rows from this repository's session had to be handed to the user manually because this project had no authorized way to write into the ledger's project.
 
 ### Proposed operation
@@ -18,6 +20,8 @@ Requirements:
 Without this operation, ledger rows must be reconstructed from memory at session end. That is the same unverified synthesis this project has been working to eliminate; capture the evidence-backed row while the routed work and outcome are available instead.
 
 ## Planned host operation — claim-retractions ledger append
+
+**CLOSED 22/12/26 (owner): not necessary. See `docs/TODO.md` Tier 2 items 7 and 8. Do not implement.**
 
 `CLAIM-RETRACTIONS.md` records retracted agent claims so the next session does not repeat them. It addresses an observed failure class: absence and mechanism claims asserted from a single under-scoped observation. In one session, five claims were retracted: a grep pattern that could not match its target was used to deny that a fix existed; “no prompt occurred” was inferred literally from “no prompt appeared”; a plausible but wrong mechanism blamed state GC for pruning a bundle that had never been written; an untested claim said a new session was required; and literal provider error text was treated as the root cause. Three later fixes each addressed a mechanism that did not exist, for the same reason: reasoning about the producer instead of reading the consumer.
 
