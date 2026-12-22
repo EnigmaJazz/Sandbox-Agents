@@ -383,8 +383,10 @@ export const sandboxToolSpecs = {
 
   sandbox_discard: defineTool({
     description:
-      "Discard only a prepared or retained sandbox result. No approval is required; destroys the " +
-      "result and worker, leaves the host unchanged, and ends in terminal REJECTED.",
+      "Discard the sandbox work of this session: an active session or a prepared result. No " +
+      "approval is required. An active session is exported first; if that export fails, the worker " +
+      "is kept. Destroys the result and worker, leaves the host unchanged, and ends in terminal " +
+      "REJECTED.",
     args: {},
     execute: async (_args, ctx) => {
       assertNotOrchestrator(ctx.agent, "sandbox_discard");

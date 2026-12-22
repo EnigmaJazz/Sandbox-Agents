@@ -16,8 +16,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -27,6 +29,7 @@ import { defaultConfig } from "../src/config.ts";
 import { bundlePathFor } from "../src/gitops.ts";
 import {
   buildDestroyWorkerOp,
+  buildDiscardResultOp,
   buildEnsureWorkerOp,
   buildKeepResultOp,
   buildPrepareResultOp,
@@ -533,5 +536,137 @@ describe("q152 T2 — real lifecycle keeps the exported pair", () => {
     expect(bundlePathFor((h.ctx.config as { stateDir: string }).stateDir, WORKER_SESSION)).toContain(
       "worker-1.bundle",
     );
+  }, 120_000);
+});
+
+describe("Tier 3 item 5 — discard of an active session", () => {
+  const REF = "refs/opencode-sandbox/result/worker-1";
+  const refExists = (cwd: string) =>
+    spawnSync("git", ["rev-parse", "--verify", "--quiet", REF], { cwd }).status === 0;
+  const discard = (h: Harness) =>
+    buildDiscardResultOp(h.ctx)(h.request("discardResult", WORKER_SESSION, { confirm: "REJECT" }));
+
+  /** Production spawns a git call without a cwd in the broker's own repository. */
+  function brokerCwdElsewhere(h: Harness): string[][] {
+    const other = mkdtempSync(join(tmpdir(), "discard-broker-cwd-"));
+    roots.push(other);
+    git(other, ["init", "-q"]);
+    const spawn = h.ctx.git.spawn;
+    const calls: string[][] = [];
+    h.ctx.git.spawn = async (argv, options) => {
+      calls.push(argv);
+      return spawn(argv, { ...options, cwd: options?.cwd ?? other } as typeof options);
+    };
+    return calls;
+  }
+
+  test("exports, then removes the worker and the result ref, and leaves the host unchanged", async () => {
+    const h = makeHarness();
+    const calls = brokerCwdElsewhere(h);
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "unwanted.txt"), "unwanted\n");
+
+    expect(await discard(h)).toEqual({ state: "REJECTED" });
+
+    // The export really ran: the result was published before it was deleted.
+    const published = calls.findIndex((c) => c[1] === "update-ref" && c[2] === REF);
+    const deleted = calls.findIndex((c) => c[1] === "update-ref" && c[2] === "-d" && c[3] === REF);
+    expect(published).toBeGreaterThanOrEqual(0);
+    expect(deleted).toBeGreaterThan(published);
+    expect(refExists(h.repo)).toBe(false);
+    const after = h.store.get(WORKER_SESSION)!;
+    expect(after.state).toBe("REJECTED");
+    expect(after.workerName).toBeUndefined();
+    expect(after.workerState).toBe("DESTROYED");
+    expect(existsSync(h.workerDir(worker))).toBe(false);
+    expect(git(h.repo, ["status", "--porcelain"])).toBe("");
+  }, 120_000);
+
+  test("a prepared result is deleted from the project repository, not from the broker's cwd", async () => {
+    const h = makeHarness();
+    brokerCwdElsewhere(h);
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "unwanted.txt"), "unwanted\n");
+    await buildPrepareResultOp(h.ctx)(h.request("prepareResult", WORKER_SESSION, {}));
+    expect(refExists(h.repo)).toBe(true);
+
+    expect(await discard(h)).toEqual({ state: "REJECTED" });
+    expect(refExists(h.repo)).toBe(false);
+  }, 120_000);
+
+  test("a failed export keeps the worker, its files and the active state", async () => {
+    const h = makeHarness();
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "keep-me.txt"), "keep\n");
+    writeFileSync(join(h.workerDir(worker), ".git", "index.lock"), "");
+
+    await expect(discard(h)).rejects.toThrow(/export before the removal failed .*worker retained.*recovery\.md section 10/s);
+
+    const after = h.store.get(WORKER_SESSION)!;
+    expect(after.state).toBe("SANDBOX_ACTIVE");
+    expect(after.workerName).toBe(worker);
+    expect(after.workerState).toBe("ACTIVE");
+    expect(existsSync(join(h.workerDir(worker), "keep-me.txt"))).toBe(true);
+    expect(refExists(h.repo)).toBe(false);
+  }, 120_000);
+
+  test("a failed removal after the export keeps the result, and a second discard completes", async () => {
+    const h = makeHarness();
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "work.txt"), "work\n");
+    const remove = h.ctx.adapter.remove;
+    h.ctx.adapter.remove = async () => {
+      throw new Error("msb remove failed");
+    };
+    await expect(discard(h)).rejects.toThrow(/worker removal refused/);
+    expect(h.store.get(WORKER_SESSION)!.state).toBe("RESULT_READY");
+    expect(h.store.get(WORKER_SESSION)!.workerName).toBe(worker);
+    expect(refExists(h.repo)).toBe(true);
+
+    h.ctx.adapter.remove = remove;
+    expect(await discard(h)).toEqual({ state: "REJECTED" });
+    expect(refExists(h.repo)).toBe(false);
+  }, 120_000);
+
+  test("an active session without a live worker, or with an unregistered project, refuses with nothing changed", async () => {
+    const h = makeHarness();
+    const worker = (await ensureWorker(h)).worker as string;
+    h.store.touch(WORKER_SESSION, { workerState: "DESTROYED" });
+    const gone = h.store.get(WORKER_SESSION)!;
+    await expect(discard(h)).rejects.toThrow(/re-ensure before use/);
+    expect(h.store.get(WORKER_SESSION)).toEqual(gone);
+
+    h.store.touch(WORKER_SESSION, { workerState: "ACTIVE", projectID: "removed-project" });
+    const unregistered = h.store.get(WORKER_SESSION)!;
+    await expect(discard(h)).rejects.toThrow(/not in allowlist/);
+    expect(h.store.get(WORKER_SESSION)).toEqual(unregistered);
+    expect(existsSync(h.workerDir(worker))).toBe(true);
+  }, 120_000);
+
+  test("a project directory that is no longer a git repository refuses with nothing changed", async () => {
+    const h = makeHarness();
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "work.txt"), "work\n");
+    await buildPrepareResultOp(h.ctx)(h.request("prepareResult", WORKER_SESSION, {}));
+    // The directory stays, inside a parent repository that git would find instead.
+    renameSync(join(h.repo, ".git"), join(h.repo, "moved.git"));
+    git(dirname(h.repo), ["init", "-q"]);
+    const before = h.store.get(WORKER_SESSION)!;
+
+    await expect(discard(h)).rejects.toThrow(/project is not a git repository/);
+    expect(h.store.get(WORKER_SESSION)).toEqual(before);
+    renameSync(join(h.repo, "moved.git"), join(h.repo, ".git"));
+    expect(refExists(h.repo)).toBe(true);
+  }, 120_000);
+
+  test("a discarded chain session never registers its work as a stage", async () => {
+    const h = makeHarness();
+    const worker = (await ensureWorker(h)).worker as string;
+    writeFileSync(join(h.workerDir(worker), "work.txt"), "work\n");
+    // Registration would load this chain; it does not exist, so it would throw.
+    h.store.touch(WORKER_SESSION, {
+      chain: { id: "chain-absent", n: 1, baseline: "a".repeat(40) },
+    } as Partial<SessionRecord>);
+    expect(await discard(h)).toEqual({ state: "REJECTED" });
   }, 120_000);
 });

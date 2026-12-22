@@ -2769,8 +2769,16 @@ export function buildPrepareResultOp(ctx: OpContext): OpHandler {
   };
 }
 
-/** Worker-side bundle export + host-side import under the sandbox namespace. */
-export async function runPrepare(ctx: OpContext, sessionID: string): Promise<string> {
+/**
+ * Worker-side bundle export + host-side import under the sandbox namespace.
+ * `registerStage: false` (a discard) imports the result only: work that is about
+ * to be rejected must not become a chain stage, nor run the test runners.
+ */
+export async function runPrepare(
+  ctx: OpContext,
+  sessionID: string,
+  opts: { registerStage?: boolean } = {},
+): Promise<string> {
   const record = recordOr404(ctx.store, sessionID);
   const worker = requireActiveWorker(record);
   const ref = resultRef(sessionID);
@@ -2952,6 +2960,7 @@ export async function runPrepare(ctx: OpContext, sessionID: string): Promise<str
   // transport bundle + temp index are redundant. Best effort: a GC failure
   // must never fail an already-successful import.
   await gcSessionArtifacts(ctx, sessionID, "prepareResult", { durable: true });
+  if (opts.registerStage === false) return ref;
   await registerChainStage(ctx, record, ref);
   // D30: test evidence for the gate. Never blocks or alters the registration above (it swallows its own errors).
   await collectStageTestEvidence(ctx, record, ref);
@@ -3545,12 +3554,42 @@ async function discardResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Prom
     if (payload.confirm !== "REJECT") {
       throw new ValidationError('discardResult requires confirm: "REJECT"');
     }
-    const record = recordOr404(ctx.store, req.sessionID);
+    let record = recordOr404(ctx.store, req.sessionID);
     // X (Tier 2 item 15): RETAINED -> REJECTED is an illegal transition, so a
     // discard from RETAINED must fail BEFORE it removes the worker or deletes
     // the result ref (the old code mutated first and threw afterwards).
-    if (record.state !== "RESULT_READY") {
+    if (record.state !== "RESULT_READY" && record.state !== "SANDBOX_ACTIVE") {
       throw new StateError(`cannot discard result from state ${record.state}`);
+    }
+    if (record.state === "SANDBOX_ACTIVE") requireActiveWorker(record);
+    // The result ref lives in the PROJECT repository, not in the broker's own
+    // cwd (where deleting an absent ref "succeeds"). Resolve it before any
+    // mutation, so an unregistered project refuses with everything kept.
+    let refRepoDir: string | undefined;
+    if (ctx.git.runnerMode === "real") {
+      if (record.projectID === undefined) {
+        throw new StateError("cannot discard result: the session is not bound to a registered project");
+      }
+      refRepoDir = projectDirFor(ctx, record.projectID);
+      // Without its own .git, git would search upward and use a parent repository.
+      ensureGitRepo(ctx, refRepoDir);
+    }
+    if (record.state === "SANDBOX_ACTIVE") {
+      // Tier 3 item 5: abandoning an active session is finish + discard in one
+      // call. The export comes first, so the removal proof below still holds.
+      try {
+        const resultBaseline = await exportBaselineCommit(ctx, req.sessionID);
+        const exportedRef = await runPrepare(ctx, req.sessionID, { registerStage: false });
+        record = ctx.store.transition(req.sessionID, "SANDBOX_ACTIVE", "RESULT_READY", {
+          resultRef: exportedRef,
+          resultBaseline,
+        });
+      } catch (err) {
+        throw new StateError(
+          `cannot discard: the export before the removal failed (${err instanceof Error ? err.message : String(err)}); ` +
+            "worker retained. The owner can recover it: docs/recovery.md section 10",
+        );
+      }
     }
     // D3 / F3: no discard bypass. A discard is a removal path, so the export
     // proof must hold BEFORE anything is deleted: the worker's HEAD equals the
@@ -3569,8 +3608,9 @@ async function discardResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Prom
       });
     }
     const ref = record.resultRef ?? resultRef(req.sessionID);
-    if (ctx.git.runnerMode === "real") {
+    if (refRepoDir !== undefined) {
       const deleted = await ctx.git.spawn(["git", "update-ref", "-d", ref], {
+        cwd: refRepoDir,
         timeoutMs: 30_000,
       });
       if (deleted.status !== 0) {

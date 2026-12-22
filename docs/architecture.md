@@ -76,7 +76,8 @@ sign-off remains user-owned; see `docs/manual-verification.md`.
    3. `git apply --check` then `git apply` (working tree only — index and
       branch untouched) → state APPLIED.
 6. **Reject** — `sandbox_discard` → worker destroyed, result ref deleted,
-   state REJECTED (§20).
+   state REJECTED (§20). An active session is exported first; if the export
+   fails, the worker is kept.
    **Keep** — `sandboxctl keep` → worker destroyed, result ref retained for
    inspection, state RETAINED (§20).
 
