@@ -33,6 +33,7 @@ import { collectStageTestEvidence, registerChainStage, stageShow, type ChainReco
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
+import { readGitView } from "./git-read.ts";
 import type { SessionStore } from "./state.ts";
 import type { MsbAdapter } from "./msb.ts";
 import type { HostReadExecutor } from "./hostread.ts";
@@ -5506,19 +5507,35 @@ export function buildGitWorktreeOp(ctx: OpContext): OpHandler {
   };
 }
 
+/** The canonical root of the approved project that holds `projectDir` (host git reads). */
+function gitReadProjectRoot(ctx: OpContext, projectDir: unknown): string {
+  const project = findProject(ctx.config.projects, resolveProjectID(projectDir, ctx.config.projects));
+  if (!project) throw new ValidationError("project is not in the trusted allowlist");
+  try {
+    return realpathSync(project.path);
+  } catch {
+    throw new ValidationError("project root does not resolve on the host");
+  }
+}
+
+/** Read-only host git views; the argv, limits and content rules are in git-read.ts. */
+export function buildGitReadOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    authorizeHostDispatch(ctx, "gitRead", req.sessionID, req.agent);
+    const payload = payloadOf(req) as Record<string, unknown>;
+    return readGitView(payload, {
+      projectRoot: gitReadProjectRoot(ctx, payload.projectDir),
+      protectedPatterns: ctx.config.protectedPaths,
+      spawn: ctx.git.spawn,
+    });
+  };
+}
+
 export function buildGitHeadOp(ctx: OpContext): OpHandler {
   return async (req) => {
     authorizeHostDispatch(ctx, "gitHead", req.sessionID, req.agent);
     const payload = payloadOf(req) as { projectDir?: unknown };
-    const projectID = resolveProjectID(payload.projectDir, ctx.config.projects);
-    const project = findProject(ctx.config.projects, projectID);
-    if (!project) throw new ValidationError("project is not in the trusted allowlist");
-    let projectRoot: string;
-    try {
-      projectRoot = realpathSync(project.path);
-    } catch {
-      throw new ValidationError("project root does not resolve on the host");
-    }
+    const projectRoot = gitReadProjectRoot(ctx, payload.projectDir);
     const env = { GIT_DIR: gitDirFor(projectRoot) };
     assertRepositoryLocalConfigSafe(projectRoot, env);
     const run = (argv: string[]) => runHostStep(ctx, argv, projectRoot, 60_000, env);

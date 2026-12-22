@@ -199,6 +199,34 @@ describe("gitguard — dangerous repository-local keys", () => {
     expect(findExecutionBearingLocalKey("[core]\n\thooksPath = /tmp/hooks\n")).toBe(null);
   });
 
+  test("a key that git reads is not hidden by the layout of the file", () => {
+    const layouts = [
+      '[filter "x"] clean = evil\n',
+      '[user][filter "x"]clean=evil\n',
+      '[filter "x"] # note\n clean = evil\n',
+      // An escaped backslash at the end of a line is not a continuation.
+      '[filter "x"]\n smudgex = a\\\\\n clean = evil\n',
+      // The quote closes on the continued line, so the comment ends that line.
+      '[filter "x"]\n smudgex = "a\\\n" # b \\\n clean = evil\n',
+    ];
+    layouts.push(...layouts.map((text) => text.replaceAll("\n", "\r\n")));
+    // Mixed line ends: CRLF continues the value, so the quote closes before the comment.
+    layouts.push('[filter "x"]\n smudgex = "a\\\r\n" # b \\\n clean = evil\n');
+    const dir = mkdtempSync(join(tmpdir(), "git-config-layout-"));
+    try {
+      for (const text of layouts) {
+        const file = join(dir, "config");
+        writeFileSync(file, text);
+        const git = Bun.spawnSync(["git", "config", "--file", file, "--get", "filter.x.clean"]);
+        expect(git.stdout.toString()).toBe("evil\n");
+        expect(findExecutionBearingLocalKey(text)).toBe('filter "x".clean');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(findExecutionBearingLocalKey('[user]\n name = a \\\n[filter "x"]clean=b\n')).toBe(null);
+  });
+
   test("parseLocalConfigKeys lowercases section and key names", () => {
     expect(parseLocalConfigKeys("[Core]\n\tSSHCommand = ls\n")).toEqual([
       { section: "core", subsection: null, key: "sshcommand" },

@@ -278,6 +278,21 @@
       "asks": 0
     },
     {
+      "name": "host_git_read",
+      "description": "Read host git state of the current project path (read-only; no approval). Views: `status`; `diff` (default HEAD against the working tree; `staged`, or `base` with optional `head`); `log` (`rev`, `limit` up to 50); `show` (one commit, `rev`); `branches` (local). `paths` limits diff, log and show to repo-relative files or folders. Diff does not contain untracked files; `status` lists them. Submodules are ignored. Secret files show their name with `contentOmitted`, and secret-shaped text is REDACTED. A `*Truncated` flag marks cut output: use `paths` to read less. Returns JSON.",
+      "args": [
+        "view",
+        "rev",
+        "base",
+        "head",
+        "staged",
+        "paths",
+        "limit"
+      ],
+      "execute": "function",
+      "asks": 0
+    },
+    {
       "name": "host_git_clear_commit_intent",
       "description": "Clear only a pending host-commit intent for the current session or the selected delegated session (orchestrator-only; requires human approval). Refuses when no intent exists, and reports the result commit and recorded parent that were cleared. Does not alter the session state, installed/committed markers, working tree, index, or refs. Returns JSON.",
       "args": [

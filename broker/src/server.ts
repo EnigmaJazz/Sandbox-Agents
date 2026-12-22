@@ -96,6 +96,7 @@ import {
   buildGitBranchOp,
   buildGitWorktreeOp,
   buildGitHeadOp,
+  buildGitReadOp,
   buildGitClearCommitIntentOp,
   buildGitPushOp,
   buildHostOp,
@@ -1066,6 +1067,8 @@ export class BrokerServer {
         return buildGitWorktreeOp(this.ctx)(req);
       case "gitHead":
         return buildGitHeadOp(this.ctx)(req);
+      case "gitRead":
+        return buildGitReadOp(this.ctx)(req);
       case "ghIssueCreate":
         return buildGhIssueCreateOp(this.ctx)(req);
       case "resultDiff":

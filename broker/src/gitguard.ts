@@ -404,23 +404,17 @@ export function parseLocalConfigValues(text: string): GitConfigEntry[] {
   const entries: GitConfigEntry[] = [];
   let section = "";
   let subsection: string | null = null;
-  const lines = text.split("\n");
-  for (let index = 0; index < lines.length; index += 1) {
-    let line = stripComment(lines[index]!);
-    while (line.endsWith("\\") && index + 1 < lines.length) {
-      index += 1;
-      line = `${line.slice(0, -1)}\n${stripComment(lines[index]!)}`;
-    }
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    if (trimmed.startsWith("[")) {
+  for (const line of logicalLines(text)) {
+    let trimmed = line.trim();
+    // Git also accepts a key, or another header, on the line of a section header.
+    while (trimmed.startsWith("[")) {
       const header = parseSectionHeader(trimmed);
-      if (header !== null) {
-        section = header.section;
-        subsection = header.subsection;
-      }
-      continue;
+      if (header === null) break;
+      section = header.section;
+      subsection = header.subsection;
+      trimmed = trimmed.slice(header.length).trim();
     }
+    if (trimmed.length === 0) continue;
     if (section.length === 0) continue;
     const key = parseKeyLine(trimmed);
     if (key === null) continue;
@@ -495,26 +489,44 @@ function bounded(value: string): string {
 // Internals
 // ---------------------------------------------------------------------------
 
-function stripComment(line: string): string {
+/**
+ * Split a config text into lines as git does: comments removed and continued
+ * lines joined. CRLF is one line end. Quotes stay open across a continuation, an escaped backslash at
+ * the end of a line is not a continuation, and a comment never continues. A
+ * different reading could hide a key from the guard that git still obeys.
+ */
+function logicalLines(raw: string): string[] {
+  const text = raw.replaceAll("\r\n", "\n");
+  const lines: string[] = [];
+  let line = "";
   let quoted = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const ch = line[index]!;
-    if (ch === "\\") {
+  let comment = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index]!;
+    if (ch === "\n") {
+      lines.push(line);
+      line = "";
+      quoted = false;
+      comment = false;
+    } else if (comment) {
+      continue;
+    } else if (ch === "\\" && index + 1 < text.length) {
       index += 1;
-      continue;
+      line += text[index] === "\n" ? "\n" : `${ch}${text[index]}`;
+    } else if (!quoted && (ch === "#" || ch === ";")) {
+      comment = true;
+    } else {
+      if (ch === '"') quoted = !quoted;
+      line += ch;
     }
-    if (ch === '"') {
-      quoted = !quoted;
-      continue;
-    }
-    if (!quoted && (ch === "#" || ch === ";")) return line.slice(0, index);
   }
-  return line;
+  lines.push(line);
+  return lines;
 }
 
 function parseSectionHeader(
   line: string,
-): { section: string; subsection: string | null } | null {
+): { section: string; subsection: string | null; length: number } | null {
   const match = GIT_SECTION_RE.exec(line);
   if (match === null) return null;
   const rawSection = match[1]!.toLowerCase();
@@ -529,7 +541,7 @@ function parseSectionHeader(
     }
   }
   if (section.length === 0) return null;
-  return { section, subsection };
+  return { section, subsection, length: match[0].length };
 }
 
 function parseKeyLine(line: string): string | null {
