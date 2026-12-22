@@ -176,7 +176,10 @@ export function buildOrcaReportArgv(binary: string, input: OrcaReportArgvInput):
         "--timeout-ms",
         String(ORCA_ASK_TIMEOUT_MS),
         ...(options.length > 0 ? ["--options", options.join(",")] : []),
-        // Q171: broker-owned literal — the caller can never add or choose a flag.
+        // Q171: broker-owned literals — the caller can never add or choose a flag.
+        // Q111: since Orca CLI 1.4.273 the default reply is a concise view
+        // without `id`, `_meta` and `mutation`; `--full` prints the envelope.
+        "--full",
         "--json",
       ];
     }
@@ -384,6 +387,21 @@ const ASK_RESULT_ALLOWED_KEYS = [
   ...ASK_RESULT_ANSWERED_KEYS,
   ASK_RESULT_LEGACY_KEY,
 ] as const;
+/**
+ * Q111: a new question returns at once (captured live 2026-12-22, Orca CLI
+ * 1.4.273). EXACT: no deadline, no answer id, no compatibility object.
+ */
+const ASK_RESULT_AT_ONCE_KEYS = [
+  "answer",
+  "cancelled",
+  "connectionLost",
+  "messageId",
+  "mutation",
+  "next",
+  "pending",
+  "threadId",
+  "timedOut",
+] as const;
 const ASK_ENVELOPE_ID_MAX = 256;
 const ASK_INERT_STRING_MAX = 512;
 const ASK_TIMEOUT_MS_MAX = 86_400_000;
@@ -554,6 +572,9 @@ function parseLegacyCompatibility(value: unknown): { resumeRequired: boolean } {
  *                 "mutation": { "requestId": "…", "replayed": <bool> } },
  *     "_meta": { "runtimeId": "…" } }
  *
+ * Q111: a new question returns at once with `pending: true`, `next` and no
+ * `timeoutMs` (`timedOut: false`, `answer: null`); that key set is exact.
+ *
  * An answered result additionally carries `answerMessageId` (a string answer,
  * `""` included, and `timedOut: false`); `pending` is `timedOut: true` with
  * `answer: null`. The optional `legacyCompatibility` object is the exact ask
@@ -589,8 +610,20 @@ export function parseOrcaAskResult(stdout: string): OrcaAskReceipt {
     throw new OrcaAskResultRefusal("result is not a JSON object");
   }
   assertAskMeta(reply._meta);
-  assertAllowedKeys(result, ASK_RESULT_ALLOWED_KEYS, "result");
-  assertPresentKeys(result, ASK_RESULT_BASE_KEYS, "result");
+  const atOnce = Object.hasOwn(result, "pending");
+  if (atOnce) {
+    assertExactKeys(result, ASK_RESULT_AT_ONCE_KEYS, "result");
+    if (result.pending !== true) {
+      throw new OrcaAskResultRefusal("pending is not true");
+    }
+    // Inert text for a CLI user: bounded here, never returned as an instruction.
+    if (!isBoundedWireString(result.next, ASK_INERT_STRING_MAX)) {
+      throw new OrcaAskResultRefusal("invalid next");
+    }
+  } else {
+    assertAllowedKeys(result, ASK_RESULT_ALLOWED_KEYS, "result");
+    assertPresentKeys(result, ASK_RESULT_BASE_KEYS, "result");
+  }
 
   const messageId = result.messageId;
   if (!isAskMessageId(messageId)) {
@@ -615,10 +648,11 @@ export function parseOrcaAskResult(stdout: string): OrcaAskReceipt {
   }
   const timeoutMs = result.timeoutMs;
   if (
-    typeof timeoutMs !== "number" ||
-    !Number.isInteger(timeoutMs) ||
-    timeoutMs < 0 ||
-    timeoutMs > ASK_TIMEOUT_MS_MAX
+    !atOnce &&
+    (typeof timeoutMs !== "number" ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 0 ||
+      timeoutMs > ASK_TIMEOUT_MS_MAX)
   ) {
     throw new OrcaAskResultRefusal("invalid timeoutMs");
   }
@@ -642,6 +676,16 @@ export function parseOrcaAskResult(stdout: string): OrcaAskReceipt {
   }
   if (legacy.resumeRequired) {
     throw new OrcaAskResultRefusal("legacy resume is required");
+  }
+
+  if (atOnce) {
+    if (timedOut) {
+      throw new OrcaAskResultRefusal("at-once receipt carrying a deadline");
+    }
+    if (answer !== null) {
+      throw new OrcaAskResultRefusal("pending receipt carrying an answer");
+    }
+    return { messageId, timedOut, answer: null, outcome: "pending" };
   }
 
   // Derive the internal outcome from the deadline/answer, never from the wire.

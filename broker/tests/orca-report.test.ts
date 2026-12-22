@@ -186,6 +186,7 @@ describe("S1: one fixed binary and one fixed argv per message type", () => {
       String(ORCA_ASK_TIMEOUT_MS),
       "--options",
       "staging,production",
+      "--full",
       "--json",
     ]);
   });
@@ -200,6 +201,8 @@ describe("S1: one fixed binary and one fixed argv per message type", () => {
     });
     expect(argv).not.toContain("--options");
     expect(argv).toContain("--json");
+    // Q111: since Orca CLI 1.4.273 the default reply is a concise view without `id` and `_meta`.
+    expect(argv.slice(-2)).toEqual(["--full", "--json"]);
   });
 
   test("the liveness probe is the fixed read-only worker-show argv and never acks", () => {
@@ -873,6 +876,60 @@ describe("Q171: ask receipt classification", () => {
     expect(parseOrcaAskResult(answeredReceipt("")).answer).toBe("");
   });
 
+  /**
+   * Q111: the byte shape Tier 2 captured live on 2026-12-22 from Orca CLI 1.4.273
+   * `ask --full --json` (identifiers replaced). A new question returns at once.
+   */
+  function atOnceResult(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      answer: null,
+      messageId: MESSAGE_ID,
+      threadId: MESSAGE_ID,
+      pending: true,
+      timedOut: false,
+      cancelled: false,
+      connectionLost: false,
+      next: "End your turn; Orca wakes you with the answer.",
+      mutation: mutationReceipt(),
+      ...overrides,
+    };
+  }
+
+  test("Q111: the at-once receipt is pending and is not a deadline expiry", () => {
+    expect(parseOrcaAskResult(askEnvelope(atOnceResult()))).toEqual({
+      messageId: MESSAGE_ID,
+      timedOut: false,
+      answer: null,
+      outcome: "pending",
+    });
+  });
+
+  test("Q111: the at-once receipt stays default-deny", () => {
+    const refuse = (overrides: Record<string, unknown>) => askRefusal(askEnvelope(atOnceResult(overrides)));
+    for (const pending of [false, "true", 1, null]) expect(refuse({ pending })).toMatch(/pending is not true/);
+    expect(refuse({ timedOut: true })).toMatch(/at-once receipt carrying a deadline/);
+    expect(refuse({ timeoutMs: 60_000 })).toMatch(/unexpected result key 'timeoutMs'/);
+    expect(refuse({ answer: "yes" })).toMatch(/pending receipt carrying an answer/);
+    expect(refuse({ answerMessageId: ANSWER_MESSAGE_ID })).toMatch(/unexpected result key 'answerMessageId'/);
+    expect(refuse({ legacyCompatibility: legacyCompatibility() })).toMatch(
+      /unexpected result key 'legacyCompatibility'/,
+    );
+    expect(refuse({ cancelled: true })).toMatch(/ask was cancelled/);
+    expect(refuse({ connectionLost: true })).toMatch(/connection was lost/);
+    for (const next of [42, "", "a\nb", "x".repeat(513)]) expect(refuse({ next })).toMatch(/invalid next/);
+    expect(refuse({ told: "x" })).toMatch(/unexpected result key 'told'/);
+    for (const key of Object.keys(atOnceResult()).filter((name) => name !== "pending")) {
+      expect(askRefusal(askEnvelope(without(atOnceResult(), key)))).toMatch(
+        new RegExp(`missing result key '${key}'`),
+      );
+    }
+    // The older shape does not gain the new keys, and the concise view is still refused.
+    expect(askRefusal(pendingReceipt({ next: "x" }))).toMatch(/unexpected result key 'next'/);
+    expect(
+      askRefusal(JSON.stringify({ ok: true, result: { messageId: MESSAGE_ID, pending: true, next: "x" } })),
+    ).toMatch(/missing top-level key 'id'/);
+  });
+
   test("the answered shape requires answerMessageId and the pending shape forbids it", () => {
     expect(askRefusal(askEnvelope(without(answeredResult("yes"), "answerMessageId")))).toMatch(
       /answered receipt without answerMessageId/,
@@ -994,6 +1051,24 @@ describe("Q171: ask receipt classification", () => {
     expect(calls[1]!.argv).toContain("--json");
     return result;
   }
+
+  test("Q111: status 0 plus the at-once receipt is awaiting_reply; status 1 is unconfirmed", async () => {
+    const result = await classify(askEnvelope(atOnceResult()));
+    expect(result).toMatchObject({
+      delivered: true,
+      answered: false,
+      askState: "awaiting_reply",
+      messageId: MESSAGE_ID,
+      timedOut: false,
+    });
+    expect(result).not.toHaveProperty("answer");
+    expect(result).not.toHaveProperty("refusalReason");
+    const failed = await classify(askEnvelope(atOnceResult()), { status: 1 });
+    expect(failed).toMatchObject({ delivered: false, askState: "unconfirmed", messageId: MESSAGE_ID });
+    // A deadline receipt with status 0 stays incoherent.
+    const deadline = await classify(pendingReceipt(), { status: 0 });
+    expect(deadline).toMatchObject({ delivered: false, askState: "unconfirmed" });
+  });
 
   test("status 1 after the 60 s wait is awaiting_reply, not a lost question", async () => {
     const result = await classify(pendingReceipt(), { status: 1 });
