@@ -4843,6 +4843,85 @@ export function buildSandboxResultOp(ctx: OpContext): OpHandler {
 }
 
 /**
+ * True only when every compared path in the worktree has the result's content and
+ * mode, and every deleted path is absent. The comparison reads a throwaway index
+ * seeded from the result, because an install never stages: against the real index
+ * a new file is untracked and `git diff` reports it as deleted.
+ */
+async function worktreeHoldsResult(
+  ctx: OpContext,
+  projectRoot: string,
+  result: string,
+  comparePaths: readonly string[],
+  deletePaths: readonly string[],
+): Promise<boolean> {
+  // `git diff` cannot see a deleted path that is present but untracked. A
+  // directory there also fails the proof: `git commit -- <path>` would take all of it.
+  for (const path of deletePaths) {
+    try {
+      lstatSync(join(projectRoot, path));
+      return false;
+    } catch (error) {
+      // ENOTDIR: a file replaced the parent directory, so the path is absent too.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new StateError(`cannot install result: cannot inspect ${path}`);
+      }
+    }
+  }
+  const tmpDir = join(ctx.config.stateDir, "tmp");
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+  const index = join(tmpDir, `install-proof-${randomUUID()}.index`);
+  // Pin core.fileMode: with the repository value `false`, git ignores a mode difference.
+  const env = {
+    GIT_INDEX_FILE: index,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.fileMode",
+    GIT_CONFIG_VALUE_0: "true",
+  };
+  try {
+    const seeded = await runHostStep(ctx, ["git", "read-tree", result], projectRoot, 60_000, env);
+    if (seeded.status !== 0) {
+      throw new StateError(
+        `cannot install result: cannot read the result tree (${trimErr(seeded.stderr)})`,
+      );
+    }
+    const comparison = await runHostStep(
+      ctx,
+      ["git", "diff", "--quiet", result, "--", ...comparePaths],
+      projectRoot,
+      60_000,
+      env,
+    );
+    return comparison.status === 0;
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
+/**
+ * The ancestor that makes a deleted path's parent absent: a missing directory, or
+ * a regular file that the result itself puts there. Undefined for an existing
+ * parent, a symlink, or any other entry: the containment guard judges those.
+ */
+function absentDeleteAncestor(
+  projectRoot: string,
+  path: string,
+  restorePaths: readonly string[],
+): string | undefined {
+  const parts = path.split("/");
+  for (let depth = 1; depth < parts.length; depth += 1) {
+    const ancestor = parts.slice(0, depth).join("/");
+    const entry = lstatSync(join(projectRoot, ancestor), { throwIfNoEntry: false });
+    if (entry === undefined) return ancestor;
+    if (!entry.isDirectory()) {
+      return entry.isFile() && restorePaths.includes(ancestor) ? ancestor : undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
  * T2 install (approval-gated host mutation): write exactly the resolved B→C
  * result's own diff paths into the host working tree. The broker derives every
  * path from the persisted baseline/result refs; the caller never supplies a ref
@@ -4906,24 +4985,6 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
         `cannot install result: result touches protected paths: ${rejectedProtected.join(", ")}`,
       );
     }
-    if (resultRecord.installedCommit !== undefined) {
-      const worktreeProof = await runHostStep(
-        ctx,
-        ["git", "diff", "--quiet", result, "--", ...changed],
-        projectRoot,
-      );
-      if (worktreeProof.status !== 0) {
-        throw new StateError(
-          "cannot install result: stored installed marker is stale; worktree does not match the result ref",
-        );
-      }
-      return {
-        installed: true,
-        alreadyInstalled: true,
-        resultRef: result,
-        resultCommit,
-      };
-    }
     const rawChanges = await rawChangesBetween(ctx, projectID, baseline, result);
     const rawPaths = rawChanges.map((change) => change.path).sort();
     const sortedChanged = [...changed].sort();
@@ -4944,7 +5005,36 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
       );
     }
     const { restorePaths, deletePaths } = planSandboxResultInstall(rawChanges);
-    assertResultDeleteTargetsContained(projectRoot, deletePaths);
+    const alreadyInstalled = { installed: true, alreadyInstalled: true, resultRef: result, resultCommit };
+    if (resultRecord.installedCommit !== undefined) {
+      if (!(await worktreeHoldsResult(ctx, projectRoot, result, changed, deletePaths))) {
+        throw new StateError(
+          "cannot install result: stored installed marker is stale; worktree does not match the result ref",
+        );
+      }
+      return alreadyInstalled;
+    }
+    // The result can already be in the worktree without the marker (an interrupted
+    // install or an owner restore). Then record the marker and write nothing.
+    const recordIfHeld = async (absentAncestors: readonly string[] = []): Promise<boolean> => {
+      const compared = [...new Set([...changed, ...absentAncestors])];
+      if (!(await worktreeHoldsResult(ctx, projectRoot, result, compared, deletePaths))) return false;
+      ctx.store.touch(resultSessionID, { installedCommit: expectedResultCommit });
+      return true;
+    };
+    // The containment guard refuses a deletion with no parent directory. That is
+    // the applied state only if the result has nothing else below that directory,
+    // so the proof also compares the absent ancestor.
+    const absent = new Map<string, string>();
+    for (const path of deletePaths) {
+      const ancestor = absentDeleteAncestor(projectRoot, path, restorePaths);
+      if (ancestor !== undefined) absent.set(path, ancestor);
+    }
+    assertResultDeleteTargetsContained(projectRoot, deletePaths.filter((path) => !absent.has(path)));
+    if (absent.size > 0) {
+      if (await recordIfHeld([...absent.values()])) return alreadyInstalled;
+      assertResultDeleteTargetsContained(projectRoot, [...absent.keys()]);
+    }
     const targetPaths = [...new Set([...restorePaths, ...deletePaths])].sort();
     if (targetPaths.length > 0) {
       const baselineCheck = await runHostStep(
@@ -4967,6 +5057,7 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
         if (!parsed.complete || parsed.paths.length === 0) {
           throw new StateError("cannot install result: cannot identify baseline divergence");
         }
+        if (await recordIfHeld()) return alreadyInstalled;
         throw new StateError(
           `cannot install result: working tree diverged from baseline at: ${parsed.paths.join(", ")}`,
         );
