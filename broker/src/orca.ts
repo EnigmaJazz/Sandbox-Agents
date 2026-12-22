@@ -32,6 +32,7 @@ import {
 import {
   assertOrcaBody,
   assertOrcaDispatchId,
+  assertOrcaMessageId,
   assertOrcaOptions,
   assertOrcaOutcome,
   assertOrcaPhase,
@@ -48,6 +49,12 @@ export const ORCA_BINARY = "/home/james/.config/orca/linux-orca-cli-shim/orca";
 
 /** The caller cannot raise the blocking-ask wait: the broker fixes it. */
 export const ORCA_ASK_TIMEOUT_MS = 60_000;
+
+/** Q111: `--resume` always waits this long, so a read_reply keeps it short. */
+export const ORCA_READ_REPLY_TIMEOUT_MS = 1_000;
+
+/** Q111: how many of the newest Run messages the question lookup reads. */
+export const ORCA_QUESTION_LOOKUP_LIMIT = 300;
 
 export const ORCA_PROBE_TIMEOUT_MS = 15_000;
 export const ORCA_SEND_TIMEOUT_MS = 30_000;
@@ -85,6 +92,7 @@ export interface OrcaReportArgvInput {
   outcome?: unknown;
   options?: unknown;
   phase?: unknown;
+  messageId?: unknown;
 }
 
 function refuseField(field: string, type: OrcaReportType): never {
@@ -102,6 +110,7 @@ export function buildOrcaReportArgv(binary: string, input: OrcaReportArgvInput):
   assertOrcaDispatchId(input.dispatchId);
   const type = input.type;
   assertOrcaType(type);
+  if (type !== "read_reply" && input.messageId !== undefined) refuseField("messageId", type);
   switch (type) {
     case "worker_done": {
       if (input.phase !== undefined) refuseField("phase", type);
@@ -183,6 +192,28 @@ export function buildOrcaReportArgv(binary: string, input: OrcaReportArgvInput):
         "--json",
       ];
     }
+    case "read_reply": {
+      if (input.subject !== undefined) refuseField("subject", type);
+      if (input.body !== undefined) refuseField("body", type);
+      if (input.outcome !== undefined) refuseField("outcome", type);
+      if (input.options !== undefined) refuseField("options", type);
+      if (input.phase !== undefined) refuseField("phase", type);
+      const messageId = input.messageId;
+      assertOrcaMessageId(messageId);
+      return [
+        binary,
+        "orchestration",
+        "ask",
+        "--from",
+        input.terminal,
+        "--resume",
+        messageId,
+        "--timeout-ms",
+        String(ORCA_READ_REPLY_TIMEOUT_MS),
+        "--full",
+        "--json",
+      ];
+    }
     default: {
       // Exhaustive over OrcaReportType; assertOrcaType already refused anything else.
       const unreachable: never = type;
@@ -230,7 +261,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseOrcaDispatchProbe(
   stdout: string,
   expected: OrcaExpectedDispatch,
-): { status: "dispatched" } {
+): { status: "dispatched"; runId?: unknown } {
   let reply: unknown;
   try {
     reply = JSON.parse(stdout);
@@ -296,7 +327,58 @@ export function parseOrcaDispatchProbe(
       );
     }
   }
-  return { status: "dispatched" };
+  // Not checked here: only read_reply needs the run id, and its builder checks it.
+  return { status: "dispatched", runId: dispatch.runId };
+}
+
+/**
+ * Q111: the read-only lookup of the question before a resume. Orca proves only
+ * that the question belongs to the terminal, and a terminal can be reused, so
+ * an answer to a settled dispatch could be read for the live one.
+ */
+export function buildOrcaQuestionLookupArgv(binary: string, runId: unknown): string[] {
+  if (typeof runId !== "string" || !ORCA_RUN_ID_RE.test(runId)) {
+    throw new StateError("orcaReport refused: the dispatch liveness probe reported no valid run id");
+  }
+  return [
+    binary, "orchestration", "inbox", "--run", runId,
+    "--limit", String(ORCA_QUESTION_LOOKUP_LIMIT), "--json",
+  ];
+}
+
+/** Q111: refuse unless `messageId` is one question that `dispatchId` itself asked. */
+export function assertOrcaQuestionOwner(
+  stdout: string,
+  expected: { messageId: string; dispatchId: string },
+): void {
+  let reply: unknown;
+  try {
+    reply = JSON.parse(stdout);
+  } catch {
+    reply = undefined;
+  }
+  const result = isRecord(reply) && reply.ok === true ? reply.result : undefined;
+  const messages = isRecord(result) ? result.messages : undefined;
+  if (!Array.isArray(messages)) {
+    throw new StateError("orcaReport refused: the question lookup did not return a message list");
+  }
+  const found = messages.filter((row) => isRecord(row) && row.id === expected.messageId);
+  if (found.length !== 1) {
+    throw new StateError(
+      `orcaReport refused: the question lookup found ${found.length} messages with id ${expected.messageId} in the newest ${ORCA_QUESTION_LOOKUP_LIMIT} of the Run`,
+    );
+  }
+  const row = found[0] as Record<string, unknown>;
+  if (
+    row.type !== "question" ||
+    row.from !== expected.dispatchId ||
+    !isRecord(row.payload) ||
+    row.payload.dispatchId !== expected.dispatchId
+  ) {
+    throw new StateError(
+      `orcaReport refused: message ${expected.messageId} is not a question of dispatch ${expected.dispatchId}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

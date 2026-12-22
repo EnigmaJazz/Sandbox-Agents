@@ -442,31 +442,37 @@ export const hostOpsToolSpecs = {
   host_orca_report: defineTool({
     description:
       "Report back to the Orca coordinator that dispatched this worker (no human approval; " +
-      "low impact). One fixed Orca CLI runs with a fixed argv: only worker_done, ask and " +
-      "heartbeat are allowed, the recipient is the terminal handle you supply, and no other " +
+      "low impact). One fixed Orca CLI runs with a fixed argv: only worker_done, ask, " +
+      "heartbeat and read_reply are allowed, the recipient is the terminal handle you supply, and no other " +
       "flag can be passed. The broker validates every field (terminal ^term_[0-9a-f-]{36}$, " +
       "taskId ^task_[0-9a-f]{12}$, dispatchId ^ctx_[0-9a-f]{12}$, outcome " +
       "succeeded|failed|blocked, subject <= 120 chars, body <= 4096 bytes, no control " +
       "characters) and refuses unless the dispatch is live for that terminal handle. " +
       "worker_done needs subject, body and outcome; ask needs body (the question) and optional " +
-      "options; heartbeat needs subject and phase. Returns JSON. " +
+      "options; heartbeat needs subject and phase; read_reply needs messageId (^msg_[0-9a-f]{12}$) " +
+      "and takes no other message field. Returns JSON. " +
       "For ask, the broker waits at most 60 seconds. If askState is awaiting_reply, the question " +
       "was delivered but has not been answered: retain messageId, do not call ask again or resend " +
       "the question, and end this turn waiting for the coordinator's answer in this same terminal. " +
       "Do not infer consent, select an option, or continue dependent work before an explicit answer " +
       "arrives. If askState is unconfirmed or the tool itself times out, delivery is unknown: do not " +
       "automatically resend; report the uncertainty in this terminal for coordinator reconciliation. " +
-      "answered is true only when an answer was actually returned.",
+      "answered is true only when an answer was actually returned. " +
+      "Use read_reply with the retained messageId when the coordinator says that it answered, or " +
+      "at the start of the next turn; do not call it in a loop. awaiting_reply means end the turn. " +
+      "unconfirmed for read_reply is not a consent and not an answer, and one later read_reply is " +
+      "safe because it sends nothing.",
     args: {
       terminal: z.string().regex(/^term_[0-9a-f-]{36}$/),
       taskId: z.string().regex(/^task_[0-9a-f]{12}$/),
       dispatchId: z.string().regex(/^ctx_[0-9a-f]{12}$/),
-      type: z.enum(["worker_done", "ask", "heartbeat"]),
+      type: z.enum(["worker_done", "ask", "heartbeat", "read_reply"]),
       subject: z.string().min(1).max(120).optional(),
       body: z.string().min(1).max(4096).optional(),
       outcome: z.enum(["succeeded", "failed", "blocked"]).optional(),
       options: z.array(z.string().min(1).max(120)).max(8).optional(),
       phase: z.string().min(1).max(40).optional(),
+      messageId: z.string().regex(/^msg_[0-9a-f]{12}$/).optional(),
     },
     execute: async (args, ctx) => {
       // Fixed binary/argv and a live-dispatch probe are broker-side; the caller

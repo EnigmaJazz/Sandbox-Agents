@@ -111,7 +111,9 @@ import {
 } from "./sandbox-result.ts";
 import {
   assertOrcaAvailable,
+  assertOrcaQuestionOwner,
   buildOrcaDispatchProbeArgv,
+  buildOrcaQuestionLookupArgv,
   buildOrcaReportArgv,
   ORCA_ASK_SPAWN_TIMEOUT_MS,
   ORCA_BINARY,
@@ -5653,11 +5655,14 @@ interface OrcaAskClassification {
  * - everything else is `unconfirmed` with diagnostics. `false` means UNPROVEN,
  *   not proof that nothing landed: the caller must not resend.
  *
+ * Q111: `resumeId` is set for `read_reply` only. A receipt for another id, or
+ * an at-once receipt, does not answer that resume and is `unconfirmed`.
+ *
  * The parser's named refusal maps here; an unexpected throw is a bug and
  * propagates. The report's `timedOut` field stays the envelope value — this
  * function never rewrites the process deadline.
  */
-function classifyOrcaAskResult(result: SpawnResult): OrcaAskClassification {
+function classifyOrcaAskResult(result: SpawnResult, resumeId?: string): OrcaAskClassification {
   const unconfirmed = (refusalReason: string, messageId?: string): OrcaAskClassification => ({
     delivered: false,
     answered: false,
@@ -5680,6 +5685,15 @@ function classifyOrcaAskResult(result: SpawnResult): OrcaAskClassification {
   } catch (err) {
     if (err instanceof OrcaAskResultRefusal) return unconfirmed(err.reason);
     throw err;
+  }
+  if (resumeId !== undefined) {
+    // The other id is not returned: the caller keeps the id it asked with.
+    if (receipt.messageId !== resumeId) {
+      return unconfirmed("the receipt messageId is not the requested id");
+    }
+    if (receipt.outcome === "pending" && receipt.timedOut === false) {
+      return unconfirmed("an at-once receipt does not answer a read_reply", receipt.messageId);
+    }
   }
   if (result.status === 1) {
     if (receipt.outcome === "pending" && receipt.timedOut === true && receipt.answer === null) {
@@ -5758,6 +5772,7 @@ export function buildOrcaReportOp(
       outcome?: unknown;
       options?: unknown;
       phase?: unknown;
+      messageId?: unknown;
     };
     authorizeHostDispatch(ctx, "orcaReport", req.sessionID, req.agent);
     const binary = overrides.binary ?? ORCA_BINARY;
@@ -5773,19 +5788,22 @@ export function buildOrcaReportOp(
     assertOrcaType(type);
     // S4: prove the dispatch is live for THIS terminal before sending. A probe
     // that cannot be made refuses the report; it never falls through.
-    const probe = await spawn(buildOrcaDispatchProbeArgv(binary, dispatchId), {
-      timeoutMs: ORCA_PROBE_TIMEOUT_MS,
-      maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,
-    });
-    if (probe.timedOut) {
-      throw new StateError("orcaReport refused: the dispatch liveness probe timed out");
-    }
-    if (probe.status !== 0) {
-      throw new StateError(
-        `orcaReport refused: the dispatch liveness probe failed (status ${probe.status}): ${capAndRedact(probe.stderr, 1024).trim()}`,
-      );
-    }
-    const probeState = parseOrcaDispatchProbe(probe.stdout, { terminal, taskId, dispatchId });
+    const proveLive = async () => {
+      const probe = await spawn(buildOrcaDispatchProbeArgv(binary, dispatchId), {
+        timeoutMs: ORCA_PROBE_TIMEOUT_MS,
+        maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,
+      });
+      if (probe.timedOut) {
+        throw new StateError("orcaReport refused: the dispatch liveness probe timed out");
+      }
+      if (probe.status !== 0) {
+        throw new StateError(
+          `orcaReport refused: the dispatch liveness probe failed (status ${probe.status}): ${capAndRedact(probe.stderr, 1024).trim()}`,
+        );
+      }
+      return parseOrcaDispatchProbe(probe.stdout, { terminal, taskId, dispatchId });
+    };
+    const probeState = await proveLive();
     // S1/S2/S3: fixed argv, allowlisted type, validated fields — all decided here.
     const argv = buildOrcaReportArgv(binary, {
       terminal,
@@ -5797,13 +5815,43 @@ export function buildOrcaReportOp(
       outcome: payload.outcome,
       options: payload.options,
       phase: payload.phase,
+      messageId: payload.messageId,
     });
+    if (type === "read_reply") {
+      // Q111: bind the question to the proved live dispatch before the resume.
+      const lookup = await spawn(buildOrcaQuestionLookupArgv(binary, probeState.runId), {
+        timeoutMs: ORCA_PROBE_TIMEOUT_MS,
+        maxOutputBytes: ORCA_PROBE_MAX_OUTPUT_BYTES,
+      });
+      if (lookup.timedOut) {
+        throw new StateError("orcaReport refused: the question lookup timed out");
+      }
+      if (lookup.status !== 0) {
+        throw new StateError(
+          `orcaReport refused: the question lookup failed (status ${lookup.status}): ${capAndRedact(lookup.stderr, 1024).trim()}`,
+        );
+      }
+      if (lookup.outputTruncated === true) {
+        throw new StateError("orcaReport refused: the question lookup exceeded the capture cap");
+      }
+      // The argv builder has validated messageId for this type.
+      assertOrcaQuestionOwner(lookup.stdout, { messageId: payload.messageId as string, dispatchId });
+    }
     const timeoutMs = type === "ask" ? ORCA_ASK_SPAWN_TIMEOUT_MS : ORCA_SEND_TIMEOUT_MS;
     const result = await spawn(argv, { timeoutMs, maxOutputBytes: ORCA_SEND_MAX_OUTPUT_BYTES });
+    // Q111: a settled dispatch never becomes live again, so a second live probe
+    // proves that the dispatch held the terminal for the whole read.
+    if (type === "read_reply") await proveLive();
     // Q171: classify the ask receipt from the RAW captured stdout BEFORE the
     // 16 KiB presentation cap/redaction; a pending/unconfirmed result is DATA,
     // never an exception.
-    const classification = type === "ask" ? classifyOrcaAskResult(result) : undefined;
+    const classification =
+      type === "ask"
+        ? classifyOrcaAskResult(result)
+        : type === "read_reply"
+          ? // The argv builder has validated messageId for this type.
+            classifyOrcaAskResult(result, payload.messageId as string)
+          : undefined;
     const stdout = capAndRedactWithFlag(result.stdout, 16 * 1024);
     const stderr = capAndRedactWithFlag(result.stderr, 16 * 1024);
     const base = {
