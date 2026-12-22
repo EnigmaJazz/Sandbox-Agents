@@ -4869,6 +4869,18 @@ async function worktreeHoldsResult(
       }
     }
   }
+  const comparison = await diffWorktreeWithResult(ctx, projectRoot, result, ["--quiet"], comparePaths);
+  return comparison.status === 0;
+}
+
+/** `git diff <options> <result> -- <paths>` against a throwaway index seeded from the result. */
+async function diffWorktreeWithResult(
+  ctx: OpContext,
+  projectRoot: string,
+  result: string,
+  options: readonly string[],
+  paths: readonly string[],
+): Promise<HostStepResult> {
   const tmpDir = join(ctx.config.stateDir, "tmp");
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
   const index = join(tmpDir, `install-proof-${randomUUID()}.index`);
@@ -4886,17 +4898,78 @@ async function worktreeHoldsResult(
         `cannot install result: cannot read the result tree (${trimErr(seeded.stderr)})`,
       );
     }
-    const comparison = await runHostStep(
+    return await runHostStep(
       ctx,
-      ["git", "diff", "--quiet", result, "--", ...comparePaths],
+      ["git", "diff", ...options, result, "--", ...paths],
       projectRoot,
       60_000,
       env,
     );
-    return comparison.status === 0;
   } finally {
     rmSync(index, { force: true });
   }
+}
+
+/**
+ * True when a directory holds an entry, at any depth, that is not a listed path.
+ * An empty subdirectory is such an entry. Never follows a symlink.
+ */
+function directoryHoldsOther(projectRoot: string, directory: string, listed: ReadonlySet<string>): boolean {
+  return readdirSync(join(projectRoot, directory), { withFileTypes: true }).some((entry) => {
+    const path = `${directory}/${entry.name}`;
+    if (!entry.isDirectory()) return !listed.has(path);
+    return readdirSync(join(projectRoot, path)).length === 0 || directoryHoldsOther(projectRoot, path, listed);
+  });
+}
+
+/**
+ * Refuse an install that would replace host content that the baseline does not
+ * have. The baseline check cannot see it: `git diff` does not report an untracked
+ * path. `git restore` replaces a file, a whole directory at a new path, and a file
+ * or symlink at one of its parents. A file that already has the result's content
+ * and mode is not a conflict. Paths that the result deletes passed the baseline check.
+ */
+async function assertNewPathsFree(
+  ctx: OpContext,
+  projectRoot: string,
+  result: string,
+  newPaths: readonly string[],
+  deletePaths: readonly string[],
+): Promise<void> {
+  const deleted = new Set(deletePaths);
+  const conflicts = new Set<string>();
+  const present: string[] = [];
+  for (const path of newPaths) {
+    const parts = path.split("/");
+    for (let depth = 1; depth <= parts.length; depth += 1) {
+      const current = parts.slice(0, depth).join("/");
+      const entry = lstatSync(join(projectRoot, current), { throwIfNoEntry: false });
+      if (entry === undefined) break;
+      const isTarget = depth === parts.length;
+      if (entry.isDirectory()) {
+        if (isTarget && directoryHoldsOther(projectRoot, current, deleted)) conflicts.add(`${current}/`);
+        continue;
+      }
+      if (isTarget) present.push(current);
+      else if (!deleted.has(current)) conflicts.add(current);
+      break;
+    }
+  }
+  if (present.length > 0) {
+    const differing = await diffWorktreeWithResult(ctx, projectRoot, result, ["--name-only", "-z"], present);
+    const parsed = parseNulDelimitedPaths(differing.stdout);
+    if (differing.status !== 0 || differing.stdoutTruncated || !parsed.complete) {
+      throw new StateError("cannot install result: cannot compare host files at new result paths");
+    }
+    for (const path of parsed.paths) conflicts.add(path);
+  }
+  if (conflicts.size === 0) return;
+  const named = [...conflicts].sort();
+  const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
+  throw new StateError(
+    `cannot install result: the install would replace host files that are not in the baseline: ${named.slice(0, 10).join(", ")}${more}. ` +
+      "Move or remove them, then install again.",
+  );
 }
 
 /**
@@ -5068,6 +5141,8 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
         );
       }
     }
+    const newPaths = rawChanges.filter((change) => change.kind === "added").map((change) => change.path);
+    await assertNewPathsFree(ctx, projectRoot, result, newPaths, deletePaths);
     const steps: HostStepResult[] = [];
     if (restorePaths.length > 0) {
       const restore = await runHostStep(

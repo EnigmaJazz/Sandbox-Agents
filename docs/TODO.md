@@ -89,6 +89,8 @@ All Tier 1 items are implemented and committed.
 
 14. **Orca reports refused: `worker-show` reply form changed** — **DONE** (2026-12-21, merge `6e0e471b`; first live master report pending); owner **A**. Verified on 2026-12-21 with Orca CLI 1.4.273: `worker-show --dispatch <id> --json` returns a concise view without `result.dispatch`, so `host_orca_report` was refused with `the dispatch liveness probe returned no dispatch object`. `buildOrcaDispatchProbeArgv` now adds `--full`. `buildOrcaCodexReviewSettleArgv` does not change: its parser reads the concise view, and two settled dispatches returned the fields that it needs. Source: workflow Tier 2 message 2211.
 
+15. **Install replaces host files that are not in the baseline** — **DONE 2026-12-22**; owner **A**. The baseline check does not report untracked paths, so `host_sandbox_result_install` replaced an untracked or ignored host file at a new result path, a whole directory at that path, or a file at one of its parents. The install now refuses before any write and names the paths. A file that already has the result content and mode is not a conflict.
+
 ## Tier 4 — advisory and tail (60 primary entries; 23 tail entries)
 
 1. **`R3-cache-hit-wrap`** — **OPEN / advisory finding from closed review; provider-designated later work**; owner **A**. Add `refusalOr(cause, rootRefused)` around the cache-hit call to `selectCanonicalSessionRoot` so an unexpected low-level failure cannot surface untyped. The provider marked this non-blocking and separate from corrections (WARNING, disposition *introduced*). Source: `odd/tasks/reviewer-relay-root-guard.md` (closed lineage `review-8b3f47c19de20a55`), `opencode/plugins/lib/reviewer-relay-core.ts:294`.

@@ -10,10 +10,12 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -801,6 +803,18 @@ describe("sandboxResultInstall — live git: worktree written, index untouched",
 describe("sandboxResultInstall — live git: result already in the worktree", () => {
   type InstallResult = { installed: boolean; alreadyInstalled: boolean };
 
+  /** Every worktree entry, without .git: type, mode and content or link target. */
+  function snapshot(root: string, prefix = ""): string[] {
+    return readdirSync(join(root, prefix)).sort().flatMap((name) => {
+      const path = join(prefix, name);
+      if (path === ".git") return [];
+      const entry = lstatSync(join(root, path));
+      if (entry.isDirectory()) return [`${path}/`, ...snapshot(root, path)];
+      const body = entry.isSymbolicLink() ? readlinkSync(join(root, path)) : readFileSync(join(root, path), "utf8");
+      return [`${path} ${entry.mode} ${body}`];
+    });
+  }
+
   /** B: mod.ts, gone.ts. C: mod.ts changed, new.ts added, gone.ts deleted. The worktree starts at B. */
   async function withRepo(
     body: (e: {
@@ -1014,6 +1028,99 @@ describe("sandboxResultInstall — live git: result already in the worktree", ()
       fileReplacesDirectory(e.repo);
       expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
       expect(e.calls.some(isRestore)).toBe(false);
+    }, extra);
+  });
+
+  const nestedAdd = {
+    result: (repo: string) => {
+      mkdirSync(join(repo, "added", "sub"), { recursive: true });
+      writeFileSync(join(repo, "added", "sub", "y.ts"), "y\n");
+    },
+  };
+
+  test.each<[string, string, (repo: string) => void]>([
+    ["an untracked file is at a new path", "new.ts", (repo) => writeFileSync(join(repo, "new.ts"), "host\n")],
+    [
+      "an ignored file is at a new path",
+      "new.ts",
+      (repo) => {
+        writeFileSync(join(repo, ".git", "info", "exclude"), "new.ts\n");
+        writeFileSync(join(repo, "new.ts"), "host\n");
+      },
+    ],
+    [
+      "the file at a new path has another mode",
+      "new.ts",
+      (repo) => {
+        writeFileSync(join(repo, "new.ts"), "fresh\n");
+        chmodSync(join(repo, "new.ts"), 0o755);
+      },
+    ],
+    ["a dangling symlink is at a new path", "new.ts", (repo) => symlinkSync("nowhere", join(repo, "new.ts"))],
+    [
+      "a directory with a host file is at a new path",
+      "new.ts/",
+      (repo) => {
+        mkdirSync(join(repo, "new.ts", "deep"), { recursive: true });
+        writeFileSync(join(repo, "new.ts", "deep", "host.txt"), "host\n");
+      },
+    ],
+    [
+      "a directory with an empty host directory is at a new path",
+      "new.ts/",
+      (repo) => mkdirSync(join(repo, "new.ts", "empty"), { recursive: true }),
+    ],
+    ["a host file is at the parent of a new path", "added", (repo) => writeFileSync(join(repo, "added"), "host\n")],
+    [
+      "a symlink is at the parent of a new path",
+      "added",
+      (repo) => {
+        mkdirSync(join(repo, "..", "outside"));
+        symlinkSync(join(repo, "..", "outside"), join(repo, "added"));
+      },
+    ],
+  ])("refuses to replace host content when %s", async (_name, named, place) => {
+    await withRepo(async (e) => {
+      place(e.repo);
+      const before = snapshot(e.repo);
+      const error = await e.install().then(() => undefined, (cause: unknown) => cause);
+      expect(error).toBeInstanceOf(StateError);
+      expect((error as Error).message).toMatch(/not in the baseline/);
+      expect((error as Error).message).toContain(`: ${named}.`);
+      expect(snapshot(e.repo)).toEqual(before);
+      expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+      expect(e.calls.some(isRestore)).toBe(false);
+      expect(e.calls.some(isRm)).toBe(false);
+      expect(existsSync(e.tmpDir) ? readdirSync(e.tmpDir) : []).toEqual([]);
+    }, nestedAdd);
+  });
+
+  test("names ten conflicts and counts the others", async () => {
+    const names = Array.from({ length: 12 }, (_, n) => `many-${String(n).padStart(2, "0")}.ts`);
+    await withRepo(async (e) => {
+      for (const name of names) writeFileSync(join(e.repo, name), "host\n");
+      await expect(e.install()).rejects.toThrow(`: ${names.slice(0, 10).join(", ")} and 2 more. `);
+    }, { result: (repo) => names.forEach((name) => writeFileSync(join(repo, name), "result\n")) });
+  });
+
+  test("installs when the file at a new path already has the result content", async () => {
+    await withRepo(async (e) => {
+      writeFileSync(join(e.repo, "new.ts"), "fresh\n");
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: false });
+      expect(readFileSync(join(e.repo, "mod.ts"), "utf8")).toBe("result\n");
+    });
+  });
+
+  test("installs a file over a directory only when the result deletes all of its files", async () => {
+    const extra = { ...nestedDelete, result: fileReplacesDirectory };
+    await withRepo(async (e) => {
+      expect(await e.install()).toMatchObject({ installed: true });
+      expect(readFileSync(join(e.repo, "dir"), "utf8")).toBe("file\n");
+    }, extra);
+    await withRepo(async (e) => {
+      writeFileSync(join(e.repo, "dir", "host.txt"), "host\n");
+      await expect(e.install()).rejects.toThrow(/not in the baseline: dir\/\./);
+      expect(readFileSync(join(e.repo, "dir", "host.txt"), "utf8")).toBe("host\n");
     }, extra);
   });
 
