@@ -13,7 +13,10 @@ Risk: high (a contract that workers consume). Codex reviews the diff before the 
 
 - Command: `orca orchestration ask --from <terminal> --resume <message id> --timeout-ms <n> --full --json`.
 - `--resume` always waits for the time limit. It refuses `--options`.
-- Orca checks that the question belongs to the dispatch of the `--from` terminal. If not: `question_not_found`.
+- Orca checks only that the question belongs to the `--from` terminal, not to its live dispatch. After terminal
+  reuse, the answer to a settled dispatch can be read. S11 closes this.
+- `orca orchestration inbox --run <run id> --limit <n> --json` lists the newest messages of the Run. A question row
+  has `id`, `type: "question"`, `from: <dispatch id>` and `payload.dispatchId` (captured live 2026-12-22).
 - Answered: status 0, the existing answered result shape. `messageId` is the question id.
 - Not answered: status 1, the existing pending shape (`timedOut: true`, `answer: null`).
 - Orca can return a result with the added keys `notice` and `told`. The strict parser refuses it. This stays
@@ -30,7 +33,7 @@ Risk: high (a contract that workers consume). Codex reviews the diff before the 
 - **S4** The argv is exactly `[binary, "orchestration", "ask", "--from", terminal, "--resume", messageId,
   "--timeout-ms", "1000", "--full", "--json"]`. The time limit is a broker constant. The spawn limit is the
   existing `ORCA_SEND_TIMEOUT_MS`.
-- **S5** The existing live-dispatch probe runs first, unchanged. If the probe refuses, no second command runs.
+- **S5** The existing live-dispatch probe runs first, with unchanged checks. If it refuses, no second command runs.
 - **S6** The result uses the existing parser and classifier. `answered` returns the bounded and redacted
   `answer`. The pending receipt returns `awaiting_reply`. All other results return `unconfirmed`.
 - **S7** If a parsed receipt carries a `messageId` that is not the requested id, the result is `unconfirmed`,
@@ -42,6 +45,15 @@ Risk: high (a contract that workers consume). Codex reviews the diff before the 
   answer, and one later `read_reply` is safe because it sends nothing. Keep the existing `ask` text verbatim.
 - **S10** `ask`, `worker_done` and `heartbeat` keep their argv, results and limits.
 
+- **S11** Before the resume, `read_reply` proves that the question belongs to the proved live dispatch. The argv is
+  exactly `[binary, "orchestration", "inbox", "--run", <run id>, "--limit", "300", "--json"]`, with the probe limits.
+  The run id comes from the probe reply and must match `^run_[0-9a-f]{12}$`. The operation refuses, and no resume
+  runs, unless exactly one row has the requested id, type `question`, and the live dispatch id in both `from` and
+  `payload.dispatchId`. A failed, timed-out, truncated or unreadable lookup also refuses.
+- **S12** After the resume, `read_reply` runs the S5 probe again. If it refuses, the operation refuses and returns no
+  answer and no `stdout`. A settled dispatch never becomes live again, so this proves that the dispatch was live
+  during the resume. This closes the time between the first probe and the resume.
+
 ## Allowed files
 
 `broker/src/orca.ts`, `broker/src/validation.ts`, `broker/src/service.ts`,
@@ -51,6 +63,6 @@ Risk: high (a contract that workers consume). Codex reviews the diff before the 
 
 ## Tests
 
-Write the tests first and record the failed run. Cover S2 to S8 and S10, with a trailing line feed in `messageId`.
+Write the tests first and record the failed run. Cover S2 to S8, S10 to S12, with a trailing line feed in `messageId`.
 Run `orca-report`, `sandbox-tool-contract`, `sandbox-tools-surface`, `broker-client`, `tool-admission` and the type
 check. Do not run the full suite.

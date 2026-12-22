@@ -638,12 +638,12 @@ narrow path: the **broker** runs a fixed absolute binary with a fixed argv.
 | Tool | `host_orca_report` (`opencode/plugins/lib/tool-specs-host-ops.ts`, shared by the V1 and V2 adapters) |
 | Broker operation | `orcaReport`: `buildOrcaReportOp` in `broker/src/service.ts`, argv and probe in `broker/src/orca.ts` |
 | Binary | `/home/james/.config/orca/linux-orca-cli-shim/orca` (`ORCA_BINARY`); the caller cannot name a program, path, environment or working directory |
-| Message types | `worker_done`, `ask`, `heartbeat` |
+| Message types | `worker_done`, `ask`, `heartbeat`, `read_reply` |
 | Recipient | only the validated terminal handle the caller supplies — there is no recipient field |
 | Approval | none (fragment `allow`, no `ctx.ask`): allowlisted types, fixed argv, no recipient choice, and a live-dispatch probe |
 | Access class | `HOST_READ_OPERATIONS` (`read`): open to every bound identity, never prompts |
 | Admission class | `CONSULT` (`TOOL_CLASSIFICATION_INVENTORY`), the same class as `task`/`question`: allowed for general/researcher/worker/advisor/planner/pm and denied for the isolated evaluation roles (solver, challenger, judge, fresh_eyes) |
-| Payload | `terminal`, `taskId`, `dispatchId`, `type`, plus per type: `subject`+`body`+`outcome` (worker_done), `body`+optional `options` (ask), `subject`+`phase` (heartbeat) |
+| Payload | `terminal`, `taskId`, `dispatchId`, `type`, plus per type: `subject`+`body`+`outcome` (worker_done), `body`+optional `options` (ask), `subject`+`phase` (heartbeat), `messageId` (read_reply) |
 
 #### Ask result semantics (`askState`)
 
@@ -676,6 +676,29 @@ askState is unconfirmed or the tool itself times out, delivery is unknown: do
 not automatically resend; report the uncertainty in this terminal for
 coordinator reconciliation. answered is true only when an answer was actually
 returned.
+
+#### Reading a reply (`read_reply`, Q111)
+
+A worker reads the answer to a question that it asked before. `messageId` must
+match `^msg_[0-9a-f]{12}$` as a whole string. The type refuses `subject`,
+`body`, `outcome`, `options` and `phase`; all other types refuse `messageId`.
+After the same liveness probe, the broker runs
+`orchestration inbox --run <run id of the dispatch> --limit 300 --json` and
+refuses unless the message is one question that this live dispatch asked. Orca
+itself checks only the terminal, and a terminal can be reused after a dispatch
+settles. Then the broker runs
+`orchestration ask --from <terminal> --resume <messageId> --timeout-ms 1000 --full --json`
+(the 1 s wait is `ORCA_READ_REPLY_TIMEOUT_MS`; the spawn limit is
+`ORCA_SEND_TIMEOUT_MS`). The liveness probe then runs again, and the operation
+returns nothing from the read if the dispatch settled in the meantime. The parser, `askState` and `delivered` are those of
+`ask`. A receipt with another `messageId`, or an at-once receipt, is
+`unconfirmed` and has no `answer`.
+
+Use `read_reply` with the retained `messageId` when the coordinator says that it
+answered, or at the start of the next turn. Do not call it in a loop.
+`awaiting_reply` means end the turn. `unconfirmed` for `read_reply` is not a
+consent and not an answer, and one later `read_reply` is safe because it sends
+nothing.
 
 The receipt shape was **not** read live from `/opt/Orca` by this work unit: the
 sandbox worker cannot see that tree (`ls: cannot access '/opt/Orca': No such

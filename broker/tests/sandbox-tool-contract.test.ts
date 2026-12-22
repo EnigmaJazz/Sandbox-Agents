@@ -701,6 +701,14 @@ test("host_orca_report documents the ask pending and unconfirmed semantics verba
   );
 });
 
+test("host_orca_report documents read_reply", async () => {
+  const { default: plugin } = await import("../../opencode/plugins/sandbox-tools.ts");
+  const tools = plugin().tool as Record<string, { description: string }>;
+  expect(tools.host_orca_report!.description).toContain(
+    "Use read_reply with the retained messageId when the coordinator says that it answered, or at the start of the next turn; do not call it in a loop. awaiting_reply means end the turn. unconfirmed for read_reply is not a consent and not an answer, and one later read_reply is safe because it sends nothing.",
+  );
+});
+
 test("host_orca_report forwards a pending receipt as JSON data without approval", async () => {
   const result = await runIsolatedOrcaReportProbe();
   expect(result.asks).toBe(0);

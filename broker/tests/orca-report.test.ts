@@ -13,6 +13,7 @@ import {
   buildOrcaReportArgv,
   OrcaAskResultRefusal,
   ORCA_ASK_TIMEOUT_MS,
+  ORCA_SEND_TIMEOUT_MS,
   parseOrcaAskResult,
   parseOrcaDispatchProbe,
 } from "../src/orca.ts";
@@ -1223,5 +1224,210 @@ describe("Q171: ask receipt classification", () => {
       }),
     ).not.toContain("--json");
     expect(buildOrcaReportArgv(BINARY, ask)).toContain("--json");
+  });
+
+  describe("Q111: read_reply reads the answer to an earlier question", () => {
+    const read = { terminal: TERMINAL, taskId: TASK, dispatchId: DISPATCH, type: "read_reply", messageId: MESSAGE_ID } as const;
+    const OTHER_MESSAGE_ID = "msg_ffffffffffff";
+    const RUN = "run_0123456789ab";
+    const OTHER_DISPATCH = "ctx_ffffffffffff";
+
+    /** One concise `orchestration inbox --json` row (captured live 2026-12-22). */
+    function questionRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        id: MESSAGE_ID, type: "question", from: DISPATCH, to: `run:${RUN}`, handled: true, body: "Which?",
+        payload: { taskId: TASK, dispatchId: DISPATCH }, ...overrides,
+      };
+    }
+
+    function inboxReply(...messages: unknown[]): string {
+      return JSON.stringify({ ok: true, result: { messages } });
+    }
+
+    async function readReply(response: Partial<SpawnResult>) {
+      const { spawn, calls } = scriptedSpawn([
+        { stdout: liveProbe({ runId: RUN }) }, { stdout: inboxReply(questionRow()) }, response,
+        { stdout: liveProbe({ runId: RUN }) },
+      ]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      return { result: (await op(request({ ...read }))) as Record<string, unknown>, calls };
+    }
+
+    /** The question lookup must refuse, and no resume may run. */
+    async function expectLookupRefused(response: Partial<SpawnResult>, reason: RegExp) {
+      const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe({ runId: RUN }) }, response]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      await expect(op(request({ ...read }))).rejects.toThrow(reason);
+      expect(calls.length).toBe(2);
+    }
+
+    function expectUnconfirmed(result: Record<string, unknown>, reason: RegExp) {
+      expect(result).toMatchObject({ askState: "unconfirmed", delivered: false, answered: false });
+      expect(String(result.refusalReason)).toMatch(reason);
+      expect(result).not.toHaveProperty("answer");
+    }
+
+    test("the argv is exact and the spawn limit is the send limit", async () => {
+      const argv = [
+        BINARY, "orchestration", "ask", "--from", TERMINAL, "--resume", MESSAGE_ID,
+        "--timeout-ms", "1000", "--full", "--json",
+      ];
+      expect(buildOrcaReportArgv(BINARY, { ...read })).toEqual(argv);
+      const { calls } = await readReply({ stdout: answeredReceipt("staging") });
+      expect(calls.length).toBe(4);
+      expect(calls[3]).toEqual(calls[0]!);
+      expect(calls[1]!.argv).toEqual([
+        BINARY, "orchestration", "inbox", "--run", RUN, "--limit", "300", "--json",
+      ]);
+      expect(calls[2]!.argv).toEqual(argv);
+      expect(calls[2]!.opts).toMatchObject({ timeoutMs: ORCA_SEND_TIMEOUT_MS });
+    });
+
+    test("a question of a settled dispatch on the same terminal is refused before the resume", async () => {
+      const settled = { from: OTHER_DISPATCH, payload: { taskId: TASK, dispatchId: OTHER_DISPATCH } };
+      await expectLookupRefused({ stdout: inboxReply(questionRow(settled)) }, /not a question of dispatch/);
+      for (const part of [{ from: OTHER_DISPATCH }, { payload: settled.payload }, { payload: null }, { type: "status" }]) {
+        await expectLookupRefused({ stdout: inboxReply(questionRow(part)) }, /not a question of dispatch/);
+      }
+    });
+
+    test("a dispatch that settles or loses its terminal during the read gives no answer", async () => {
+      const after: Array<[Partial<SpawnResult>, RegExp]> = [
+        [{ stdout: liveProbe({ runId: RUN, status: "completed" }) }, /is not live/],
+        [{ stdout: liveProbe({ runId: RUN, completedAt: "2026-12-22T21:35:38.692Z" }) }, /is not live/],
+        [{ stdout: liveProbe({ runId: RUN, assigneeHandle: OTHER_TERMINAL }) }, /reported assignee/],
+        [{ timedOut: true }, /probe timed out/],
+        [{ status: 1 }, /probe failed/],
+      ];
+      for (const [probe, reason] of after) {
+        const { spawn, calls } = scriptedSpawn([
+          { stdout: liveProbe({ runId: RUN }) }, { stdout: inboxReply(questionRow()) },
+          { stdout: answeredReceipt("staging") }, probe,
+        ]);
+        const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+        await expect(op(request({ ...read }))).rejects.toThrow(reason);
+        expect(calls.length).toBe(4);
+      }
+    });
+
+    test("an absent or repeated question and an unproven lookup are refused before the resume", async () => {
+      await expectLookupRefused({ stdout: inboxReply() }, /found 0 messages/);
+      await expectLookupRefused({ stdout: inboxReply(questionRow({ id: OTHER_MESSAGE_ID })) }, /found 0 messages/);
+      await expectLookupRefused({ stdout: inboxReply(questionRow(), questionRow()) }, /found 2 messages/);
+      await expectLookupRefused({ timedOut: true, stdout: inboxReply(questionRow()) }, /lookup timed out/);
+      await expectLookupRefused({ status: 1, stdout: inboxReply(questionRow()) }, /lookup failed/);
+      await expectLookupRefused({ outputTruncated: true, stdout: inboxReply(questionRow()) }, /capture cap/);
+      for (const stdout of ["", "[]", '{"ok":false}', '{"ok":true,"result":{}}']) {
+        await expectLookupRefused({ stdout }, /did not return a message list/);
+      }
+    });
+
+    test("a probe without a valid run id runs no second command", async () => {
+      for (const runId of [undefined, "--all", `${RUN}\n`, 7]) {
+        const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe({ runId }) }]);
+        const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+        await expect(op(request({ ...read }))).rejects.toThrow(/no valid run id/);
+        expect(calls.length).toBe(1);
+      }
+    });
+
+    test("an invalid messageId runs no question lookup", async () => {
+      const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe({ runId: RUN }) }]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      await expect(op(request({ ...read, messageId: "--options" }))).rejects.toThrow(/invalid Orca message id/);
+      expect(calls.length).toBe(1);
+    });
+
+    test("messageId is required and must match for the whole string", () => {
+      for (const messageId of [
+        undefined, "", `${MESSAGE_ID}\n`, `\n${MESSAGE_ID}`, "msg_0123456789AB", "msg_0123456789a",
+        "msg_0123456789abc", "--options", 42,
+      ]) {
+        expect(() => buildOrcaReportArgv(BINARY, { ...read, messageId }), String(messageId)).toThrow(
+          /invalid Orca message id/,
+        );
+      }
+    });
+
+    test("read_reply refuses every send field", () => {
+      const fields = { subject: "s", body: "b", outcome: "succeeded", options: ["a"], phase: "waiting" };
+      for (const [field, value] of Object.entries(fields)) {
+        expect(() => buildOrcaReportArgv(BINARY, { ...read, [field]: value })).toThrow(
+          new RegExp(`type 'read_reply' does not accept '${field}'`),
+        );
+      }
+    });
+
+    test("every other type refuses messageId", () => {
+      const others = [
+        workerDone,
+        { ...ask, type: "ask" },
+        { terminal: TERMINAL, taskId: TASK, dispatchId: DISPATCH, type: "heartbeat", subject: "alive", phase: "waiting" },
+      ] as const;
+      for (const input of others) {
+        expect(() => buildOrcaReportArgv(BINARY, { ...input, messageId: MESSAGE_ID })).toThrow(
+          new RegExp(`type '${input.type}' does not accept 'messageId'`),
+        );
+      }
+    });
+
+    test("a refused probe runs no second command", async () => {
+      const { spawn, calls } = scriptedSpawn([{ stdout: liveProbe({ assigneeHandle: OTHER_TERMINAL }) }]);
+      const op = buildOrcaReportOp(makeCtx(spawn), { binary: BINARY });
+      await expect(op(request({ ...read }))).rejects.toThrow(/reported assignee/);
+      expect(calls.length).toBe(1);
+    });
+
+    test("an answered receipt returns the answer, an empty one included", async () => {
+      for (const answer of ["staging", ""]) {
+        const { result } = await readReply({ status: 0, stdout: answeredReceipt(answer) });
+        expect(result).toMatchObject({
+          type: "read_reply", askState: "answered", delivered: true, answered: true,
+          messageId: MESSAGE_ID, answer,
+        });
+      }
+    });
+
+    test("the answer is redacted and bounded", async () => {
+      const secret = "hunter2hunter2";
+      const { result } = await readReply({ stdout: answeredReceipt(`password=${secret} ${"x ".repeat(12_000)}`) });
+      expect(String(result.answer)).toContain("REDACTED");
+      expect(String(result.answer)).not.toContain(secret);
+      expect(Buffer.byteLength(String(result.answer))).toBeLessThan(17 * 1024);
+    });
+
+    test("the pending receipt is awaiting_reply", async () => {
+      const { result } = await readReply({ status: 1, stdout: pendingReceipt() });
+      expect(result).toMatchObject({
+        askState: "awaiting_reply", delivered: true, answered: false, messageId: MESSAGE_ID,
+      });
+      expect(result).not.toHaveProperty("answer");
+    });
+
+    test("a receipt for another message id is unconfirmed and has no answer", async () => {
+      for (const response of [
+        { status: 0, stdout: answeredReceipt("yes", { messageId: OTHER_MESSAGE_ID }) },
+        { status: 1, stdout: pendingReceipt({ messageId: OTHER_MESSAGE_ID }) },
+      ]) {
+        const { result } = await readReply(response);
+        expectUnconfirmed(result, /messageId is not the requested id/);
+        expect(result).not.toHaveProperty("messageId");
+      }
+    });
+
+    test("an at-once receipt is unconfirmed", async () => {
+      const { result } = await readReply({ status: 0, stdout: askEnvelope(atOnceResult()) });
+      expectUnconfirmed(result, /at-once/);
+    });
+
+    test("notice/told keys, a timeout and empty stdout stay unconfirmed", async () => {
+      const told = await readReply({ stdout: answeredReceipt("yes", { notice: "n", told: true }) });
+      expectUnconfirmed(told.result, /unexpected result key/);
+      expect(String(told.result.stdout)).toContain("yes");
+      const killed = await readReply({ timedOut: true, stdout: answeredReceipt("yes") });
+      expectUnconfirmed(killed.result, /timed out/);
+      const empty = await readReply({ status: 1, stdout: "" });
+      expectUnconfirmed(empty.result, /non-JSON/);
+    });
   });
 });

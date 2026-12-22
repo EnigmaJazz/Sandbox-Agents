@@ -931,7 +931,7 @@ export const ORCA_TASK_ID_RE = /^task_[0-9a-f]{12}$/;
 /** `ctx_` plus 12 lowercase hex characters. */
 export const ORCA_DISPATCH_ID_RE = /^ctx_[0-9a-f]{12}$/;
 /** The only report types a sandboxed worker may send (S2). */
-export const ORCA_REPORT_TYPES = ["worker_done", "ask", "heartbeat"] as const;
+export const ORCA_REPORT_TYPES = ["worker_done", "ask", "heartbeat", "read_reply"] as const;
 export type OrcaReportType = (typeof ORCA_REPORT_TYPES)[number];
 /** The only outcomes a worker_done may claim (S3). */
 export const ORCA_OUTCOMES = ["succeeded", "failed", "blocked"] as const;
@@ -958,6 +958,15 @@ export function assertOrcaTaskId(value: unknown): asserts value is string {
 export function assertOrcaDispatchId(value: unknown): asserts value is string {
   if (typeof value !== "string" || !ORCA_DISPATCH_ID_RE.test(value)) {
     throw new ValidationError(`invalid Orca dispatch id: must match ${String(ORCA_DISPATCH_ID_RE)}`);
+  }
+}
+
+/** Q111: the id of an earlier question; no flag or line break can match. */
+const ORCA_MESSAGE_ID_RE = /^msg_[0-9a-f]{12}$/;
+
+export function assertOrcaMessageId(value: unknown): asserts value is string {
+  if (typeof value !== "string" || !ORCA_MESSAGE_ID_RE.test(value)) {
+    throw new ValidationError(`invalid Orca message id: must match ${String(ORCA_MESSAGE_ID_RE)}`);
   }
 }
 
@@ -1404,7 +1413,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
 
   // Orca report bridge: fixed binary/argv; a field the message type cannot carry
   // is refused by broker/src/orca.ts, never dropped.
-  orcaReport: ["terminal", "taskId", "dispatchId", "type", "subject", "body", "outcome", "options", "phase"],
+  orcaReport: ["terminal", "taskId", "dispatchId", "type", "subject", "body", "outcome", "options", "phase", "messageId"],
   // Q195 S3: only the four model fields plus the host-resolved projectDir. No
   // agent, model, effort, argv, shell text, prompt text or test output is accepted.
   codexReview: ["projectDir", "baseCommit", "headCommit", "specPath", "runId"],
