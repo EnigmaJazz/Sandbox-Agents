@@ -451,13 +451,8 @@ describe("failed release retains ownership on every path", () => {
   test("keepResult retains the worker when remove fails", async () => {
     const h = makeHarness({ initial: [workerRecord("k1")], removeThrows: true });
 
-    // Pre-existing gap outside this unit's surfaces: `keepResult` is absent
-    // from ALLOWED_PAYLOAD_KEYS (broker/src/validation.ts), so a real
-    // `keepResult` envelope is rejected before the handler body. Label the
-    // envelope `applyResult` (also confirm-gated) purely to admit the payload
-    // so the keep branch's release logic is exercised. Reported separately.
     const result = (await buildKeepResultOp(h.ctx)(
-      request("applyResult", "k1", { confirm: "KEEP" }),
+      request("keepResult", "k1", { confirm: "KEEP" }),
     )) as { retained?: boolean };
 
     expect(result.retained).toBe(true);
@@ -475,7 +470,7 @@ describe("failed release retains ownership on every path", () => {
     });
 
     const result = (await buildKeepResultOp(h.ctx)(
-      request("applyResult", "p1", { confirm: "KEEP" }),
+      request("keepResult", "p1", { confirm: "KEEP" }),
     )) as { retained?: boolean };
 
     expect(result.retained).toBe(true);
@@ -829,7 +824,7 @@ describe("failed cleanup keeps identity and accounting (T11/C3)", () => {
       removeThrows: true,
     });
     const kept = (await buildKeepResultOp(keepH.ctx)(
-      request("applyResult", "k2", { confirm: "KEEP" }),
+      request("keepResult", "k2", { confirm: "KEEP" }),
     )) as { retained?: boolean };
     expect(kept.retained).toBe(true);
     expect(keepH.records["k2"]!.state).toBe("RETAINED");

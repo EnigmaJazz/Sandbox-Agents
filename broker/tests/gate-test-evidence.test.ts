@@ -702,7 +702,7 @@ describe("one finish per session at a time (B1)", () => {
     const held = withFinishGuard(h.ctx, "s1", () => new Promise<void>((r) => (release = r)));
     expect(isFinishing(h.ctx, "s1")).toBe(true);
     await expect(buildPrepareResultOp(h.ctx)(h.req("prepareResult", "s1", {}))).rejects.toThrow(/already in flight/);
-    await expect(buildKeepResultOp(h.ctx)(h.req("applyResult", "s1", { confirm: "KEEP" }))).rejects.toThrow(/already in flight/);
+    await expect(buildKeepResultOp(h.ctx)(h.req("keepResult", "s1", { confirm: "KEEP" }))).rejects.toThrow(/already in flight/);
     expect(runnerExecs(h.execs)).toHaveLength(before);
     release();
     await held;

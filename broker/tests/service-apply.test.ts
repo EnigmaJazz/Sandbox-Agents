@@ -702,13 +702,10 @@ describe("prepareResult releases the host-side result's worker", () => {
       expect(released.workerState).toBe("DESTROYED");
 
       // Positive control: the retained result is still usable after release.
-      // `keepResult` is absent from ALLOWED_PAYLOAD_KEYS (pre-existing gap), so
-      // label the confirm-gated envelope `applyResult` to admit the payload and
-      // exercise the keep branch, as worker-release-outcome.test.ts does.
       const kept = (await buildKeepResultOp(h.ctx)({
         version: 1,
         id: "keep-after-prepare",
-        operation: "applyResult",
+        operation: "keepResult",
         sessionID: h.sessionID,
         payload: { confirm: "KEEP" },
       } as BrokerRequestEnvelope)) as { retained?: boolean; resultRef?: string };
