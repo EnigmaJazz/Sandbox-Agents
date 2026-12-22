@@ -8,9 +8,11 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -424,7 +426,7 @@ describe("sandboxResultInstall — commit binding (preview == installed)", () =>
     const { calls, spawn } = spawnStub([
       { match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) },
       { match: isNameOnly, result: ok({ stdout: "a.ts\0" }) },
-      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\\ta.ts\\n" }) },
+      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\ta.ts\n" }) },
       { match: isWorkingTreeDiff, result: ok() },
     ]);
     const ctx = makeCtx(spawn, {
@@ -445,7 +447,7 @@ describe("sandboxResultInstall — commit binding (preview == installed)", () =>
     const { calls, spawn } = spawnStub([
       { match: isRevParse, result: ok({ stdout: `${COMMIT_7}\n` }) },
       { match: isNameOnly, result: ok({ stdout: "a.ts\0" }) },
-      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\\ta.ts\\n" }) },
+      { match: isRaw, result: ok({ stdout: ":100644 100644 1111111 2222222 M\ta.ts\n" }) },
       { match: isWorkingTreeDiff, result: { status: 1, stdout: "", stderr: "" } },
     ]);
     const ctx = makeCtx(spawn, {
@@ -793,5 +795,243 @@ describe("sandboxResultInstall — live git: worktree written, index untouched",
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("sandboxResultInstall — live git: result already in the worktree", () => {
+  type InstallResult = { installed: boolean; alreadyInstalled: boolean };
+
+  /** B: mod.ts, gone.ts. C: mod.ts changed, new.ts added, gone.ts deleted. The worktree starts at B. */
+  async function withRepo(
+    body: (e: {
+      repo: string;
+      calls: string[][];
+      records: Record<string, SessionRecord>;
+      tmpDir: string;
+      applyByHand: () => void;
+      install: () => Promise<InstallResult>;
+    }) => Promise<void>,
+    extra: { baseline?: (repo: string) => void; result?: (repo: string) => void } = {},
+  ): Promise<void> {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "install-already-")));
+    const repo = join(root, "repo");
+    const stateDir = join(root, "state");
+    mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const res = liveGit(repo, args);
+      if (res.status !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+    try {
+      git("init", "-q", "-b", "main");
+      git("config", "user.name", "T2 Live Test");
+      git("config", "user.email", "t2-live@example.invalid");
+      git("config", "commit.gpgsign", "false");
+      writeFileSync(join(repo, "mod.ts"), "baseline\n");
+      writeFileSync(join(repo, "gone.ts"), "delete me\n");
+      extra.baseline?.(repo);
+      git("add", "-A");
+      git("commit", "-q", "-m", "baseline");
+      git("update-ref", BASELINE_7, "HEAD");
+      git("checkout", "-q", "-b", "result");
+      writeFileSync(join(repo, "mod.ts"), "result\n");
+      writeFileSync(join(repo, "new.ts"), "fresh\n");
+      rmSync(join(repo, "gone.ts"));
+      extra.result?.(repo);
+      git("add", "-A");
+      git("commit", "-q", "-m", "result");
+      git("update-ref", RESULT_7, "HEAD");
+      const resultCommit = git("rev-parse", "HEAD");
+      git("checkout", "-q", "main");
+
+      const calls: string[][] = [];
+      const records: Record<string, SessionRecord> = record7();
+      const ctx = makeLiveCtx(repo, liveSpawn(repo, calls), records);
+      ctx.config.stateDir = stateDir;
+      await body({
+        repo,
+        calls,
+        records,
+        tmpDir: join(stateDir, "tmp"),
+        applyByHand: () => {
+          writeFileSync(join(repo, "mod.ts"), "result\n");
+          writeFileSync(join(repo, "new.ts"), "fresh\n");
+          rmSync(join(repo, "gone.ts"));
+        },
+        install: async () =>
+          (await buildSandboxResultInstallOp(ctx)(
+            installRequest({ projectDir: repo, expectedResultCommit: resultCommit }),
+          )) as InstallResult,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("reports alreadyInstalled and records the marker when the worktree already holds the result", async () => {
+    await withRepo(async (e) => {
+      e.applyByHand();
+      const before = liveGit(e.repo, ["status", "--porcelain"]).stdout;
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+      expect(e.records["worker-7"]?.installedCommit).toBe(
+        liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim(),
+      );
+      expect(e.calls.some(isRestore)).toBe(false);
+      expect(e.calls.some(isRm)).toBe(false);
+      expectNoIndexStaging(e.calls);
+      expect(liveGit(e.repo, ["status", "--porcelain"]).stdout).toBe(before);
+      expect(readdirSync(e.tmpDir)).toEqual([]);
+    });
+  });
+
+  test("a repeated install of a result with a new file is alreadyInstalled, not a stale marker", async () => {
+    await withRepo(async (e) => {
+      expect(await e.install()).toMatchObject({ alreadyInstalled: false });
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+    });
+  });
+
+  test.each<[string, (repo: string) => void, RegExp?]>([
+    ["a changed file has other content", (repo: string) => writeFileSync(join(repo, "mod.ts"), "external\n")],
+    ["a new file has other content", (repo: string) => writeFileSync(join(repo, "new.ts"), "external\n")],
+    ["a new file is absent", (repo: string) => rmSync(join(repo, "new.ts"))],
+    ["a new file has another mode", (repo: string) => chmodSync(join(repo, "new.ts"), 0o755)],
+    ["a deleted file is present", (repo: string) => writeFileSync(join(repo, "gone.ts"), "delete me\n")],
+    [
+      "a directory is at the deleted path",
+      (repo: string) => {
+        mkdirSync(join(repo, "gone.ts"));
+        writeFileSync(join(repo, "gone.ts", "unapproved.ts"), "external\n");
+      },
+      /result-delete-not-regular-file/,
+    ],
+    [
+      "a deleted file is present but untracked",
+      (repo: string) => {
+        writeFileSync(join(repo, "gone.ts"), "external\n");
+        liveGit(repo, ["rm", "-q", "--cached", "--", "gone.ts"]);
+      },
+    ],
+  ])("still refuses divergence when %s", async (_name, disturb, refusal = /working tree diverged from baseline/) => {
+    await withRepo(async (e) => {
+      e.applyByHand();
+      disturb(e.repo);
+      await expect(e.install()).rejects.toThrow(refusal);
+      expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+      expect(e.calls.some(isRestore)).toBe(false);
+      expect(e.calls.some(isRm)).toBe(false);
+      expect(existsSync(e.tmpDir) ? readdirSync(e.tmpDir) : []).toEqual([]);
+    });
+  });
+
+  const nestedDelete = {
+    baseline: (repo: string) => {
+      mkdirSync(join(repo, "dir", "sub"), { recursive: true });
+      writeFileSync(join(repo, "dir", "sub", "x.ts"), "x\n");
+    },
+    result: (repo: string) => rmSync(join(repo, "dir"), { recursive: true }),
+  };
+
+  test("reports alreadyInstalled when the deleted file's empty directory is also gone", async () => {
+    await withRepo(async (e) => {
+      e.applyByHand();
+      rmSync(join(e.repo, "dir"), { recursive: true });
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+      expect(e.calls.some(isRestore)).toBe(false);
+      expect(e.calls.some(isRm)).toBe(false);
+    }, nestedDelete);
+  });
+
+  test("keeps the parent refusal when the directory is gone but the result is not applied", async () => {
+    await withRepo(async (e) => {
+      rmSync(join(e.repo, "dir"), { recursive: true });
+      await expect(e.install()).rejects.toThrow(/result-delete-parent-unavailable/);
+      expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+    }, nestedDelete);
+  });
+
+  test.each([
+    ["a file replaced a directory that the result keeps", true, true],
+    ["a file replaced a directory that the result does not have", false, true],
+    ["a directory that the result keeps is gone", true, false],
+  ])("keeps the parent refusal when %s", async (_name, sibling, replace) => {
+    await withRepo(
+      async (e) => {
+        e.applyByHand();
+        rmSync(join(e.repo, "dir"), { recursive: true });
+        if (replace) writeFileSync(join(e.repo, "dir"), "external\n");
+        await expect(e.install()).rejects.toThrow(/result-delete-(parent|target)-unavailable/);
+        expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+      },
+      {
+        baseline: (repo) => {
+          nestedDelete.baseline(repo);
+          if (sibling) writeFileSync(join(repo, "dir", "keep.ts"), "keep\n");
+        },
+        result: (repo) => rmSync(join(repo, "dir", "sub"), { recursive: true }),
+      },
+    );
+  });
+
+  test("keeps the containment refusal when a symlink replaced the deleted file's directory", async () => {
+    await withRepo(async (e) => {
+      e.applyByHand();
+      rmSync(join(e.repo, "dir"), { recursive: true });
+      const outside = join(e.repo, "..", "outside", "sub");
+      mkdirSync(outside, { recursive: true });
+      symlinkSync(join(outside, ".."), join(e.repo, "dir"));
+      await expect(e.install()).rejects.toThrow(/result-delete-parent-escape/);
+      expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+    }, nestedDelete);
+  });
+
+  test("a mode difference is divergence when the repository sets core.fileMode=false", async () => {
+    await withRepo(async (e) => {
+      liveGit(e.repo, ["config", "core.fileMode", "false"]);
+      e.applyByHand();
+      chmodSync(join(e.repo, "new.ts"), 0o755);
+      await expect(e.install()).rejects.toThrow(/working tree diverged from baseline/);
+      chmodSync(join(e.repo, "new.ts"), 0o644);
+      expect(await e.install()).toMatchObject({ alreadyInstalled: true });
+      chmodSync(join(e.repo, "new.ts"), 0o755);
+      await expect(e.install()).rejects.toThrow(/installed marker is stale/);
+    });
+  });
+
+  const fileReplacesDirectory = (repo: string) => {
+    rmSync(join(repo, "dir"), { recursive: true });
+    writeFileSync(join(repo, "dir"), "file\n");
+  };
+
+  test("reports alreadyInstalled when a file replaced a deleted path's directory", async () => {
+    const extra = { ...nestedDelete, result: fileReplacesDirectory };
+    await withRepo(async (e) => {
+      expect(await e.install()).toMatchObject({ alreadyInstalled: false });
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+    }, extra);
+    await withRepo(async (e) => {
+      e.applyByHand();
+      fileReplacesDirectory(e.repo);
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+      expect(e.calls.some(isRestore)).toBe(false);
+    }, extra);
+  });
+
+  test("an installed marker is stale when a directory is at a deleted path", async () => {
+    await withRepo(async (e) => {
+      await e.install();
+      mkdirSync(join(e.repo, "gone.ts"));
+      writeFileSync(join(e.repo, "gone.ts", "unapproved.ts"), "external\n");
+      await expect(e.install()).rejects.toThrow(/installed marker is stale/);
+    });
+  });
+
+  test("an installed marker is stale when a deleted file is back in the worktree", async () => {
+    await withRepo(async (e) => {
+      await e.install();
+      writeFileSync(join(e.repo, "gone.ts"), "external\n");
+      liveGit(e.repo, ["rm", "-q", "--cached", "--", "gone.ts"]);
+      await expect(e.install()).rejects.toThrow(/installed marker is stale/);
+    });
   });
 });
