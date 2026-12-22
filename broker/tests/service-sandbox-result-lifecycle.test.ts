@@ -388,7 +388,7 @@ describe("q152 T2 — real lifecycle keeps the exported pair", () => {
     // Edit in the worker, then export through keepResult.
     writeFileSync(join(h.workerDir(workerName), "legacy-b.txt"), "legacy b\n");
     await buildKeepResultOp(h.ctx)(
-      h.request("applyResult", WORKER_SESSION, { confirm: "KEEP" }),
+      h.request("keepResult", WORKER_SESSION, { confirm: "KEEP" }),
     );
 
     const kept = h.store.get(WORKER_SESSION)!;
@@ -419,7 +419,7 @@ describe("q152 T2 — real lifecycle keeps the exported pair", () => {
     writeFileSync(join(r.workerDir(refusalWorker), "refused.txt"), "refused\n");
 
     const failure = await buildKeepResultOp(r.ctx)(
-      r.request("applyResult", WORKER_SESSION, { confirm: "KEEP" }),
+      r.request("keepResult", WORKER_SESSION, { confirm: "KEEP" }),
     ).then(
       () => undefined,
       (err: unknown) => err,
@@ -515,10 +515,8 @@ describe("q152 T2 — real lifecycle keeps the exported pair", () => {
     ).snapshotIdentity.commit;
     writeFileSync(join(h.workerDir(workerName), "kept.txt"), "kept line\n");
 
-    // keepResult has no payload allowlist entry; the confirm-gated envelope is
-    // labelled applyResult, as other suites do.
     await buildKeepResultOp(h.ctx)(
-      h.request("applyResult", WORKER_SESSION, { confirm: "KEEP" }),
+      h.request("keepResult", WORKER_SESSION, { confirm: "KEEP" }),
     );
 
     const record = h.store.get(WORKER_SESSION)!;

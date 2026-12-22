@@ -74,6 +74,7 @@ import {
   resolveProjectRelativePath,
   validateEnvelope,
 } from "../src/validation.ts";
+import { OPERATIONS } from "../src/types.ts";
 import { defaultConfig } from "../src/config.ts";
 import { MsbAdapter, assertWorkerEnv, setSpawnImpl } from "../src/msb.ts";
 import { checkAdmission, computeBudget } from "../src/policy.ts";
@@ -323,6 +324,21 @@ describe("§28 attack table — payload policy fields (§7)", () => {
   test("rejects apply/discard without explicit confirmation", () => {
     expect(() => assertPayloadKeys("applyResult", {})).not.toThrow();
     expect(() => assertPayloadKeys("discardResult", {})).not.toThrow();
+  });
+
+  test("every declared operation has a payload allowlist entry", () => {
+    // `keepResult` had none, so `sandboxctl keep` was always refused before its handler.
+    const missing = OPERATIONS.filter((operation) => {
+      try {
+        assertPayloadKeys(operation, {});
+        return false;
+      } catch (err) {
+        return String(err).includes("unknown operation");
+      }
+    });
+    expect(missing).toEqual([]);
+    expect(() => assertPayloadKeys("keepResult", { confirm: "KEEP" })).not.toThrow();
+    expect(() => assertPayloadKeys("keepResult", { confirm: "KEEP", ref: "x" })).toThrow(ValidationError);
   });
 });
 

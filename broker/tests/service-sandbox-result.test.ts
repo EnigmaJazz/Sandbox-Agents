@@ -743,15 +743,13 @@ describe("protected-path result readback after a refused apply", () => {
 
   test("NC4: keep never returns a retained ref without re-exporting (fails closed without a worker)", async () => {
     const stub = spawnStub([]);
-    // `keepResult` has no payload allowlist entry (pre-existing gap): the
-    // confirm-gated envelope is labelled applyResult, as other suites do.
     const state = statefulCtx(
       readableRecord("worker-7", { state: "SANDBOX_ACTIVE", agent: ORCHESTRATOR }),
       stub.spawn,
     );
 
     await expect(
-      buildKeepResultOp(state.ctx)(envelope("applyResult", "worker-7", { confirm: "KEEP" })),
+      buildKeepResultOp(state.ctx)(envelope("keepResult", "worker-7", { confirm: "KEEP" })),
     ).rejects.toThrow("session worker-7 has no worker recorded — fail closed");
     expect(state.record().state).toBe("SANDBOX_ACTIVE");
     expect(stub.calls).toHaveLength(0);
