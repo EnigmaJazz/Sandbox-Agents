@@ -476,6 +476,14 @@ const GIT_COMMIT_IDENTITY: readonly string[] = [
 ];
 
 /**
+ * One path as a git pathspec that matches only itself. Without this, a result file
+ * named `a[1].ts` or `*.ts` would also select other files. Plain paths stay as they are.
+ */
+export function literalPathspec(path: string): string {
+  return /[*?[\\]|^:/.test(path) ? `:(literal)${path}` : path;
+}
+
+/**
  * The ONLY permitted commit argv: stage exactly the B→C paths, then commit
  * exactly those paths. Never `git add -A`, never `-a`, and never a bare
  * `git commit` that could sweep unrelated staged work.
@@ -483,7 +491,7 @@ const GIT_COMMIT_IDENTITY: readonly string[] = [
 export function buildGitCommitArgv(input: GitCommitArgvInput): string[][] {
   assertGitCommitMessage(input.message);
   assertGitPathList(input.paths);
-  const paths = [...input.paths];
+  const paths = input.paths.map(literalPathspec);
   return [
     ["git", "add", "--", ...paths],
     ["git", ...GIT_COMMIT_IDENTITY, "commit", "-m", input.message, "--", ...paths],

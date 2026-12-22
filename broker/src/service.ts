@@ -83,6 +83,7 @@ import {
   parseNulDelimitedPaths,
   checkProtectedPaths,
   buildGitCommitArgv,
+  literalPathspec,
   buildGitPushArgv,
   buildGitBranchArgv,
   buildGitWorktreeArgv,
@@ -3354,12 +3355,15 @@ async function changedPathsBetween(
   projectID: string,
   baselineRefName: string,
   resultRefName: string,
+  onlyDeleted = false,
 ): Promise<string[]> {
   const project = findProject(ctx.config.projects, projectID);
   if (!project) throw new StateError("no projects configured");
   const gitDir = gitDirFor(project.path);
+  const argv = buildChangedPathsArgv(baselineRefName, resultRefName);
+  if (onlyDeleted) argv.splice(2, 0, "--diff-filter=D");
   const raw = await ctx.git.spawn(
-    buildChangedPathsArgv(baselineRefName, resultRefName),
+    argv,
     {
       env: { GIT_DIR: gitDir },
       // Q163 fail-closed: the delta is the ONLY exemption channel for the S16
@@ -4619,6 +4623,7 @@ export function buildGitCommitOp(ctx: OpContext): OpHandler {
       }
       return parent;
     })();
+    await assertWorktreeMatchesResult(ctx, projectID, projectRoot, baseline, result, changed);
     ctx.store.touch(resultSessionID, {
       pendingCommit: { resultCommit, parentCommit },
     });
@@ -4897,22 +4902,55 @@ async function worktreeHoldsResult(
   comparePaths: readonly string[],
   deletePaths: readonly string[],
 ): Promise<boolean> {
-  // `git diff` cannot see a deleted path that is present but untracked. A
-  // directory there also fails the proof: `git commit -- <path>` would take all of it.
-  for (const path of deletePaths) {
-    try {
-      lstatSync(join(projectRoot, path));
-      return false;
-    } catch (error) {
-      // ENOTDIR: a file replaced the parent directory, so the path is absent too.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        throw new StateError(`cannot install result: cannot inspect ${path}`);
-      }
-    }
-  }
+  if (deletePaths.some((path) => deletedPathIsPresent(projectRoot, path, "cannot install result"))) return false;
   const comparison = await diffWorktreeWithResult(ctx, projectRoot, result, ["--quiet"], comparePaths);
   return comparison.status === 0;
+}
+
+/**
+ * True when a deleted path is still in the worktree. `git diff` cannot see one that
+ * is present but untracked. A directory there also counts: `git commit -- <path>`
+ * would take all of it.
+ */
+function deletedPathIsPresent(projectRoot: string, path: string, prefix: string): boolean {
+  try {
+    lstatSync(join(projectRoot, path));
+    return true;
+  } catch (error) {
+    // ENOTDIR: a file replaced the parent directory, so the path is absent too.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new StateError(`${prefix}: cannot inspect ${path}`);
+  }
+}
+
+/**
+ * Refuse a commit when the worktree does not hold the reviewed result at every
+ * result path: `git commit -- <paths>` takes the worktree content, so a later
+ * edit would land under the result's record. Writes nothing to the repository.
+ */
+async function assertWorktreeMatchesResult(
+  ctx: OpContext,
+  projectID: string,
+  projectRoot: string,
+  baseline: string,
+  result: string,
+  changed: readonly string[],
+): Promise<void> {
+  const prefix = "cannot commit";
+  const deletePaths = await changedPathsBetween(ctx, projectID, baseline, result, true);
+  const differing = await diffWorktreeWithResult(ctx, projectRoot, result, ["--name-only", "-z"], changed.map(literalPathspec), prefix);
+  const parsed = parseNulDelimitedPaths(differing.stdout);
+  if (differing.status !== 0 || differing.stdoutTruncated || !parsed.complete) {
+    throw new StateError(`${prefix}: cannot compare the worktree with the result`);
+  }
+  const named = [...new Set([...parsed.paths, ...deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix))])].sort();
+  if (named.length === 0) return;
+  const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
+  throw new StateError(
+    `${prefix}: the worktree differs from the result at: ${named.slice(0, 10).join(", ")}${more}. ` +
+      "Restore the result content, or export the edits as a new result.",
+  );
 }
 
 /** `git diff <options> <result> -- <paths>` against a throwaway index seeded from the result. */
@@ -4922,6 +4960,7 @@ async function diffWorktreeWithResult(
   result: string,
   options: readonly string[],
   paths: readonly string[],
+  prefix = "cannot install result",
 ): Promise<HostStepResult> {
   const tmpDir = join(ctx.config.stateDir, "tmp");
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
@@ -4937,7 +4976,7 @@ async function diffWorktreeWithResult(
     const seeded = await runHostStep(ctx, ["git", "read-tree", result], projectRoot, 60_000, env);
     if (seeded.status !== 0) {
       throw new StateError(
-        `cannot install result: cannot read the result tree (${trimErr(seeded.stderr)})`,
+        `${prefix}: cannot read the result tree (${trimErr(seeded.stderr)})`,
       );
     }
     return await runHostStep(
