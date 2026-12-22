@@ -5590,6 +5590,8 @@ interface OrcaAskClassification {
  *   before the hang;
  * - `status 1` + a coherent pending receipt is `awaiting_reply` (the question
  *   was committed to Orca; `delivered` does NOT mean read or answered);
+ * - `status 0` + a coherent at-once pending receipt is also `awaiting_reply`
+ *   (Q111: Orca returns a new question at once and wakes the asker later);
  * - `status 0` + a coherent answered receipt is `answered`, including `""`;
  * - everything else is `unconfirmed` with diagnostics. `false` means UNPROVEN,
  *   not proof that nothing landed: the caller must not resend.
@@ -5632,6 +5634,14 @@ function classifyOrcaAskResult(result: SpawnResult): OrcaAskClassification {
       };
     }
     return unconfirmed("status 1 is not a coherent pending receipt", receipt.messageId);
+  }
+  if (receipt.outcome === "pending" && receipt.timedOut === false && receipt.answer === null) {
+    return {
+      delivered: true,
+      answered: false,
+      askState: "awaiting_reply",
+      messageId: receipt.messageId,
+    };
   }
   if (
     receipt.outcome === "answered" &&

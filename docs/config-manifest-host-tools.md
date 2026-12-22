@@ -645,14 +645,15 @@ narrow path: the **broker** runs a fixed absolute binary with a fixed argv.
 
 #### Ask result semantics (`askState`)
 
-For `ask`, the broker runs the fixed argv with a broker-owned `--json` literal
-and classifies the CLI's typed receipt from the raw captured stdout (bounded by
+For `ask`, the broker runs the fixed argv with broker-owned `--full --json`
+literals (without `--full`, Orca CLI 1.4.273 prints a concise view that the
+parser refuses) and classifies the CLI's typed receipt from the raw captured stdout (bounded by
 the spawn capture cap) before the presentation cap/redaction. The report then
 carries `askState`:
 
 | `askState` | `delivered` | `answered` | Meaning |
 |---|---|---|---|
-| `awaiting_reply` | `true` | `false` | The question was committed to Orca and the CLI's 60 s answer-wait expired (`--timeout-ms`; process `status` 1, report `timedOut` `false`): retain `messageId`, do not resend, and wait in this terminal. |
+| `awaiting_reply` | `true` | `false` | The question was committed to Orca. Either Orca returned it at once (Orca CLI 1.4.273 and later; process `status` 0, `pending` `true`), or the CLI's 60 s answer-wait expired (`--timeout-ms`; process `status` 1); report `timedOut` is `false` in both cases: retain `messageId`, do not resend, and wait in this terminal. |
 | `answered` | `true` | `true` | An ordinary answer was returned (`status` 0); `answer` is bounded and redacted, `REDACTED` is a visible marker, and a genuinely empty answer stays `""`. |
 | `unconfirmed` | `false` | `false` | Delivery is UNPROVEN: non-JSON/malformed/incomplete/truncated stdout, `ok:false`, a missing or invalid `messageId`, a contradictory receipt, an unexpected status, a cancellation/connection-loss/legacy-resume shape, or a broker process timeout/kill. Do not resend; report the uncertainty for coordinator reconciliation. |
 
