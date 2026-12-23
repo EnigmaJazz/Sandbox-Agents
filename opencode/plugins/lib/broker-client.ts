@@ -103,6 +103,8 @@ export const OPERATION_TIMEOUT_MS: Record<string, number> = {
   exec: 130_000,
   // The broker accepts runner timeouts up to 600000 ms; the client budget must exceed that.
   testRun: 620_000,
+  // Q205: the stage finish runs the project's test runners (D30) before it answers.
+  prepareResult: 620_000,
   bindSessionAgent: 10_000,
   ensureWorker: 120_000,
   gitCommit: 130_000,

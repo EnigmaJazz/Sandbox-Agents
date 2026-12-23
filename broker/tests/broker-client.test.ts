@@ -13,6 +13,11 @@ describe("broker-client NDJSON framing", () => {
     expect(OPERATION_TIMEOUT_MS.testRun).toBeGreaterThan(600_000);
   });
 
+  test("the stage finish waits for the runners: its client timeout exceeds the maximum runner timeout", () => {
+    // Q205: prepareResult runs the stage test runners (D30) before it answers. The 30 s default gave a false timeout.
+    expect(OPERATION_TIMEOUT_MS.prepareResult).toBeGreaterThan(600_000);
+  });
+
   test("resolves a response fragmented across multiple socket reads", async () => {
     const socketPath = join(tmpdir(), `broker-client-${randomUUID()}.sock`);
     const server = Bun.listen({ unix: socketPath, socket: { data(sock, chunk) {

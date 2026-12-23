@@ -1,0 +1,35 @@
+#!/bin/sh
+# Run the broker tests of a stage in the worker sandbox (stage test evidence, D30, Q205).
+#
+#   /bin/sh /work/scripts/stage-tests        (the argv of the `broker-tests` runner in BROKER_TEST_RUNNERS)
+#
+# Each test file gets its own process: `bun test` with many files in one process shares state and is too slow for the
+# runner timeout. The exit code is 0 only when each file that must run passed.
+cd "$(dirname "$0")/../broker" || exit 2
+
+# Host only: these tests start a server for each case and need more than the runner timeout.
+skip=v2-reviewer-server
+echo "NOT RUN HERE: tests/$skip.test.ts (run scripts/test-v2-reviewer on the host)"
+
+BUN=${STAGE_TESTS_BUN:-bun}
+LIMIT=${STAGE_TESTS_LIMIT_S:-120}
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/stage-tests.XXXXXX") || exit 2
+trap 'rm -rf -- "${OUT:?}"' EXIT
+export BUN LIMIT OUT
+
+# NUL-separated, so that a file name with quotes, spaces or a line break stays one name. Each pass adds one byte.
+# A list that is not complete stops the run.
+find ./tests -maxdepth 1 -name '*.test.ts' ! -name "$skip.test.ts" -print0 >"$OUT/.found" || exit 2
+sort -z "$OUT/.found" >"$OUT/.files" || exit 2
+: >"$OUT/.ok"
+xargs -0 -n1 -P3 sh -c '
+  log=$(mktemp "$OUT/log.XXXXXX") || exit 1
+  timeout -k 5 "$LIMIT" "$BUN" test --reporter=dot "$1" >"$log" 2>&1 </dev/null
+  code=$?
+  if [ "$code" -eq 0 ]; then printf . >>"$OUT/.ok"; else echo "FAIL $1 (exit $code)"; tail -c 6000 "$log"; fi
+' _ <"$OUT/.files"
+
+want=$(tr -cd '\000' <"$OUT/.files" | wc -c)
+got=$(wc -c <"$OUT/.ok")
+echo "files passed: $got of $want"
+[ "$want" -gt 0 ] && [ "$got" -eq "$want" ]

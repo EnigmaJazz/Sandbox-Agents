@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ADVISOR_ALLOWED_OPERATIONS } from "../src/advisor-socket.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { SpawnFn, SpawnResult } from "../src/msb.ts";
@@ -170,8 +173,14 @@ describe("serviceLogs answer", () => {
 });
 
 describe("serviceLogs access", () => {
+  // The worker image has no systemd. The operation checks that each program exists, and `spawn` is a fake.
+  const bin = mkdtempSync(join(tmpdir(), "service-logs-"));
+  for (const name of ["journalctl", "systemctl"]) writeFileSync(join(bin, name), "");
+  afterAll(() => rmSync(bin, { recursive: true, force: true }));
+  const program = (name: string) => ({ enabled: true, binary: join(bin, name) });
   const ctx = (agent: string | undefined, spawn: SpawnFn) => {
-    const config = defaultConfig();
+    const defaults = defaultConfig();
+    const config = { ...defaults, hostRead: { ...defaults.hostRead, serviceLogs: program("journalctl"), serviceStatus: program("systemctl") } };
     return { config, store: { get: () => (agent ? { agent } : undefined) }, git: { spawn } } as never;
   };
   const request = (payload: unknown) => ({ id: "1", operation: "hostServiceLogs", sessionID: "ses_1", payload }) as never;
@@ -188,7 +197,7 @@ describe("serviceLogs access", () => {
     calls = [];
     await expect(buildServiceLogsOp(context)(request({ service: "sandbox-broker", unit: "ssh" }))).rejects.toThrow(ValidationError);
     const off = ctx("gentle-orchestrator", spawn) as unknown as { config: ReturnType<typeof defaultConfig> };
-    off.config = { ...off.config, hostRead: { ...off.config.hostRead, serviceLogs: { enabled: false, binary: "/usr/bin/journalctl" } } };
+    off.config = { ...off.config, hostRead: { ...off.config.hostRead, serviceLogs: { ...program("journalctl"), enabled: false } } };
     await expect(buildServiceLogsOp(off as never)(request({ service: "sandbox-broker" }))).rejects.toThrow(StateError);
     expect(calls).toEqual([]);
   });
