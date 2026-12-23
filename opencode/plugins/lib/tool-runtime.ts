@@ -73,21 +73,41 @@ export function notActiveError(): Error {
   );
 }
 
+const UNQUOTED_OPERATORS = ";&|<>$`\\";
+
 /**
- * Minimal, safe command tokenizer: splits on whitespace and honors
- * single/double quotes. NO shell semantics — no expansion, globbing,
- * redirection, pipes or environment interpolation. The resulting argv is
- * validated broker-side (shell metacharacters rejected).
+ * Minimal, safe command tokenizer: splits on whitespace and honors quotes as a
+ * shell does. NO shell semantics — no expansion, globbing, redirection, pipes or
+ * environment interpolation. Text that a shell would act on is refused here and
+ * not passed on as a plain argument, because the command would then do something
+ * else with no error. Only this function knows the quotes; the broker sees argv.
  */
 export function tokenizeCommand(command: string): string[] {
+  if (/[\n\r]/.test(command)) {
+    throw new Error("sandbox_bash refuses a line break, also inside quotes. Run one command on one line for each call.");
+  }
+  if (/^[ \t]*(?:[A-Za-z_]\w*\+?=|!(?:[ \t]|$))/.test(command)) {
+    throw new Error(
+      "sandbox_bash is not a shell: a leading NAME=value or ! is refused. Use env NAME=value command to set a variable.",
+    );
+  }
   const tokens: string[] = [];
-  let current = "";
+  // null: no token open. An empty quoted argument opens one, as in a shell.
+  let current: string | null = null;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
+    const next = command[i + 1] ?? "";
     if (quote) {
       if (ch === quote) {
         quote = null;
+      } else if (quote === '"' && ch === "\\" && next !== "" && '"\\$`'.includes(next)) {
+        current += next;
+        i++;
+      } else if (quote === '"' && (ch === "`" || (ch === "$" && /[\w{(@*#?$!-]/.test(next)))) {
+        throw new Error(
+          `sandbox_bash is not a shell: ${ch} inside double quotes does not expand. Use single quotes for literal text.`,
+        );
       } else {
         current += ch;
       }
@@ -95,21 +115,25 @@ export function tokenizeCommand(command: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      current ??= "";
       continue;
     }
     if (ch === " " || ch === "\t") {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = "";
-      }
+      if (current !== null) tokens.push(current);
+      current = null;
       continue;
     }
-    current += ch;
+    if (UNQUOTED_OPERATORS.includes(ch)) {
+      throw new Error(
+        `sandbox_bash is not a shell: unquoted ${ch} is refused. Put literal text in single quotes, and run one command for each call.`,
+      );
+    }
+    current = (current ?? "") + ch;
   }
   if (quote) {
     throw new Error("unterminated quote in command");
   }
-  if (current.length > 0) tokens.push(current);
+  if (current !== null) tokens.push(current);
   if (tokens.length === 0) {
     throw new Error("empty command");
   }
@@ -127,6 +151,13 @@ export function currentProjectDirectory(directory: string | undefined): string {
   return directory;
 }
 
+/** How a worker command ended. A missing exit code is never reported as a success. */
+function commandEnd(r: Record<string, unknown>): string {
+  const exit = typeof r.exitCode === "number" ? `exit ${r.exitCode}` : "";
+  if (r.timedOut === true) return exit === "" ? "timed out" : `timed out, ${exit}`;
+  return exit || "no exit code";
+}
+
 /**
  * Format a broker response as an opencode ToolResult string.
  *
@@ -142,15 +173,23 @@ export function formatResult(operation: string, result: unknown): string {
     case "exec": {
       const stdout = String(r.stdout ?? "");
       const stderr = String(r.stderr ?? "");
-      const status = Number(r.status ?? 0);
       const body = stderr.length > 0 ? `${stdout}\n${stderr}`.trim() : stdout;
-      return status === 0 ? body : `exit ${status}\n${body}`.trim();
+      const end = commandEnd(r);
+      return end === "exit 0" ? body : `${end}\n${body}`.trim();
     }
     case "listDir":
       return String(r.listing ?? "");
     case "grep": {
-      const m = r.matches;
-      return typeof m === "string" ? m : JSON.stringify(m ?? [], null, 2);
+      const matches = String(r.matches ?? "");
+      const end = commandEnd(r);
+      if (end === "exit 0") return matches;
+      // msb writes its own backend line on every call, to stderr or stdout; anything else is an error.
+      const withoutBackend = (text: string) => text.replace(/^\s*•\s*Backend\s+\S+\s*$/gm, "").trim();
+      // A broker from before this field cannot tell "no matches" from an error.
+      const errors = typeof r.stderr === "string" ? withoutBackend(r.stderr) : "the broker returned no error text";
+      const found = withoutBackend(matches);
+      if (end === "exit 1" && errors === "" && found === "") return "no matches";
+      return [`search failed (${end})`, errors, found].filter((part) => part !== "").join("\n");
     }
     case "diff": {
       const diff = r.diff;

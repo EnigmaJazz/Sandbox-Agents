@@ -9,8 +9,8 @@
  * - argv must be an ARRAY of plain strings (never a shell string);
  * - exact-key allowlist on payloads: worker policy fields (image, mounts,
  *   privileged, devices, network, security profile, ...) are REJECTED (§7);
- * - shell metacharacters rejected in argv (defence-in-depth: we spawn without
- *   a shell, but no payload may be safe to pipe through one either).
+ * - shell metacharacters rejected in host names and tokens. A worker argv may
+ *   contain them: it goes to the worker after `--` and no shell reads it.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
@@ -161,11 +161,11 @@ export function assertConsentLabel(value: unknown): asserts value is string {
 // ---------------------------------------------------------------------------
 
 /**
- * Conservative rejection set. We spawn directly with argv vectors (no shell),
- * so these characters are rejected only where they could become dangerous if
- * a value were ever spliced into a shell — defence in depth (spec §28, §30).
- * Regular-expression metacharacters ( ) [ ] * ? { } are ALLOWED: they are
- * harmless in argv positions and required for grep patterns.
+ * Conservative rejection set for names and tokens that go to HOST commands. We
+ * spawn directly with argv vectors (no shell), so this is defence in depth
+ * (spec §28, §30). Worker argv and grep queries are NOT checked with it: no
+ * shell reads them, and they need quoted code and patterns. The plugin's
+ * `tokenizeCommand` refuses unquoted shell operators, because it knows the quotes.
  */
 export const SHELL_METACHARS = /[;&|<>$`'"\\\n\r]/;
 
@@ -202,7 +202,6 @@ export function assertArgv(argv: unknown, limits: ArgvLimits): asserts argv is s
     }
     assertMaxBytes(item, limits.itemMaxBytes, "argv item");
     assertNoControlChars(item, "argv item");
-    assertNoShellMetachars(item, "argv item");
     total += Buffer.byteLength(item, "utf8");
     if (total > limits.totalMaxBytes) {
       throw new ValidationError(`argv exceeds ${limits.totalMaxBytes} bytes total`);
@@ -296,9 +295,42 @@ export function assertGrepQuery(query: unknown, maxBytes: number): asserts query
   }
   assertMaxBytes(query, maxBytes, "query");
   assertNoControlChars(query, "query");
-  if (SHELL_METACHARS.test(query)) {
-    throw new ValidationError("query contains shell metacharacters");
+}
+
+/** Index after the bracket expression that opens at `start`, or -1 when it is not closed. */
+function bracketEnd(query: string, start: number): number {
+  let i = start + 1;
+  if (query[i] === "^") i++;
+  if (query[i] === "]") i++; // a first `]` is a member
+  while (i < query.length) {
+    if (query[i] === "]") return i + 1;
+    if (query[i] === "[" && ":.=".includes(query[i + 1] ?? " ")) {
+      const close = query.indexOf(`${query[i + 1]}]`, i + 2);
+      if (close === -1) return -1;
+      i = close + 2;
+    } else i++;
   }
+  return -1;
+}
+
+/**
+ * A grep basic pattern in which an unescaped `|` outside a bracket expression means
+ * "or" (GNU `\|`), as agents write it. Every other character keeps its basic meaning.
+ */
+export function grepAlternation(query: string): string {
+  let pattern = "";
+  for (let i = 0; i < query.length; ) {
+    let end = i + 1;
+    if (query[i] === "\\") end = i + 2;
+    else if (query[i] === "[") {
+      end = bracketEnd(query, i);
+      // grep refuses a bracket that is not closed, so the rest needs no translation.
+      if (end === -1) return pattern + query.slice(i);
+    }
+    pattern += query[i] === "|" ? "\\|" : query.slice(i, end);
+    i = end;
+  }
+  return pattern;
 }
 
 export function assertContent(content: unknown, maxBytes: number): asserts content is string {
