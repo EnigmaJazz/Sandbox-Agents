@@ -981,6 +981,7 @@ export interface OrcaCodexReviewWorkerListPage {
 
 /**
  * Every worker entry must keep the captured shape and stay inside this Run.
+ * Only an entry that is not live can have no workspace.
  * One live entry must use this worktree. The cursor is validated before the
  * page is returned so no later page is driven by a malformed value.
  */
@@ -1004,7 +1005,7 @@ export function parseOrcaCodexReviewWorkerList(
   let dispatch: OrcaCodexReviewLiveDispatch | undefined = undefined;
   for (const worker of workers) {
     if (!isRecord(worker)) refuseCode(code);
-    for (const field of ["dispatchId", "taskId", "state", "liveness", "workspace"]) {
+    for (const field of ["dispatchId", "taskId", "state", "liveness"]) {
       if (typeof worker[field] !== "string") refuseCode(code);
     }
     const dispatchId = worker.dispatchId as string;
@@ -1018,6 +1019,8 @@ export function parseOrcaCodexReviewWorkerList(
         if (typeof named !== "string" || named !== runId) refuseCode(code);
       }
     }
+    // Q206: a dispatch abandoned before its launch has no workspace. It is never the live dispatch.
+    if (!Object.hasOwn(worker, "workspace") && worker.liveness !== "live") continue;
     const path = parseCodexWorkspacePath(worker.workspace, code);
     if (worker.liveness === "live" && path === projectRoot && dispatch === undefined) {
       dispatch = { dispatchId: worker.dispatchId as string, taskId: worker.taskId as string };
