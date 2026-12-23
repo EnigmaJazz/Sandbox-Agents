@@ -1420,7 +1420,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // Staging chains (staging-chain.ts); the broker derives every baseline, so no ref or commit is accepted.
   chainCreate: ["projectDir", "lane", "label"],
   chainStatus: ["chainID"],
-  chainAttach: ["chainID", "sessionID"],
+  chainAttach: ["chainID", "sessionID", "childAgent"],
   stageList: ["chainID"],
   stageShow: ["chainID", "n"],
   // Owner decisions: each names the stage's pinned result commit, so it cannot land on content the owner did not see.

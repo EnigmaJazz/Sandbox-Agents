@@ -31,6 +31,8 @@ export interface HostToolContextLike {
   agent?: string;
   directory?: string;
   ask: (request: any) => Promise<unknown>;
+  /** The host's agent name for a direct child of the calling session; absent where the host cannot say. */
+  childAgent?: (childID: string) => Promise<string | undefined>;
 }
 
 /** The V2 tool context fields this adapter reads. */
@@ -53,6 +55,7 @@ export interface V2AdapterDeps {
   bindSessionAgent: (sessionID: string, agent: string) => Promise<void>;
   assertPermission: (request: V2PermissionRequest) => Promise<unknown>;
   sessionDirectory: (sessionID: string) => Promise<string | undefined>;
+  childSessionAgent?: (parentID: string, childID: string) => Promise<string | undefined>;
 }
 
 export interface V2ToolDefinition {
@@ -96,10 +99,12 @@ export function adaptToolSpec(name: string, spec: HostToolSpecLike, deps: V2Adap
         /* unbound sessions cannot run host mutations (fail closed) */
       }
       const directory = await deps.sessionDirectory(sessionID);
+      const { childSessionAgent } = deps;
       const result = await spec.execute(input, {
         sessionID,
         agent,
         directory,
+        ...(childSessionAgent ? { childAgent: (childID: string) => childSessionAgent(sessionID, childID) } : {}),
         // Q173-B: retain promise forwarding (no fire-and-forget). A rejection
         // propagates unchanged. Only the marked owner-consent ask is normalized:
         // a void `permission.assert` becomes the internal approval sentinel so

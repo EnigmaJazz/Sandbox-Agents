@@ -187,4 +187,21 @@ describe("adaptToolSpec", () => {
     await expect(tool.execute({}, toolCtx)).rejects.toThrow(/permission\.rejected/);
     expect(after).toBe(false);
   });
+
+  test("S14: ctx.childAgent reads the target for the calling session only", async () => {
+    const reads: string[][] = [];
+    const { deps: d } = deps({ childSessionAgent: async (parent, child) => { reads.push([parent, child]); return "gentle-ai-worker"; } });
+    let seen: unknown;
+    const tool = adaptToolSpec("t", spec(async (_a, ctx) => { seen = await ctx.childAgent!("ses_child"); return ""; }), d);
+    await tool.execute({}, toolCtx);
+    expect(seen).toBe("gentle-ai-worker");
+    expect(reads).toEqual([[SESSION, "ses_child"]]);
+  });
+
+  test("S14: without the host read there is no ctx.childAgent", async () => {
+    const { deps: d, calls } = deps();
+    const tool = adaptToolSpec("t", spec(async (_a, ctx) => { calls.executed.push({ args: {}, ctx }); return ""; }), d);
+    await tool.execute({}, toolCtx);
+    expect(calls.executed[0]!.ctx.childAgent).toBeUndefined();
+  });
 });

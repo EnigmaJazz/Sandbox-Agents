@@ -110,7 +110,7 @@ describe("registry and classification", () => {
     expect(ALLOWED_PAYLOAD_KEYS).toMatchObject({
       chainCreate: ["projectDir", "lane", "label"],
       chainStatus: ["chainID"],
-      chainAttach: ["chainID", "sessionID"],
+      chainAttach: ["chainID", "sessionID", "childAgent"],
       stageList: ["chainID"],
       stageShow: ["chainID", "n"],
     });

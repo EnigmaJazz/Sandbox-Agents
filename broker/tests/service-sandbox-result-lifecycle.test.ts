@@ -663,7 +663,7 @@ describe("Tier 3 item 5 — discard of an active session", () => {
     writeFileSync(join(h.workerDir(worker), "work.txt"), "work\n");
     // Registration would load this chain; it does not exist, so it would throw.
     h.store.touch(WORKER_SESSION, {
-      chain: { id: "chain-absent", n: 1, baseline: "a".repeat(40) },
+      chain: { id: "c000000000000", n: 1, baseline: "a".repeat(40) },
     } as Partial<SessionRecord>);
     expect(await discard(h)).toEqual({ state: "REJECTED" });
   }, 120_000);

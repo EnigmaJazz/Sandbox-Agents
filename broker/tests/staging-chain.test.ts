@@ -264,8 +264,9 @@ describe("broker-derived baselines (refusals)", () => {
     work(h, "pin", "b.txt", "changed after registration\n");
     await expect(finish(h, "pin")).rejects.toThrow(/already pinned/);
     expect(git(h.repo, "rev-parse", `${prefix(chain.id)}/stage/1`)).toBe(pinned);
-    // The session's result ref has moved on; status must not offer it as the next stage's start.
-    expect((await chainStatus(h.ctx, chain.id)).nextSnapshot).toBeNull();
+    // The refused export did not move the session's result ref, so the next stage can still start from it.
+    expect(git(h.repo, "rev-parse", "refs/opencode-sandbox/result/pin")).toBe(pinned);
+    expect((await chainStatus(h.ctx, chain.id)).nextSnapshot).toEqual({ resultRef: "refs/opencode-sandbox/result/pin" });
   }, 60_000);
 });
 

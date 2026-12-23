@@ -29,7 +29,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
+import { assertStageRegistered, chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, registeredStageCommit, stageMoved, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
@@ -2841,7 +2841,9 @@ export function buildPrepareResultOp(ctx: OpContext): OpHandler {
         !!record.workerName &&
         record.workerState !== "DESTROYED" &&
         record.workerState !== "FAILED";
+      // A sweep can have exported a chain session without registering its stage: only a registered one is "done".
       if (record.state === "RESULT_READY" && record.resultRef && !hasLiveWorker) {
+        if (record.chain) await assertStageRegistered(ctx, record, record.resultRef);
         return { resultRef: record.resultRef, state: record.state, imported: false };
       }
       // A record with no live worker cannot export: surface the canonical
@@ -2887,10 +2889,17 @@ export function buildPrepareResultOp(ctx: OpContext): OpHandler {
   };
 }
 
+/** The export of every path that is not the writer's finish or keep: the result only, never a chain stage. */
+export function exportWithoutStage(ctx: OpContext, sessionID: string): Promise<string> {
+  return runPrepare(ctx, sessionID, { registerStage: false });
+}
+
 /**
  * Worker-side bundle export + host-side import under the sandbox namespace.
- * `registerStage: false` (a discard) imports the result only: work that is about
- * to be rejected must not become a chain stage, nor run the test runners.
+ * Only the writer's explicit finish or keep registers a chain stage and collects
+ * its test evidence; a stage never moves. `registerStage: false` (sweeps,
+ * disconnect, pool pressure, the export before a removal, a discard) imports the
+ * result only.
  */
 export async function runPrepare(
   ctx: OpContext,
@@ -2900,6 +2909,14 @@ export async function runPrepare(
   const record = recordOr404(ctx.store, sessionID);
   const worker = requireActiveWorker(record);
   const ref = resultRef(sessionID);
+  // S18: the result of a registered stage never moves. An unchanged worker has nothing to export, and a changed one is
+  // refused; the worker is only read, so a write that lands after this check stays in it as an ordinary edit.
+  const pinned = await registeredStageCommit(ctx, record, ref);
+  if (pinned) {
+    if ((await workerWorktreeStatus(ctx, worker)) !== true || (await workerHeadCommit(ctx, worker)) !== pinned) throw stageMoved(record, pinned);
+    if (opts.registerStage !== false) await collectStageTestEvidence(ctx, record, ref);
+    return ref;
+  }
   mkdirSync(join(ctx.config.stateDir, "bundles"), {
     recursive: true,
     mode: 0o700,
@@ -3104,6 +3121,8 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       throw new StateError(`cannot apply result from state ${record.state}`);
     }
     assertNotChainPending(record);
+    // S20: a sweep can export a chain session that its writer did not finish; only the registered stage is applied.
+    if (record.chain) await assertStageRegistered(ctx, record, record.resultRef ?? resultRef(req.sessionID));
     if (record.projectID === undefined)
       throw new StateError("project not in allowlist");
     const projectID: string = record.projectID;
@@ -3621,6 +3640,17 @@ async function keepResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promise
     }
     let record = recordOr404(ctx.store, req.sessionID);
     assertNotChainPending(record);
+    // S18/S20: a sweep can have exported a chain session without registering its stage, so a keep of an
+    // already exported result registers it (live worker) or proves it is registered, before any state change.
+    if (record.chain && record.state === "RESULT_READY") {
+      if (record.workerName && record.workerState !== "DESTROYED" && record.workerState !== "FAILED") {
+        const resultBaseline = await exportBaselineCommit(ctx, req.sessionID);
+        const ref = await runPrepare(ctx, req.sessionID);
+        record = ctx.store.touch(req.sessionID, { resultRef: ref, resultBaseline });
+      } else {
+        await assertStageRegistered(ctx, record, record.resultRef ?? resultRef(req.sessionID));
+      }
+    }
     if (record.state === "SANDBOX_ACTIVE") {
       // §20 KEEP: prepare the result first, then retire the transient worker.
       // The lifecycle claim is already held by this operation (no reentrancy).
@@ -3645,12 +3675,15 @@ async function keepResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promise
     // still a live VM. D3: the release requires the export proof, and a dirty
     // RESULT_READY worker is exported first; a failed proof keeps it.
     if (record.workerName) {
-      const outcome = await removeWorkerVerified(ctx, record, { exportFirst: true });
+      // S18: the stage is registered now, so a further export of a chain session would move its result away from it.
+      const outcome = await removeWorkerVerified(ctx, record, { exportFirst: !record.chain });
       if (outcome.released) {
         record = ctx.store.touch(req.sessionID, {
           workerName: undefined,
           workerState: "DESTROYED",
         });
+      } else if (record.chain && record.state === "RESULT_READY" && (outcome.proof.reason === "dirty" || outcome.proof.reason === "tip-mismatch")) {
+        throw new StateError(`cannot keep: the worker files changed after stage ${record.chain.n} was registered; worker retained`);
       }
     }
     record = ctx.store.transition(req.sessionID, record.state, "RETAINED", {
@@ -6357,7 +6390,7 @@ export async function removeWorkerVerified(
         // in the SAME write as the fresh ref, on BOTH the transition and the
         // plain touch, so records never split-brain.
         const resultBaseline = await exportBaselineCommit(ctx, record.sessionID);
-        const ref = await (opts.prepare ?? runPrepare)(ctx, record.sessionID);
+        const ref = await (opts.prepare ?? exportWithoutStage)(ctx, record.sessionID);
         const resultPatch: Partial<SessionRecord> = {
           resultRef: ref,
           resultBaseline,

@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { defaultConfig, type TestRunnerConfig } from "../src/config.ts";
 import { assertWorkerEnv, spawnArgv } from "../src/msb.ts";
-import { startReaper, sweepUnfinished, type ReaperLogEntry } from "../src/reaper.ts";
+import { startReaper, sweepIdle, sweepUnfinished, type ReaperLogEntry } from "../src/reaper.ts";
 import { buildDestroyWorkerOp, buildEnsureWorkerOp, buildKeepResultOp, buildPrepareResultOp, buildTestRunOp, isFinishing, pruneTestRunLogs, withFinishGuard, type OpContext } from "../src/service.ts";
 import { BrokerServer } from "../src/server.ts";
 import { chainAttach, chainCreate, chainStatus, stageList, stageShow } from "../src/staging-chain.ts";
@@ -203,6 +203,25 @@ describe("a passing runner", () => {
     await h2.stageOne();
     const only = (await h2.stage()).testRunRefs!.slice(0, 1);
     expect(await h2.gate(only)).toMatchObject({ route: "SPEC_CHECK", recorded: false });
+  }, 60_000);
+});
+
+describe("S18 evidence is collected by the finish, not by a sweep export", () => {
+  test("an idle sweep runs no runner; the recovered finish does", async () => {
+    const h = harness({ runners: [sh("unit", "true")] });
+    await buildEnsureWorkerOp(h.ctx)(h.req("ensureWorker", "s1", { projectDir: h.repo }));
+    await chainAttach(h.ctx, h.chain, "s1");
+    h.put("s1", "src/feature.ts", "export const x = 1;\n");
+    await new Promise((r) => setTimeout(r, 5));
+    await sweepIdle(h.ctx, 0);
+    expect(h.ctx.store.get("s1")).toMatchObject({ state: "RESULT_READY", workerState: "DESTROYED" });
+    expect(runnerExecs(h.execs)).toHaveLength(0);
+    expect(h.logs()).toHaveLength(0);
+    rmSync(h.dirOf("worker-s1"), { recursive: true, force: true });
+    await buildEnsureWorkerOp(h.ctx)(h.req("ensureWorker", "s1", { projectDir: h.repo }));
+    await buildPrepareResultOp(h.ctx)(h.req("prepareResult", "s1", {}));
+    expect((await h.stage()).testRunRefs).toHaveLength(1);
+    expect(runnerExecs(h.execs)).toHaveLength(1);
   }, 60_000);
 });
 
@@ -673,20 +692,20 @@ describe("one finish per session at a time (B1)", () => {
   const SLOW = "sleep 1; echo slow-ok";
   const slowRuns = (h: ReturnType<typeof harness>) => runnerExecs(h.execs).filter((e) => e.argv[2] === SLOW);
 
-  test("overlapping sweeps run the runners once, write one log and never release the worker under a running runner", async () => {
+  test("sweeps during a finish run no second runner and never release the worker under a running runner", async () => {
     const h = harness({ runners: [sh("unit", SLOW)] });
     await unfinished(h);
     const entries: ReaperLogEntry[] = [];
-    const first = sweepUnfinished(h.ctx, 10, (e) => entries.push(e));
+    const first = buildPrepareResultOp(h.ctx)(h.req("prepareResult", "s1", {}));
     await until("the runner to start", () => slowRuns(h).length === 1);
-    // The first sweep is inside the runner: its worker tree is already committed, so it looks clean.
+    // The finish is inside the runner: its worker tree is already committed, so it looks clean.
     expect(h.ctx.store.get("s1")).toMatchObject({ state: "SANDBOX_ACTIVE" });
     expect(h.ctx.store.get("s1")!.resultRef).toBeUndefined();
-    const second = await sweepUnfinished(h.ctx, 10, (e) => entries.push(e));
-    expect(entries).not.toContainEqual(expect.objectContaining({ action: "reaped_active", detail: "idle clean worker released" })); // the old code releases the worker here
-    expect(second.finished).toBe(0);
+    expect((await sweepUnfinished(h.ctx, 10, (e) => entries.push(e))).finished).toBe(0);
+    expect(await sweepIdle(h.ctx, 0, (e) => entries.push(e))).toEqual({ reaped: 0 }); // the idle sweep does consider a chain session
+    expect(entries).toEqual([]);
+    expect(h.ctx.store.get("s1")!.workerName).toBeDefined();
     await first;
-    expect(entries.map((e) => e.action)).toEqual(["auto_finished"]);
     expect(slowRuns(h)).toHaveLength(1);
     expect(h.logs()).toHaveLength(1);
     expect(h.ctx.store.get("s1")).toMatchObject({ state: "RESULT_READY" });
@@ -745,8 +764,17 @@ describe("one finish per session at a time (B1)", () => {
   }, 60_000);
 
   test("a reaper tick does not start while the previous sweep is still running", async () => {
-    const h = harness({ runners: [sh("unit", "sleep 2")] });
-    await unfinished(h);
+    // A sweep runs no test runner, so the previous sweep is held inside its export.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let exports = 0;
+    const h = harness({
+      beforeExec: async (argv) => {
+        if (argv.includes("bundle") && argv.includes("create")) { exports++; await held; }
+      },
+    });
+    await buildEnsureWorkerOp(h.ctx)(h.req("ensureWorker", "s1", { projectDir: h.repo }));
+    h.put("s1", "src/feature.ts", "export const x = 1;\n");
     // Age the session past the reaper's fixed 60 s idle threshold.
     const store = h.ctx.store as unknown as { persist(r: unknown): void; get(id: string): Record<string, unknown>; list(): unknown[] };
     store.persist({ ...store.get("s1"), updatedAt: new Date(Date.now() - 120_000).toISOString() });
@@ -755,15 +783,16 @@ describe("one finish per session at a time (B1)", () => {
     store.list = () => { ticks++; return list(); };
     const reaper = startReaper(h.ctx, { intervalMs: 30, idleMs: 3_600_000 });
     try {
-      await until("the sweep to be inside the runner", () => runnerExecs(h.execs).some((e) => e.argv[2] === "sleep 2"));
+      await until("the sweep to be inside the export", () => exports === 1);
       const during = ticks;
       await sleep(500); // about 16 intervals while the first sweep is still running
       expect(ticks).toBe(during);
     } finally {
+      release();
       reaper.stop();
     }
     await until("the sweep to finish", () => h.ctx.store.get("s1")?.state === "RESULT_READY");
-    expect(runnerExecs(h.execs).filter((e) => e.argv[2] === "sleep 2")).toHaveLength(1);
+    expect(exports).toBe(1);
   }, 60_000);
 });
 
@@ -784,7 +813,7 @@ describe("finish guard limits and log retention (H2)", () => {
     await chainAttach(h.ctx, h.chain, "s1");
     h.put("s1", "src/feature.ts", "export const x = 1;\n");
     await sleep(30);
-    const first = sweepUnfinished(h.ctx, 10, () => undefined);
+    const first = buildPrepareResultOp(h.ctx)(h.req("prepareResult", "s1", {}));
     await until("the runner to start", () => runnerExecs(h.execs).filter((e) => e.argv[2] === SLOW).length === 1);
     await expect(buildDestroyWorkerOp(h.ctx)(h.req("destroyWorker", "s1", {}))).rejects.toThrow(/already in flight/);
     expect(h.ctx.store.get("s1")!.workerName).toBeDefined();

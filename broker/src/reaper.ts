@@ -61,7 +61,7 @@ import {
 } from "./artifacts.ts";
 import type { LogEntry } from "./logging.ts";
 import { RepeatLog } from "./repeat-log.ts";
-import { closePendingWorker, describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, removeWorkerVerified, runPrepare, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot, type VerifiedRemovalOutcome } from "./service.ts";
+import { closePendingWorker, describePoolOccupancy, FAILED_CLEANUP_STATES, hasPendingFailedCleanup, isFinishing, exportWithoutStage, removeWorkerVerified, verifyWorkerExport, withFinishGuard, type OpContext, type PoolOccupancySnapshot, type VerifiedRemovalOutcome } from "./service.ts";
 import { isTerminalState, StateCorruptionError, StateError } from "./state.ts";
 import type { SessionRecord } from "./types.ts";
 
@@ -116,7 +116,7 @@ export interface ReaperOptions {
   workerDiskGraceMs?: number;
   /**
    * Test seam: the export step used by every export-before-release path
-   * (defaults to runPrepare). Threaded into sweepUnfinished and sweepIdle so a
+   * (defaults to exportWithoutStage). Threaded into sweepUnfinished and sweepIdle so a
    * sweep never needs a real worker to exercise its policy.
    */
   prepare?: PrepareResult;
@@ -564,7 +564,7 @@ export async function sweepIdle(
   idleMs: number,
   onLog?: (entry: ReaperLogEntry) => void,
   onDrop?: ReaperOptions["onDrop"],
-  prepare: PrepareResult = runPrepare,
+  prepare: PrepareResult = exportWithoutStage,
 ): Promise<{ reaped: number }> {
   const now = Date.now();
   let reaped = 0;
@@ -657,7 +657,7 @@ export async function sweepIdle(
   return { reaped };
 }
 
-/** Test seam: the export step (runPrepare in production). */
+/** Test seam: the export step (exportWithoutStage in production). */
 export type PrepareResult = (ctx: OpContext, sessionID: string) => Promise<string>;
 
 /** Which state the live worker is released from; selects the post-export transition. */
@@ -1086,7 +1086,7 @@ function safeOccupancy(ctx: OpContext): PoolOccupancySnapshot | undefined {
 export async function releaseUnderPressure(
   ctx: OpContext,
   exceptSessionID?: string,
-  prepare: PrepareResult = runPrepare,
+  prepare: PrepareResult = exportWithoutStage,
 ): Promise<{ released: number; skipped: number }> {
   let released = 0;
   let skipped = 0;
@@ -1218,11 +1218,11 @@ export async function releaseUnderPressure(
 
 /**
  * Auto-finish guard: if a session ends with SANDBOX_ACTIVE and has unstaged
- * changes and no recent activity (>60s), automatically call runPrepare to
- * export to RESULT_READY (same as sandbox_finish) so S17 workers don't need
- * explicit finish.
+ * changes and no recent activity (>60s), automatically export it to
+ * RESULT_READY so S17 workers don't need explicit finish. A session in a chain
+ * is left alone: only its own finish may register the stage.
  *
- * Checks: SANDBOX_ACTIVE, worker ACTIVE, no resultRef, idle >60s -> runPrepare -> RESULT_READY
+ * Checks: SANDBOX_ACTIVE, worker ACTIVE, no resultRef, idle >60s -> export -> RESULT_READY
  * Wired into periodic sweep; existing reaper is kept.
  */
 export async function sweepUnfinished(
@@ -1230,7 +1230,7 @@ export async function sweepUnfinished(
   idleMs = 60_000,
   onLog?: (entry: ReaperLogEntry) => void,
   onDrop?: ReaperOptions["onDrop"],
-  prepare: PrepareResult = runPrepare,
+  prepare: PrepareResult = exportWithoutStage,
 ): Promise<{ finished: number }> {
   const now = Date.now();
   let finished = 0;
@@ -1245,9 +1245,12 @@ export async function sweepUnfinished(
       if (!record.workerName) continue;
       if (record.workerState !== "ACTIVE") continue;
       if (record.resultRef) continue;
+      if (record.chain) continue;
       if (record.workerState === "DESTROYED" || record.workerState === "FAILED") continue;
       const age = now - Date.parse(record.updatedAt);
       if (!(age > idleMs)) continue;
+      // The list is older than the awaits of this loop. From here to the claim there is no await, and a claimed session refuses an attach.
+      if (ctx.store.get(record.sessionID)?.chain) continue;
       const entry = await finishOrReleaseActive(ctx, record, "idle clean worker released", prepare);
       safeLog(onLog, entry, onDrop);
       // A failed release (action "error") must NOT count as finished: the
@@ -1281,7 +1284,7 @@ export async function reapOnDisconnect(
   disconnectIdleMs: number,
   onLog?: (entry: ReaperLogEntry) => void,
   onDrop?: ReaperOptions["onDrop"],
-  prepare: PrepareResult = runPrepare,
+  prepare: PrepareResult = exportWithoutStage,
 ): Promise<boolean> {
   const record = ctx.store.get(sessionID);
   if (!record) return false;
