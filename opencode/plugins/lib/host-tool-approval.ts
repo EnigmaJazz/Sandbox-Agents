@@ -1077,11 +1077,13 @@ export function buildReviewOwnerConsentAsk(context: OwnerApprovalContext): HostT
   if (chainRef !== undefined) chain.push(`ref ${chainRef}`);
   if (chainResult !== undefined) chain.push(`result ${chainResult}`);
   const chainScope = chain.length === 0 ? "none (direct review start)" : chain.join("; ");
-  const details: Record<string, string | number> = {
+  const details: Record<string, string | number | boolean> = {
     headline: REVIEW_OWNER_CONSENT_HEADLINE,
     consentText: REVIEW_OWNER_CONSENT_TEXT,
     ownerConsent: "yes",
     ownerOnly: "yes",
+    // OpenCode V2 clients never auto-approve a request with this mark (`--auto`, TUI "auto accept"). It must be the boolean.
+    required: true,
     host_review_start: "one call",
     projectID,
     projectDir,
