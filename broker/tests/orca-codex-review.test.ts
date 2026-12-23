@@ -244,6 +244,29 @@ describe("Q195 U4 S12: verify the existing Run", () => {
     }
   });
 
+  test("an entry without a workspace does not hide a live dispatch, and never counts as one", async () => {
+    // Captured 23/12/26: an abandoned dispatch that never got a workspace (Q206).
+    const abandoned = {
+      dispatchId: "ctx_f8585ea2d328", taskId: "task_f4f8814b321f", state: "unsupervised", outcome: "failed",
+      liveness: "unverifiable", terminal: TERMINAL, terminalState: "retained", host: "local", attention: ["failure"],
+    };
+    const probe = (workers: unknown[]) =>
+      verifyOrcaCodexReviewRun(
+        scripted([reply(runShow()), reply(workerList(workers))]).spawn, { runId: RUN, projectRoot: ROOT }, BINARY,
+      );
+    expect(await probe([abandoned, liveWorker()])).toEqual({ runId: RUN });
+    await refuse(probe([abandoned]), "codex_review_run_refused");
+    for (const bad of [
+      { ...abandoned, liveness: "live" },
+      { ...abandoned, workspace: null },
+      { ...abandoned, workspace: ROOT },
+      { ...abandoned, dispatchId: "bad" },
+      { ...abandoned, runId: "run_ffffffffffff" },
+    ]) {
+      await refuse(probe([bad, liveWorker()]), "codex_review_run_refused");
+    }
+  });
+
   test("probe failures and invalid inputs fail closed with the Run code", async () => {
     for (const patch of [{ status: 1 }, { timedOut: true }, { outputTruncated: true }, { stderrTruncated: true }, { stdoutLossy: true }]) {
       const { spawn, calls } = scripted([{ ...reply(runShow()), ...patch }]);
