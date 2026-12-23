@@ -552,6 +552,10 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
       [{ status: 0, json: { risk: "low", review_due: false } }, "passive"], // pinned low -> passive choice; the owner may veto
       [{ status: 0, json: { risk: "low" } }, "high"],
       [{ status: 0, json: { risk: "low", review_due: true } }, "high"],
+      // gentle-ai 5.3.0 names the tier itself: `risk: "passive"` for a non-executable change (Q210).
+      [{ status: 0, json: { risk: "passive", review_due: false } }, "passive"],
+      [{ status: 0, json: { risk: "passive" } }, "high"],
+      [{ status: 0, json: { risk: "passive", review_due: true } }, "high"],
       [{ status: 0, json: { risk: "bogus" } }, "high"],
       [{ status: 0, json: { risk: "bogus", review_due: false } }, "high"],
       [{ status: 1, json: { tier: "passive" } }, "high"],
@@ -595,6 +599,8 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     [{ risk: "medium", review_due: false }, "medium"],
     [{ risk: "high", review_due: false }, "high"],
     [{ risk: "low", review_due: false }, "passive"],
+    // The exact gentle-ai 5.3.0 envelope of a documentation-only stage (Q210).
+    [{ schema: "gentle-ai.review-assessment/v1", risk: "passive", reasons: [{ code: "non_executable_only" }], review_due: false, review_due_reason: "passive" }, "passive"],
   ] as const)("a real-shaped risk envelope %j approves with tier %s and exposes it through stageShow and stageList", async (json, tier) => {
     const e = fixture();
     assess(e, async () => ({ status: 0, json, clonePath: "", result: e.s1 }));
@@ -612,6 +618,8 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     ["a real-shaped risk assessment of a different candidate", (e: Env) => ({ status: 0, json: { risk: "medium", review_due: false }, clonePath: "", result: e.s2 }), /reviewed candidate/],
     ["review_due:true with a passive tier", (e: Env) => ({ status: 0, json: { tier: "passive", review_due: true }, clonePath: "", result: e.s1 }), /review_due/],
     ["a real-shaped risk envelope with no review_due", (e: Env) => ({ status: 0, json: { risk: "low" }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
+    ["a passive risk with review_due:true", (e: Env) => ({ status: 0, json: { risk: "passive", review_due: true }, clonePath: "", result: e.s1 }), /review_due/],
+    ["a passive risk with no review_due", (e: Env) => ({ status: 0, json: { risk: "passive" }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
     ["an invalid explicit risk", (e: Env) => ({ status: 0, json: { risk: "bogus", review_due: false }, clonePath: "", result: e.s1 }), /stage review assessment failed/],
   ] as const)("%s is refused, leaving READY and recording nothing", async (_label, make, pattern) => {
     const e = fixture();
