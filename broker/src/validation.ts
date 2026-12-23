@@ -933,8 +933,8 @@ export const ORCA_DISPATCH_ID_RE = /^ctx_[0-9a-f]{12}$/;
 /** The only report types a sandboxed worker may send (S2). */
 export const ORCA_REPORT_TYPES = ["worker_done", "ask", "heartbeat", "read_reply"] as const;
 export type OrcaReportType = (typeof ORCA_REPORT_TYPES)[number];
-/** The only outcomes a worker_done may claim (S3). */
-export const ORCA_OUTCOMES = ["succeeded", "failed", "blocked"] as const;
+/** The only outcomes a worker_done may claim (S3): the ones that the Orca CLI accepts. Blocked work is `failed`. */
+export const ORCA_OUTCOMES = ["succeeded", "failed"] as const;
 export type OrcaOutcome = (typeof ORCA_OUTCOMES)[number];
 export const ORCA_SUBJECT_MAX_CHARS = 120;
 export const ORCA_BODY_MAX_BYTES = 4096;
@@ -978,7 +978,7 @@ export function assertOrcaType(value: unknown): asserts value is OrcaReportType 
 
 export function assertOrcaOutcome(value: unknown): asserts value is OrcaOutcome {
   if (typeof value !== "string" || !(ORCA_OUTCOMES as readonly string[]).includes(value)) {
-    throw new ValidationError(`invalid Orca report outcome: must be one of ${ORCA_OUTCOMES.join(", ")}`);
+    throw new ValidationError(`invalid Orca report outcome: must be one of ${ORCA_OUTCOMES.join(", ")} (blocked work is failed; give the blocker in the body)`);
   }
 }
 

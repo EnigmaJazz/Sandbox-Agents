@@ -1051,7 +1051,7 @@ export interface OrcaReportPayload {
   type: "worker_done" | "ask" | "heartbeat";
   subject?: string;
   body?: string;
-  outcome?: "succeeded" | "failed" | "blocked";
+  outcome?: "succeeded" | "failed";
   options?: string[];
   phase?: string;
 }

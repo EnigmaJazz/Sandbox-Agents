@@ -748,7 +748,7 @@ closed as `unconfirmed`.
 
 Validation (fail closed with `ValidationError`): terminal
 `^term_[0-9a-f-]{36}$`, taskId `^task_[0-9a-f]{12}$`, dispatchId
-`^ctx_[0-9a-f]{12}$`, outcome in `succeeded|failed|blocked`, subject at most 120
+`^ctx_[0-9a-f]{12}$`, outcome in `succeeded|failed` (the Orca CLI refuses `blocked`; blocked work is `failed`, with the blocker in the body), subject at most 120
 characters, body at most 4096 bytes, no control characters, and no value may
 start with `-`. A field the type's argv cannot carry is refused, never dropped.
 

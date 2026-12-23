@@ -446,9 +446,9 @@ export const hostOpsToolSpecs = {
       "heartbeat and read_reply are allowed, the recipient is the terminal handle you supply, and no other " +
       "flag can be passed. The broker validates every field (terminal ^term_[0-9a-f-]{36}$, " +
       "taskId ^task_[0-9a-f]{12}$, dispatchId ^ctx_[0-9a-f]{12}$, outcome " +
-      "succeeded|failed|blocked, subject <= 120 chars, body <= 4096 bytes, no control " +
+      "succeeded|failed, subject <= 120 chars, body <= 4096 bytes, no control " +
       "characters) and refuses unless the dispatch is live for that terminal handle. " +
-      "worker_done needs subject, body and outcome; ask needs body (the question) and optional " +
+      "worker_done needs subject, body and outcome (blocked work is failed: give the blocker in the body); ask needs body (the question) and optional " +
       "options; heartbeat needs subject and phase; read_reply needs messageId (^msg_[0-9a-f]{12}$) " +
       "and takes no other message field. Returns JSON. " +
       "For ask, the broker waits at most 60 seconds. If askState is awaiting_reply, the question " +
@@ -469,7 +469,7 @@ export const hostOpsToolSpecs = {
       type: z.enum(["worker_done", "ask", "heartbeat", "read_reply"]),
       subject: z.string().min(1).max(120).optional(),
       body: z.string().min(1).max(4096).optional(),
-      outcome: z.enum(["succeeded", "failed", "blocked"]).optional(),
+      outcome: z.enum(["succeeded", "failed"], { message: "must be succeeded or failed (blocked work is failed; give the blocker in the body)" }).optional(),
       options: z.array(z.string().min(1).max(120)).max(8).optional(),
       phase: z.string().min(1).max(40).optional(),
       messageId: z.string().regex(/^msg_[0-9a-f]{12}$/).optional(),
