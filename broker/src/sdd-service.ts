@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { buildReviewStartArgv } from "./sdd-runtime.ts";
 import type { CheckedBinding, ReviewDispatchOptions, ReviewStartCandidateEvidence, SddRuntimeExecutor, SddRuntimeResult } from "./sdd-runtime.ts";
 import { materializeReviewClone, parseReviewClonePath, reviewCloneRoot, type ReviewCloneIdentity } from "./review-clone.ts";
 import { buildStagedChangedPathsArgv, parseNulDelimitedPaths } from "./gitops.ts";
@@ -1352,6 +1353,7 @@ function buildApprovalContext(
   const expectedUntrackedInventory = stringField("expectedUntrackedInventory");
   const lenses = stringField("lenses");
   const lensesReason = stringField("lensesReason");
+  const scope = { projection: payload.projection, committedOnly: payload.committedOnly, ...candidate.startIdentity };
   return {
     projectID: identity.projectID,
     projectRoot: identity.projectRoot,
@@ -1362,10 +1364,11 @@ function buildApprovalContext(
     candidateTree: candidate.candidateTree,
     target: candidate.target,
     targetEvidence: candidate.targetEvidence,
-    ...(payload.projection === undefined
+    // Q203: the owner sees the scope that START sends, not the scope that the caller wrote or omitted.
+    ...(scope.projection === undefined
       ? {}
-      : { projection: payload.projection as ApprovalContext["projection"] }),
-    committedOnly: payload.committedOnly === true,
+      : { projection: scope.projection as ApprovalContext["projection"] }),
+    committedOnly: scope.committedOnly === true,
     workspaceOverlay: payload.workspaceOverlay === true,
     // Q173 F01: the broker-side start kind is part of the approved scope.
     externalLenses: payload.externalLenses === true,
@@ -1527,7 +1530,6 @@ async function negotiateStartCandidate(
   projectDir: string,
   identity: StartIdentity,
   dispatch?: ReviewDispatchOptions,
-  withStartIdentity = false,
 ): Promise<ReviewStartCandidateEvidence> {
   const candidate = await ctx.sddRuntime.reviewStartCandidate({
     projectDir,
@@ -1546,13 +1548,11 @@ async function negotiateStartCandidate(
     ...(payload.targetEvidence === undefined ? {} : { targetEvidence: payload.targetEvidence }),
     // Broker-internal: ask the real runtime for the provider's base-ref token.
     includeBaseSelector: true,
-    ...(withStartIdentity
-      ? {
-          includeStartIdentity: true,
-          ...(payload.contract === undefined ? {} : { contract: payload.contract }),
-          ...(payload.lineage === undefined ? {} : { lineage: payload.lineage }),
-        }
-      : {}),
+    // Q203: START refuses `--target` without these values, so a candidate that lacks one is refused here,
+    // before the consent is reserved or the owner is asked.
+    includeStartIdentity: true,
+    ...(payload.contract === undefined ? {} : { contract: payload.contract }),
+    ...(payload.lineage === undefined ? {} : { lineage: payload.lineage }),
   }, dispatch);
   // Q177: the evidence base field is a 40-hex TREE, checked in its raw form
   // (lowercase only: no normalizing, trimming or case folding).
@@ -1646,6 +1646,13 @@ export function buildReviewStartOp(ctx: SddOpContext) {
     if (externalLenses === true && payload.agent !== undefined) {
       throw new PolicyError("externalLenses starts a review without a runtime agent; do not pass agent");
     }
+    // Q203: START builds the same arguments after the reservation. An argument that it always refuses is refused
+    // here, before a consent is spent or the owner is asked.
+    buildReviewStartArgv({
+      binary: "gentle-ai",
+      projectRoot: projectDir,
+      ...reviewOptional(payload, REVIEW_START_FORWARD_KEYS),
+    });
     // Q174 staged START: the clone namespace is prefix-committed. Everything that
     // can fail settles before the synchronous reserve; the reserve has no await.
     // Q201 S14: `stage` selects the same route from the plain project directory.
@@ -1695,7 +1702,7 @@ export function buildReviewStartOp(ctx: SddOpContext) {
         baseCommit: binding.baseline,
       };
       const candidate = await negotiateStartCandidate(
-        ctx, payload, binding.projectRoot, identity, verifiedReviewDispatch(ctx, binding), true,
+        ctx, payload, binding.projectRoot, identity, verifiedReviewDispatch(ctx, binding),
       );
       // Three distinct comparisons: (1) base selector -> commit above,
       // (2) negotiated evidence base tree inside negotiateStartCandidate,
@@ -1945,7 +1952,11 @@ export function buildReviewStartOp(ctx: SddOpContext) {
         // token. The negotiated pair is byte-equal to a caller-supplied one.
         ...(approvedCandidate === undefined
           ? {}
-          : { target: approvedCandidate.target, targetEvidence: approvedCandidate.targetEvidence }),
+          : {
+              target: approvedCandidate.target,
+              targetEvidence: approvedCandidate.targetEvidence,
+              ...approvedCandidate.startIdentity,
+            }),
         // Broker-selected authority only. A caller `consent` is never copied, and
         // chainID itself stays broker-side (never forwarded).
         consent: "granted",

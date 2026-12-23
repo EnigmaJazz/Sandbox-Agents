@@ -197,6 +197,40 @@ describe("ensureReviewCloneRoot", () => {
     mkdirSync(stateDir);
     expect(() => ensureReviewCloneRoot(stateDir, { projectRoots: [projectRoot] })).toThrow(/review-clone: /);
   });
+
+  test("a configured project whose folder was removed does not stop the clone root", () => {
+    const stateDir = tempDir("review-clone-removed-");
+    const removed = join(stateDir, "removed-worktree");
+    expect(ensureReviewCloneRoot(stateDir, { projectRoots: [removed] }).created).toBe(true);
+  });
+
+  test.each(["", "/", "/."])("a dangling link to the clone root is refused (suffix '%s')", (suffix) => {
+    const base = tempDir("review-clone-dangling-");
+    const stateDir = join(base, "state");
+    mkdirSync(stateDir);
+    const alias = join(base, "alias");
+    symlinkSync(join(stateDir, REVIEW_CLONE_DIR_NAME), alias);
+    expect(() => ensureReviewCloneRoot(stateDir, { projectRoots: [`${alias}${suffix}`] })).toThrow();
+    expect(existsSync(join(stateDir, REVIEW_CLONE_DIR_NAME))).toBe(false);
+  });
+
+  test("a removed project below a linked folder is compared by its real path", () => {
+    const base = tempDir("review-clone-linked-");
+    const stateDir = join(base, "state");
+    mkdirSync(stateDir);
+    const link = join(base, "link");
+    symlinkSync(stateDir, link);
+    expect(() => ensureReviewCloneRoot(stateDir, { projectRoots: [join(link, REVIEW_CLONE_DIR_NAME)] })).toThrow(
+      "inside a configured project root",
+    );
+  });
+
+  test("a removed project path that contains the clone root is still refused", () => {
+    const stateDir = tempDir("review-clone-removed-");
+    const root = join(stateDir, REVIEW_CLONE_DIR_NAME);
+    expect(() => ensureReviewCloneRoot(stateDir, { projectRoots: [root] })).toThrow("inside a configured project root");
+    expect(existsSync(root)).toBe(false);
+  });
 });
 
 const BASELINE = "a".repeat(40);

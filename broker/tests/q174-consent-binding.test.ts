@@ -1132,6 +1132,7 @@ test("B1 a valid Q177 staged envelope runs START through the real runtime once a
       { name: "contract", value: "gentle-ai.review-integration/v2" },
       { name: "projection", value: "workspace" },
       { name: "lineage", value: "review-0123456789abcdef" },
+      { name: "committed-only", value: "true" },
     ] } },
   };
   const executor = new SddRuntimeExecutor({

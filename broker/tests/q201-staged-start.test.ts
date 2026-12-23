@@ -522,6 +522,7 @@ describe("T7 (S17, S18)", () => {
               { name: "target", value: "target-real" },
               { name: "target-evidence", value: evidence },
               { name: "base-ref", value: f.baseline },
+              { name: "committed-only", value: "true" },
               ...Object.entries(START_IDENTITY).map(([name, value]) => ({ name, value })),
             ]),
           },

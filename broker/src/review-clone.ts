@@ -158,7 +158,7 @@ export function ensureReviewCloneRoot(
   if (options?.projectRoots !== undefined) {
     for (const projectRoot of options.projectRoots) {
       assertAbsolutePath(projectRoot, "project root");
-      const canonicalProjectRoot = realpathSync(projectRoot);
+      const canonicalProjectRoot = existingRealPath(resolve(projectRoot));
       if (isWithin(canonicalProjectRoot, expectedRoot)) fail("review clone root is inside a configured project root");
     }
   }
@@ -201,6 +201,21 @@ export function ensureReviewCloneRoot(
     throw error;
   }
   return { root, created };
+}
+
+/**
+ * A configured project whose folder was removed (for example a deleted worktree) must not stop the reviews of
+ * all other projects. Its nearest folder that exists gives the real path. A dangling link is refused, because a
+ * later creation can make it resolve to the clone root. `path` is normalized: with a trailing slash, lstat follows a link.
+ */
+function existingRealPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) throw error;
+    return join(existingRealPath(dirname(path)), basename(path));
+  }
 }
 
 function assertNoSymlinkAncestors(path: string): void {

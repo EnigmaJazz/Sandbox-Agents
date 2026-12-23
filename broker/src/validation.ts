@@ -1777,7 +1777,14 @@ export function resolveProjectID(
     throw new ValidationError("projectDir does not resolve on the host");
   }
   for (const project of projects) {
-    const root = realpathSync(project.path);
+    let root: string;
+    try {
+      root = realpathSync(project.path);
+    } catch (error) {
+      // Q203: a removed project folder cannot contain a directory that exists, so it stops no other project.
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
+      throw error;
+    }
     if (isWithin(root, canonical)) {
       const worktree = resolveWorktreeAwareRoot(root, canonical);
       if (worktree && worktree !== root) {

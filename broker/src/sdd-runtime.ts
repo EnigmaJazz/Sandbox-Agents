@@ -101,7 +101,7 @@ export interface ReviewStartCandidateEvidence {
    */
   baseSelector?: string;
   /** The negotiated values that START needs with `--target` (S4-3i). Broker-internal, on request only. */
-  startIdentity?: NegotiatedStartIdentity;
+  startIdentity?: NegotiatedStartIdentity & { committedOnly: true };
 }
 
 export interface NegotiatedStartIdentity {
@@ -279,6 +279,14 @@ function negotiatedStartIdentity(
     throw new SddRuntimeError("negotiated START lineage does not match the requested lineage");
   }
   return { contract, projection, lineage };
+}
+
+/** Q203: a negotiated base-diff START requires `--committed-only`, so a caller `false` can never start. */
+function negotiatedCommittedOnly(args: unknown, caller: unknown): true {
+  if (negotiatedArgumentToken(args, "committed-only") !== "true" || (caller !== undefined && caller !== true)) {
+    throw new SddRuntimeError("negotiated START is not the committed-only candidate");
+  }
+  return true;
 }
 
 function assertProjectRootInput(projectRoot: unknown): asserts projectRoot is string {
@@ -1097,7 +1105,12 @@ export class SddRuntimeExecutor {
         ? { baseSelector: negotiatedArgumentToken(executeArguments, "base-ref") }
         : {}),
       ...(payload.includeStartIdentity === true
-        ? { startIdentity: negotiatedStartIdentity((name) => negotiatedArgumentToken(executeArguments, name), payload) }
+        ? {
+            startIdentity: {
+              ...negotiatedStartIdentity((name) => negotiatedArgumentToken(executeArguments, name), payload),
+              committedOnly: negotiatedCommittedOnly(executeArguments, payload.committedOnly),
+            },
+          }
         : {}),
     };
   }
@@ -1345,6 +1358,10 @@ export class SddRuntimeExecutor {
       throw new SddRuntimeError("negotiated START evidence does not bind the requested base tree");
     }
     const identity = negotiatedStartIdentity((name) => token(execute.arguments, name), payload);
+    negotiatedCommittedOnly(execute.arguments, payload.committedOnly);
+    if (payload.targetEvidence !== undefined && payload.targetEvidence !== evidence) {
+      throw new SddRuntimeError("the requested target evidence does not match the negotiated candidate");
+    }
     return { ...payload, ...identity, target, targetEvidence: evidence, baseRef };
   }
 
