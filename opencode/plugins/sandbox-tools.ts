@@ -10,8 +10,8 @@
  * NOT create a worker and fail with a clear error when none exists.
  *
  * sandbox_bash is NOT a shell: the command string is tokenized (whitespace +
- * quotes only) and every token is re-validated broker-side against the
- * §28 attack table. No globbing, expansion, redirection or pipes.
+ * quotes only), an unquoted shell operator is refused, and the broker checks the
+ * argv limits and control characters. No globbing, expansion, redirection or pipes.
  *
  * sandbox_apply normally requires human approval via ctx.ask() before the
  * broker may apply the B->C delta (S15, §19.9).

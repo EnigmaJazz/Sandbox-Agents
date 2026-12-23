@@ -51,6 +51,7 @@ import {
   assertGitBranch,
   assertWorktreeTarget,
   assertGrepQuery,
+  grepAlternation,
   assertOrcaDispatchId,
   assertOrcaTaskId,
   assertOrcaTerminal,
@@ -2314,12 +2315,12 @@ export function buildGrepOp(ctx: OpContext): OpHandler {
         "-rn",
         "--exclude-dir=.git",
         "-e",
-        payload.query as string,
+        grepAlternation(payload.query as string),
         payload.path as string,
       ],
       { timeoutMs: 60_000 },
     );
-    return { matches: result.stdout, exitCode: result.status };
+    return { matches: result.stdout, stderr: result.stderr, exitCode: result.status, timedOut: result.timedOut };
   };
 }
 

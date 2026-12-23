@@ -24,7 +24,7 @@
     },
     {
       "name": "sandbox_grep",
-      "description": "Search inside the ACTIVE sandbox workspace. Requires an ACTIVE worker and never creates one; before activation, use host grep. query is a grep pattern, not shell syntax. path is relative to the sandbox project root, never absolute or traversal.",
+      "description": "Search inside the ACTIVE sandbox workspace. Requires an ACTIVE worker and never creates one; before activation, use host grep. query is a grep pattern, not shell syntax: a|b means a or b, [|] is a literal bar, and ( ) are literal. path is relative to the sandbox project root, never absolute or traversal.",
       "args": [
         "query",
         "path"
@@ -65,7 +65,7 @@
     },
     {
       "name": "sandbox_bash",
-      "description": "Run a read-only command in the isolated worker only. The command becomes an argv vector, never a shell: no pipes, redirection, globbing, or expansion. Do not edit files or run git apply/reset/checkout. Optional cwd is relative to the sandbox project root, never absolute. The first useful execution activates the worker naturally—no dummy activation.",
+      "description": "Run a read-only command in the isolated worker only. The command becomes an argv vector, never a shell: no pipes, redirection, globbing, or expansion. Put literal text that has ; & | < > $ ` or a backslash in single quotes. Run one command on one line for each call. A command that fails, times out or has no exit code says so on the first line of its result. Do not edit files or run git apply/reset/checkout. Optional cwd is relative to the sandbox project root, never absolute. The first useful execution activates the worker naturally—no dummy activation.",
       "args": [
         "command",
         "cwd",

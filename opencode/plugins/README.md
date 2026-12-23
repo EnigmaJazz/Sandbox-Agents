@@ -55,8 +55,8 @@ plugins never fall back to host execution.
   `@opencode-ai/plugin` + `zod` typings (they are not part of the broker
   `tsconfig.json`, which must stay dependency-free for `bun test`).
 - `sandbox_bash` is intentionally NOT a shell: `tokenizeCommand` splits on
-  whitespace/quotes only, and the broker re-validates every token (§28). No
-  pipes, redirection, globs or expansion.
+  whitespace/quotes only and refuses unquoted shell operators; the broker checks
+  the argv limits and control characters. No pipes, redirection, globs or expansion.
 
 ## Gate 4 verification (2026-08-16)
 
