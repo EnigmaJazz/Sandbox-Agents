@@ -25,6 +25,9 @@ const DESCRIBED_BY_HOST = new Set([
 /** Marks for the host and the plugin, with no information for the owner. */
 const MARKS = new Set(["hostOperation", "ownerConsent", "ownerOnly", "required", "host_review_start"]);
 
+/** Text that opencode/plugins-v2/lib/approval-text.ts adds for OpenChamber to a request of our tools: it repeats the other fields. */
+const REPEATED = new Set(["description", "content"]);
+
 const FIRST = ["headline", "summary", "candidate", "baseCommit", "target"];
 const LAST = ["preview"];
 const BAR = "│ ";
@@ -99,7 +102,9 @@ function fieldsOf(metadata: Record<string, unknown>): [string, string][] {
  */
 export function detailRows(request: PendingRequest, width: number, maxRows: number): DetailRow[] | undefined {
   if (DESCRIBED_BY_HOST.has(request.action) || !request.metadata) return undefined;
-  const fields = fieldsOf(request.metadata).map(([name, text]) => {
+  const ours = /^(sandbox|host)_/.test(request.action);
+  const metadata = Object.fromEntries(Object.entries(request.metadata).filter(([name]) => !(ours && REPEATED.has(name))));
+  const fields = fieldsOf(metadata).map(([name, text]) => {
     const label = `${clean(name)}: `;
     const lines = text.split("\n").map(clean);
     const inner = Math.max(8, width - BAR.length);

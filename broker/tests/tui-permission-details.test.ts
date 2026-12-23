@@ -10,6 +10,12 @@ describe("detailRows", () => {
     expect(rows).toEqual(["summary: one file", "files: 1", "preview: ", "│ +a", "│ -b"]);
   });
 
+  test("leaves out the OpenChamber text of our tools, but not the same fields of a different tool", () => {
+    const metadata = { summary: "one file", description: "one file.", content: "files: 1", files: 1 };
+    expect(plain(detailRows(ask(metadata), 80, 20))).toEqual(["summary: one file", "files: 1"]);
+    expect(plain(detailRows(ask(metadata, "other_tool"), 80, 20))).toContain("content: files: 1");
+  });
+
   test("shows a list of paths, one path in each row", () => {
     expect(plain(detailRows(ask({ changedPaths: ["a.ts", "b.ts"], touchesProtected: false }), 80, 20)))
       .toEqual(["changedPaths: ", "│ a.ts", "│ b.ts", "touchesProtected: false"]);
