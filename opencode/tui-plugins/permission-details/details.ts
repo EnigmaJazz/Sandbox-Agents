@@ -25,9 +25,10 @@ const DESCRIBED_BY_HOST = new Set([
 /** Marks for the host and the plugin, with no information for the owner. */
 const MARKS = new Set(["hostOperation", "ownerConsent", "ownerOnly", "required", "host_review_start"]);
 
-const FIRST = ["headline", "summary", "candidate", "target"];
+const FIRST = ["headline", "summary", "candidate", "baseCommit", "target"];
 const LAST = ["preview"];
 const BAR = "│ ";
+const graphemes = new Intl.Segmenter();
 const MIN_ROWS = 2;
 
 /** The request that the prompt shows: the host keeps the current one while it is pending, then takes the first. */
@@ -35,9 +36,20 @@ export function trackRequest<T extends { id: string }>(pending: readonly T[], cu
   return pending.find((request) => request.id === currentID) ?? pending[0];
 }
 
-/** Rows for the panel. The prompt is below the panel, so a small terminal must keep room for its buttons. */
-export function rowBudget(terminalHeight: number): number {
-  return Math.min(30, Math.max(4, terminalHeight - 16));
+/**
+ * The requests to describe, by the tracked one of each mode. In auto accept mode the prompt shows only requests with the
+ * boolean mark `required`. A plugin cannot read the mode, so if the modes give different requests, the panel shows both.
+ */
+export function shownRequests<T extends PendingRequest>(pending: readonly T[], previous: { prompt?: string; auto?: string }) {
+  const prompt = trackRequest(pending, previous.prompt);
+  const auto = trackRequest(pending.filter((request) => request.metadata?.required === true), previous.auto);
+  const requests = [prompt, auto].filter((request, index, all): request is T => request !== undefined && all.indexOf(request) === index);
+  return { requests, ids: { prompt: prompt?.id, auto: auto?.id } };
+}
+
+/** Rows for one request, without its title. The prompt is below, so a small terminal must keep room for its buttons. */
+export function rowBudget(terminalHeight: number, requests = 1): number {
+  return Math.max(2, Math.floor(Math.min(31, terminalHeight - 16) / requests) - 1);
 }
 
 function textOf(value: unknown): string {
@@ -46,7 +58,7 @@ function textOf(value: unknown): string {
   return JSON.stringify(value) ?? "";
 }
 
-function clean(line: string): string {
+export function clean(line: string): string {
   return line.replaceAll("\t", "  ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "\uFFFD");
 }
 
@@ -54,7 +66,7 @@ function wrap(line: string, width: number): string[] {
   const rows: string[] = [];
   let row = "";
   let used = 0;
-  for (const char of line) {
+  for (const { segment: char } of graphemes.segment(line)) {
     const size = Bun.stringWidth(char);
     if (used + size > width && row !== "") {
       rows.push(row);
@@ -71,9 +83,8 @@ function wrap(line: string, width: number): string[] {
 function fieldsOf(metadata: Record<string, unknown>): [string, string][] {
   const fields = Object.entries(metadata)
     .filter(([name, value]) => !MARKS.has(name) && value !== undefined && value !== null)
-    .map(([name, value]): [string, string] => [name, textOf(value).replace(/\r\n?/g, "\n").trimEnd()])
+    .map(([name, value]): [string, string] => [name, textOf(value).replace(/\r\n?/g, "\n").trimEnd() || "(empty)"])
     .filter(([name, text]) => {
-      if (text === "") return false;
       if (name === "projectRoot") return text !== metadata.projectDir;
       if (name === "summary" && typeof metadata.headline === "string") return !text.startsWith(metadata.headline);
       return true;

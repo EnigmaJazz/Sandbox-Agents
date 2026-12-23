@@ -7,7 +7,7 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { useTerminalDimensions } from "@opentui/solid";
 import { createMemo, createSignal, ErrorBoundary, For, Show } from "solid-js";
-import { detailRows, rowBudget, trackRequest, type PendingRequest } from "./details.ts";
+import { clean, detailRows, rowBudget, shownRequests, type PendingRequest } from "./details.ts";
 
 function Details(props: { context: any; sessionID: string }) {
   const session = props.context.data.session;
@@ -21,25 +21,35 @@ function Details(props: { context: any; sessionID: string }) {
       : session.family(props.sessionID).filter((id: string) => id !== props.sessionID);
     return [props.sessionID, ...children].flatMap((id) => session.permission.list(id) ?? []);
   });
-  const request = createMemo<PendingRequest | undefined>((previous) => trackRequest(pending(), previous?.id));
-  const rows = createMemo(() => {
-    const current = request();
-    const width = measured() || Math.min(80, terminal().width - 4);
-    return current && detailRows(current, Math.max(16, width), rowBudget(terminal().height));
+  const shown = createMemo<ReturnType<typeof shownRequests>>(
+    (previous) => shownRequests(pending(), previous.ids),
+    { requests: [], ids: { prompt: undefined, auto: undefined } },
+  );
+  const panels = createMemo(() => {
+    const width = Math.max(16, measured() || Math.min(80, terminal().width - 4));
+    const { requests } = shown();
+    return requests.flatMap((request) => {
+      const rows = detailRows(request, width, rowBudget(terminal().height, requests.length));
+      return rows ? [{ action: clean(request.action), rows }] : [];
+    });
   });
   return (
     <box flexDirection="column" flexShrink={0} ref={(box: any) => box.on("resize", () => setMeasured(box.width))}>
-      <Show when={rows()}>
-        <text fg={theme.text.feedback.warning.base}>Approval details: {request()?.action}</text>
-        <For each={rows()}>
-          {(row) => (
-            <box flexDirection="row" height={1}>
-              <Show when={row.label}><text flexShrink={0} fg={theme.text.muted}>{row.label}</text></Show>
-              <text wrapMode="none" fg={theme.text.base}>{row.text}</text>
-            </box>
-          )}
-        </For>
-      </Show>
+      <For each={panels()}>
+        {(panel) => (
+          <>
+            <text wrapMode="none" fg={theme.text.feedback.warning.base}>Approval details: {panel.action}</text>
+            <For each={panel.rows}>
+              {(row) => (
+                <box flexDirection="row" height={1}>
+                  <Show when={row.label}><text flexShrink={0} fg={theme.text.muted}>{row.label}</text></Show>
+                  <text wrapMode="none" fg={theme.text.base}>{row.text}</text>
+                </box>
+              )}
+            </For>
+          </>
+        )}
+      </For>
     </box>
   );
 }

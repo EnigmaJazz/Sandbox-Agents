@@ -704,6 +704,8 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
       ],
       worker: "RESULT_READY",
     });
+    // For a check by eye: print this file in a 160x50 terminal.
+    if (process.env.TUI_SCREEN_OUT) writeFileSync(process.env.TUI_SCREEN_OUT, r.screen);
     expect(r.attached).toBe(true);
     expect(used(r.calls, "applyResult")).toHaveLength(1);
     const trace = startTrace(r.calls);
@@ -718,7 +720,6 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(r.text).toContain(REVIEW_OWNER_CONSENT_HEADLINE);
     expect(r.text).toMatch(/baseCommit: [0-9a-f]{40}/);
     expect(r.text).not.toContain("Approval details are not available");
-    if (process.env.TUI_SCREEN_OUT) writeFileSync(process.env.TUI_SCREEN_OUT, r.screen);
   }, 120_000);
 
   // BL-3: NOT a live owner-button proof. The harness is an external API client:

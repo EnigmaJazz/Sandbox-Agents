@@ -22,7 +22,7 @@ rejected at apply time and require explicit manual review:
 
 - `broker/src/**` (broker implementation + policy)
 - `nono/profile/**`, `systemd-user/**`
-- `opencode/plugins/**`, `opencode/config-fragments/**`
+- `opencode/plugins/**`, `opencode/tui-plugins/**`, `opencode/config-fragments/**`
 - `scripts/**`, `tests/security/**`, `tests/acceptance/**`
 - `docs/threat-model.md`
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { detailRows, rowBudget, trackRequest, type DetailRow } from "../../opencode/tui-plugins/permission-details/details.ts";
+import { detailRows, rowBudget, shownRequests, trackRequest, type DetailRow } from "../../opencode/tui-plugins/permission-details/details.ts";
 
 const plain = (rows: DetailRow[] | undefined) => (rows ?? []).map((row) => (row.label ?? "") + row.text);
 const ask = (metadata: Record<string, unknown>, action = "host_git_commit") => ({ id: "per_1", action, metadata });
@@ -33,7 +33,7 @@ describe("detailRows", () => {
   });
 
   test("no row is wider than the panel, also with wide characters", () => {
-    for (const row of plain(detailRows(ask({ message: "漢字".repeat(40), other: "x".repeat(200) }), 30, 100))) {
+    for (const row of plain(detailRows(ask({ message: "漢字".repeat(40), emoji: "\u2764\uFE0F".repeat(40) + "hidden", other: "x".repeat(200) }), 30, 100))) {
       expect(Bun.stringWidth(row)).toBeLessThanOrEqual(30);
     }
   });
@@ -53,8 +53,27 @@ describe("detailRows", () => {
   });
 });
 
+test("shows an empty value instead of no field", () => {
+  expect(plain(detailRows(ask({ message: " \n", branch: "main" }), 80, 20))).toEqual(["message: (empty)", "branch: main"]);
+});
+
 test("rowBudget keeps room for the prompt", () => {
-  expect([10, 24, 40, 200].map(rowBudget)).toEqual([4, 8, 24, 30]);
+  expect([10, 24, 40, 200].map((height) => rowBudget(height))).toEqual([2, 7, 23, 30]);
+  expect(rowBudget(40, 2)).toBe(11);
+});
+
+test("shownRequests has the request of the prompt in both modes", () => {
+  const ordinary = { id: "a", action: "sandbox_apply" };
+  const consent = { id: "b", action: "host_review_start", metadata: { required: true } };
+  const later = { id: "c", action: "host_review_start", metadata: { required: true } };
+  const first = shownRequests([ordinary, consent], {});
+  expect(first.requests.map((request) => request.id)).toEqual(["a", "b"]);
+  // The mark must be the boolean, as in the host.
+  expect(shownRequests([ordinary, { ...consent, metadata: { required: "true" } }], {}).requests).toEqual([ordinary]);
+  // Prompt mode moves to the first request; auto accept mode keeps its current one.
+  expect(shownRequests([later, consent], first.ids).requests.map((request) => request.id)).toEqual(["c", "b"]);
+  expect(shownRequests([consent], first.ids).requests).toEqual([consent]);
+  expect(shownRequests([], first.ids).requests).toEqual([]);
 });
 
 test("trackRequest keeps the current request while it is pending, then takes the first", () => {
