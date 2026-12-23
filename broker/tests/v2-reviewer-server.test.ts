@@ -392,8 +392,7 @@ def _checkpoint():
     if term_gate:
         while not os.path.exists(term_gate) and time.monotonic() < deadline:
             time.sleep(0.02)
-    with open(log_path + ".term-exit", "w", encoding="utf-8") as exited:
-        exited.write(_dir_listing())
+    _write_whole(".term-exit", _dir_listing())
 def _release_final():
     if mode == "release-exit-6":
         open(log_path + ".release-exit-6", "w", encoding="utf-8").close()
@@ -410,8 +409,7 @@ def _normal_release():
     if not normal_gate:
         if term_gate:
             return
-        with open(log_path + ".normal-exit", "w", encoding="utf-8") as exited:
-            exited.write("released\\n")
+        _write_whole(".normal-exit", "released\\n")
         _release_final()
     deadline = time.monotonic() + 30
     while not os.path.exists(normal_gate) and time.monotonic() < deadline:
@@ -420,12 +418,15 @@ def _normal_release():
         with open(log_path + ".normal-missing", "w", encoding="utf-8") as missing:
             missing.write("no normal release gate\\n")  # a timeout is a FAILURE, never a release
         os._exit(9)
-    with open(log_path + ".normal-exit", "w", encoding="utf-8") as exited:
-        exited.write("released\\n")
+    _write_whole(".normal-exit", "released\\n")
     _release_final()
+def _write_whole(suffix, text):
+    # A test reads this file as soon as it exists, so it must appear with all its content.
+    with open(log_path + suffix + ".tmp", "w", encoding="utf-8") as part:
+        part.write(text)
+    os.replace(log_path + suffix + ".tmp", log_path + suffix)
 def _term_handler(signum, frame):
-    with open(log_path + ".term-held", "w", encoding="utf-8") as held:
-        held.write(_dir_listing())
+    _write_whole(".term-held", _dir_listing())
     _checkpoint()
     os._exit(143 if mode == "stop-on-term-143" else (6 if mode == "release-exit-6" else (int(mode.rsplit("-", 1)[1]) if mode in ("stop-on-term-1", "stop-on-term-9", "stop-on-term-42") else 0)))
 if term_gate or mode in ("stay", "stay-published", "stop-on-term-143", "stop-on-term-1", "stop-on-term-9", "stop-on-term-42", "release-exit-6"):
@@ -451,11 +452,12 @@ def _publication_watcher():
     except OSError:
         data = b""
     expected = record_bytes().encode()
-    with open(log_path + ".published", "w", encoding="utf-8") as snapshot:
-        snapshot.write("lstat:%s\\n" % ("regular" if stat.S_ISREG(info.st_mode) else "other"))
-        snapshot.write("nlink:%d\\n" % info.st_nlink)
-        snapshot.write("bytes:%s\\n" % ("match" if data == expected else "mismatch"))
-        snapshot.write("sha256:%s\\n" % hashlib.sha256(data).hexdigest())
+    _write_whole(".published", "".join([
+        "lstat:%s\\n" % ("regular" if stat.S_ISREG(info.st_mode) else "other"),
+        "nlink:%d\\n" % info.st_nlink,
+        "bytes:%s\\n" % ("match" if data == expected else "mismatch"),
+        "sha256:%s\\n" % hashlib.sha256(data).hexdigest(),
+    ]))
 # 3b-0: the plugin stages and the LAUNCHER publishes. This double NEVER writes readiness/ready.json itself: a
 # stub-written record would let a later H1s row pass against a launcher that never published. The bounded watcher
 # below only SNAPSHOTS whatever appears; in this unit the test itself supplies that file as fixture INPUT.
