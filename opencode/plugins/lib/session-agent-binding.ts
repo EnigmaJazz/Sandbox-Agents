@@ -66,3 +66,34 @@ export function hostSessionBinding(
   if (!orchestratorAgents.includes(value.agent)) return null;
   return { sessionID: value.sessionID, agent: value.agent };
 }
+
+/** True only for the broker's answer that this agent name is not one it can bind. A broker test checks it against the real operation. */
+function isUnknownAgentRefusal(error: unknown, agent: string): boolean {
+  return (
+    error instanceof Error && (error as { code?: unknown }).code === "policy" &&
+    error.message === `session agent binding refused: "${agent}" is neither a host-authoritative identity nor a known role`
+  );
+}
+
+/**
+ * Sends a binding to the broker, but sends a refused agent name only once for each session: the broker logs each refusal, and
+ * its answer depends only on the name and on its configuration. Later calls fail with the same error, so the session stays
+ * unbound. Each other failure can end, so it is not remembered. If the broker configuration later admits the name, a new
+ * session (or a host restart) is necessary.
+ */
+export function createSessionBinder() {
+  const refusals = new Map<string, unknown>();
+  return async (
+    broker: { request(operation: string, sessionID: string, payload?: unknown): Promise<unknown> },
+    binding: HostSessionBinding,
+  ): Promise<void> => {
+    const key = `${binding.sessionID}\u0000${binding.agent}`;
+    if (refusals.has(key)) throw refusals.get(key);
+    try {
+      await broker.request(BIND_SESSION_AGENT_OPERATION, binding.sessionID, { agent: binding.agent });
+    } catch (error) {
+      if (isUnknownAgentRefusal(error, binding.agent)) refusals.set(key, error);
+      throw error;
+    }
+  };
+}

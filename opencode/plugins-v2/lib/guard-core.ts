@@ -28,7 +28,7 @@
  */
 import { isAbsolute, resolve, sep } from "node:path";
 import {
-  BIND_SESSION_AGENT_OPERATION,
+  createSessionBinder,
   hostSessionBinding,
   isUnknownSessionError,
   unknownWorkerStateMessage,
@@ -111,6 +111,7 @@ export function createRoutingGuard(deps: GuardDeps) {
   let rootsCache: string[] | null = null;
 
   const boundAgents = new Map<string, string>();
+  const bindSession = createSessionBinder();
 
   /**
    * Tell the broker who the host says this session is. Returns the cause when a first binding fails (the session stays unbound,
@@ -126,7 +127,7 @@ export function createRoutingGuard(deps: GuardDeps) {
     const current = binding ? boundAgents.get(binding.sessionID) : undefined;
     if (!binding || current === binding.agent) return undefined;
     try {
-      await broker.request(BIND_SESSION_AGENT_OPERATION, binding.sessionID, { agent: binding.agent }, undefined);
+      await bindSession(broker, binding);
     } catch (error) {
       if (current !== undefined) {
         throw new Error(
