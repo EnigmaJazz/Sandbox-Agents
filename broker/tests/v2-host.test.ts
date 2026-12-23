@@ -415,6 +415,49 @@ async function runV2Server(options: RunOptions & { reply?: "once" | "always" | "
   return { calls: p.broker.calls, permission, permissions: [...seenPermissions.values()], context, turnProof: proof };
 }
 
+/**
+ * The real TUI in a pseudo-terminal, attached to a real server with auto accept on. `--auto` and the session setting
+ * "permissions: autoaccept" select the same TUI mode. No client answers through the API while the TUI is observed.
+ */
+async function runV2Tui(options: RunOptions) {
+  const p = prepare(options);
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const server = Bun.spawn([BIN, "serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    cwd: p.project, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+    env: { ...p.env, OPENCODE_SERVER_PASSWORD: "probe-not-a-secret" },
+  });
+  let tui: ReturnType<typeof Bun.spawn> | undefined;
+  let screen = "";
+  const until = async (condition: () => boolean | Promise<boolean>, ms: number) => {
+    for (const deadline = Date.now() + ms; Date.now() < deadline; await Bun.sleep(100)) if (await condition()) return true;
+    return false;
+  };
+  try {
+    await waitForServer(base);
+    const sessionID: string = (await api(base, "POST", "/api/session", { location: { directory: p.project } })).data.id;
+    const decoder = new TextDecoder();
+    tui = Bun.spawn([BIN, "--server", base, "--auto", "--session", sessionID], {
+      cwd: p.project,
+      env: { ...p.env, NO_COLOR: "", TERM: "xterm-256color", OPENCODE_PASSWORD: "probe-not-a-secret" },
+      terminal: { cols: 160, rows: 50, data: (_terminal, data) => { screen += decoder.decode(data, { stream: true }); } },
+    });
+    const text = () => Bun.stripANSI(screen);
+    const attached = await until(() => text().includes("probe-model"), 30_000);
+    await api(base, "POST", `/api/session/${sessionID}/prompt`, { text: "go" });
+    const asked = await until(async () => (await listPendingPermissions(base, sessionID)).some(isOwnerConsentPermission), 30_000);
+    // The TUI replies to an acceptable request at once; this window gives it time to do so.
+    await Bun.sleep(5_000);
+    const pending = await listPendingPermissions(base, sessionID);
+    return { calls: [...p.broker.calls], attached, asked, pending, text: text(), tuiAlive: tui.exitCode === null };
+  } finally {
+    tui?.kill();
+    server.kill();
+    p.provider.stop();
+    p.broker.stop();
+  }
+}
+
 /** The V2 client prints this only when the host asked it for the permission and it did not approve: proof of a real host request. */
 const HOST_ASKED_FOR_CONSENT = /permission requested: host_review_start \(\*\); auto-rejecting/;
 
@@ -647,6 +690,28 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(r.stdout + r.stderr).toMatch(HOST_ASKED_FOR_CONSENT);
     expect(out).toContain("CONSENT_OWNER_DECLINED"); // UNAVAILABLE can come from a fault before the host request
   });
+
+  // The TUI in auto accept mode: the ordinary sandbox_apply request is the positive control (the TUI answers it with no
+  // owner), and the owner consent request that follows in the same turn must stay pending on the screen.
+  test("a TUI in auto accept mode answers an ordinary request, but leaves the owner consent pending", async () => {
+    const r = await runV2Tui({
+      script: [
+        { tool_call: { name: "sandbox_apply", arguments: {} } },
+        { tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } },
+        { text: "done" },
+      ],
+      worker: "RESULT_READY",
+    });
+    expect(r.attached).toBe(true);
+    expect(used(r.calls, "applyResult")).toHaveLength(1);
+    const trace = startTrace(r.calls);
+    expect(trace.probes).toHaveLength(1);
+    expect(trace.granting).toHaveLength(0);
+    expect(r.asked).toBe(true);
+    expect(r.tuiAlive).toBe(true);
+    expect(r.pending.filter(isOwnerConsentPermission)).toHaveLength(1);
+    expect(r.text).toMatch(/Permission required[\s\S]*Tool: host_review_start/);
+  }, 120_000);
 
   // BL-3: NOT a live owner-button proof. The harness is an external API client:
   // it answers the pending request the plugin's real deferred assertion created,
