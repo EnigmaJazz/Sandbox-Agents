@@ -21,9 +21,9 @@ boundary between broker and OpenCode process; session IDs are opencode-issued.
 |---|---|---|
 | S1 | No arbitrary project code on host | Ordinary `bash` denied in permissions fragment + routing-guard blocks bash/edit/write/apply_patch; broker has **no** generic host-shell op (S10). All execution goes to msb workers. |
 | S2 | Writes only in worker until acceptance | `sandbox_*` write ops target the worker repo only; host working tree only ever touched by `git apply` of an approved B→C delta (§19.9). |
-| S3 | Reads before activation on host | routing-guard allows read/grep/glob/list while `workerStatus` reports HOST_READ_ONLY. |
+| S3 | Reads before activation on host | routing-guard allows read/grep/glob/list while `workerStatus` reports HOST_READ_ONLY or an unknown session. |
 | S4 | First mutation activates worker | Plugin calls `ensureWorker` on write/edit/apply_patch/bash; broker transitions HOST_READ_ONLY→CREATING_SANDBOX→SANDBOX_ACTIVE. |
-| S5 | Reads switch after activation | routing-guard `tool.execute.before`: SANDBOX_ACTIVE/RESULT_READY ⇒ project-path reads throw the redirect error; broker state is authoritative. |
+| S5 | Reads switch after activation | routing-guard `tool.execute.before`: SANDBOX_ACTIVE/RESULT_READY ⇒ project-path reads throw the redirect error; broker state is authoritative. If the broker does not report the state, the read is refused. |
 | S6 | External read roots only | `canonicalizeWithinRoots`: realpath + prefix-boundary check; symlink escape rejected (unit-tested). Approved roots are explicit config, never whole-home. |
 | S7 | Sensitive paths protected | OpenCode permission denies (`auth.json`, `.ssh/**`, `.gnupg/**`, `.aws/**`, `.kube/**`, gcloud, gh hosts.yml, `.env*`, keys) + broker `protectedPaths` (S17 set too) + nono denies non-overlapping stores. |
 | S8 | OAuth never enters workers | No auth file copy; exec env allowlist with credential-key rejection; worker secret conf is empty; broker never forwards credentials. |

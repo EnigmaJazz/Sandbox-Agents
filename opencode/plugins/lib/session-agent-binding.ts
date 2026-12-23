@@ -10,6 +10,23 @@
  * and installs the exact bytes by hand. Agents never apply or certify it.
  */
 
+/**
+ * True only for the broker's answer that it has no record of this session, which therefore never had a worker.
+ * A corrupt record has the same code, so the message decides; a broker test checks it against the real operation.
+ */
+export function isUnknownSessionError(error: unknown, sessionID: string): boolean {
+  return error instanceof Error && (error as { code?: unknown }).code === "state" && error.message === `unknown session ${sessionID}`;
+}
+
+/** Why a host read stops when the broker cannot say if this session has a worker. */
+export function unknownWorkerStateMessage(tool: string, error: unknown): string {
+  const cause = String(error instanceof Error ? error.message : error).replace(/[\r\n]+/g, " ");
+  return (
+    `Tool "${tool}" is refused: the broker did not report the sandbox state of this session (${cause}). ` +
+    "If a worker is active, host files are old. Try again; if it fails again, tell the user."
+  );
+}
+
 /** Broker operation the host plugin uses to record a session's identity. */
 export const BIND_SESSION_AGENT_OPERATION = "bindSessionAgent";
 

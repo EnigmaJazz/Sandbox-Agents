@@ -26,6 +26,7 @@ import {
   brokerSocketPath,
   type BrokerClient,
 } from "./lib/broker-client.ts";
+import { isUnknownSessionError, unknownWorkerStateMessage } from "./lib/session-agent-binding.ts";
 
 const REDIRECT_MSG =
   "This session has an active isolated workspace. " +
@@ -141,12 +142,12 @@ export default function routingGuardPlugin(): Plugin {
       const sessionID = input.sessionID;
       if (APPLY_PREVIEW_TOOLS.has(toolName)) return;
       if (READ_TOOLS.has(toolName)) {
-        const c = await broker(); // throws if broker down → tool call fails (fail closed)
         // Gate 6 finding: an unknown session (never registered or cleared)
         // is HOST_READ_ONLY — host reads are the intended pre-activation
         // mode (S3); do not fail the read.
         let status: { state: string };
         try {
+          const c = await broker(); // throws if broker down → tool call fails (fail closed)
           status = (await c.request(
             "workerStatus",
             sessionID,
@@ -155,8 +156,9 @@ export default function routingGuardPlugin(): Plugin {
           )) as {
             state: string;
           };
-        } catch {
-          return; // unknown session: allow host reads (HOST_READ_ONLY)
+        } catch (error) {
+          if (isUnknownSessionError(error, sessionID)) return; // allow host reads (HOST_READ_ONLY)
+          throw new Error(unknownWorkerStateMessage(toolName, error)); // a worker can be active: fail closed
         }
         if (
           status.state === "SANDBOX_ACTIVE" ||
