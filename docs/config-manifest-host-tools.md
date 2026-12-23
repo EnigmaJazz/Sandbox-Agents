@@ -538,6 +538,23 @@ a pass. If a host cannot produce a rejection or the differential, the
 fixture marks the channel unavailable and fails closed rather than weaken the
 check.
 
+OpenChamber 2.7.3 does NOT honour `metadata.required` (tested on 23/12/26 with an
+isolated V2 2.5.1 server and OpenChamber). If the owner sets a session to its
+"auto" permission mode, OpenChamber answers `once` to the owner consent request,
+and a granting START follows with no owner answer. The "safety" mode sends the
+request to a classifier, which can also accept it; without a classifier it holds
+the request. The plugin cannot distinguish these answers from the owner. Keep the
+sessions that can call `host_review_start` in the "ask" mode.
+
+Approval text: for a plugin tool, the OpenChamber card shows only the tool name
+and a closed "Show details" line. `opencode/plugins-v2/lib/approval-text.ts` adds
+`metadata.description` (the summary and the consent text) and `metadata.content`
+(all other fields), which the card shows without a tap. Only a real field starts
+with `▸`. It keeps
+the original fields, except that a tool field with a name that the card reads
+(`command`, `content`, `action`, `operation`, `description`) gets the prefix
+`tool_`. The V1 host does not use this module.
+
 V1 is unsupported until the fragment defers its pre-handler prompt. The V1
 fragment still marks `host_review_start` as `ask`, so a deployed V1 host prompts
 BEFORE the shared handler runs; that outer prompt is not this bounded owner

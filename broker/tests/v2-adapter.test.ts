@@ -53,7 +53,7 @@ describe("askToPermission", () => {
     expect(request).toEqual({
       action: "sandbox_apply",
       resources: ["*"],
-      metadata: { summary: "apply it", totalLines: 3 },
+      metadata: { summary: "apply it", totalLines: 3, description: "apply it.", content: "▸ totalLines: 3" },
       sessionID: SESSION,
       agent: "pm-odd",
     });
@@ -120,7 +120,7 @@ describe("adaptToolSpec", () => {
       return "applied";
     }), d);
     await tool.execute({}, toolCtx);
-    expect(calls.assert).toEqual([{ action: "sandbox_apply", resources: ["*"], metadata: { summary: "s" }, sessionID: SESSION, agent: "pm-odd" }]);
+    expect(calls.assert).toEqual([{ action: "sandbox_apply", resources: ["*"], metadata: { summary: "s", description: "s." }, sessionID: SESSION, agent: "pm-odd" }]);
   });
 
   test("a denied approval stops the handler's work: the rejection propagates and nothing is returned", async () => {
