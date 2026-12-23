@@ -8481,7 +8481,7 @@ export type ReviewTier = "high" | "medium" | "passive";
 
 /**
  * Pinned envelope -> tier map (P1c-A): explicit `tier`/`assessment.tier` wins; otherwise the real envelope `risk`
- * domain maps high->high, medium->medium, low->passive only with `review_due: false`; no tier and no risk +
+ * domain maps high->high, medium->medium, low/passive->passive only with `review_due: false`; no tier and no risk +
  * `review_due: false` stays passive; anything else fails closed to `high`.
  */
 export function assessmentTier(value: unknown): ReviewTier {
@@ -8497,8 +8497,9 @@ export function assessmentTier(value: unknown): ReviewTier {
   if (record.risk !== undefined) {
     if (record.risk === "high") return "high";
     if (record.risk === "medium") return "medium";
-    // Pinned choice: low is passive only when the envelope explicitly says no review is due; otherwise fail closed.
-    if (record.risk === "low") return record.review_due === false ? "passive" : "high";
+    // Pinned choice: low (older provider) and passive (gentle-ai 5.3.0) are passive only when the envelope
+    // explicitly says no review is due; otherwise fail closed.
+    if (record.risk === "low" || record.risk === "passive") return record.review_due === false ? "passive" : "high";
     return "high";
   }
   if (record.review_due === false) return "passive";
@@ -8554,9 +8555,9 @@ export function assertAssessmentEnvelope(value: unknown): ReviewTier {
     const nested = assessment as Record<string, unknown>;
     if (ownsKey(nested, "tier") && !REVIEW_TIERS.includes(own(nested, "tier") as ReviewTier)) throw new StateError(STAGE_ASSESS_FAILED);
   }
-  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low domain is refused here, before it can map to a tier.
+  // P1c-A/SP-3: an explicit risk outside the pinned high/medium/low/passive domain is refused here, before it can map to a tier.
   const risk = own(json, "risk");
-  if (risk !== undefined && risk !== "high" && risk !== "medium" && risk !== "low") throw new StateError(STAGE_ASSESS_FAILED);
+  if (risk !== undefined && risk !== "high" && risk !== "medium" && risk !== "low" && risk !== "passive") throw new StateError(STAGE_ASSESS_FAILED);
   // A missing, inherited or non-boolean `review_due` is not evidence of anything: refuse it.
   // This IS the usable-field rule: the only pinned-compatible no-tier/no-risk envelope
   // carries `review_due: false`, so `{}` and `{ assessment: { tier } }` fail here, explicitly.
