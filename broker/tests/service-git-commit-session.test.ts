@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -1141,6 +1141,69 @@ describe("gitCommit refuses a worktree that differs from the result", () => {
       });
       expect((await e.commit()).committed).toBe(true);
       expect(e.git("diff", "--name-only", "refs/opencode-sandbox/result/worker-7", "HEAD")).toBe("");
+      expect(e.git("status", "--porcelain")).toBe("");
+    });
+  });
+
+  /** The result replaces the file gone.ts with a directory of new files. */
+  function replaceFileWithDirectory(e: Env): void {
+    replaceResult(e, () => {
+      rmSync(join(e.repo, "gone.ts"));
+      mkdirSync(join(e.repo, "gone.ts", "deep", "er"), { recursive: true });
+      writeFileSync(join(e.repo, "gone.ts", "c.ts"), "c\n");
+      writeFileSync(join(e.repo, "gone.ts", "deep", "er", "b.ts"), "b\n");
+    });
+  }
+
+  const REPLACED = "D\tgone.ts\nA\tgone.ts/c.ts\nA\tgone.ts/deep/er/b.ts";
+
+  test("commits a result that replaces a file with a directory, and only its paths (item 90)", async () => {
+    await withInstalledResult(async (e) => {
+      replaceFileWithDirectory(e);
+      writeFileSync(join(e.repo, "staged.ts"), "staged, not in the result\n");
+      e.git("add", "staged.ts");
+      writeFileSync(join(e.repo, "other.ts"), "an edit outside the result\n");
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("diff", "--name-status", "--no-renames", "HEAD^", "HEAD")).toBe(REPLACED);
+      expect(e.git("status", "--porcelain")).toBe("M other.ts\nA  staged.ts");
+    });
+  });
+
+  test.each([
+    ["an untracked file", (dir: string) => writeFileSync(join(dir, "deep", "extra.ts"), "extra\n")],
+    ["an empty directory in place of it", (dir: string) => {
+      rmSync(dir, { recursive: true });
+      mkdirSync(dir);
+    }],
+    ["an empty subdirectory", (dir: string) => mkdirSync(join(dir, "deep", "empty"))],
+    ["a symlink in place of it", (dir: string) => {
+      rmSync(dir, { recursive: true });
+      symlinkSync("mod.ts", dir);
+    }],
+  ])("refuses a file-to-directory result with %s, names the deleted path and changes nothing", async (_name, edit) => {
+    await withInstalledResult(async (e) => {
+      replaceFileWithDirectory(e);
+      edit(join(e.repo, "gone.ts"));
+      const head = e.git("rev-parse", "HEAD");
+      const status = e.git("status", "--porcelain");
+      await expect(e.commit()).rejects.toThrow(/differs from the result at: gone\.ts[,.]/);
+      expect(e.git("rev-parse", "HEAD")).toBe(head);
+      expect(e.git("status", "--porcelain")).toBe(status);
+      expect(e.records["worker-7"]?.pendingCommit).toBeUndefined();
+    });
+  });
+
+  test("a retry after a failed hook commits a file-to-directory result (item 90)", async () => {
+    await withInstalledResult(async (e) => {
+      replaceFileWithDirectory(e);
+      const hook = join(e.repo, ".git", "hooks", "pre-commit");
+      mkdirSync(join(e.repo, ".git", "hooks"), { recursive: true });
+      writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+      chmodSync(hook, 0o755);
+      await expect(e.commit()).rejects.toThrow("git commit failed (commit)");
+      rmSync(hook);
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("diff", "--name-status", "--no-renames", "HEAD^", "HEAD")).toBe(REPLACED);
       expect(e.git("status", "--porcelain")).toBe("");
     });
   });

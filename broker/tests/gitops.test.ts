@@ -216,6 +216,16 @@ describe("host git commit argv (§31) — ref-scoped, never sweeps", () => {
     expect(flat).not.toContain("-a");
   });
 
+  test("leaves a deleted path out of the commit when a present path is below it (item 90)", () => {
+    const steps = buildGitCommitArgv({
+      paths: ["a", "a/b/c.ts", "d", "d.ts", "gone"],
+      deleted: ["a", "d", "gone"],
+      message: "m",
+    });
+    expect(steps[0]).toEqual(["git", "add", "--", "a/b/c.ts", "d.ts"]);
+    expect(steps[1]!.slice(steps[1]!.indexOf("--") + 1)).toEqual(["a/b/c.ts", "d", "d.ts", "gone"]);
+  });
+
   test("rejects an empty path set (empty B→C result)", () => {
     expect(() => buildGitCommitArgv({ paths: [], message: "m" })).toThrow(ValidationError);
   });

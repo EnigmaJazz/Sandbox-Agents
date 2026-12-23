@@ -5078,8 +5078,8 @@ async function worktreeHoldsResult(
 
 /**
  * True when a deleted path is still in the worktree. `git diff` cannot see one that
- * is present but untracked. A directory there also counts: `git commit -- <path>`
- * would take all of it.
+ * is present but untracked. A directory there also counts; the commit check alone
+ * accepts one that holds only new result files.
  */
 function deletedPathIsPresent(projectRoot: string, path: string, prefix: string): boolean {
   try {
@@ -5114,7 +5114,15 @@ async function assertWorktreeMatchesResult(
   if (differing.status !== 0 || differing.stdoutTruncated || !parsed.complete) {
     throw new StateError(`${prefix}: cannot compare the worktree with the result`);
   }
-  const named = [...new Set([...parsed.paths, ...deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix))])].sort();
+  const deleted = new Set(deletePaths);
+  const present = new Set(changed.filter((path) => !deleted.has(path)));
+  // A deleted file may now be the directory that holds new result files, and nothing else.
+  const replaced = (path: string): boolean =>
+    lstatSync(join(projectRoot, path)).isDirectory() &&
+    readdirSync(join(projectRoot, path)).length > 0 &&
+    !directoryHoldsOther(projectRoot, path, present);
+  const kept = deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix) && !replaced(path));
+  const named = [...new Set([...parsed.paths, ...kept])].sort();
   if (named.length === 0) return deletePaths;
   const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
   throw new StateError(
