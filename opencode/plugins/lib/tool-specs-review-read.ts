@@ -20,6 +20,8 @@ import {
   reviewBaseRefArg,
   reviewLensesArg,
   reviewLensesReasonArg,
+  stagedChainArg,
+  stagedStageArg,
 } from "./tool-runtime.ts";
 
 export const reviewReadToolSpecs = {
@@ -28,13 +30,16 @@ export const reviewReadToolSpecs = {
       "Run the read-only review risk assessment (no approval). baseRef selects an " +
       "immutable base-to-HEAD candidate; committedOnly acknowledges a committed-only " +
       "scope; untrackedScope/expectedUntrackedInventory/intendedUntracked forward the " +
-      "provider's explicit untracked declaration verbatim. Returns JSON.",
+      "provider's explicit untracked declaration verbatim. To assess one chain stage, " +
+      "pass chainID and stage without baseRef or untracked arguments. Returns JSON.",
     args: {
       baseRef: reviewBaseRefArg.optional(),
       committedOnly: z.boolean().optional(),
       untrackedScope: z.enum(["exclude", "select"]).optional(),
       expectedUntrackedInventory: untrackedInventoryArg.optional(),
       intendedUntracked: z.array(z.string().min(1).max(4096)).max(256).optional(),
+      chainID: stagedChainArg.optional(),
+      stage: stagedStageArg.optional(),
     },
     execute: async (args, ctx) => {
       const c = await client();
@@ -53,6 +58,8 @@ export const reviewReadToolSpecs = {
         ...(args.intendedUntracked !== undefined
           ? { intendedUntracked: args.intendedUntracked }
           : {}),
+        ...(args.chainID !== undefined ? { chainID: args.chainID } : {}),
+        ...(args.stage !== undefined ? { stage: args.stage } : {}),
       }, ctx.agent);
       return JSON.stringify(result, null, 2);
     },

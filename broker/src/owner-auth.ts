@@ -150,6 +150,8 @@ export interface OwnerProofFields {
    * added, so legacy six- and candidate seven-element vectors stay identical.
    */
   maxReviews?: number;
+  /** Q201: the permitted paths. Appended LAST as `{paths}`, only when supplied. */
+  paths?: readonly string[];
 }
 
 /** The broker state directory sandboxctl must read the credential from (mirrors config.ts). */
@@ -423,6 +425,7 @@ function ownerProofBinding(operation: string, fields: OwnerProofFields, issuedAt
   const bound = [OWNER_PROOF_PREFIX, operation, fields.projectDir, fields.labels, fields.note, issuedAt];
   if (fields.candidate !== undefined) bound.push(fields.candidate);
   if (fields.maxReviews !== undefined) bound.push(String(fields.maxReviews));
+  if (fields.paths !== undefined) bound.push({ paths: fields.paths });
   return JSON.stringify(bound);
 }
 

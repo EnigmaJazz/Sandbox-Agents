@@ -775,3 +775,48 @@ describe("S1.7 fix2: the typed budget refusal precedes the force-release TTY gua
     expect(run.stderr).toContain("interactive terminal");
   });
 });
+
+describe("Q201 end-to-end: --paths through the CLI", () => {
+  test("the banner shows each pattern and the request carries the signed list", async () => {
+    const spy = spyBroker();
+    try {
+      const run = await runCliAt(
+        ["consent-record", repoRoot, "q201", "owner note", "--paths", "src/review-*.ts,tests/**", "--max-reviews", "6"],
+        spy.path,
+      );
+      assertCompleted(run, "consent-record --paths");
+      const payload = spy.captured[0]!.payload;
+      expect(payload.paths).toEqual(["src/review-*.ts", "tests/**"]);
+      expect(run.stdout).toContain("  - src/review-*.ts\n  - tests/**");
+      const proof = String(payload.ownerProof);
+      expect(
+        buildOwnerProof(
+          ownerSecret,
+          "reviewConsentRecord",
+          { projectDir: repoRoot, labels: ["q201"], note: "owner note", maxReviews: 6, paths: payload.paths as string[] },
+          new Date(Number(proof.split(".")[0])),
+        ),
+      ).toBe(proof);
+    } finally {
+      spy.close();
+    }
+  });
+
+  test("--paths on another command, or twice, opens no socket", async () => {
+    for (const [argv, code] of [
+      [["consent-list", repoRoot, "--paths", "a"], "CONSENT_PATHS_UNSUPPORTED"],
+      [["consent-revoke", repoRoot, "q201", "n", "--paths", "a"], "CONSENT_PATHS_UNSUPPORTED"],
+      [["consent-record", repoRoot, "q201", "n", "--paths", "a", "--paths", "b"], "CONSENT_PATHS_DUPLICATE"],
+    ] as const) {
+      const spy = spyBroker();
+      try {
+        const run = await runCliAt([...argv], spy.path);
+        expect(run.status).not.toBe(0);
+        expect(run.stderr).toContain(code);
+        expect(spy.connections).toBe(0);
+      } finally {
+        spy.close();
+      }
+    }
+  });
+});

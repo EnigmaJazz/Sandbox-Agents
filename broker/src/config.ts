@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { resolveBrokerStateDir, registerOwnerCredentialAgentRoots } from "./owner-auth.ts";
 import { reviewCloneRoot } from "./review-clone.ts";
+import { isWorktreeProjectID, PROJECT_ID_RE } from "./validation.ts";
 import {
   DEFAULT_REVIEW_RUN_CAPS,
   DEFAULT_REVIEW_RUN_MAX_RUNS,
@@ -108,6 +109,24 @@ export interface TestRunnerConfig {
   cwd: string;
   timeoutMs: number;
   maxOutputBytes: number;
+  /** Q202: project ids, or id prefixes that end in "~*". A runner without the field applies to all projects. */
+  projects?: string[];
+}
+
+/** Q202: the runners of one project. "a~*" matches each id that starts with "a~". */
+export function runnersForProject(runners: readonly TestRunnerConfig[], projectID: string): TestRunnerConfig[] {
+  return runners.filter((runner) =>
+    runner.projects === undefined ||
+    runner.projects.some((entry) => (entry.endsWith("~*") ? projectID.startsWith(entry.slice(0, -1)) : projectID === entry)));
+}
+
+/** Q202 S1: an exact project id, or the prefix of one followed by "~*". */
+function isRunnerProjectEntry(entry: unknown): boolean {
+  if (typeof entry !== "string") return false;
+  if (!entry.endsWith("~*")) return PROJECT_ID_RE.test(entry) || isWorktreeProjectID(entry);
+  const stem = entry.slice(0, -2);
+  // A two-segment stem is valid when one more segment makes it a worktree id.
+  return PROJECT_ID_RE.test(stem) || isWorktreeProjectID(`${stem}~x`);
 }
 
 export interface SddRuntimeConfig {
@@ -441,7 +460,9 @@ function parseTestRunners(raw: string | undefined): TestRunnerConfig[] {
     if (typeof runner.cwd !== "string" || runner.cwd.length === 0 || (runner.cwd !== "." && (runner.cwd.startsWith("/") || runner.cwd.split(/[\\/]/).includes("..")))) fail("cwd");
     if (!Number.isInteger(runner.timeoutMs) || (runner.timeoutMs as number) < 1000 || (runner.timeoutMs as number) > 600000) fail("timeoutMs");
     if (!Number.isInteger(runner.maxOutputBytes) || (runner.maxOutputBytes as number) < 1024 || (runner.maxOutputBytes as number) > 4194304) fail("maxOutputBytes");
-    return { id: runner.id, language: runner.language, argv: [...runner.argv] as string[], cwd: runner.cwd, timeoutMs: runner.timeoutMs as number, maxOutputBytes: runner.maxOutputBytes as number };
+    const projects = runner.projects as unknown[] | undefined;
+    if (projects !== undefined && (!Array.isArray(projects) || projects.length === 0 || projects.length > 32 || !projects.every(isRunnerProjectEntry) || new Set(projects).size !== projects.length)) fail("projects");
+    return { id: runner.id, language: runner.language, argv: [...runner.argv] as string[], cwd: runner.cwd, timeoutMs: runner.timeoutMs as number, maxOutputBytes: runner.maxOutputBytes as number, ...(projects === undefined ? {} : { projects: [...projects] as string[] }) };
   });
 }
 

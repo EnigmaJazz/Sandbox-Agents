@@ -45,13 +45,16 @@ export const CAPTURE_LINEAGE_NON_OWNER = "capture_lineage_non_owner";
 export const CAPTURE_LINEAGE_MISSING = "capture_lineage_missing";
 export const CAPTURE_REVISION_MISSING = "capture_revision_missing";
 export const CAPTURE_REVISION_MISMATCH = "capture_revision_mismatch";
+/** Q201 S20: a file path would resolve in the review clone, not in the worktree. */
+export const CAPTURE_INPUT_PATH_UNSUPPORTED = "capture_input_path_unsupported";
 
 export type CaptureBindingCode =
   | typeof CAPTURE_LINEAGE_UNKNOWN
   | typeof CAPTURE_LINEAGE_NON_OWNER
   | typeof CAPTURE_LINEAGE_MISSING
   | typeof CAPTURE_REVISION_MISSING
-  | typeof CAPTURE_REVISION_MISMATCH;
+  | typeof CAPTURE_REVISION_MISMATCH
+  | typeof CAPTURE_INPUT_PATH_UNSUPPORTED;
 
 /** Typed capture refusal; `code` is stable, `name` is the concrete class. */
 export class CaptureBindingError extends Error {

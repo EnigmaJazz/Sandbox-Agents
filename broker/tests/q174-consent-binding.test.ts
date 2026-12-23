@@ -24,7 +24,7 @@ import {
 } from "../src/review-clone.ts";
 import { SddRuntimeExecutor, type CheckedBinding } from "../src/sdd-runtime.ts";
 import { reviewConsentRecord } from "../src/review-consent.ts";
-import { buildReviewAcknowledgeApprovedOp, buildReviewCaptureResultOp, buildReviewLensContextOp, buildReviewStartOp, buildReviewStatusOp, resolveReviewStartBinding, verifiedReviewDispatch, type SddOpContext } from "../src/sdd-service.ts";
+import { buildReviewAcknowledgeApprovedOp, buildReviewCaptureCorrectionPlanOp, buildReviewCaptureRefuterOp, buildReviewCaptureResultOp, buildReviewCaptureUnachievableOp, buildReviewCaptureValidationOp, buildReviewLensContextOp, buildReviewStartOp, buildReviewStatusOp, resolveReviewStartBinding, verifiedReviewDispatch, type SddOpContext } from "../src/sdd-service.ts";
 import type { OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 import { assertStageReviewEligible, chainCreate, loadChainForBinding, STAGE_NOT_REVIEW_ELIGIBLE, stagePinState, stageRef } from "../src/staging-chain.ts";
@@ -788,9 +788,11 @@ test("a bound lens-context read dispatches into the verified clone", async () =>
 });
 
 test("control: an ordinary lens-context read still passes no dispatch options", async () => {
-  const { s, sddCtx, calls, lineage } = await startStaged();
+  const { s, sddCtx, calls } = await startStaged();
+  // Q201 S19: a clone-bound lineage now routes, so "ordinary" needs a clone-less one.
+  recordLineageOwner(s.ctx, "repo", "review-ordinary", "orch", "gentle-orchestrator");
   await buildReviewLensContextOp(sddCtx)(request("reviewLensContext", {
-    projectDir: s.repo, repositoryContext: "repositoryContext", lineage,
+    projectDir: s.repo, repositoryContext: "repositoryContext", lineage: "review-ordinary",
     target: "target", expectedRevision: "rev-1", lens: "review-risk",
   }));
   const call = calls.find((c) => c.op === "reviewLensContext");
@@ -937,10 +939,15 @@ test("B2 a bound STATUS authorizes the owner, passes dispatch, and refuses a str
     `review reviewStatus refused for lineage ${lineage}: the requesting session is not the lineage owner`,
   );
   expect(calls.filter((c) => c.op === "reviewStatus")).toHaveLength(before);
-  // A clone-bound lineage refuses at any path but its exact clone, even when
-  // the caller names the backing plain root that the clone was derived from.
+  // Q201 S19: the owner session on the backing plain root reaches the clone.
+  await buildReviewStatusOp(sddCtx)(request("reviewStatus", { projectDir: s.repo, lineage }));
+  const routed = calls.filter((c) => c.op === "reviewStatus").at(-1)!;
+  expect(routed.payload.projectDir).toBe(s.clonePath);
+  expect((routed.options as { verifiedReviewClone?: { projectRoot?: string } }).verifiedReviewClone?.projectRoot).toBe(s.clonePath);
+  // Any other session on the plain root keeps the old refusal.
   const plainBefore = calls.filter((c) => c.op === "reviewStatus").length;
-  expect(await bindingError(() => buildReviewStatusOp(sddCtx)(request("reviewStatus", { projectDir: s.repo, lineage })))).toBe(
+  const plainStranger = { ...request("reviewStatus", { projectDir: s.repo, lineage }), sessionID: "stranger" } as BrokerRequestEnvelope;
+  expect(await bindingError(() => buildReviewStatusOp(sddCtx)(plainStranger))).toBe(
     `review reviewStatus refused for lineage ${lineage}: the lineage is bound to a review clone, not to this project root`,
   );
   expect(calls.filter((c) => c.op === "reviewStatus")).toHaveLength(plainBefore);
@@ -958,14 +965,18 @@ test("B3a a capture naming a different clone than the owner record refuses befor
   expect(calls.filter((c) => c.op === "reviewCaptureResult")).toHaveLength(0);
 });
 
-test("B3b an ordinary-root capture for a clone-bound lineage refuses before any provider read", async () => {
+test("B3b an ordinary-root capture for a clone-bound lineage refuses a non-owner before any provider read", async () => {
   const { s, sddCtx, calls, lineage } = await startStaged();
+  s.store.touch("stranger", { agent: "gentle-orchestrator" });
+  const payload = { projectDir: s.repo, lineage, expectedRevision: "rev-1", inputJson: "{}" };
   const before = calls.filter((c) => c.op === "reviewStatus").length;
-  expect(await bindingError(() => buildReviewCaptureResultOp(sddCtx)(request("reviewCaptureResult", {
-    projectDir: s.repo, lineage, expectedRevision: "rev-1", input: "-",
-  })))).toBe(`review reviewCaptureResult refused for lineage ${lineage}: the lineage is bound to a review clone, not to this project root`);
+  const stranger = { ...request("reviewCaptureResult", payload), sessionID: "stranger" } as BrokerRequestEnvelope;
+  expect(await bindingError(() => buildReviewCaptureResultOp(sddCtx)(stranger))).toBe(`review reviewCaptureResult refused for lineage ${lineage}: the lineage is bound to a review clone, not to this project root`);
   expect(calls.filter((c) => c.op === "reviewStatus")).toHaveLength(before);
   expect(calls.filter((c) => c.op === "reviewCaptureResult")).toHaveLength(0);
+  // Control (Q201 S19): the owner session reaches the clone from the same root.
+  await buildReviewCaptureResultOp(sddCtx)(request("reviewCaptureResult", payload));
+  expect(calls.find((c) => c.op === "reviewCaptureResult")?.payload.projectDir).toBe(s.clonePath);
 });
 
 test("B3c a clone materialize records ownership by base project id with the clone attached", async () => {
@@ -1114,9 +1125,13 @@ test("B1 a valid Q177 staged envelope runs START through the real runtime once a
     projection: { current_candidate_tree: resultTree },
     next_transition: { kind: "execute", execute: { operation: "review.start", arguments: [
       { name: "target", value: "target-q177" },
-      { name: "target-evidence", value: `v1:base-diff:staged:${baseTree}:${resultTree}:sha256:${"a".repeat(64)}` },
+      { name: "target-evidence", value: `v1:base-diff:workspace:${baseTree}:${resultTree}:sha256:${"a".repeat(64)}` },
       // The selector is "main", deliberately NOT the base tree in field 3.
       { name: "base-ref", value: "main" },
+      // gentle-ai 5.3.0 answers `workspace` for committed content and needs all three on START.
+      { name: "contract", value: "gentle-ai.review-integration/v2" },
+      { name: "projection", value: "workspace" },
+      { name: "lineage", value: "review-0123456789abcdef" },
     ] } },
   };
   const executor = new SddRuntimeExecutor({
@@ -1150,7 +1165,7 @@ test("B1 a valid Q177 staged envelope runs START through the real runtime once a
     return originalRunReview(op, payload, startOptions, options);
   };
   const sddCtx = { ...s.ctx, sddRuntime: executor } as unknown as SddOpContext;
-  const started = await buildReviewStartOp(sddCtx)(request("reviewStart", stagedPayload(s)));
+  const started = await buildReviewStartOp(sddCtx)(request("reviewStart", { ...stagedPayload(s), projection: undefined }));
   expect((started as { status: number }).status).toBe(0);
   expect(observed).toHaveLength(1);
   expect(observed[0]!.verifiedPinnedHead).toBe(s.result);
@@ -1338,4 +1353,237 @@ test("S1 S0.4 repeat: a rebuilt N.2 needs its own tree-bound record; N.1 consent
     [["RESERVED", 1, audit1.ref, s.result], ["CONSUMED", 1, audit1.ref, s.result]],
     [["RESERVED", 1, ref2, result2], ["CONSUMED", 1, ref2, result2]],
   ]);
+});
+
+// Q201 S11: a D36 worktree chain (virtual id) can start a staged review.
+async function stagedWorktree(chainProjectID = "wt~proj~feat") {
+  const f = fixture();
+  const root = join(f.base, "wtroot");
+  const tree = join(root, "proj", "feat");
+  mkdirSync(dirname(tree), { recursive: true });
+  expect(gitIn(f.repo, ["worktree", "add", "--quiet", "-b", "feat", tree]).status).toBe(0);
+  expect(gitIn(f.repo, ["worktree", "add", "--quiet", "-b", "other", join(root, "proj", "other")]).status).toBe(0);
+  f.config.projects.push({ id: "wt", path: root });
+  const baseline = f.tip;
+  writeFileSync(join(tree, "feature.txt"), "feature\n");
+  const result = commitAll(tree, "result");
+  const chain = chainCreate(f.ctx, { projectID: chainProjectID, lane: "feature", label: "q174" });
+  expect(gitIn(f.repo, ["update-ref", stageRef(chain.id, 1, 1), result]).status).toBe(0);
+  f.store.touch("worker1", { agent: "worker", chain: { id: chain.id, n: 1, attempt: 1, baseline } });
+  const clone = await materializeReviewClone(
+    { stateDir: f.stateDir, projectID: "wt~proj~feat", chainID: chain.id, stage: 1, attempt: 1, baseline, result },
+    { projects: f.config.projects, spawn: cloneSpawn },
+  );
+  return { ...f, chain, chainID: chain.id, baseline, result, clonePath: clone.path };
+}
+
+test("Q201 S11: a worktree chain starts a staged review under its virtual id", async () => {
+  const s = await stagedWorktree();
+  reviewConsentRecord(s.ctx, "wt~proj~feat", { labels: [treeLabel(s)], note: "q201 u2" });
+  const baseTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.baseline}^{tree}`]).stdout.trim();
+  const resultTree = gitIn(s.clonePath, ["rev-parse", "--verify", `${s.result}^{tree}`]).stdout.trim();
+  const sddCtx = {
+    ...s.ctx,
+    sddRuntime: {
+      reviewStartCandidate: async () => ({
+        target: "target-staged",
+        targetEvidence: `v1:base-diff:staged:${baseTree}:${resultTree}:sha256:${"a".repeat(64)}`,
+        candidateTree: resultTree,
+        baseTree,
+        baseSelector: s.baseline,
+      }),
+      reviewStart: async () => ({ status: 0, json: { lineage_id: "review-u2" } }),
+    },
+  } as unknown as SddOpContext;
+  await buildReviewStartOp(sddCtx)(request("reviewStart", stagedPayload(s)));
+  expect(readLineageOwner(s.ctx, "wt", "review-u2")?.clone).toMatchObject({ projectID: "wt~proj~feat", path: s.clonePath });
+});
+
+test("Q201 S11: the real runtime accepts a virtual-id clone binding", async () => {
+  const s = await stagedWorktree();
+  const sddCtx = { ...s.ctx, sddRuntime: {} } as unknown as SddOpContext;
+  const binding = (await resolveReviewStartBinding(sddCtx, s.clonePath, "orch", s.chainID)).binding as CheckedBinding;
+  const cwds: Array<string | undefined> = [];
+  const executor = new SddRuntimeExecutor({
+    binary: "gentle-ai", projects: s.config.projects, reviewCloneRoot: reviewCloneRoot(s.stateDir),
+    spawn: async (_argv, opts) => {
+      cwds.push(opts.cwd);
+      return { status: 0, stdout: "{}", stderr: "", timedOut: false };
+    },
+  });
+  await executor.reviewStatus(
+    { projectDir: s.clonePath, lineage: "review-x" },
+    { verifiedReviewClone: binding, reviewCloneRoot: reviewCloneRoot(s.stateDir) },
+  );
+  expect(cwds).toEqual([s.clonePath]);
+});
+
+test.each(["repo", "wt~proj~other"])("Q201 S11: a chain of %s cannot start from another worktree's clone", async (chainProjectID) => {
+  const s = await stagedWorktree(chainProjectID);
+  const sddCtx = { ...s.ctx, sddRuntime: {} } as unknown as SddOpContext;
+  expect(await refusal(() => resolveReviewStartBinding(sddCtx, s.clonePath, "orch", s.chainID))).toBe(
+    "CONSENT_START_REFUSED: the review clone does not name one trusted project and chain",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Q201 U3 (S19, S20, T8): the plain project directory routes to the clone.
+// ---------------------------------------------------------------------------
+
+type Builder = (ctx: SddOpContext) => (req: BrokerRequestEnvelope) => Promise<unknown>;
+const pinned = { expectedRevision: "rev-1" };
+const ROUTED: Array<[string, Builder, Record<string, unknown>]> = [
+  ["reviewStatus", buildReviewStatusOp, {}],
+  ["reviewLensContext", buildReviewLensContextOp, { ...pinned, repositoryContext: "rctx", target: "t", lens: "review-risk" }],
+  ["reviewCaptureResult", buildReviewCaptureResultOp, { ...pinned, inputJson: "{}" }],
+  ["reviewCaptureUnachievable", buildReviewCaptureUnachievableOp, pinned],
+  ["reviewAcknowledgeApproved", buildReviewAcknowledgeApprovedOp, { ...pinned, target: "t", token: "k" }],
+  ["reviewCaptureCorrectionPlan", buildReviewCaptureCorrectionPlanOp, pinned],
+  ["reviewCaptureRefuter", buildReviewCaptureRefuterOp, pinned],
+  ["reviewCaptureValidation", buildReviewCaptureValidationOp, pinned],
+];
+
+/** A provider stand-in that records every call of every review operation. */
+function recording(ctx: OpContext) {
+  const calls: StartCall[] = [];
+  const sddRuntime = Object.fromEntries(ROUTED.map(([op]) => [op, async (payload: Record<string, unknown>, options?: unknown) => {
+    calls.push({ op, payload, options });
+    return { status: 0, json: op === "reviewStatus" ? { name: "expected-revision", value: "rev-1" } : {} };
+  }]));
+  return { calls, sddCtx: { ...ctx, sddRuntime } as unknown as SddOpContext };
+}
+const as = (operation: string, sessionID: string, payload: Record<string, unknown>) =>
+  ({ ...request(operation, payload), sessionID }) as BrokerRequestEnvelope;
+const rootOf = (call: StartCall) =>
+  (call.options as { verifiedReviewClone?: { projectRoot?: string } } | undefined)?.verifiedReviewClone?.projectRoot;
+const PLAIN_REFUSAL = "the lineage is bound to a review clone, not to this project root";
+
+test.each(ROUTED)("T8 %s reaches the clone from the plain root for the owner session only", async (op, build, extra) => {
+  const { s, lineage } = await startStaged();
+  const { calls, sddCtx } = recording(s.ctx);
+  s.store.touch("stranger", { agent: "gentle-orchestrator" });
+  const payload = { projectDir: s.repo, lineage, ...extra };
+  expect(await bindingError(() => build(sddCtx)(as(op, "stranger", payload)))).toBe(
+    `review ${op} refused for lineage ${lineage}: ${PLAIN_REFUSAL}`,
+  );
+  expect(calls).toHaveLength(0);
+  await build(sddCtx)(as(op, "orch", payload));
+  const call = calls.filter((c) => c.op === op).at(-1)!;
+  expect(call.payload.projectDir).toBe(s.clonePath);
+  expect(rootOf(call)).toBe(s.clonePath);
+  expect(calls.every((c) => c.payload.projectDir === s.clonePath)).toBe(true);
+});
+
+/** A registered non-checkout root with two linked worktrees of the repo. */
+function worktrees(s: Awaited<ReturnType<typeof staged>>) {
+  const ws = join(s.base, "ws");
+  mkdirSync(join(ws, "p"), { recursive: true });
+  for (const name of ["one", "two"]) {
+    expect(gitIn(s.repo, ["worktree", "add", "--quiet", "--detach", join(ws, "p", name)]).status).toBe(0);
+  }
+  s.config.projects.push({ id: "ws", path: ws });
+  return { one: join(ws, "p", "one"), two: join(ws, "p", "two"), id: "ws~p~one" };
+}
+
+function cloneRecordFor(s: Awaited<ReturnType<typeof staged>>, projectID: string, n = 1): LineageCloneRecord {
+  const path = reviewClonePathFor(s.stateDir, projectID, s.chainID, n, 1);
+  if (!existsSync(path)) {
+    mkdirSync(dirname(path), { recursive: true });
+    expect(gitIn(s.base, ["clone", "--quiet", "--shared", "--no-checkout", s.repo, path]).status).toBe(0);
+    expect(gitIn(path, ["checkout", "--quiet", "--detach", s.result]).status).toBe(0);
+  }
+  return {
+    root: reviewCloneRoot(s.stateDir), path, projectID, chainID: s.chainID, n, attempt: 1,
+    ref: stageRef(s.chainID, n, 1), result: s.result,
+  };
+}
+
+test("T8 a worktree lineage routes only from its own worktree directory", async () => {
+  const s = await staged();
+  const w = worktrees(s);
+  const clone = cloneRecordFor(s, w.id);
+  recordLineageOwner(s.ctx, "ws", "review-wt", "orch", "gentle-orchestrator", clone);
+  const { calls, sddCtx } = recording(s.ctx);
+  for (const [op, build, extra] of ROUTED) {
+    for (const projectDir of [w.two, join(s.base, "ws")]) {
+      expect(await bindingError(() => build(sddCtx)(as(op, "orch", { projectDir, lineage: "review-wt", ...extra })))).toContain(PLAIN_REFUSAL);
+    }
+  }
+  expect(calls).toHaveLength(0);
+  for (const [op, build, extra] of ROUTED) {
+    await build(sddCtx)(as(op, "orch", { projectDir: w.one, lineage: "review-wt", ...extra }));
+    expect(rootOf(calls.filter((c) => c.op === op).at(-1)!)).toBe(clone.path);
+  }
+});
+
+test("T8 a changed clone record refuses before any provider call", async () => {
+  const s = await staged();
+  const good = cloneRecordFor(s, "repo");
+  const elsewhere = cloneRecordFor(s, "repo", 2);
+  const cases: Array<[string, Partial<LineageCloneRecord>, string]> = [
+    ["project", { projectID: "other" }, PLAIN_REFUSAL],
+    ["chain", { chainID: CHAIN }, PLAIN_REFUSAL],
+    ["stage", { n: 2 }, PLAIN_REFUSAL],
+    ["attempt", { attempt: 2 }, PLAIN_REFUSAL],
+    ["path of another stage", { path: elsewhere.path }, PLAIN_REFUSAL],
+    ["path outside the clone root", { path: s.repo }, PLAIN_REFUSAL],
+    ["missing clone", { path: reviewClonePathFor(s.stateDir, "repo", s.chainID, 3, 1), n: 3 }, PLAIN_REFUSAL],
+  ];
+  const { calls, sddCtx } = recording(s.ctx);
+  for (const [index, [name, change, reason]] of cases.entries()) {
+    const lineage = `review-bad${index}`;
+    recordLineageOwner(s.ctx, "repo", lineage, "orch", "gentle-orchestrator", { ...good, ...change });
+    for (const [op, build, extra] of ROUTED) {
+      expect(await bindingError(() => build(sddCtx)(as(op, "orch", { projectDir: s.repo, lineage, ...extra }))), `${name} ${op}`).toContain(reason);
+    }
+  }
+  // The pinned result is checked by the clone gate. STATUS has no HEAD check, at
+  // the clone path or on this route, so it is not in this row.
+  recordLineageOwner(s.ctx, "repo", "review-result", "orch", "gentle-orchestrator", { ...good, result: s.baseline });
+  for (const [op, build, extra] of ROUTED.filter(([name]) => name !== "reviewStatus")) {
+    expect(await bindingError(() => build(sddCtx)(as(op, "orch", { projectDir: s.repo, lineage: "review-result", ...extra }))), op)
+      .toContain("the lineage is not bound to this review clone");
+  }
+  expect(calls).toHaveLength(0);
+  // Control: the unchanged record routes.
+  recordLineageOwner(s.ctx, "repo", "review-good", "orch", "gentle-orchestrator", good);
+  await buildReviewStatusOp(sddCtx)(as("reviewStatus", "orch", { projectDir: s.repo, lineage: "review-good" }));
+  expect(rootOf(calls[0]!)).toBe(good.path);
+});
+
+test("S20 a routed capture-result refuses an input file path before any provider call", async () => {
+  const { s, lineage } = await startStaged();
+  const { calls, sddCtx } = recording(s.ctx);
+  const payload = { projectDir: s.repo, lineage, ...pinned };
+  let failure: unknown;
+  try {
+    await buildReviewCaptureResultOp(sddCtx)(as("reviewCaptureResult", "orch", { ...payload, input: "result.json" }));
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(CaptureBindingError);
+  expect((failure as CaptureBindingError).code).toBe("capture_input_path_unsupported");
+  expect((failure as Error).message).toContain("CAPTURE_INPUT_PATH_UNSUPPORTED");
+  expect(calls).toHaveLength(0);
+  // Controls: inline JSON and the '-' marker work on the same route.
+  for (const body of [{ inputJson: "{}" }, { input: "-" }]) {
+    await buildReviewCaptureResultOp(sddCtx)(as("reviewCaptureResult", "orch", { ...payload, ...body }));
+  }
+  expect(calls.filter((c) => c.op === "reviewCaptureResult")).toHaveLength(2);
+  // Control: a clone-less lineage on the plain root keeps its file path.
+  recordLineageOwner(s.ctx, "repo", "review-plain", "orch", "gentle-orchestrator");
+  await buildReviewCaptureResultOp(sddCtx)(as("reviewCaptureResult", "orch", {
+    projectDir: s.repo, lineage: "review-plain", ...pinned, input: "result.json",
+  }));
+  expect(calls.filter((c) => c.op === "reviewCaptureResult").at(-1)!.payload.input).toBe("result.json");
+});
+
+test("S19 a routed materialize records the new lineage with the same clone", async () => {
+  const { s, lineage } = await startStaged();
+  const { sddCtx } = recording(s.ctx);
+  sddCtx.sddRuntime.reviewCaptureResult = (async () => ({ status: 0, json: { lineage_id: "review-mat" } })) as never;
+  await buildReviewCaptureResultOp(sddCtx)(as("reviewCaptureResult", "orch", {
+    projectDir: s.repo, lineage, ...pinned, materialize: true, inputJson: "{}",
+  }));
+  expect(readLineageOwner(s.ctx, "repo", "review-mat")?.clone?.path).toBe(s.clonePath);
 });

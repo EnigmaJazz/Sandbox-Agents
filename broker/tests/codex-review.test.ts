@@ -238,6 +238,7 @@ beforeAll(() => {
     projects: [{ id: "proj", path: projectRoot }],
     readOnlyAgents: ["gentle-orchestrator"],
     codexReview: { roleContractPath: roleFile },
+    testRunners: [{ id: "bun-test", language: "ts", argv: ["/usr/local/bin/bun"], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1024 }],
   });
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -427,6 +428,7 @@ describe("Q195 U5 S19: brief read failures through the BrokerServer dispatch", (
         projects: [{ id: "proj", path: projectRoot }],
         readOnlyAgents: ["gentle-orchestrator"],
         codexReview: { roleContractPath: roleFile },
+        testRunners: config.testRunners,
         failLoudUnexpectedErrors: true,
       }),
       new Logger({ toConsole: false }),

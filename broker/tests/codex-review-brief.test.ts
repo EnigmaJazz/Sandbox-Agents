@@ -68,6 +68,24 @@ function goodRole(): string {
   return writeRole(`You are Tier 4 Codex.\n${ROLE_MARKER}\nFollow the policy.\n`);
 }
 
+/** Every runner id that a test in this file writes, so only the binding or the project decides. */
+const RUNNERS = [
+  "bun-test",
+  "cut",
+  "failed",
+  "good",
+  "new",
+  "nullcode",
+  "old",
+  "other-project",
+  "other-tree",
+  "tie-a",
+  "tie-b",
+  "timed",
+  "unbound",
+  "unit",
+].map((id) => ({ id, language: "ts", argv: ["/usr/local/bin/bun"], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1024 }));
+
 function baseInput(
   overrides: Partial<CodexReviewBriefInput> = {},
 ): CodexReviewBriefInput {
@@ -75,6 +93,7 @@ function baseInput(
   const projectRoot = tempDir();
   const cfg = defaultConfig({
     stateDir,
+    testRunners: RUNNERS,
     codexReview: { roleContractPath: goodRole() },
   });
   return {
@@ -188,8 +207,9 @@ describe("U3 effort flags (S11)", () => {
     const input = baseInput({
       config: defaultConfig({
         stateDir: baseInput().config.stateDir,
+        testRunners: RUNNERS,
         codexReview: { roleContractPath: goodRole(), codexModel: "custom-model" },
-        }),
+      }),
     });
     addLog(input);
     expect(buildCodexReviewBrief(input).effortFlags).toEqual([
@@ -368,7 +388,7 @@ describe("U3 test evidence (S10)", () => {
     addLog(input, { runner: "unbound", binding: null });
     expect(
       collectTestEvidence(
-        input.config.stateDir,
+        input.config,
         input.projectId,
         input.headTree,
       ),
@@ -377,6 +397,25 @@ describe("U3 test evidence (S10)", () => {
       () => buildCodexReviewBrief(input),
       "codex_review_test_evidence_missing",
     );
+  });
+
+  test("Q202: a bound log counts only from a configured runner of this project", () => {
+    const input = baseInput();
+    addLog(input, { runner: "bun-test" });
+    const only = (projects?: string[]) => ({
+      stateDir: input.config.stateDir,
+      testRunners: [{ ...RUNNERS.find((runner) => runner.id === "bun-test")!, ...(projects ? { projects } : {}) }],
+    });
+    const count = (config: Parameters<typeof collectTestEvidence>[0]) =>
+      collectTestEvidence(config, input.projectId, input.headTree).length;
+    expect(count(only())).toBe(1);
+    expect(count(only([input.projectId]))).toBe(1);
+    expect(count(only(["proj-b"]))).toBe(0);
+    // A runner that the configuration no longer names, and no runner at all.
+    expect(count({ ...only(), testRunners: [{ ...only().testRunners[0]!, id: "other" }] })).toBe(0);
+    expect(count({ ...only(), testRunners: [] })).toBe(0);
+    input.config.testRunners = only(["proj-b"]).testRunners;
+    expectCodexError(() => buildCodexReviewBrief(input), "codex_review_test_evidence_missing");
   });
 
   test("nonzero exit, timeout and truncation cannot be a pass", () => {
@@ -412,12 +451,12 @@ describe("U3 test evidence (S10)", () => {
     addLog(input, { runner: "tie-a", mtimeMs: 3_000_000_000_000 });
     addLog(input, { runner: "tie-b", mtimeMs: 3_000_000_000_000 });
     const first = collectTestEvidence(
-      input.config.stateDir,
+      input.config,
       input.projectId,
       input.headTree,
     );
     const second = collectTestEvidence(
-      input.config.stateDir,
+      input.config,
       input.projectId,
       input.headTree,
     );
@@ -445,7 +484,7 @@ describe("U3 test evidence (S10)", () => {
       join(dir, "00000000-2222-2222-2222-000000000000.log"),
     );
     const evidence = collectTestEvidence(
-      input.config.stateDir,
+      input.config,
       input.projectId,
       input.headTree,
     );

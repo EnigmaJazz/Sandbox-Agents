@@ -75,7 +75,7 @@ export function buildCodexReviewHandler(ctx: OpContext, deps?: CodexReviewDeps):
     );
 
     // 4. Bound test evidence, before the Run probe and before the brief.
-    const evidence = collectTestEvidence(ctx.config.stateDir, gate.projectID, gate.headTree);
+    const evidence = collectTestEvidence(ctx.config, gate.projectID, gate.headTree);
     if (evidence.length === 0) {
       throw new CodexReviewError("codex_review_test_evidence_missing");
     }

@@ -516,7 +516,7 @@ export const hostOpsToolSpecs = {
   host_chain_create: defineTool({
     description:
       "Create a staging chain for the current project (gentle-orchestrator only; no approval; broker records only). " +
-      "`lane` sets the stage limit. `label` is the part before the colon of a consent label. Order of use: " +
+      "`lane` sets the stage limit. `label` is the chain label of a consent: a path consent names it alone, a tree consent uses it before the colon. Order of use: " +
       "1. create the chain; 2. start the writer with a prompt that asks only for the reply READY, and read its " +
       "child sessionID; 3. host_chain_attach; 4. continue the same writer session with the real brief. " +
       "Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
@@ -560,6 +560,29 @@ export const hostOpsToolSpecs = {
     execute: async (args, ctx) => {
       const c = await client();
       const result = await c.request("chainStatus", ctx.sessionID, { chainID: args.chainID }, ctx.agent);
+      return JSON.stringify(result, null, 2);
+    },
+  }),
+
+  host_stage_rework: defineTool({
+    description:
+      "Return your own READY stage of a staging chain for rework (gentle-orchestrator only; no approval prompt). " +
+      "Call it only when the native review of that stage ends in correction_required; the note lists the findings. " +
+      "The broker checks the review result. Later unapproved stages become STALE. Then create a new writer session " +
+      "and attach it with host_chain_attach. After any refusal, stop and report. Returns JSON.",
+    args: {
+      chainID: z.string().regex(/^c[0-9a-f]{12}$/),
+      stage: z.number().int().min(1).max(99),
+      note: z.string().min(1).max(4000),
+    },
+    execute: async (args, ctx) => {
+      const c = await client();
+      const result = await c.request("stageRework", ctx.sessionID, {
+        projectDir: currentProjectDirectory(ctx.directory),
+        chainID: args.chainID,
+        stage: args.stage,
+        note: args.note,
+      }, ctx.agent);
       return JSON.stringify(result, null, 2);
     },
   }),

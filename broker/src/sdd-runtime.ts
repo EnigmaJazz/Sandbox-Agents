@@ -100,6 +100,14 @@ export interface ReviewStartCandidateEvidence {
    * stand-in runtime that omits it cannot claim a selector binding.
    */
   baseSelector?: string;
+  /** The negotiated values that START needs with `--target` (S4-3i). Broker-internal, on request only. */
+  startIdentity?: NegotiatedStartIdentity;
+}
+
+export interface NegotiatedStartIdentity {
+  contract: string;
+  projection: string;
+  lineage: string;
 }
 
 export interface SddStatusArgvInput {
@@ -244,6 +252,33 @@ function negotiatedArgumentToken(args: unknown, name: string): string {
   const arg = matches[0] as Record<string, unknown>;
   assertReviewToken(arg.value, name);
   return arg.value;
+}
+
+/**
+ * S4-3i: gentle-ai 5.2.0 accepts `--target` only in the negotiated form, so START carries the provider's own
+ * contract, projection and lineage. Each must be a known value and agree with any value the caller sent.
+ */
+function negotiatedStartIdentity(
+  read: (name: string) => string,
+  caller: { contract?: unknown; projection?: unknown; lineage?: unknown },
+): NegotiatedStartIdentity {
+  const contract = read("contract");
+  if (!PINNED_START_CONTRACTS.has(contract) || (caller.contract !== undefined && caller.contract !== contract)) {
+    throw new SddRuntimeError("negotiated START contract is not a supported review integration contract");
+  }
+  const projection = read("projection");
+  if (projection !== "workspace" || (caller.projection !== undefined && caller.projection !== projection)) {
+    throw new SddRuntimeError("negotiated START projection is not the committed workspace projection");
+  }
+  const lineage = read("lineage");
+  // The lineage START creates must be one the broker's capture and recovery paths can name later.
+  if (!PINNED_START_LINEAGE_RE.test(lineage)) {
+    throw new SddRuntimeError("negotiated START lineage is not a canonical review lineage");
+  }
+  if (caller.lineage !== undefined && caller.lineage !== lineage) {
+    throw new SddRuntimeError("negotiated START lineage does not match the requested lineage");
+  }
+  return { contract, projection, lineage };
 }
 
 function assertProjectRootInput(projectRoot: unknown): asserts projectRoot is string {
@@ -947,6 +982,10 @@ export class SddRuntimeExecutor {
     targetEvidence?: unknown;
     /** Broker-internal: request the provider's base-ref selector token for binding. */
     includeBaseSelector?: unknown;
+    contract?: unknown;
+    lineage?: unknown;
+    /** Broker-internal: request and check the S4-3i values; `contract` and `lineage` are only compared. */
+    includeStartIdentity?: unknown;
   }, options: ReviewDispatchOptions = {}): Promise<ReviewStartCandidateEvidence> {
     const projectRoot = options.verifiedReviewClone === undefined
       ? this.resolveReviewProjectRoot(payload.projectDir)
@@ -1056,6 +1095,9 @@ export class SddRuntimeExecutor {
       baseTree: fields[3]!,
       ...(payload.includeBaseSelector === true
         ? { baseSelector: negotiatedArgumentToken(executeArguments, "base-ref") }
+        : {}),
+      ...(payload.includeStartIdentity === true
+        ? { startIdentity: negotiatedStartIdentity((name) => negotiatedArgumentToken(executeArguments, name), payload) }
         : {}),
     };
   }
@@ -1302,25 +1344,8 @@ export class SddRuntimeExecutor {
     if (fields[3] !== (await resolveAt(baseCommit, "tree"))) {
       throw new SddRuntimeError("negotiated START evidence does not bind the requested base tree");
     }
-    // S4-3i: gentle-ai 5.2.0 accepts `--target` only in the negotiated form, so START carries the provider's own
-    // contract, projection and lineage. Each must be a known value and agree with any value the caller sent.
-    const contract = token(execute.arguments, "contract");
-    if (!PINNED_START_CONTRACTS.has(contract) || (payload.contract !== undefined && payload.contract !== contract)) {
-      throw new SddRuntimeError("negotiated START contract is not a supported review integration contract");
-    }
-    const projection = token(execute.arguments, "projection");
-    if (projection !== "workspace" || (payload.projection !== undefined && payload.projection !== projection)) {
-      throw new SddRuntimeError("negotiated START projection is not the committed workspace projection");
-    }
-    const lineage = token(execute.arguments, "lineage");
-    // The lineage START creates must be one the broker's capture and recovery paths can name later.
-    if (!PINNED_START_LINEAGE_RE.test(lineage)) {
-      throw new SddRuntimeError("negotiated START lineage is not a canonical review lineage");
-    }
-    if (payload.lineage !== undefined && payload.lineage !== lineage) {
-      throw new SddRuntimeError("negotiated START lineage does not match the requested lineage");
-    }
-    return { ...payload, contract, target, targetEvidence: evidence, projection, baseRef, lineage };
+    const identity = negotiatedStartIdentity((name) => token(execute.arguments, name), payload);
+    return { ...payload, ...identity, target, targetEvidence: evidence, baseRef };
   }
 
   /**

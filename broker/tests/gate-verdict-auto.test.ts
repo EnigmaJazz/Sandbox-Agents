@@ -86,7 +86,7 @@ interface Env {
   readonly goodLog: string;
 }
 
-function fixture(opts: { plan?: string; runners?: boolean } = {}): Env {
+function fixture(opts: { plan?: string; runners?: boolean; projectsOf?: Record<string, string[]> } = {}): Env {
   const root = mkdtempSync(join(tmpdir(), "gate-verdict-auto-"));
   roots.push(root);
   const repo = join(root, "repo");
@@ -108,7 +108,8 @@ function fixture(opts: { plan?: string; runners?: boolean } = {}): Env {
       readOnlyAgents: [ORCH],
       stageReviewAgents: [REVIEWER],
       gateRouterAgents: [ROUTER],
-      testRunners: opts.runners === false ? [] : [{ id: "unit", language: "ts", argv: ["/bin/true"], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1000 }],
+      testRunners: opts.runners === false ? [] : Object.entries(opts.projectsOf ?? { unit: undefined }).map(([id, projects]) =>
+        ({ id, language: "ts", argv: ["/bin/true"], cwd: ".", timeoutMs: 1000, maxOutputBytes: 1000, ...(projects ? { projects } : {}) })),
     }),
   );
   const internals = server as unknown as { ctx: Env["ctx"]; dispatch(req: BrokerRequestEnvelope): Promise<unknown> };
@@ -228,6 +229,41 @@ describe("a clear match", () => {
     expect(result.recorded).toBe(true);
     const tick = await e.dispatch("taskMark", "pmodd", { projectDir: e.repo, target: "tasks", name: "gate-feature", taskId: "T1.impl", status: "passed", evidenceCommit: e.base, gateRef: result.verdictHash });
     expect(tick.path).toBe(DOC);
+  });
+});
+
+describe("Q202 only the runners of the project count", () => {
+  const two = { unit: ["repo"], foreign: ["elsewhere"] };
+  const notPass = async (e: Env, testRunRefs: string[]) => {
+    const result = await recordsNothing(e, () => e.dispatch("gateVerdictAuto", "router", e.payload({ testRunRefs })));
+    expect(result.recorded).toBe(false);
+    expect(result.route).not.toBe("RECORD_PASS");
+    expect(result.checks.find((c: { check: string }) => c.check === "tests").passed).toBe(false);
+  };
+
+  test("passes with the log of the selected runner only", async () => {
+    const e = fixture({ projectsOf: two });
+    expect(await e.dispatch("gateVerdictAuto", "router", e.payload())).toMatchObject({ route: "RECORD_PASS", recorded: true });
+  });
+
+  test("refuses when the selected runner failed", async () => {
+    const e = fixture({ projectsOf: two });
+    await notPass(e, [e.log("unit", 1), e.log("foreign", 0)]);
+  });
+
+  test("refuses when the log of the selected runner is missing", async () => {
+    const e = fixture({ projectsOf: two });
+    await notPass(e, []);
+  });
+
+  test("refuses when only the log of the other project's runner is cited", async () => {
+    const e = fixture({ projectsOf: two });
+    await notPass(e, [e.log("foreign", 0)]);
+  });
+
+  test("refuses when no runner is selected, even with a passing log", async () => {
+    const e = fixture({ projectsOf: { unit: ["elsewhere"] } });
+    await notPass(e, [e.goodLog]);
   });
 });
 

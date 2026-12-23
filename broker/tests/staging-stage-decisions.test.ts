@@ -17,10 +17,10 @@ import { defaultConfig } from "../src/config.ts";
 import { spawnArgv, type SpawnFn } from "../src/msb.ts";
 import { GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
 import { PolicyError } from "../src/policy.ts";
-import { reviewClonePathFor } from "../src/review-clone.ts";
+import { materializeReviewClone, reviewClonePathFor } from "../src/review-clone.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, hostDivergence, reviewStageAtClone, STAGE_ASSESS_FAILED, type OpContext } from "../src/service.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, hostDivergence, reviewStageAtClone, STAGE_ASSESS_FAILED, STAGE_REVIEW_DUE, type OpContext } from "../src/service.ts";
 import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
@@ -795,6 +795,32 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     expect(calls).toBe(2);
   });
 
+  test("Q201 S10: a timed-out gate's late failure keeps a leaf that a later call reused", async () => {
+    const e = fixture();
+    const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+    type ReviewResult = { status: number; stdout: string; stderr: string; timedOut: boolean };
+    let release: (value: ReviewResult) => void = () => {};
+    let spawned: () => void = () => {};
+    const hung = new Promise<ReviewResult>((resolve) => { release = resolve; });
+    const reached = new Promise<void>((resolve) => { spawned = resolve; });
+    let kept: Promise<unknown> | undefined;
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) => {
+      kept = reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn: async () => { spawned(); return hung; } });
+      return kept;
+    };
+    (e.ctx as unknown as { stageReviewAssessTimeoutMs?: number }).stageReviewAssessTimeoutMs = 25;
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(STAGE_ASSESS_FAILED);
+    await reached; // the clone is complete
+    const reuse = await materializeReviewClone(
+      { stateDir: e.stateDir, projectID: "repo", chainID: e.chain, stage: 1, baseline: e.base, result: e.s1 },
+      { projects: e.ctx.config.projects },
+    );
+    expect(reuse.created).toBe(false);
+    release({ status: 0, stdout: JSON.stringify({ review_due: true }), stderr: "", timedOut: false });
+    await kept!.catch(() => {});
+    expect(existsSync(leaf)).toBe(true);
+  });
+
   test("F2/corr-R3-002: a gate refusal cannot remove a new reservation after the helper discarded its clone", async () => {
     const e = fixture();
     const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
@@ -1350,5 +1376,38 @@ describe("R3-001: a legacy approval is re-approved, never silently applied", () 
     expect(readFileSync(decisionsFile(e)).equals(before)).toBe(true);
     expect(hostFingerprint(e.repo)).toBe(host);
     expect(await state(e, 1)).toBe("APPROVED");
+  });
+});
+
+describe("Q201 S21: owner approval after a staged native review", () => {
+  test("refused before the review, approved on the reviewed clone, refused on a new clone", async () => {
+    const e = fixture();
+    const leaf = reviewClonePathFor(e.stateDir, "repo", e.chain, 1, 1);
+    const evidence = join(leaf, ".git", "gentle-ai", "acknowledged");
+    // Provider stand-in: it knows a review only by the state in the repository it runs in.
+    const reviewSpawn: SpawnFn = async (_argv, options) => {
+      const reviewed = existsSync(join(options.cwd!, ".git", "gentle-ai", "acknowledged"));
+      const json = { review_due: !reviewed, reason: reviewed ? "already_reviewed" : "high_risk" };
+      return { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false };
+    };
+    (e.ctx as unknown as { stageReviewAssess?: unknown }).stageReviewAssess = (chainID: string, n: number) =>
+      reviewStageAtClone(e.ctx, { chainID, n }, { reviewSpawn });
+    const review = async () => {
+      await materializeReviewClone(
+        { stateDir: e.stateDir, projectID: "repo", chainID: e.chain, stage: 1, baseline: e.base, result: e.s1 },
+        { projects: e.ctx.config.projects },
+      );
+      mkdirSync(join(leaf, ".git", "gentle-ai"));
+      writeFileSync(evidence, "");
+    };
+
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(STAGE_REVIEW_DUE);
+    expect(STAGE_REVIEW_DUE).toContain("host_review_start with chainID and stage");
+    await review();
+    rmSync(leaf, { recursive: true });
+    await expect(e.decide("stageApprove", 1)).rejects.toThrow(STAGE_REVIEW_DUE);
+    await review();
+    expect(await e.decide("stageApprove", 1)).toMatchObject({ state: "APPROVED", reviewedCandidate: e.s1 });
+    expect(existsSync(evidence)).toBe(true);
   });
 });

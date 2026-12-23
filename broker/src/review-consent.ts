@@ -29,6 +29,8 @@
  * Q196 CANDIDATE TREE: a chain record's label is `<chain label>:<candidate tree>`.
  * `reviewStart` adds the broker-verified tree of the candidate to the stored chain
  * label and spends only that exact record, so other content cannot use the consent.
+ * Q201: a path record's label is the chain label alone. Only a staged START spends
+ * it, after every changed path of the pinned stage is inside the signed list.
  *
  * Q162 BRANCH PINNING RULE (AC1 fix cycle — ONE coherent rule, stated here):
  *   - `{kind:"branch",name}` is a SELECTOR, never a stored identity. The
@@ -112,6 +114,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { checkScope, checkSurfaces } from "./gate-checks.ts";
 import { assertOwnerProof, type OwnerProofFields } from "./owner-auth.ts";
 import { resolveCanonicalProjectRoot, writeFileAtomic, type OpContext, type OpHandler } from "./service.ts";
 import { StateError } from "./state.ts";
@@ -185,6 +188,8 @@ export interface ConsentEvent {
    * into an event, and it is mutually exclusive with `candidate`.
    */
   maxReviews?: number;
+  /** Q201: RECORDED only. The permitted paths of THIS arm; never carried to another arm. */
+  paths?: string[];
   /**
    * Consumption events only (legacy shape): the chain whose stored label
    * authorized the spend. Q162: a candidate-bound consumption event carries
@@ -299,11 +304,16 @@ export interface ConsentConsumeInput {
   /**
    * Q196: the full record label, `<chain label>:<candidate tree>`. The chain part
    * is read from the STORED chain record and the tree is broker-verified; neither
-   * comes from a request.
+   * comes from a request. For a path record (Q201) it is the chain label alone.
    */
   label: string;
   /** D7: broker-derived staged audit; echo-only, never read from a payload. */
   stage?: ConsentStageAudit;
+  /**
+   * Q201 S16: the paths that git lists for a staged START. Only that route sets
+   * it, and only it can spend a path record. Never read from a payload.
+   */
+  changedPaths?: readonly string[];
   /** Test seam only; a request can never supply it. */
   now?: Date;
 }
@@ -337,6 +347,8 @@ export interface ConsentRecordInput {
    * the legacy capacity of 1. The op validates it before owner proof and write.
    */
   maxReviews?: unknown;
+  /** Q201: the permitted paths of this statement; needs maxReviews and plain chain labels. */
+  paths?: unknown;
   /**
    * Fix 2: the day the CLI showed in the owner's confirmation banner. The
    * broker computes its OWN local day in this same write and refuses with
@@ -414,6 +426,52 @@ export function assertMaxReviews(value: unknown): number | undefined {
 
 function isValidMaxReviews(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20;
+}
+
+const CONSENT_PATHS_MAX = 64;
+const CONSENT_PATH_MAX_BYTES = 256;
+const CONSENT_PATH_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f,?[\]{}!\\]/;
+
+/** Q201 S5: the path grammar. A bad pattern is refused, never repaired. */
+function assertConsentPaths(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  const refuse = (why: string) => new ValidationError(`paths ${why} (CONSENT_PATHS_INVALID)`);
+  if (!Array.isArray(value) || value.length === 0 || value.length > CONSENT_PATHS_MAX) {
+    throw refuse(`must be a list of 1 to ${CONSENT_PATHS_MAX} patterns`);
+  }
+  for (const pattern of value) {
+    if (
+      typeof pattern !== "string" ||
+      Buffer.byteLength(pattern, "utf8") > CONSENT_PATH_MAX_BYTES ||
+      CONSENT_PATH_FORBIDDEN.test(pattern) ||
+      pattern.startsWith("./") ||
+      pattern.endsWith("/") ||
+      pattern.includes("//") ||
+      pattern.split("/")[0]!.includes("*") ||
+      !checkSurfaces([pattern], []).passed
+    ) {
+      throw refuse(`has a bad pattern ${JSON.stringify(pattern)}`);
+    }
+  }
+  if (new Set(value).size !== value.length) throw refuse("has a duplicate pattern");
+  return [...(value as string[])];
+}
+
+/** Q201 S3/S4: what a statement with paths must and must not carry. */
+function assertPathStatement(
+  labels: readonly string[],
+  maxReviews: number | undefined,
+  candidate: ConsentCandidate | undefined,
+): void {
+  if (labels.some(consentLabelNamesTree)) {
+    throw new ValidationError("a label with paths must be a chain label without a tree (CONSENT_PATHS_TREE_LABEL)");
+  }
+  if (candidate !== undefined) {
+    throw new ValidationError("paths cannot fund a candidate-bound statement (CONSENT_PATHS_CANDIDATE_UNSUPPORTED)");
+  }
+  if (maxReviews === undefined) {
+    throw new ValidationError("paths require an explicit maxReviews (CONSENT_PATHS_BUDGET_REQUIRED)");
+  }
 }
 
 export function assertConsentNote(value: unknown): string {
@@ -725,6 +783,14 @@ function isConsentEvent(value: unknown): value is ConsentEvent {
   if (typeof event.day !== "string" || !DAY_KEY_RE.test(event.day)) return false;
   if (event.candidate !== undefined && !isConsentCandidate(event.candidate)) return false;
   if (event.stage !== undefined && !isStageAudit(event.stage)) return false;
+  if (event.paths !== undefined) {
+    if (event.event !== "RECORDED" || event.maxReviews === undefined || event.candidate !== undefined) return false;
+    try {
+      assertConsentPaths(event.paths);
+    } catch {
+      return false;
+    }
+  }
   if (event.event === "RECORDED" || event.event === "REVOKED") {
     // Q162: `candidate` is the ONE identity field a statement event may add
     // (the echo of its record's candidate). S1: RECORDED may also add
@@ -998,6 +1064,9 @@ function isConsentRecord(value: unknown): value is ConsentRecord {
       (typeof record.consumedAt === "string" && Number.isFinite(Date.parse(record.consumedAt)))) &&
     Array.isArray(record.events) &&
     record.events.every(isConsentEvent) &&
+    // Q201: paths never sit on a candidate record or a tree label.
+    ((record.candidate === undefined && !consentLabelNamesTree(record.label)) ||
+      record.events.every((event) => event.paths === undefined)) &&
     // Q162: the record's candidate and its consumption events must agree — the
     // per-event gate admits either identity, this clause pins WHICH one.
     identityInvariantHolds(record as ConsentRecord) &&
@@ -1047,6 +1116,8 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
   const note = assertConsentNote(input.note);
   const candidate = assertConsentCandidate(input.candidate);
   const maxReviews = assertMaxReviews(input.maxReviews);
+  const paths = assertConsentPaths(input.paths);
+  if (paths !== undefined) assertPathStatement(labels, maxReviews, candidate);
   if (maxReviews !== undefined && candidate !== undefined) {
     throw new ValidationError(
       "maxReviews cannot fund a candidate-bound statement (CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED)",
@@ -1097,6 +1168,7 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
         day,
         ...(candidate === undefined ? {} : { candidate }),
         ...(maxReviews === undefined ? {} : { maxReviews }),
+        ...(paths === undefined ? {} : { paths }),
       });
       touched.push(existing);
       continue;
@@ -1117,6 +1189,7 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
           day,
           ...(candidate === undefined ? {} : { candidate }),
           ...(maxReviews === undefined ? {} : { maxReviews }),
+          ...(paths === undefined ? {} : { paths }),
         },
       ],
     };
@@ -1262,6 +1335,23 @@ export function treeBoundConsentLabel(chainLabel: string, candidateTree: string)
   return `${chainLabel}:${candidateTree}`;
 }
 
+/** Q201: the permitted paths of the record's current arm, if it has them. */
+function currentArmPaths(record: ConsentRecord): string[] | undefined {
+  return armOpeningRecorded(record.events, recordedArmCount(record.events))?.paths;
+}
+
+/** Q201 S17: refuse a stage that changes a path outside the signed list. */
+function assertChangedPathsInScope(changed: readonly string[], permitted: readonly string[]): void {
+  if (changed.length === 0) {
+    throw new ValidationError("CONSENT_PATHS_UNVERIFIED: the changed path list is empty");
+  }
+  if (checkScope(changed, permitted).passed) return;
+  const escaped = changed.filter((path) => !checkScope([path], permitted).passed);
+  throw new ValidationError(
+    `CONSENT_PATHS_OUT_OF_SCOPE: ${escaped.length} changed path(s) are outside the consent, for example: ${escaped.slice(0, 10).map((path) => JSON.stringify(path)).join(", ")}`,
+  );
+}
+
 /**
  * Q196: true when the owner has active chain consent for this label, but none of it
  * names `candidateTree` (another tree, or a record without a tree). It only selects
@@ -1273,7 +1363,8 @@ export function consentNamesOtherTree(
 ): boolean {
   const now = input.now ?? new Date();
   const active = loadConsent(ctx, input.projectID).filter(
-    (record) => record.candidate === undefined && consentActive(record, now),
+    // Q201: a path record names no tree, so it is not consent for "another tree".
+    (record) => record.candidate === undefined && consentActive(record, now) && currentArmPaths(record) === undefined,
   );
   const exact = treeBoundConsentLabel(input.chainLabel, input.candidateTree);
   if (active.some((record) => record.label === exact)) return false;
@@ -1300,12 +1391,18 @@ export function reserveReviewConsent(ctx: OpContext, input: ConsentConsumeInput)
   // Spent-before check first: a burned record never funds a second chain.
   if (record.consumedAt !== undefined) return undefined;
   if (!consentActive(record, now)) return undefined;
+  // Q201: a path record needs the changed paths of a staged START, and a record
+  // without paths never takes them.
+  const permitted = currentArmPaths(record);
+  if ((permitted === undefined) !== (input.changedPaths === undefined)) return undefined;
   const at = now.toISOString();
   const day = localDayKey(now);
   const arm = recordedArmCount(record.events);
   const capacity = armCapacity(record.events, arm);
   const used = reservedInArm(record.events, arm);
   if (used >= capacity) return undefined;
+  // Q201 S17: throws before any write, so a refusal spends nothing.
+  if (permitted !== undefined) assertChangedPathsInScope(input.changedPaths!, permitted);
   const slot = used + 1;
   const stage = input.stage;
   const reservation: ConsentReservation = {
@@ -1506,6 +1603,7 @@ function consentProofFields(
   note: string,
   candidate?: ConsentCandidate,
   maxReviews?: number,
+  paths?: readonly string[],
 ): OwnerProofFields {
   if (typeof projectDir !== "string" || projectDir.length === 0) {
     throw new ValidationError("projectDir must be a non-empty string (PROJECT_DIR_REQUIRED)");
@@ -1518,6 +1616,7 @@ function consentProofFields(
     note,
     ...(candidate === undefined ? {} : { candidate }),
     ...(maxReviews === undefined ? {} : { maxReviews }),
+    ...(paths === undefined ? {} : { paths }),
   };
 }
 
@@ -1544,8 +1643,11 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
     const note = assertConsentNote(payload.note);
     const maxReviews = assertMaxReviews(payload.maxReviews);
     const selector = assertConsentCandidate(payload.candidate);
-    // Q196: chain consent must name one exact tree; without it no start can spend it.
-    const unbound = selector === undefined ? labels.find((label) => !consentLabelNamesTree(label)) : undefined;
+    const paths = assertConsentPaths(payload.paths);
+    if (paths !== undefined) assertPathStatement(labels, maxReviews, selector);
+    // Q196: chain consent must name one exact tree or (Q201) the permitted paths.
+    const unbound =
+      selector === undefined && paths === undefined ? labels.find((label) => !consentLabelNamesTree(label)) : undefined;
     if (unbound !== undefined) {
       throw new ValidationError(
         `label "${unbound}" must be <label>:<40-hex candidate tree id> (CONSENT_LABEL_TREE_REQUIRED)`,
@@ -1561,7 +1663,7 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
     assertOwnerProof(
       ctx.config.stateDir,
       "reviewConsentRecord",
-      consentProofFields(payload.projectDir, labels, note, selector, maxReviews),
+      consentProofFields(payload.projectDir, labels, note, selector, maxReviews, paths),
       payload.ownerProof,
     );
     const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
@@ -1574,6 +1676,7 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
         candidate,
         ...(branchName === undefined ? {} : { branchName }),
         ...(maxReviews === undefined ? {} : { maxReviews }),
+        ...(paths === undefined ? {} : { paths }),
         ...(payload.expectedDay === undefined ? {} : { expectedDay: payload.expectedDay }),
       }),
     };

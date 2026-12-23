@@ -1870,14 +1870,14 @@ test("R4: a REAL Q162 direct record funds one START with zero prompts and real a
         // REAL Q162 direct record, written by the real consent store.
         recordCommit(fixture, fixture.tip);
         // A REAL labelled-chain record coexists in the same store. The public
-        // START schema has no chainID (asserted below), so the plugin can never
-        // name it; the broker-side R4 test covers that arm at the broker boundary.
+        // START schema takes chainID only with a stage (Q201), so the plugin can
+        // never name this chain start; the broker-side R4 test covers that arm.
         recordLabel(fixture, ["change-a"]);
         chainWith(fixture, "repo", "change-a");
       },
     });
     expect(facts.declaresHostApproval).toBe(false);
-    expect(facts.declaresChainID).toBe(false);
+    expect(facts.declaresChainID).toBe(true);
     expect(facts.result.error).toBeUndefined();
     expect(q173bResult(facts.result.result).json.lineage_id).toBe("review-lineage1");
     // The assertion spy is the host prompt: a pre-approved start never asks.

@@ -38,8 +38,9 @@ echo "[build-worker-image] building '$DEST' from debian + git + bun + python3/py
 
 echo "[build-worker-image] installing ca-certificates + git + python3/pytest (apt, may take minutes)"
 "$MSB" exec "$NAME" -- sh -c \
-  'apt-get update -qq && apt-get install -y -qq ca-certificates git python3 python3-pytest >/dev/null \
+  'apt-get update -qq && apt-get install -y -qq ca-certificates git python3 python3-pytest nodejs sqlite3 >/dev/null \
    && chmod 0777 /work && chown -R nobody:nogroup /work \
+   && mkdir -p /home/worker && chown nobody:nogroup /home/worker && chmod 0700 /home/worker && usermod -d /home/worker nobody \
    && sync \
    && command -v git && git --version \
    && command -v python3 && python3 --version \
@@ -79,11 +80,13 @@ if "$MSB" create -n "$TEST" debian \
     --root-disk "$DEST:format=raw,fstype=ext4" \
     -c 1 --max-cpus 1 -m 512M --max-memory 512M --no-net \
     >/dev/null 2>&1; then
-  "$MSB" exec "$TEST" -- sh -c 'command -v bun && bun --version && command -v python3 && python3 -m pytest --version' >/dev/null 2>&1 \
-    || { echo "[build-worker-image] FAIL: stored disk does not boot or lacks bun/python3/pytest"; "$MSB" remove "$TEST" >/dev/null 2>&1; exit 1; }
+  "$MSB" exec "$TEST" -- sh -c 'command -v bun && bun --version && command -v python3 && python3 -m pytest --version && command -v node && node --version && command -v sqlite3 && sqlite3 --version && test "$(getent passwd nobody | cut -d: -f6)" = /home/worker && test -d /home/worker' >/dev/null 2>&1 \
+    || { echo "[build-worker-image] FAIL: stored disk does not boot or lacks bun/python3/pytest/node/sqlite3 or the worker home folder"; "$MSB" stop "$TEST" >/dev/null 2>&1 || true; "$MSB" remove "$TEST" >/dev/null 2>&1 || true; exit 1; }
 else
   echo "[build-worker-image] FAIL: stored disk does not start"; exit 1
 fi
+# A running sandbox cannot be removed, and it holds the stored disk open.
+"$MSB" stop "$TEST" >/dev/null 2>&1 || true
 "$MSB" remove "$TEST" >/dev/null 2>&1 || true
 "$MSB" remove "$NAME" >/dev/null 2>&1 || true
 

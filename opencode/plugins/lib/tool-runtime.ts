@@ -317,12 +317,17 @@ import type {
   OwnerAssertionOutcome,
 } from "./host-tool-approval.ts";
 
+/** Q201: the staged selectors of `host_review_assess` and `host_review_start`. */
+export const stagedChainArg = z.string().regex(/^c[0-9a-f]{12}$/);
+export const stagedStageArg = z.number().int().min(1).max(99);
+
 /**
  * Q173-B: the explicit public START allowlist. `consent` is absent because caller
  * consent is never authority; `hostApproval` is absent because it is assembled
- * by this handler only after the owner assertion; `chainID`/`externalLenses` are
- * absent because the model schema never declares them, so a direct-execute call
- * must not smuggle a broker selector through a public tool.
+ * by this handler only after the owner assertion; `externalLenses` is absent
+ * because the model schema never declares it, so a direct-execute call must not
+ * smuggle a broker selector through a public tool. `chainID` and `stage` select a
+ * staged start and go only together (Q201): a plain-root chain start stays dead.
  */
 export const REVIEW_START_PUBLIC_KEYS = [
   "agent",
@@ -343,6 +348,8 @@ export const REVIEW_START_PUBLIC_KEYS = [
   "locale",
   "policy",
   "trace",
+  "chainID",
+  "stage",
 ] as const;
 
 export type ReviewStartPublicArgs = Partial<Record<(typeof REVIEW_START_PUBLIC_KEYS)[number], unknown>>;
@@ -363,6 +370,9 @@ export function snapshotReviewStartArgs(args: unknown): ReviewStartPublicArgs {
   }
   if (typeof snapshot.baseRef !== "string" || snapshot.baseRef.length === 0) {
     throw new Error("host_review_start requires baseRef");
+  }
+  if ((snapshot.chainID === undefined) !== (snapshot.stage === undefined)) {
+    throw new Error("host_review_start requires chainID and stage together");
   }
   return snapshot as ReviewStartPublicArgs;
 }

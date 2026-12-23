@@ -47,7 +47,7 @@ type ApprovalCode =
 
 const COMMIT_RE = /^[0-9a-f]{40}$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
-const LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
+export const LINEAGE_RE = /^review-[A-Za-z0-9]{1,64}$/;
 const OWNER_SCHEMA = "advisor-lineage-owner/v1";
 const OWNER_SUFFIX = ".owner";
 const OWNER_MAX_BYTES = 4096;
@@ -137,15 +137,19 @@ function readOwner(path: string): OwnerRecord | undefined {
 
 interface SelectedLineage {
   lineage: string;
+  sessionID: string;
   statusRoot: string;
+  /** Present for a staged record whose path revalidated; absent for a plain root. */
+  clone?: CloneRecord;
 }
 
+/** Without `sessionID`, the records of all sessions. */
 function selectLineages(
   ctx: CodexReviewApprovalContext,
   projectID: string,
   projectRoot: string,
   headCommit: string,
-  sessionID: string,
+  sessionID?: string,
 ): SelectedLineage[] {
   // Broker owner records are keyed by the registered root's id, including for
   // virtual D36 worktree ids; this directory read never creates anything.
@@ -173,9 +177,9 @@ function selectLineages(
     if (!LINEAGE_RE.test(lineage)) continue;
     const owner = readOwner(join(dir, name));
     if (owner === undefined) continue;
-    if (owner.projectId !== stateProjectID || owner.sessionID !== sessionID) continue;
+    if (owner.projectId !== stateProjectID || (sessionID !== undefined && owner.sessionID !== sessionID)) continue;
     if (owner.clone === undefined) {
-      selected.push({ lineage, statusRoot: projectRoot });
+      selected.push({ lineage, sessionID: owner.sessionID, statusRoot: projectRoot });
       continue;
     }
     const clone = owner.clone;
@@ -201,7 +205,7 @@ function selectLineages(
     } catch {
       continue;
     }
-    selected.push({ lineage, statusRoot: parsed.path });
+    selected.push({ lineage, sessionID: owner.sessionID, statusRoot: parsed.path, clone });
   }
   selected.sort((a, b) => (a.lineage < b.lineage ? -1 : a.lineage > b.lineage ? 1 : 0));
   return selected;
@@ -209,6 +213,7 @@ function selectLineages(
 
 interface StatusProof {
   state: string;
+  lineage: unknown;
   projection: Record<string, unknown>;
 }
 
@@ -265,7 +270,7 @@ async function readStatus(
   if (!isRecord(authority) || typeof authority.state !== "string") unavailable();
   const projection = parsed.projection;
   if (!isRecord(projection)) unavailable();
-  return { state: authority.state, projection };
+  return { state: authority.state, lineage: authority.lineage_id, projection };
 }
 
 /**
@@ -307,4 +312,65 @@ export async function checkCodexReviewApproval(
     refuse("codex_review_native_not_approved");
   }
   return { lineage: approvedLineage, authorityState: "approved" };
+}
+
+/** Q201 U5: the exact stage attempt, from broker facts only. */
+export interface StageCorrectionParams {
+  projectID: string;
+  chainID: string;
+  n: number;
+  attempt: number;
+  result: string;
+  baseCommit: string;
+  baseTree: string;
+  headTree: string;
+  sessionID: string;
+}
+
+export type StageCorrectionProof =
+  | { kind: "proven"; lineage: string }
+  | { kind: "missing" }
+  | { kind: "unreadable" }
+  | { kind: "no_correction"; states: string[] };
+
+/**
+ * Q201 U5 (S6-S8): prove that the native review of one exact stage attempt asks
+ * for a correction. Only a record of this session with that clone identity is a
+ * proof, never a plain root. An `approved` review by any session refuses. One
+ * invalid STATUS result makes the whole proof unreadable. Read-only, as `checkCodexReviewApproval`.
+ */
+export async function checkStageCorrection(
+  ctx: CodexReviewApprovalContext,
+  params: StageCorrectionParams,
+): Promise<StageCorrectionProof> {
+  const selected = selectLineages(ctx, params.projectID, "", params.result).filter(
+    ({ clone }) =>
+      clone !== undefined &&
+      clone.projectID === params.projectID &&
+      clone.chainID === params.chainID &&
+      clone.n === params.n &&
+      clone.attempt === params.attempt,
+  );
+  if (!selected.some(({ sessionID }) => sessionID === params.sessionID)) return { kind: "missing" };
+  const states: string[] = [];
+  let proven: string | undefined;
+  for (const candidate of selected) {
+    let proof: StatusProof;
+    try {
+      proof = await readStatus(ctx, undefined, candidate, params.baseCommit);
+    } catch {
+      return { kind: "unreadable" };
+    }
+    if (
+      proof.lineage !== candidate.lineage ||
+      proof.projection.base_tree !== params.baseTree ||
+      proof.projection.current_candidate_tree !== params.headTree
+    ) {
+      return { kind: "unreadable" };
+    }
+    states.push(proof.state);
+    if (proof.state === "correction_required" && candidate.sessionID === params.sessionID) proven ??= candidate.lineage;
+  }
+  if (proven === undefined || states.includes("approved")) return { kind: "no_correction", states };
+  return { kind: "proven", lineage: proven };
 }

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { SpawnFn } from "../src/msb.ts";
@@ -247,12 +247,14 @@ function cloneInput(projectID = "project"): MaterializeReviewCloneInput {
 
 describe("materializeReviewClone", () => {
   test("materialises attempt 1 for a virtual project id with source-root clone cwd", async () => {
-    const { stateDir, source } = materializeDirs();
+    const { stateDir, source: root } = materializeDirs();
+    const source = join(root, "proj", "feat");
+    mkdirSync(join(source, ".git"), { recursive: true });
     const sourceReal = realpathSync(source);
     const calls: Array<{ argv: string[]; cwd: string }> = [];
     const out = await materializeReviewClone(
       { ...cloneInput("root~proj~feat"), stateDir },
-      { projects: [{ id: "root~proj~feat", path: source }], spawn: scriptedAdapter(calls) },
+      { projects: [{ id: "root", path: root }], spawn: scriptedAdapter(calls) },
     );
     const expected = reviewClonePathFor(stateDir, "root~proj~feat", CHAIN, 1, 1);
     expect(out).toEqual({ path: expected, source: sourceReal, baseline: BASELINE, result: RESULT, created: true });
@@ -1001,5 +1003,153 @@ describe("production Git adapter", () => {
     const parsed = JSON.parse(child.stdout.toString()) as { status: number; stdout: string };
     expect(parsed.status).toBe(0);
     expect(parsed.stdout.trim()).toBe(".git");
+  });
+});
+
+// Q201 U2 (S8-S10): virtual worktree ids and clone reuse, with a real linked worktree.
+describe("Q201 U2: worktree clone reuse", () => {
+  const ID = "wt~proj~feat";
+  const git = (cwd: string, ...args: string[]): string => {
+    const run = Bun.spawnSync(["git", "-c", "user.name=u2", "-c", "user.email=u2@example.invalid", ...args], {
+      cwd,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+    return run.stdout.toString().trim();
+  };
+
+  function worktree() {
+    const base = realpathSync(tempDir("review-clone-u2-"));
+    const repo = join(base, "repo");
+    const root = join(base, "wtroot");
+    const source = join(root, "proj", "feat");
+    const stateDir = join(base, "state");
+    for (const dir of [repo, dirname(source), stateDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    git(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "file.txt"), "base\n");
+    writeFileSync(join(repo, ".gitignore"), "ignored.txt\n");
+    git(repo, "add", "--all");
+    git(repo, "commit", "-q", "-m", "BASE");
+    git(repo, "worktree", "add", "-q", "-b", "feat", source);
+    const baseline = git(source, "rev-parse", "HEAD");
+    writeFileSync(join(source, "file.txt"), "stage\n");
+    git(source, "commit", "-q", "-am", "STAGE");
+    const result = git(source, "rev-parse", "HEAD");
+    const projects = [{ id: "wt", path: root }];
+    const input = { stateDir, projectID: ID, chainID: CHAIN, stage: 1, baseline, result };
+    const make = () => materializeReviewClone(input, { projects });
+    const ctx = { config: { stateDir, projects, sddRuntime: { binary: "gentle-ai" } } } as unknown as OpContext;
+    const assessed: string[] = [];
+    const assess = (json: unknown, status = 0) => reviewStageAtClone(
+      ctx,
+      {
+        chainID: CHAIN,
+        n: 1,
+        acquire: async () => ({
+          chain: { id: CHAIN, projectID: ID, lane: "feature" as const, maxStages: 5, createdAt: "2026-01-01T00:00:00.000Z" },
+          stage: { n: 1, sessionID: "session-1", state: "READY" as const, baseline, result },
+        }),
+      },
+      {
+        reviewSpawn: (async (_argv, options) => {
+          assessed.push(options.cwd!);
+          return { status, stdout: JSON.stringify(json), stderr: "", timedOut: false };
+        }) as SpawnFn,
+      },
+    );
+    return { base, source, stateDir, baseline, result, projects, input, make, assess, assessed, leaf: reviewClonePathFor(stateDir, ID, CHAIN, 1, 1) };
+  }
+
+  const refusedLeaf = async (run: () => Promise<unknown>) => {
+    const caught = await run().catch((error) => error);
+    expect(caught).toBeInstanceOf(ReviewCloneError);
+    expect((caught as ReviewCloneError).phase).toBe("leaf");
+  };
+
+  test("S8/S9: a virtual id clones a real linked worktree and a second call reuses it", async () => {
+    const w = worktree();
+    expect(await w.make()).toMatchObject({ path: w.leaf, source: w.source, created: true });
+    // Provider state lives under .git and must not make the clone dirty.
+    mkdirSync(join(w.leaf, ".git", "gentle-ai"));
+    writeFileSync(join(w.leaf, ".git", "gentle-ai", "review-state.json"), "{}");
+    expect(await w.make()).toMatchObject({ path: w.leaf, source: w.source, created: false });
+    await expect(materializeReviewClone({ ...w.input, projectID: "wt~proj~gone" }, { projects: w.projects }))
+      .rejects.toThrow("project is not in the trusted allowlist");
+  });
+
+  test.each([
+    ["a moved HEAD", (w: ReturnType<typeof worktree>) => { git(w.leaf, "checkout", "-q", "--detach", w.baseline); }],
+    ["a wrong mode", (w: ReturnType<typeof worktree>) => { chmodSync(w.leaf, 0o755); }],
+    ["a symlink leaf", (w: ReturnType<typeof worktree>) => {
+      renameSync(w.leaf, join(w.base, "moved"));
+      symlinkSync(join(w.base, "moved"), w.leaf);
+    }],
+    ["a symlinked .git", (w: ReturnType<typeof worktree>) => {
+      renameSync(join(w.leaf, ".git"), join(w.base, "moved-git"));
+      symlinkSync(join(w.base, "moved-git"), join(w.leaf, ".git"));
+    }],
+    ["a missing baseline", (w: ReturnType<typeof worktree>) => { w.input.baseline = "c".repeat(40); }],
+    ["a changed file", (w: ReturnType<typeof worktree>) => { writeFileSync(join(w.leaf, "file.txt"), "lie\n"); }],
+    ["a staged change", (w: ReturnType<typeof worktree>) => {
+      writeFileSync(join(w.leaf, "file.txt"), "lie\n");
+      git(w.leaf, "add", "file.txt");
+    }],
+    ["an untracked file", (w: ReturnType<typeof worktree>) => { writeFileSync(join(w.leaf, "extra.txt"), "x"); }],
+    ["an ignored file", (w: ReturnType<typeof worktree>) => { writeFileSync(join(w.leaf, "ignored.txt"), "x"); }],
+    ["an assume-unchanged entry", (w: ReturnType<typeof worktree>) => {
+      git(w.leaf, "update-index", "--assume-unchanged", "file.txt");
+      writeFileSync(join(w.leaf, "file.txt"), "lie\n");
+    }],
+    ["a skip-worktree entry", (w: ReturnType<typeof worktree>) => {
+      git(w.leaf, "update-index", "--skip-worktree", "file.txt");
+      writeFileSync(join(w.leaf, "file.txt"), "lie\n");
+    }],
+    ["a replace ref", (w: ReturnType<typeof worktree>) => { git(w.leaf, "replace", w.result, w.baseline); }],
+    ["a redirected work tree", (w: ReturnType<typeof worktree>) => { git(w.leaf, "config", "core.worktree", w.source); }],
+  ] as const)("S9: refuses to reuse a clone with %s and deletes nothing", async (_label, damage) => {
+    const w = worktree();
+    await w.make();
+    expect(await w.make()).toMatchObject({ created: false }); // positive control
+    damage(w);
+    await refusedLeaf(w.make);
+    expect(existsSync(join(w.leaf, ".git"))).toBe(true);
+  });
+
+  test("S9: reuses a clone whose tracked path list is larger than the default output limit", async () => {
+    const w = worktree();
+    for (let i = 0; i < 2800; i++) writeFileSync(join(w.source, `${i}-${"p".repeat(200)}`), "");
+    git(w.source, "add", "--all");
+    git(w.source, "commit", "-q", "-m", "MANY");
+    w.input.result = git(w.source, "rev-parse", "HEAD");
+    expect(await w.make()).toMatchObject({ created: true });
+    expect(await w.make()).toMatchObject({ created: false });
+    // The larger list still finds a hidden change.
+    git(w.leaf, "update-index", "--assume-unchanged", "file.txt");
+    await refusedLeaf(w.make);
+  });
+
+  test("S10: a due or failed assessment deletes a new clone and keeps a reused one", async () => {
+    for (const [json, status] of [[{ review_due: true }, 0], [{}, 1]] as const) {
+      const w = worktree();
+      await w.assess(json, status).catch(() => {});
+      expect(existsSync(w.leaf)).toBe(false);
+      await w.make();
+      await w.assess(json, status).catch(() => {});
+      expect(w.assessed).toEqual([w.leaf, w.leaf]); // both refusals came from the assessment
+      expect(existsSync(w.leaf)).toBe(true);
+    }
+  });
+
+  test("S10: the creator cannot delete a clone that a later call reused", async () => {
+    const w = worktree();
+    const alone = await w.make();
+    expect(removeCreatedReviewClone(w.stateDir, alone)).toBe(true);
+    const creator = await w.make();
+    await w.make();
+    expect(removeCreatedReviewClone(w.stateDir, creator)).toBe(false);
+    expect(existsSync(w.leaf)).toBe(true);
+    // The owner removes the leaf: the next creation owns it again.
+    rmSync(w.leaf, { recursive: true });
+    expect(removeCreatedReviewClone(w.stateDir, await w.make())).toBe(true);
   });
 });

@@ -39,6 +39,8 @@ import {
   describeReviewInput,
   describeInlineReviewInput,
   snapshotReviewStartArgs,
+  stagedChainArg,
+  stagedStageArg,
   parseOwnerConsentContinuation,
   classifyOwnerAssertion,
   classifyOwnerAssertionError,
@@ -62,7 +64,11 @@ export const reviewCaptureToolSpecs = {
       "projection: <provider projection>, " +
       "expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: " +
       "\"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; " +
-      "see the native review call card in odd-and-review.md. Returns JSON.",
+      "see the native review call card in odd-and-review.md. Staged review of one " +
+      "chain stage: pass only chainID, stage, committedOnly: true, baseRef (the stage " +
+      "baseline from host_chain_status), agent, lenses and lensesReason. Omit target, " +
+      "targetEvidence and every other argument, and run no host_review_status preflight " +
+      "first: the broker negotiates the candidate and derives every other value. Returns JSON.",
     args: {
       agent: reviewAgentArg.optional(),
       contract: reviewTokenArg.optional(),
@@ -83,11 +89,13 @@ export const reviewCaptureToolSpecs = {
       locale: reviewLocaleArg.optional(),
       policy: reviewTokenArg.optional(),
       trace: reviewTokenArg.optional(),
+      chainID: stagedChainArg.optional(),
+      stage: stagedStageArg.optional(),
     },
     execute: async (args, ctx) => {
       const projectDir = currentProjectDirectory(ctx.directory);
       // Q173-B: ONE public snapshot. Caller `consent`, the internal
-      // `hostApproval`, broker selectors (chainID/externalLenses) and every
+      // `hostApproval`, the broker selector `externalLenses` and every
       // direct-execute extra are dropped before the first broker call.
       //
       // Ordering caveat (owner deployment): the config fragments still mark
@@ -141,7 +149,7 @@ export const reviewCaptureToolSpecs = {
       "Capture a review result (orchestrator-only mutation; requires human approval). " +
       "Provide exactly one of input (a project-relative path or '-') or inputJson " +
       "(an inline JSON body); the broker stages a private immutable snapshot " +
-      "outside the project tree. Returns JSON.",
+      "outside the project tree. A staged review needs inputJson, not a file path. Returns JSON.",
     args: {
       agent: reviewAgentArg.optional(),
       input: z.string().min(1).max(4096).optional(),

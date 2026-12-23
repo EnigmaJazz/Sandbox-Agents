@@ -143,13 +143,15 @@
     },
     {
       "name": "host_review_assess",
-      "description": "Run the read-only review risk assessment (no approval). baseRef selects an immutable base-to-HEAD candidate; committedOnly acknowledges a committed-only scope; untrackedScope/expectedUntrackedInventory/intendedUntracked forward the provider's explicit untracked declaration verbatim. Returns JSON.",
+      "description": "Run the read-only review risk assessment (no approval). baseRef selects an immutable base-to-HEAD candidate; committedOnly acknowledges a committed-only scope; untrackedScope/expectedUntrackedInventory/intendedUntracked forward the provider's explicit untracked declaration verbatim. To assess one chain stage, pass chainID and stage without baseRef or untracked arguments. Returns JSON.",
       "args": [
         "baseRef",
         "committedOnly",
         "untrackedScope",
         "expectedUntrackedInventory",
-        "intendedUntracked"
+        "intendedUntracked",
+        "chainID",
+        "stage"
       ],
       "execute": "function",
       "asks": 0
@@ -463,7 +465,7 @@
     },
     {
       "name": "host_chain_create",
-      "description": "Create a staging chain for the current project (gentle-orchestrator only; no approval; broker records only). `lane` sets the stage limit. `label` is the part before the colon of a consent label. Order of use: 1. create the chain; 2. start the writer with a prompt that asks only for the reply READY, and read its child sessionID; 3. host_chain_attach; 4. continue the same writer session with the real brief. Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
+      "description": "Create a staging chain for the current project (gentle-orchestrator only; no approval; broker records only). `lane` sets the stage limit. `label` is the chain label of a consent: a path consent names it alone, a tree consent uses it before the colon. Order of use: 1. create the chain; 2. start the writer with a prompt that asks only for the reply READY, and read its child sessionID; 3. host_chain_attach; 4. continue the same writer session with the real brief. Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
       "args": [
         "lane",
         "label"
@@ -486,6 +488,17 @@
       "description": "Read the status of one staging chain: its stages and the next snapshot (gentle-orchestrator only; read-only, no approval). Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
       "args": [
         "chainID"
+      ],
+      "execute": "function",
+      "asks": 0
+    },
+    {
+      "name": "host_stage_rework",
+      "description": "Return your own READY stage of a staging chain for rework (gentle-orchestrator only; no approval prompt). Call it only when the native review of that stage ends in correction_required; the note lists the findings. The broker checks the review result. Later unapproved stages become STALE. Then create a new writer session and attach it with host_chain_attach. After any refusal, stop and report. Returns JSON.",
+      "args": [
+        "chainID",
+        "stage",
+        "note"
       ],
       "execute": "function",
       "asks": 0
@@ -550,7 +563,7 @@
     },
     {
       "name": "host_review_start",
-      "description": "Start a review lifecycle run (orchestrator-only mutation; requires human approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: every start must name the commit or ref the review is based on explicitly (it is never derived from HEAD, a parent, target evidence, stored consent, or provider output). Typical committed-range call: pass baseRef, contract, target, targetEvidence, projection and expectedUntrackedInventory exactly as the preflight host_review_status next_transition returned them, untrackedScope \"exclude\", and lenses (comma list of risk|resilience|readability|reliability) with a one-sentence lensesReason. Example: { baseRef: \"origin/main\", committedOnly: true, contract: ... , target: ..., targetEvidence: ..., projection: <provider projection>, expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: \"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; see the native review call card in odd-and-review.md. Returns JSON.",
+      "description": "Start a review lifecycle run (orchestrator-only mutation; requires human approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: every start must name the commit or ref the review is based on explicitly (it is never derived from HEAD, a parent, target evidence, stored consent, or provider output). Typical committed-range call: pass baseRef, contract, target, targetEvidence, projection and expectedUntrackedInventory exactly as the preflight host_review_status next_transition returned them, untrackedScope \"exclude\", and lenses (comma list of risk|resilience|readability|reliability) with a one-sentence lensesReason. Example: { baseRef: \"origin/main\", committedOnly: true, contract: ... , target: ..., targetEvidence: ..., projection: <provider projection>, expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: \"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; see the native review call card in odd-and-review.md. Staged review of one chain stage: pass only chainID, stage, committedOnly: true, baseRef (the stage baseline from host_chain_status), agent, lenses and lensesReason. Omit target, targetEvidence and every other argument, and run no host_review_status preflight first: the broker negotiates the candidate and derives every other value. Returns JSON.",
       "args": [
         "agent",
         "contract",
@@ -570,14 +583,16 @@
         "consent",
         "locale",
         "policy",
-        "trace"
+        "trace",
+        "chainID",
+        "stage"
       ],
       "execute": "function",
       "asks": 1
     },
     {
       "name": "host_review_capture_result",
-      "description": "Capture a review result (orchestrator-only mutation; requires human approval). Provide exactly one of input (a project-relative path or '-') or inputJson (an inline JSON body); the broker stages a private immutable snapshot outside the project tree. Returns JSON.",
+      "description": "Capture a review result (orchestrator-only mutation; requires human approval). Provide exactly one of input (a project-relative path or '-') or inputJson (an inline JSON body); the broker stages a private immutable snapshot outside the project tree. A staged review needs inputJson, not a file path. Returns JSON.",
       "args": [
         "agent",
         "input",

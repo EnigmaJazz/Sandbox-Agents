@@ -25,9 +25,12 @@ Implemented at the D24 scope (no merge-tree replay, no conflict hand-back):
 - **Reject then STALE.** `stageReject` records `REJECTED` and, in the same write, `STALE` (with the
   cause) for every later stage that is not `APPLIED`. A `STALE` or `REJECTED` stage can never be
   approved, applied or rejected again.
+- **Master rework (Q201 U5).** `host_stage_rework` writes the same `REJECTED` and `STALE` events with
+  `reworkLineage`, only for a `READY` stage with no later `APPROVED`, `APPLYING` or `APPLIED` stage. After it,
+  the rebuild can also start from a `READY` previous stage. Apply order does not change.
 - **Rebuild from the tip.** The first `REJECTED` or `STALE` stage number is run again as a new
   attempt, from the previous stage's pinned result (`nextSnapshot` is `{ commit }`, or the worktree
-  for stage 1), only once that previous stage is `APPROVED` or `APPLIED`. The new attempt is pinned
+  for stage 1), only once that previous stage is `APPROVED` or `APPLIED` (or `READY` after a master rework). The new attempt is pinned
   create-only at `stage/<n>.<attempt>`; older attempts keep their refs and their history. Approve
   and apply use the newest attempt's pinned ref, and the B1 binding (approved commit equals applied
   commit) is per attempt. Nothing of the old attempt's content is carried over.
@@ -65,6 +68,12 @@ or `core.sparseCheckout=true`, or git-ignored files outside `BROKER_EVIDENCE_IGN
 outside `/work`, `.gitattributes` eol normalisation and symlinks remain visible to the runner but not to
 the tree id. One finish per session runs at a time. `test-runs` keeps the newest 500 logs. Limits (test
 tampering, the items above, finish latency) are in the PROPOSED section of `docs/threat-model.md`. NOT INSTALLED: S17 paths, the owner reviews and installs.
+
+Q202: a runner has an optional field `projects` (exact project ids, or id prefixes that end in `~*`).
+Stage evidence, `gateVerdictAuto` and the host `testRun` use only the runners of the project. The
+`argv` paths are paths in the worker image (`/usr/bin/python3`, `/usr/local/bin/bun`). Use
+`["/usr/bin/env","NAME=value","<program>", ...]` to set more environment variables. List each
+git-ignored `__pycache__` folder as a literal path in `BROKER_EVIDENCE_IGNORED_ALLOW`.
 
 ## Goal
 
@@ -139,7 +148,9 @@ Both lanes start from the same host state, so applying one makes the other stale
 `BUILDING` (worker active) -> `READY` (result imported) -> `CHECKING` -> `CHECKED(pass | findings)`
 -> `APPROVED` -> `APPLIED`, or `REJECTED`, or `STALE` (an earlier stage was rejected or changed).
 
-Only a human-only operation moves a stage to `APPROVED`, `APPLIED` or `REJECTED`.
+Only a human-only operation moves a stage to `APPROVED` or `APPLIED`. It can also move it to `REJECTED`. The one
+other path to `REJECTED` is `stageRework` (Q201 U5): the master returns its own `READY` stage when the native review
+of that attempt ends in `correction_required`.
 
 ### Apply rules
 
@@ -185,6 +196,12 @@ user (subscription terms of service), so they cannot run unattended.
   agent has no authority. `sandboxctl consent-list` and `consent-revoke` read and withdraw
   records; the list shows each arm's capacity, used slots, remaining count, status and expiry
   and each spend's slot, chain, outcome and stage audit.
+
+  **Path consent (Q201):** `consent-record <worktree dir> <chain label> "<note>" --paths
+  'broker/src/review-*.ts,broker/tests/**' --max-reviews 6` names the permitted paths in place of
+  a candidate tree. The list shows each pattern. Only a staged START (`host_review_start` with
+  `chainID` and `stage`, spec `docs/specs/q201-staged-review-spec.md`) can spend this record. It
+  refuses a stage that changes another path.
 
   **Rollback hazard (S1):** the budget format is NOT transparently backward-compatible. An
   older broker rejects multiple `CONSUMED` events in one arm and can read a partially spent

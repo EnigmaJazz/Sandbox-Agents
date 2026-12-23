@@ -2,6 +2,7 @@ import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, r
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { GitGuardError } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
+import { findProject } from "./validation.ts";
 
 /** Directory name used for disposable shared review clones. */
 export const REVIEW_CLONE_DIR_NAME = "review-clones";
@@ -248,7 +249,7 @@ function isWithin(parent: string, candidate: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Materialisation (P1b): broker-derived shared clone, create-only.
+// Materialisation (P1b): broker-derived shared clone; reused only when verified (S9).
 // ---------------------------------------------------------------------------
 
 /** The stage a shared review clone must be materialised for. */
@@ -309,6 +310,8 @@ export interface ReviewCloneSpawnResult {
 export interface ReviewCloneSpawnOptions {
   cwd: string;
   timeoutMs: number;
+  /** The output limit of this call; the default of the spawn applies when it is absent. */
+  maxOutputBytes?: number;
 }
 
 /** The Git seam used by materialisation (never `ctx.git.spawn`). */
@@ -357,6 +360,7 @@ export const reviewCloneGitSpawn: ReviewCloneSpawn = async (argv, options) => {
   return spawnExec([REVIEW_CLONE_GIT_BINARY, ...argv.slice(1)], {
     cwd: options.cwd,
     timeoutMs: options.timeoutMs,
+    ...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
     env: { ...REVIEW_CLONE_GIT_ENV },
     envMode: "replace",
   });
@@ -382,7 +386,7 @@ export async function materializeReviewClone(
   if (!isFullCommitId(result) || result === ZERO_COMMIT) {
     throw new ReviewCloneError("validation", "result must be a full lowercase commit id");
   }
-  const project = options.projects.find((candidate) => candidate.id === projectID);
+  const project = findProject(options.projects, projectID);
   if (!project) throw new ReviewCloneError("validation", "project is not in the trusted allowlist");
   let clonePath: string;
   try {
@@ -416,8 +420,8 @@ export async function materializeReviewClone(
     );
   }
 
-  // Create-only lifecycle: every failure below keeps the reserved leaf for P1c
-  // cleanup/retention; nothing is deleted, reused or retried here. The clone
+  // Every failure below keeps the leaf for P1c cleanup/retention; nothing is
+  // deleted or retried here. An existing leaf is reused only when it verifies. The clone
   // shares the source object store (--shared), so those source objects must
   // outlive it: retention and alternates lifetime are P1c's decision. Treating
   // the broker-owned 0700 ancestry as trusted is an assumption; the repeated
@@ -437,11 +441,19 @@ export async function materializeReviewClone(
   try {
     mkdirSync(clonePath, { mode: 0o700 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new ReviewCloneError("leaf", "cannot reserve the clone path");
+    }
+    try {
+      await verifyReusableClone(clonePath, baseline, result, spawn, timeoutMs);
+      verifyReservedLeaf(clonePath); // no async boundary between this check and the adoption
+    } catch {
       throw new ReviewCloneError("leaf", "the reserved clone path already exists");
     }
-    throw new ReviewCloneError("leaf", "cannot reserve the clone path");
+    adoptedClones.add(clonePath);
+    return { path: clonePath, source, baseline, result, created: false };
   }
+  adoptedClones.delete(clonePath);
   verifyReservedLeaf(clonePath);
 
   await runGit("clone", buildSharedCloneArgv({ source, target: clonePath }), source, spawn, timeoutMs);
@@ -451,6 +463,24 @@ export async function materializeReviewClone(
   await runGit("checkout", buildDetachCheckoutArgv(result), clonePath, spawn, timeoutMs);
   verifyReservedLeaf(clonePath);
 
+  await verifyPinnedCommits(clonePath, baseline, result, spawn, timeoutMs);
+  verifyReservedLeaf(clonePath);
+  return { path: clonePath, source, baseline, result, created: true };
+}
+
+/**
+ * S10: leaves that a later call reused. Their creator must not delete them,
+ * also when it settles late. A fresh creation of the leaf clears the entry.
+ */
+const adoptedClones = new Set<string>();
+
+async function verifyPinnedCommits(
+  clonePath: string,
+  baseline: string,
+  result: string,
+  spawn: ReviewCloneSpawn,
+  timeoutMs: number,
+): Promise<void> {
   const head = await runGit("head", ["git", "rev-parse", "--verify", "HEAD^{commit}"], clonePath, spawn, timeoutMs);
   if (parseVerifiedCommit(head.stdout, "head") !== result) {
     throw new ReviewCloneError("head", "HEAD is not the pinned stage result");
@@ -459,8 +489,36 @@ export async function materializeReviewClone(
   if (parseVerifiedCommit(resolved.stdout, "baseline") !== baseline) {
     throw new ReviewCloneError("baseline", "the baseline commit does not resolve to the pinned baseline");
   }
+}
+
+/** `ls-files` names each tracked path, so a large project needs more than the default limit. */
+const TRACKED_LIST_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+/**
+ * S9: throw unless an existing leaf is still a faithful clone of the pinned
+ * result. Provider state under `.git` is not part of the work tree. Reads only.
+ */
+async function verifyReusableClone(
+  clonePath: string,
+  baseline: string,
+  result: string,
+  spawn: ReviewCloneSpawn,
+  timeoutMs: number,
+): Promise<void> {
   verifyReservedLeaf(clonePath);
-  return { path: clonePath, source, baseline, result, created: true };
+  // Before any Git leg: without its own `.git` directory Git would answer from a parent repository.
+  if (!lstatSync(join(clonePath, ".git")).isDirectory()) throw new ReviewCloneError("leaf", "no git directory");
+  await verifyPinnedCommits(clonePath, baseline, result, spawn, timeoutMs);
+  const read = async (args: string[], maxOutputBytes?: number): Promise<string> =>
+    (await runGit("postcondition", ["git", ...args], clonePath, spawn, timeoutMs, maxOutputBytes)).stdout;
+  const clean =
+    (await read(["rev-parse", "--show-toplevel"])) === `${clonePath}\n` &&
+    (await read(["-c", "core.fileMode=true", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])) === "" &&
+    // Any tag but `H` (assume-unchanged, skip-worktree) hides changes from status.
+    (await read(["ls-files", "-v", "-z"], TRACKED_LIST_MAX_OUTPUT_BYTES)).split("\0").every((entry) => entry === "" || entry.startsWith("H ")) &&
+    // A replace ref makes a pinned commit show other content.
+    (await read(["for-each-ref", "refs/replace"])) === "";
+  if (!clean) throw new ReviewCloneError("postcondition", "the clone does not match the pinned result");
 }
 
 /**
@@ -469,7 +527,7 @@ export async function materializeReviewClone(
  * mode or an unset ownership flag refuses and deletes nothing.
  */
 export function removeCreatedReviewClone(stateDir: string, clone: { path: string; created: boolean }): boolean {
-  if (clone.created !== true) return false;
+  if (clone.created !== true || adoptedClones.has(resolve(clone.path))) return false;
   const root = resolve(reviewCloneRoot(stateDir));
   const target = resolve(clone.path);
   const relativePath = relative(root, target);
@@ -550,10 +608,11 @@ async function runGit(
   cwd: string,
   spawn: ReviewCloneSpawn,
   timeoutMs: number,
+  maxOutputBytes?: number,
 ): Promise<ReviewCloneSpawnResult> {
   let outcome: ReviewCloneSpawnResult;
   try {
-    outcome = await spawn(argv, { cwd, timeoutMs });
+    outcome = await spawn(argv, { cwd, timeoutMs, ...(maxOutputBytes === undefined ? {} : { maxOutputBytes }) });
   } catch (error) {
     // SPEC-POST-B3: a guard refusal is a distinct, typed outcome. The generic
     // catch below must not relabel it as an unspawnable Git binary.

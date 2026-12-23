@@ -38,8 +38,8 @@ const v1 = parseJsonc(resolve(V1_DIR, "sandbox-permissions.jsonc")).permission a
 const v2 = parseJsonc(resolve(V2_DIR, "sandbox-permissions.jsonc")).permission as Record<string, unknown>;
 
 describe("tool table scan (positive control: the checks below are not vacuous)", () => {
-  test("finds the 59 tools and the 26 that ask for approval", () => {
-    expect(tools.size).toBe(59);
+  test("finds the 60 tools and the 26 that ask for approval", () => {
+    expect(tools.size).toBe(60);
     expect([...tools.values()].filter(Boolean).length).toBe(26);
   });
   test("the V1 fragment is known to lack rules for three asking tools", () => {

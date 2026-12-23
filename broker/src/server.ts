@@ -68,7 +68,7 @@ import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
 import { cancelQueuedEntry, drainQueue, restoreCleanupAllocations, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildCodexReviewHandler, type CodexReviewDeps } from "./codex-review.ts";
-import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageShowOp } from "./staging-chain.ts";
+import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageReworkOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
 import { buildReviewLineageReleaseOp } from "./lineage-release.ts";
 import { ensureOwnerCredential } from "./owner-auth.ts";
@@ -1161,6 +1161,8 @@ export class BrokerServer {
         return buildStageShowOp(this.ctx)(req);
       case "stageApprove":
         return buildStageApproveOp(this.ctx)(req);
+      case "stageRework":
+        return buildStageReworkOp(this.ctx)(req);
       case "stageReject":
         return buildStageRejectOp(this.ctx)(req);
       case "stageApply":

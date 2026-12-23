@@ -521,6 +521,28 @@ describe("no stage content runs on the host", () => {
   }, 60_000);
 });
 
+describe("Q202 runners of another project", () => {
+  test("only the runner of this project runs, one log exists, and the gate records a PASS with it alone", async () => {
+    const h = harness({ runners: [sh("unit", "true", { projects: ["repo"] }), sh("foreign", "exit 1", { projects: ["elsewhere"] })] });
+    await h.stageOne();
+    const stage = await h.stage();
+    expect(runnerExecs(h.execs).map((e) => e.argv[2])).toEqual(["true"]);
+    expect(stage.testRunRefs).toHaveLength(1);
+    expect(h.logs()).toHaveLength(1);
+    expect(h.readLog(stage.testRunRefs![0]!)).toStartWith("runner=unit exitCode=0");
+    expect(await h.gate(stage.testRunRefs!)).toMatchObject({ route: "RECORD_PASS", recorded: true });
+  }, 60_000);
+
+  test("with no runner for the project, the evidence step makes no sandbox call and writes nothing", async () => {
+    const h = harness({ runners: [sh("foreign", "true", { projects: ["elsewhere"] })] });
+    await h.stageOne();
+    expect(h.logs()).toEqual([]);
+    expect(runnerExecs(h.execs)).toEqual([]);
+    expect(h.execs.some((e) => e.argv.includes("read-tree") || e.argv.includes("write-tree"))).toBe(false);
+    expect((await h.stage()).testRunRefs).toBeUndefined();
+  }, 60_000);
+});
+
 describe("unchanged behaviour", () => {
   test("a chain without evidence serialises exactly as before (key set and order)", async () => {
     for (const runners of [[], [sh("unit", "echo tampered >> src/feature.ts")]]) {

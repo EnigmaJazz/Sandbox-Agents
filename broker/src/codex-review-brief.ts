@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { BrokerConfig } from "./config.ts";
+import { runnersForProject, type BrokerConfig } from "./config.ts";
 import { CodexReviewError } from "./validation.ts";
 
 /** Exactly-at-cap is accepted; larger is refused. */
@@ -169,14 +169,17 @@ export function effortFlagsForRiskClass(
  * S10 evidence: read only broker-written `<uuid>.log` files under
  * <stateDir>/test-runs that are regular, well formed and bound to this project
  * and head tree. Malformed, unreadable, unbound and foreign records are ignored.
+ * Q202: a log counts only when its runner is a configured runner of this project.
  * Only header fields are returned; raw stdout and stderr never enter the brief.
  */
 export function collectTestEvidence(
-  stateDir: string,
+  config: Pick<BrokerConfig, "stateDir" | "testRunners">,
   projectId: string,
   headTree: string,
 ): TestEvidenceSummary[] {
-  const directory = join(stateDir, "test-runs");
+  const runnerIds = new Set(runnersForProject(config.testRunners, projectId).map((runner) => runner.id));
+  if (runnerIds.size === 0) return [];
+  const directory = join(config.stateDir, "test-runs");
   let names: string[];
   try {
     names = readdirSync(directory);
@@ -205,7 +208,7 @@ export function collectTestEvidence(
       const count = codexReviewReadSync(fd, buffer, 0, buffer.length, 0);
       const match = LOG_HEADER_RE.exec(buffer.subarray(0, count).toString("utf8"));
       if (!match) continue;
-      if (match[5] !== projectId || match[6] !== headTree) continue;
+      if (match[5] !== projectId || match[6] !== headTree || !runnerIds.has(match[1]!)) continue;
       const exitCode = match[2] === "null" ? null : Number(match[2]);
       const timedOut = match[3] === "true";
       const truncated = match[4] === "true";
@@ -287,7 +290,7 @@ export function buildCodexReviewBrief(
     riskLine === null ? null : riskLine.replace(/^Risk class:\s*/, "");
 
   const evidence = collectTestEvidence(
-    input.config.stateDir,
+    input.config,
     input.projectId,
     input.headTree,
   );

@@ -1123,6 +1123,12 @@ export const HOST_READ_OPERATIONS: readonly string[] = [
 export const STAGE_DECISION_OPERATIONS: readonly string[] = ["stageApprove", "stageReject", "stageApply", "stageReconcile"];
 
 /**
+ * Q201 U5: the master returns its own stage for rework. Deliberately NOT in HOST_MUTATION_OPERATIONS
+ * (no `pm-*` identity) or STAGE_DECISION_OPERATIONS; only the broker-stored read-only orchestrator.
+ */
+export const STAGE_REWORK_OPERATIONS: readonly string[] = ["stageRework"];
+
+/**
  * D22: operations only a session bound to a `gateRouterAgents` name may call (deny by default).
  * Deliberately NOT in HOST_MUTATION_OPERATIONS: every orchestrator identity subset is a filter of that list.
  */
@@ -1221,6 +1227,7 @@ export function hostToolAccess(operation: unknown): HostToolAccess {
     if ((HOST_READ_OPERATIONS as readonly string[]).includes(operation)) return "read";
     if ((HOST_MUTATION_OPERATIONS as readonly string[]).includes(operation)) return "mutation";
     if (STAGE_DECISION_OPERATIONS.includes(operation)) return "mutation";
+    if (STAGE_REWORK_OPERATIONS.includes(operation)) return "mutation";
     if (GATE_ROUTER_OPERATIONS.includes(operation)) return "mutation";
     if ((CODEX_REVIEW_OPERATIONS as readonly string[]).includes(operation)) return "mutation";
   }
@@ -1316,6 +1323,9 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
     "untrackedScope",
     "expectedUntrackedInventory",
     "intendedUntracked",
+    // Q201 S13: the staged assessment. The broker derives every other value.
+    "chainID",
+    "stage",
   ],
   reviewModeStatus: ["projectDir"],
   reviewStatus: [
@@ -1374,6 +1384,8 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
     // P1e t3: the chain whose STORED label may supply advance consent. Resolved
     // broker-side and never forwarded to the runtime; a payload label is refused.
     "chainID",
+    // Q201 S14: with chainID, the staged START. Broker-side; never forwarded.
+    "stage",
   ],
   reviewCaptureResult: [
     "projectDir", "agent", "input", "inputJson", "lens", "order", "target", "lineage",
@@ -1455,6 +1467,8 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   chainAttach: ["chainID", "sessionID", "childAgent"],
   stageList: ["chainID"],
   stageShow: ["chainID", "n"],
+  // Q201 U5: the broker derives attempt, lineage, commits and the review result.
+  stageRework: ["projectDir", "chainID", "stage", "note"],
   // Owner decisions: each names the stage's pinned result commit, so it cannot land on content the owner did not see.
   stageApprove: ["chainID", "n", "result", "confirmProtected"],
   stageReject: ["chainID", "n", "result", "note"],
@@ -1479,7 +1493,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // Fix 2: `expectedDay` is the day the CLI showed in the owner banner. The
   // broker compares it with its own local day at write time and refuses a
   // mismatch (CONSENT_DAY_CHANGED). It is NOT bound into the owner proof.
-  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay"],
+  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay", "paths"],
   reviewConsentList: ["projectDir", "ownerProof"],
   reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof", "candidate"],
   reviewLineageRelease: ["projectDir", "lineage", "reason", "ownerProof"],

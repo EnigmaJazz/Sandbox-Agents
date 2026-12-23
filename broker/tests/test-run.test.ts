@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import * as brokerConfig from "../src/config.ts";
 import { defaultConfig } from "../src/config.ts";
 import { buildTestRunOp, testRunProvenance } from "../src/service.ts";
 import { validateEnvelope } from "../src/validation.ts";
@@ -272,3 +273,63 @@ test("S6 a truncated run that ignores SIGTERM is killed on time and does not rep
   await expect(op(request(root))).resolves.toMatchObject({ truncated: true, timedOut: false });
   expect(Date.now() - started).toBeLessThan(2800);
 }, 30_000);
+
+const parseProjects = (projects: unknown) => {
+  process.env.BROKER_TEST_RUNNERS = JSON.stringify([runner(".", ["/usr/bin/true"], { projects })]);
+  return defaultConfig().testRunners[0]!;
+};
+
+test("Q202 S1 a runner accepts exact project ids and ~* prefixes", () => {
+  const projects = ["repo", "repo~*", "worktrees~tool~q202", "worktrees~*", "worktrees~tool~*"];
+  expect(parseProjects(projects)).toMatchObject({ projects });
+  expect(parseProjects(Array.from({ length: 32 }, (_, i) => `p${i}`))).toMatchObject({ id: "unit" });
+});
+
+test("Q202 S1 a runner without projects has no such field", () => {
+  expect("projects" in parseProjects(undefined)).toBe(false);
+});
+
+for (const [name, projects] of [
+  ["an empty array", []], ["a string", "repo"], ["null", null], ["an object", {}], ["a number entry", [1]], ["an empty entry", [""]],
+  ["a duplicate", ["repo", "repo"]], ["*", ["*"]], ["a*", ["a*"]], ["~*", ["~*"]], ["a~**", ["a~**"]], ["an inner *", ["a~*~b"]],
+  ["a prefix below a worktree", ["a~b~c~*"]], ["a path", ["a/b"]], ["more than 32", Array.from({ length: 33 }, (_, i) => `p${i}`)],
+] as const) {
+  test(`Q202 S1 projects rejects ${name}`, () => {
+    expect(() => parseProjects(projects)).toThrow("invalid BROKER_TEST_RUNNERS[0].projects");
+  });
+}
+
+test("Q202 S2 selection: exact id, ~* prefix, near misses, D36 worktree id, and no field", () => {
+  const select = (projects: string[] | undefined, id: string) =>
+    brokerConfig.runnersForProject([runner(".", ["/usr/bin/true"], projects ? { projects } : {})] as never, id).length === 1;
+  expect(select(undefined, "anything")).toBe(true);
+  expect(select(["repo"], "repo")).toBe(true);
+  expect(select(["repo"], "repo2")).toBe(false);
+  expect(select(["repo"], "repo~p~n")).toBe(false);
+  expect(select(["a~*"], "a~c")).toBe(true);
+  expect(select(["a~*"], "a")).toBe(false);
+  expect(select(["a~*"], "ab~c")).toBe(false);
+  expect(select(["worktrees~tool~*"], "worktrees~tool~q202")).toBe(true);
+  expect(select(["worktrees~tool~*"], "worktrees~tool2~q202")).toBe(false);
+});
+
+test("Q202 S5 a runner of another project is refused before a process starts", async () => {
+  const root = tempRoot();
+  const marker = join(root, "started");
+  const op = buildTestRunOp(context(root, [
+    runner(root, ["/usr/bin/touch", marker], { id: "foreign", projects: ["elsewhere"] }),
+    runner(root, ["/usr/bin/true"], { projects: ["test-run"] }),
+  ]));
+  await expect(op(request(root, "foreign"))).rejects.toThrow(/TEST_RUNNER_PROJECT_MISMATCH/);
+  expect(existsSync(marker)).toBe(false);
+});
+
+test("Q202 S5 the unknown-runner text lists only the runners of the project", async () => {
+  const root = tempRoot();
+  const op = buildTestRunOp(context(root, [
+    runner(root, ["/usr/bin/true"], { id: "foreign", projects: ["elsewhere"] }),
+    runner(root, ["/usr/bin/true"]),
+  ]));
+  const message = await op(request(root, "missing")).then(() => "", (error: Error) => error.message);
+  expect(message).toMatch(/TEST_RUNNER_UNKNOWN.*known ids: unit$/);
+});

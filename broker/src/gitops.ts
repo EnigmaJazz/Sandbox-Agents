@@ -113,6 +113,14 @@ export function buildChangedPathsArgv(baseline: string, result: string): string[
   return ["git", "diff", "--name-only", "--no-renames", "-z", baseline, result, "--", "."];
 }
 
+/**
+ * Q201 S16: the changed paths that a signed path consent is checked against.
+ * `--ignore-submodules=none` lists a submodule change that `.gitmodules` hides.
+ */
+export function buildStagedChangedPathsArgv(baseline: string, result: string): string[] {
+  return ["git", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", baseline, result, "--", "."];
+}
+
 export interface NulDelimitedPaths {
   paths: string[];
   complete: boolean;

@@ -486,3 +486,47 @@ describe("S1.9 consent list renders budget capacity and spends", () => {
     }
   });
 });
+
+describe("Q201 consent --paths grammar", () => {
+  const parse = (tokens: string[], command = "consent-record") => parseConsentStatementArgs(tokens, command);
+
+  test("--paths and --max-reviews are accepted in either order after the note", () => {
+    const expected = { labels: ["q201"], note: "owner note", maxReviews: 6, paths: ["src/**", "a.ts"] };
+    expect(parse(["q201", "owner", "note", "--paths", "src/**,a.ts", "--max-reviews", "6"])).toEqual(expected);
+    expect(parse(["q201", "owner", "note", "--max-reviews", "6", "--paths", "src/**,a.ts"])).toEqual(expected);
+  });
+
+  test("the list is not repaired: spaces and empty items reach the broker", () => {
+    expect(parse(["q201", "n", "--paths", "a, b,", "--max-reviews", "1"]).paths).toEqual(["a", " b", ""]);
+  });
+
+  test("each bad combination is a typed refusal", () => {
+    const sha = "a".repeat(40);
+    const cases: Array<[string[], RegExp]> = [
+      [["q201", "n", "--paths", "a", "--paths", "b", "--max-reviews", "1"], /CONSENT_PATHS_DUPLICATE/],
+      [["q201", "n", "--paths", "a", "--max-reviews", "1", "--paths", "b"], /CONSENT_PATHS_DUPLICATE/],
+      [["q201", "n", "--paths", "a", "--max-reviews", "1", "--max-reviews", "1"], /CONSENT_MAX_REVIEWS_DUPLICATE/],
+      [["q201", "n", "--paths", "a", "--commit", sha], /CONSENT_PATHS_CANDIDATE_UNSUPPORTED/],
+      [["q201", "n", "--commit", sha, "--paths", "a"], /CONSENT_PATHS_CANDIDATE_UNSUPPORTED/],
+      [["q201", "n", "--paths", "a"], /CONSENT_PATHS_BUDGET_REQUIRED/],
+      [["q201", "n", "--paths"], /--paths requires a value/],
+      [["q201", "n", "--paths", "--max-reviews", "1"], /--paths requires a value/],
+      [["q201", "n", "--paths", "a", "late"], /unexpected token "late"/],
+      [["q201", "n", "--paths", "a", "--max-reviews", "1", "late"], /unexpected token "late"/],
+      [["--paths", "a"], /before "--paths"/],
+    ];
+    for (const [tokens, refusal] of cases) expect(() => parse(tokens), tokens.join(" ")).toThrow(refusal);
+    expect(() => parse(["q201", "n", "--paths", "a"], "consent-revoke")).toThrow(/CONSENT_PATHS_UNSUPPORTED/);
+  });
+
+  test("consent-list output shows each pattern of each arm", () => {
+    const events = [{ event: "RECORDED", at: "t", maxReviews: 2, paths: ["src/**", "a.ts"] }];
+    const lines = formatConsentList({
+      projectID: "repo",
+      records: [{ label: "q201", validUntil: "u", events }],
+      armStatus: [[{ arm: 1, capacity: 2, used: 0, remaining: 2, spendable: true, status: "active", until: "u" }]],
+    });
+    expect(lines).toContain("      path src/**");
+    expect(lines).toContain("      path a.ts");
+  });
+});

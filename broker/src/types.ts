@@ -140,6 +140,7 @@ export type Operation =
   | "stageShow"
   | "stageApprove"
   | "stageReject"
+  | "stageRework"
   | "stageApply"
   | "stageReconcile"
   // External advisors (advisor-records.ts): evidence records, never authority.
@@ -251,6 +252,7 @@ export const SANDBOX_GUARD_CLASS = {
   stageShow: "exempt-from-sandbox-guard",
   stageApprove: "exempt-from-sandbox-guard",
   stageReject: "exempt-from-sandbox-guard",
+  stageRework: "exempt-from-sandbox-guard",
   stageApply: "exempt-from-sandbox-guard",
   stageReconcile: "exempt-from-sandbox-guard",
   resultDiff: "exempt-from-sandbox-guard",
@@ -357,6 +359,7 @@ export const OPERATIONS: readonly Operation[] = [
   "stageShow",
   "stageApprove",
   "stageReject",
+  "stageRework",
   "stageApply",
   "stageReconcile",
   "resultDiff",
@@ -595,6 +598,8 @@ export interface ReviewStartPayload {
    * only: never forwarded to the runtime, and a payload `label` is refused.
    */
   chainID?: string;
+  /** Q201: the stage of `chainID` for a staged START. */
+  stage?: number;
 }
 
 export interface ReviewCaptureResultPayload {
@@ -709,6 +714,9 @@ export interface SddTaskResultPayload {
 
 export interface ReviewAssessPayload {
   projectDir: string;
+  /** Q201: a staged assessment names one stage of one chain. */
+  chainID?: string;
+  stage?: number;
   baseRef?: string;
   committedOnly?: boolean;
   untrackedScope?: "exclude" | "select";
@@ -775,6 +783,9 @@ export type ConsentDecisionCode =
   | "CONSENT_APPROVAL_STALE"
   | "CONSENT_APPROVAL_OVERFLOW"
   | "CONSENT_CANDIDATE_TREE_MISMATCH"
+  // Q201: staged START with a path consent; both are refused before any reservation.
+  | "CONSENT_PATHS_UNVERIFIED"
+  | "CONSENT_PATHS_OUT_OF_SCOPE"
   | "CONSENT_START_REFUSED";
 
 /**

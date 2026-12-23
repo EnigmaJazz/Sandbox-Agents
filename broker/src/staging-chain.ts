@@ -21,6 +21,9 @@
  * name, create-only, so no pinned ref is ever moved). Only the newest attempt
  * of a stage number is the stage; older attempts survive as refs and history.
  *
+ * Q201 U5: stageRework lets the read-only orchestrator return its own READY
+ * stage when the native review of that attempt asks for a correction.
+ *
  * P2 (read half) exposes them as broker operations: chainCreate / chainAttach
  * (orchestrator mutations), chainStatus (host read) and stageList / stageShow
  * (stage-review role only, and for `gentle-orchestrator` only, a broker-derived
@@ -31,8 +34,10 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
+import { runnersForProject } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
+import { checkStageCorrection, LINEAGE_RE } from "./codex-review-approval.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
 import { isGateRouterAgent, isStageReviewAgent } from "./role-policy.ts";
@@ -112,6 +117,8 @@ export interface StageEvent {
   tier?: ReviewTier;
   /** P1c-A: the pinned stage result commit the assessment actually reviewed. */
   reviewedCandidate?: string;
+  /** Q201 U5: the lineage that proved a master rework; only on REJECTED and STALE. */
+  reworkLineage?: string;
 }
 
 export interface StageStatus {
@@ -270,8 +277,8 @@ export function chainConsentBinding(ctx: OpContext, id: string): { projectID: st
   return chain.label === undefined ? { projectID: chain.projectID } : { projectID: chain.projectID, label: chain.label };
 }
 
-// The three reads below are dormant until S0-b wires the staged-START resolver
-// into reviewStart. They only expose existing private primitives unchanged.
+// The three reads below serve the staged-START resolver of reviewStart. They only
+// expose existing private primitives unchanged.
 
 /** Full pinned stage ref: attempt 1 is `stage/<n>`, a rebuild `stage/<n>.<m>` (D7). */
 export function stageRef(chainID: string, n: number, attempt: number): string {
@@ -343,7 +350,8 @@ function loadEvents(ctx: OpContext, id: string): StageEvent[] {
     typeof e.at === "string" && typeof e.by?.sessionID === "string" && typeof e.by.agent === "string" &&
     (e.attempt === undefined || (Number.isInteger(e.attempt) && e.attempt >= 2)) &&
     (e.tier === undefined || e.tier === "high" || e.tier === "medium" || e.tier === "passive") &&
-    (e.reviewedCandidate === undefined || (typeof e.reviewedCandidate === "string" && SHA_RE.test(e.reviewedCandidate)));
+    (e.reviewedCandidate === undefined || (typeof e.reviewedCandidate === "string" && SHA_RE.test(e.reviewedCandidate))) &&
+    (e.reworkLineage === undefined || ((e.event === "REJECTED" || e.event === "STALE") && typeof e.reworkLineage === "string" && LINEAGE_RE.test(e.reworkLineage)));
   if (!Array.isArray(parsed.events) || !parsed.events.every((e) => typeof e === "object" && e !== null && valid(e))) {
     throw new StateError(`corrupt decision record ${id}: shape validation failed`);
   }
@@ -425,13 +433,16 @@ async function chainStages(ctx: OpContext, id: string): Promise<{ chain: ChainRe
  * Where the next worker goes. After a rejection that is a REBUILD: the first
  * REJECTED or STALE stage is run again as a new attempt, from the previous stage's
  * pinned result, which must be APPROVED or APPLIED (never merge-tree replay of the
- * old content). Otherwise the next stage after a finished tip.
+ * old content). After a master rework (Q201 U5) it may also be READY, as for a first
+ * build. Otherwise the next stage after a finished tip.
  */
 function nextTarget(chain: ChainRecord, stages: readonly StageStatus[]): { n: number; attempt: number; prev?: StageStatus; rebuild: boolean } | { refuse: string } {
   const dead = stages.find((s) => s.state === "REJECTED" || s.state === "STALE");
   if (dead) {
     const prev = stages.find((s) => s.n === dead.n - 1);
-    if (prev && prev.state !== "APPROVED" && prev.state !== "APPLIED") {
+    // Q201 S13: the newest decision of the dead attempt says whether the master returned it.
+    const returned = dead.history?.filter((e) => attemptOf(e) === attemptOf(dead)).at(-1)?.reworkLineage !== undefined;
+    if (prev && prev.state !== "APPROVED" && prev.state !== "APPLIED" && !(returned && prev.state === "READY")) {
       return { refuse: `stage ${dead.n} is ${dead.state}; stage ${prev.n} is ${prev.state} and must be APPROVED or APPLIED before stage ${dead.n} is rebuilt` };
     }
     return { n: dead.n, attempt: attemptOf(dead) + 1, ...(prev ? { prev } : {}), rebuild: true };
@@ -665,7 +676,7 @@ async function sandboxTree(ctx: OpContext, worker: string, ref: string, ignoredA
 
 /**
  * D30: stage-bound test evidence. For a chain stage whose result was just imported and pinned, run each
- * CONFIGURED test runner (broker config only; never the worker, the stage content or the plan) inside the
+ * CONFIGURED test runner of the project (broker config only; never the worker, the stage content or the plan) inside the
  * worker's own sandbox, in its /work tree, and write one broker-owned testRun log per runner whose header
  * binds it to the project and the pinned stage result's tree. Nothing runs on the host.
  *
@@ -679,7 +690,9 @@ async function sandboxTree(ctx: OpContext, worker: string, ref: string, ignoredA
  */
 export async function collectStageTestEvidence(ctx: OpContext, record: SessionRecord, ref: string): Promise<void> {
   const member = record.chain;
-  if (!member || !record.workerName || !record.projectID || ctx.config.testRunners.length === 0) return;
+  if (!member || !record.workerName || !record.projectID) return;
+  const runners = runnersForProject(ctx.config.testRunners, record.projectID);
+  if (runners.length === 0) return;
   try {
     const git = gitFor(ctx, loadChain(ctx, member.id));
     const stageRef = `${REF_ROOT}/${member.id}/stage/${stageKey(member.n, attemptOf(member))}`;
@@ -689,7 +702,7 @@ export async function collectStageTestEvidence(ctx: OpContext, record: SessionRe
     const worker = record.workerName;
     if ((await sandboxTree(ctx, worker, ref, ctx.config.evidenceIgnoredAllow)) !== tree) return;
     const runs = [];
-    for (const runner of ctx.config.testRunners) {
+    for (const runner of runners) {
       const result = await ctx.adapter.exec(worker, runner.argv, {
         cwd: join("/work", runner.cwd),
         timeoutMs: runner.timeoutMs,
@@ -956,6 +969,53 @@ export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string
   return { chainID: id, n, state: "APPROVED", result, tier, reviewedCandidate };
 }
 
+function assertNote(note: unknown): string {
+  if (typeof note !== "string" || note.trim().length === 0 || note.length > NOTE_MAX) {
+    throw new ValidationError(`note must be a non-empty revision note of at most ${NOTE_MAX} characters`);
+  }
+  return note;
+}
+
+interface Rejection {
+  id: string;
+  n: number;
+  result: string;
+  stage: StageStatus;
+  stages: readonly StageStatus[];
+  note: string;
+  /** Set only by `stageRework`: the lineage that proved the correction. */
+  reworkLineage?: string;
+}
+
+/**
+ * The one reject body (owner reject and master rework): REJECTED plus a STALE for
+ * every later stage that is not APPLIED, in one write. Synchronous on purpose, so
+ * `guard` reads the decisions of the same step as the write.
+ */
+function writeRejection(ctx: OpContext, by: Decider, r: Rejection, guard: (events: readonly StageEvent[]) => void) {
+  const { id, n, result, stage, stages, note } = r;
+  const rework = r.reworkLineage === undefined ? {} : { reworkLineage: r.reworkLineage };
+  const reason = r.reworkLineage === undefined ? `stage ${n} was rejected` : `stage ${n} was returned for rework by the master`;
+  const live = loadEvents(ctx, id);
+  const settled = (member: { n: number; attempt?: number }) =>
+    ["APPLIED", "REJECTED", "STALE"].includes(decidedState(live, member.n, attemptOf(member)) ?? "");
+  const stale = stages
+    // A rework never overrides an owner decision that landed after `stages` read the events.
+    .filter((s) => s.n > n && !["APPLIED", "REJECTED", "STALE"].includes(s.state) && !(r.reworkLineage !== undefined && settled(s)))
+    .map((s) => ({ n: s.n, event: "STALE" as const, result: s.result ?? ZERO_OID, by, ...attemptField(s), reason, ...rework }));
+  // `stages` was read before awaits: a session may have attached to a later stage since. Everything from here to
+  // the write is synchronous, so mark any such live claim too (it can only be BUILDING, with no result yet).
+  for (const other of ctx.store.list()) {
+    const member = other.chain;
+    if (member?.id !== id || member.n <= n || other.state === "FAILED_CLOSED") continue;
+    if (stale.some((e) => e.n === member.n && attemptOf(e) === attemptOf(member))) continue;
+    if (settled(member)) continue;
+    stale.push({ n: member.n, event: "STALE" as const, result: ZERO_OID, by, ...attemptField(member), reason, ...rework });
+  }
+  recordEvent(ctx, id, [{ n, event: "REJECTED", result, by, ...attemptField(stage), note, ...rework }, ...stale], guard);
+  return { chainID: id, n, state: "REJECTED", result, ...(stale.length > 0 ? { stale: stale.map((e) => e.n) } : {}) };
+}
+
 /**
  * Records REJECTED with the revision note and marks every later stage that is not
  * APPLIED as STALE, in one write (reduced P4: no replay; the stages are re-run from
@@ -963,29 +1023,78 @@ export async function stageApprove(ctx: OpContext, by: Decider, p: Record<string
  * releases the claim of a worker that was released or failed.
  */
 export async function stageReject(ctx: OpContext, by: Decider, p: Record<string, unknown>) {
-  if (typeof p.note !== "string" || p.note.trim().length === 0 || p.note.length > NOTE_MAX) {
-    throw new ValidationError(`note must be a non-empty revision note of at most ${NOTE_MAX} characters`);
-  }
+  const note = assertNote(p.note);
   const { id, n, result, stage, stages } = await decisionTarget(ctx, by, p, true);
   const attempt = attemptOf(stage);
-  const stale = stages
-    .filter((s) => s.n > n && !["APPLIED", "REJECTED", "STALE"].includes(s.state))
-    .map((s) => ({ n: s.n, event: "STALE" as const, result: s.result ?? ZERO_OID, by, ...attemptField(s), reason: `stage ${n} was rejected` }));
-  // `stages` was read before awaits: a session may have attached to a later stage since. Everything from here to
-  // the write is synchronous, so mark any such live claim too (it can only be BUILDING, with no result yet).
-  const live = loadEvents(ctx, id);
-  for (const other of ctx.store.list()) {
-    const member = other.chain;
-    if (member?.id !== id || member.n <= n || other.state === "FAILED_CLOSED") continue;
-    if (stale.some((e) => e.n === member.n && attemptOf(e) === attemptOf(member))) continue;
-    if (["APPLIED", "REJECTED", "STALE"].includes(decidedState(live, member.n, attemptOf(member)) ?? "")) continue;
-    stale.push({ n: member.n, event: "STALE" as const, result: ZERO_OID, by, ...attemptField(member), reason: `stage ${n} was rejected` });
-  }
-  recordEvent(ctx, id, [{ n, event: "REJECTED", result, by, ...attemptField(stage), note: p.note }, ...stale], (events) => {
+  return writeRejection(ctx, by, { id, n, result, stage, stages, note }, (events) => {
     const state = decidedState(events, n, attempt);
     if (state && state !== "APPROVED") throw new StateError(`stage ${n} is ${state}; only a READY or APPROVED stage can be rejected`);
   });
-  return { chainID: id, n, state: "REJECTED", result, ...(stale.length > 0 ? { stale: stale.map((e) => e.n) } : {}) };
+}
+
+const reworkNotReady = (n: number, why: string) => new StateError(`stage ${n} ${why}; only a READY stage can be returned (STAGE_REWORK_NOT_READY)`);
+
+/** The newest attempt of stage `n`, which must be READY. */
+async function reworkTarget(ctx: OpContext, chainID: string, n: number) {
+  const { chain, git, stages } = await chainStages(ctx, chainID);
+  const stage = stages.find((s) => s.n === n);
+  if (!stage?.result || stage.state !== "READY") throw reworkNotReady(n, `is ${stage?.state ?? "unknown"}`);
+  return { chain, git, stages, stage, result: stage.result };
+}
+
+/**
+ * Q201 U5: the read-only orchestrator returns its own READY stage, only when the
+ * native review of that exact attempt asks for a correction. Writes the rejection
+ * and nothing else: no approval, apply, commit, clone or consent.
+ */
+export async function stageRework(ctx: OpContext, by: Decider, p: Record<string, unknown>) {
+  const id = strictString(p.chainID, "chainID");
+  const n = p.stage;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1) throw new ValidationError("stage must be a positive integer");
+  const note = assertNote(p.note);
+  // S3: the project match runs before any stage git work.
+  const { projectID } = resolveCanonicalProjectRoot(ctx, p.projectDir);
+  if (loadChainForBinding(ctx, id)?.projectID !== projectID) {
+    throw new PolicyError("the chain does not belong to this project (STAGE_REWORK_PROJECT_MISMATCH)");
+  }
+  if (ctx.store.get(by.sessionID)?.chain?.id === id) throw new PolicyError("a worker session of the chain cannot decide on its stages (STAGE_DECISION_NOT_WORKER)");
+
+  const checked = await reworkTarget(ctx, id, n);
+  const attempt = attemptOf(checked.stage);
+  const treeOf = async (commit: string) => {
+    const r = await checked.git(["git", "rev-parse", "--verify", "--quiet", `${commit}^{tree}`]);
+    if (r.status !== 0 || !SHA_RE.test(r.stdout.trim())) throw new StateError(`cannot read the tree of stage ${n}`);
+    return r.stdout.trim();
+  };
+  const proof = await checkStageCorrection(ctx, {
+    projectID,
+    chainID: id,
+    n,
+    attempt,
+    result: checked.result,
+    baseCommit: checked.stage.baseline,
+    baseTree: await treeOf(checked.stage.baseline),
+    headTree: await treeOf(checked.result),
+    sessionID: by.sessionID,
+  });
+  if (proof.kind === "missing") {
+    throw new StateError(`stage ${n} has no review of this attempt by this session (STAGE_REWORK_REVIEW_MISSING)`);
+  }
+  if (proof.kind === "unreadable") {
+    throw new StateError(`the review result of stage ${n} cannot be read; stop and report to the owner (STAGE_REWORK_REVIEW_UNREADABLE)`);
+  }
+  if (proof.kind === "no_correction") {
+    throw new StateError(`the review of stage ${n} requires no correction: state ${proof.states.join(", ")} (STAGE_REWORK_NO_CORRECTION)`);
+  }
+
+  // Read again after STATUS. From here to the write there is no await, so an owner decision always wins.
+  const { stages, stage, result } = await reworkTarget(ctx, id, n);
+  return writeRejection(ctx, by, { id, n, result, stage, stages, note, reworkLineage: proof.lineage }, (events) => {
+    const state = decidedState(events, n, attempt);
+    if (state !== undefined || attemptOf(stage) !== attempt) throw reworkNotReady(n, `is ${state ?? "at a new attempt"}`);
+    const later = events.find((e) => e.n > n && ["APPROVED", "APPLYING", "APPLIED"].includes(decidedState(events, e.n, attemptOf(e)) ?? ""));
+    if (later) throw new StateError(`stage ${later.n} is already decided; the owner decides on stage ${n} (STAGE_REWORK_LATER_STAGE_DECIDED)`);
+  });
 }
 
 /**
@@ -1246,6 +1355,15 @@ function buildDecisionOp(ctx: OpContext, operation: "stageApprove" | "stageRejec
     const p = payloadFor(operation, req.payload);
     // The identity is the broker-bound one (authorizeHostDispatch proved it is a stage-review agent), never the envelope claim.
     return run(ctx, { sessionID: req.sessionID, agent: ctx.store.get(req.sessionID)!.agent as string }, p);
+  };
+}
+
+export function buildStageReworkOp(ctx: OpContext): OpHandler {
+  return async (req) => {
+    authorizeHostDispatch(ctx, "stageRework", req.sessionID, req.agent);
+    const p = payloadFor("stageRework", req.payload);
+    // `by` is the broker-bound identity (authorizeHostDispatch proved it is the read-only orchestrator), never the envelope claim.
+    return stageRework(ctx, { sessionID: req.sessionID, agent: ctx.store.get(req.sessionID)!.agent as string }, p);
   };
 }
 

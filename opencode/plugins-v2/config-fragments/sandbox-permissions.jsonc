@@ -74,6 +74,7 @@
     // Q108: the chain tools. Denied here for every agent; the orchestrator's own block in the workflow config enables them.
     "host_chain_create": "deny",
     "host_chain_attach": "deny",
+    "host_stage_rework": "deny",
     "host_chain_status": "deny",
     // The four owner decisions (approve, reject, apply and reconcile): denied here; the stage-review agent block enables them as "ask" (a prompt per call). The broker also refuses every other identity.
     "host_stage_approve": "deny",

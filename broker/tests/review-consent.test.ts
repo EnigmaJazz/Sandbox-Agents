@@ -3722,6 +3722,18 @@ describe("Q196 candidate-tree consent labels", () => {
     });
   });
 
+  test("Q201 U1: a chain start cannot spend a path record, and the refusal is not a tree mismatch", async () => {
+    const h = startHarness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["q196"], note: "paths", paths: ["src/**"], maxReviews: 2 });
+    const before = readFileSync(storePath(h), "utf8");
+    expect(((await refusalOf(start(h, "q196"))) as Error).message).toMatch(/^CONSENT_START_REFUSED: /);
+    expect(h.calls).toHaveLength(0);
+    expect(readFileSync(storePath(h), "utf8")).toBe(before);
+    // Positive control: an exact-tree record next to it funds the start.
+    record(h.ctx, bound("q196"));
+    expect((await start(h, "q196")).status).toBe(0);
+  });
+
   test("a workspace overlay cannot use chain consent", async () => {
     const h = startHarness();
     record(h.ctx, bound("q196"));

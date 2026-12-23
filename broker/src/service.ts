@@ -27,7 +27,7 @@ import {
 import { copyFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import type { BrokerConfig, TestRunnerConfig } from "./config.ts";
+import { runnersForProject, type BrokerConfig, type TestRunnerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { assertStageRegistered, chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, registeredStageCommit, stageMoved, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
@@ -66,6 +66,7 @@ import {
   GATE_ROUTER_OPERATIONS,
   STAGE_ORCHESTRATOR_READ_OPERATIONS,
   STAGE_REVIEW_OPERATIONS,
+  STAGE_REWORK_OPERATIONS,
   resolveProjectID,
   ValidationError,
   type HostToolAccess,
@@ -261,6 +262,13 @@ export function authorizeHostDispatch(
   if ((CODEX_REVIEW_OPERATIONS as readonly string[]).includes(operation)) {
     if (!isReadOnlyOrchestratorAgent(trusted, ctx.config)) {
       throw new CodexReviewError("codex_review_orchestrator_only");
+    }
+    return policy.access(operation);
+  }
+  // Q201 U5 (S2): the same stored-caller gate for the master's stage rework.
+  if (STAGE_REWORK_OPERATIONS.includes(operation)) {
+    if (!isReadOnlyOrchestratorAgent(trusted, ctx.config)) {
+      throw new PolicyError(`host mutation tool "${operation}" is orchestrator-only (STAGE_REWORK_ORCHESTRATOR_ONLY)`);
     }
     return policy.access(operation);
   }
@@ -4257,7 +4265,7 @@ export function buildMetricsOp(ctx: OpContext): OpHandler {
   };
 }
 
-const CHAIN_TOOLS: readonly string[] = ["host_chain_create", "host_chain_attach", "host_chain_status"];
+const CHAIN_TOOLS: readonly string[] = ["host_chain_create", "host_chain_attach", "host_chain_status", "host_stage_rework"];
 
 export function buildToolAdmissionOp(ctx: OpContext): OpHandler {
   return async (req) => {
@@ -7194,13 +7202,20 @@ export function buildTestRunOp(ctx: OpContext): OpHandler {
       throw new PolicyError("testRun requires a session-bound read-only orchestrator identity (TEST_EXECUTION_DENIED)");
     }
     const payload = payloadOf(req) as { projectDir?: unknown; runner?: unknown };
-    const { projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
+    const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
     if (ctx.config.testRunners.length === 0) {
       throw testRunRefusal("TEST_RUNNERS_UNCONFIGURED", "no test runners are configured");
     }
-    if (typeof payload.runner !== "string") throw testRunRefusal("TEST_RUNNER_UNKNOWN", `runner must be an id; known ids: ${ctx.config.testRunners.map((r) => r.id).join(", ")}`);
-    const runner = ctx.config.testRunners.find((entry) => entry.id === payload.runner);
-    if (!runner) throw testRunRefusal("TEST_RUNNER_UNKNOWN", `unknown runner '${payload.runner}'; known ids: ${ctx.config.testRunners.map((r) => r.id).join(", ")}`);
+    const selected = runnersForProject(ctx.config.testRunners, projectID);
+    const knownIds = selected.map((r) => r.id).join(", ");
+    if (typeof payload.runner !== "string") throw testRunRefusal("TEST_RUNNER_UNKNOWN", `runner must be an id; known ids: ${knownIds}`);
+    const runner = selected.find((entry) => entry.id === payload.runner);
+    if (!runner) {
+      if (ctx.config.testRunners.some((entry) => entry.id === payload.runner)) {
+        throw testRunRefusal("TEST_RUNNER_PROJECT_MISMATCH", `runner '${payload.runner}' is not a runner of project '${projectID}'; known ids: ${knownIds}`);
+      }
+      throw testRunRefusal("TEST_RUNNER_UNKNOWN", `unknown runner '${payload.runner}'; known ids: ${knownIds}`);
+    }
     return withTestRunLock(projectRoot, async () => {
       const executable = runner.argv[0]!;
       try {
@@ -8127,7 +8142,7 @@ export function buildGateVerdictAutoOp(ctx: OpContext): OpHandler {
         allowedPaths: planDocSectionBullets(current, "Allowed edit surfaces"),
         protectedPatterns: [...ctx.config.protectedPaths, ...ctx.config.protectedSecurityFiles],
         ...(checkpoint === "implementation-vs-spec" && stagePaths.length > 0
-          ? { touchedPaths: stagePaths, testResults, requiredCommands: ctx.config.testRunners.map((runner) => runner.id), numstat }
+          ? { touchedPaths: stagePaths, testResults, requiredCommands: runnersForProject(ctx.config.testRunners, projectID).map((runner) => runner.id), numstat }
           : {}),
       });
       const route = routeGate({ checkpoint, deterministic, expectedCriteria, criteria });
@@ -8499,7 +8514,7 @@ export const REVIEW_TIERS: readonly ReviewTier[] = ["high", "medium", "passive"]
 /** P1c-A: the ONE refusal message for an assessment that could not be obtained or read. */
 export const STAGE_ASSESS_FAILED = "stage review assessment failed: the stage stays READY and no APPROVED event was recorded";
 /** P1c-A: an assessment that is due may not be approved by the broker yet (NEEDS_INPUT). */
-export const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): the broker cannot approve it until the review-record binding lands (NEEDS_INPUT)";
+export const STAGE_REVIEW_DUE = "stage review assessment is due (review_due: true): run the staged native review (host_review_start with chainID and stage) and acknowledge it, then approve the stage again";
 
 const OWN = Object.prototype.hasOwnProperty;
 const ownsKey = (value: object, key: string): boolean => OWN.call(value, key);

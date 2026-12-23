@@ -113,6 +113,8 @@ export const OPERATION_TIMEOUT_MS: Record<string, number> = {
   orcaReport: 130_000,
   // Q195 S2: launch-only receipt budget (U0 chose the receipt route).
   codexReview: 130_000,
+  // Q201 U5: one native STATUS per lineage, as reviewStart.
+  stageRework: 130_000,
   planDocAppend: 30_000,
   sddAttemptGrant: 130_000,
   reviewLensContext: 130_000,

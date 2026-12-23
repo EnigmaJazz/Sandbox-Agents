@@ -166,6 +166,18 @@ If you do not record the consent again, `host_review_start` asks the owner
 through the host prompt. There is no automatic release of a used consent
 (owner decision 13/12/26, option A).
 
+A path consent (`--paths`, Q201) funds only a staged START: `host_review_start`
+with `chainID` and `stage`. Each such START spends one review.
+
+- `CONSENT_PATHS_OUT_OF_SCOPE`: the stage changes a path outside the consent. The
+  message names up to 10 paths. Nothing is spent. Record a new consent only if the
+  owner approves those paths.
+- `CONSENT_PATHS_UNVERIFIED`: the broker could not list the changed paths, or the
+  list is empty. Nothing is spent.
+
+After a broker rollback, an older broker keeps the `paths` field and cannot spend
+the record.
+
 ## 10. A worker the reaper cannot release
 
 The reaper never removes a worker whose work is not proven exported. It logs the

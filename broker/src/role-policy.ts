@@ -193,6 +193,8 @@ export const TOOL_CLASSIFICATION_INVENTORY: Readonly<Record<string, Capability>>
   // Orchestrator only (tool admission narrows these by name): they change broker records, never the project.
   host_chain_create: "HOST_APPROVED_MUTATION", host_chain_attach: "HOST_APPROVED_MUTATION", host_chain_status: "HOST_READ_STRUCTURED",
   chainCreate: "MUTATE_PROJECT", chainAttach: "MUTATE_PROJECT", chainStatus: "HOST_READ_STRUCTURED",
+  // Q201 U5: orchestrator only, as the chain tools.
+  host_stage_rework: "HOST_APPROVED_MUTATION", stageRework: "MUTATE_PROJECT",
   stageList: "HOST_READ_STRUCTURED", stageShow: "HOST_READ_STRUCTURED",
   // The owner's decisions are classed HOST_ADMIN_STRUCTURED so every identity but the stage-review role (decideStageReview, by tool name) is denied.
   // D22: classed HOST_ADMIN_STRUCTURED so every identity but the gate router (decideGateRouter, by tool name) is denied.

@@ -15,6 +15,7 @@
  *   sandboxctl lineage-release <projectDir> <lineage> <reason...>
  *                                             (owner only: TTY + typed lineage id, owner release)
  *   sandboxctl consent-record <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>]
+ *                                             [--paths <glob[,glob]>]   (needs --max-reviews, Q201)
  *                                             (owner only, P1e t2 + Q162 + S1; N per label, 1..20)
  *   sandboxctl consent-list <projectDir>      (owner only, P1e t2 + S1)
  *   sandboxctl consent-revoke <projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>]
@@ -24,8 +25,9 @@
  *
  * Apply, discard, keep and cleanup always require interactive confirmation.
  * A consent statement's note comes BEFORE its optional final flag; the exact
- * tokens --commit, --branch and --max-reviews are flags, and any other token is
- * note text. --max-reviews is accepted only by consent-record.
+ * tokens --commit, --branch, --max-reviews and --paths are flags, and any other
+ * token is note text. --max-reviews and --paths are accepted only by
+ * consent-record.
  * All requests go through the same NDJSON protocol and fail closed when the
  * broker is unreachable.
  *
@@ -141,7 +143,7 @@ const COMMIT_SELECTOR_RE = /^[0-9a-f]{40}$/;
 const BRANCH_SELECTOR_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
 
 const CONSENT_STATEMENT_USAGE =
-  "<projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>]";
+  "<projectDir> <label[,label]> <note...> [--commit <sha40> | --branch <name>] [--max-reviews <N>] [--paths <glob[,glob]>]";
 
 /**
  * S1: strict decimal 1..20. `Number.parseInt` is never used: it would coerce
@@ -188,11 +190,11 @@ function assertBranchSelector(value: string): ConsentCandidate {
 export function parseConsentStatementArgs(
   tokens: readonly string[],
   command: string,
-): { labels: string[]; note: string; candidate?: ConsentCandidate; maxReviews?: number } {
+): { labels: string[]; note: string; candidate?: ConsentCandidate; maxReviews?: number; paths?: string[] } {
   const labelToken = tokens[0];
   // Baseline (P1e t2): a missing label list is the parseLabels refusal.
   if (labelToken === undefined) return { labels: parseLabels(undefined), note: "" };
-  if (labelToken === "--commit" || labelToken === "--branch" || labelToken === "--max-reviews") {
+  if (["--commit", "--branch", "--max-reviews", "--paths"].includes(labelToken)) {
     throw new Error(
       `${command} requires <projectDir> <label[,label]> <note...> before "${labelToken}": ${CONSENT_STATEMENT_USAGE}`,
     );
@@ -201,6 +203,11 @@ export function parseConsentStatementArgs(
   const noteTokens: string[] = [];
   let candidate: ConsentCandidate | undefined;
   let maxReviews: number | undefined;
+  let paths: string[] | undefined;
+  const pathsConflict = (): Error =>
+    new Error("a consent statement cannot combine --paths with --commit or --branch (CONSENT_PATHS_CANDIDATE_UNSUPPORTED)");
+  const duplicatePaths = (): Error =>
+    new Error("a consent statement accepts only one --paths flag (CONSENT_PATHS_DUPLICATE)");
   const seenFlag = (): string =>
     maxReviews !== undefined
       ? "--max-reviews"
@@ -216,10 +223,25 @@ export function parseConsentStatementArgs(
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) break;
+    if (token === "--paths") {
+      if (command !== "consent-record") {
+        throw new Error(`--paths is not accepted by ${command} (CONSENT_PATHS_UNSUPPORTED)`);
+      }
+      if (paths !== undefined) throw duplicatePaths();
+      if (candidate !== undefined) throw pathsConflict();
+      const list = tokens[index + 1];
+      if (list === undefined || list.startsWith("--")) {
+        throw new Error("--paths requires a value: a comma-separated list of path patterns");
+      }
+      // Split only: the broker refuses a bad pattern, so nothing is repaired here.
+      paths = list.split(",");
+      index += 1;
+      continue;
+    }
     const isFlag = token === "--commit" || token === "--branch" || token === "--max-reviews";
     if (!isFlag) {
       // The flag is final: a token after its value is never note text.
-      const seen = seenFlag();
+      const seen = seenFlag() || (paths === undefined ? "" : "--paths");
       if (seen !== "") {
         throw new Error(`unexpected token "${token}" after the ${seen} flag: the note comes before the flag`);
       }
@@ -251,9 +273,13 @@ export function parseConsentStatementArgs(
     } else {
       candidate = token === "--commit" ? assertCommitSelector(value) : assertBranchSelector(value);
     }
+    if (token !== "--max-reviews" && paths !== undefined) throw pathsConflict();
     index += 1;
     const extra = tokens[index + 1];
-    if (extra !== undefined) {
+    // Q201: --paths and --max-reviews may come in either order.
+    if (extra === "--paths") {
+      if (token !== "--max-reviews") throw pathsConflict();
+    } else if (extra !== undefined) {
       if (extra === "--max-reviews" && token === "--max-reviews") {
         throw new Error("a consent statement accepts only one --max-reviews flag (CONSENT_MAX_REVIEWS_DUPLICATE)");
       }
@@ -264,6 +290,9 @@ export function parseConsentStatementArgs(
       }
       throw new Error(`unexpected token "${extra}" after the ${token} selector: the note comes before the selector`);
     }
+  }
+  if (paths !== undefined && maxReviews === undefined) {
+    throw new Error("--paths requires --max-reviews (CONSENT_PATHS_BUDGET_REQUIRED)");
   }
   const note = noteTokens.join(" ").trim();
   if (note.length === 0) {
@@ -280,6 +309,7 @@ export function parseConsentStatementArgs(
     note,
     ...(candidate === undefined ? {} : { candidate }),
     ...(maxReviews === undefined ? {} : { maxReviews }),
+    ...(paths === undefined ? {} : { paths }),
   };
 }
 
@@ -308,6 +338,7 @@ interface ConsentEventView {
   arm?: number;
   slot?: number;
   maxReviews?: number;
+  paths?: readonly string[];
   chainID?: string;
   candidate?: ConsentCandidate;
   lineage?: string;
@@ -412,6 +443,7 @@ export function formatConsentList(result: {
       lines.push(
         `    arm ${arm}\tcapacity ${capacity}\tused ${used}/${capacity}\t${budget}\tuntil ${until}${revokedText}`,
       );
+      for (const pattern of openings[arm - 1]?.paths ?? []) lines.push(`      path ${escapeForTerminal(pattern)}`);
       const reserved = events.filter(
         (event) => event.event === "RESERVED" && (event.arm ?? armAtPosition(events, event)) === arm,
       );
@@ -460,6 +492,7 @@ function ownerProofFor(
   note: string,
   candidate?: ConsentCandidate,
   maxReviews?: number,
+  paths?: string[],
 ): string {
   const secret = readOwnerCredential(resolveBrokerStateDir());
   // Q162: the candidate is appended as the 7th preimage element only when named.
@@ -472,6 +505,7 @@ function ownerProofFor(
     note,
     ...(candidate === undefined ? {} : { candidate }),
     ...(maxReviews === undefined ? {} : { maxReviews }),
+    ...(paths === undefined ? {} : { paths }),
   });
 }
 
@@ -569,6 +603,7 @@ Commands:
                          proven clean; the exported result is kept (TTY only)
   consent-record <projectDir> <label[,label]> <note...>
                  [--commit <sha40> | --branch <name>] [--max-reviews <N>]
+                 [--paths <glob[,glob]>]
                          Owner only: record native-review consent for the named
                          changes for the rest of today. With no selector the
                          consent covers the staging chain, and each label must
@@ -582,6 +617,11 @@ Commands:
                          N review slots, not a shared pool. It cannot be combined
                          with --commit/--branch. Review consent does not
                          authorize host apply or commit.
+                         --paths (with --max-reviews, in either order) names the
+                         permitted paths in place of a tree; each label is then
+                         the chain label alone. Only a staged START
+                         (host_review_start with chainID and stage) can spend
+                         it, and refuses a stage that changes another path.
   consent-list <projectDir>
                          Owner only: read the project's consent records + audit;
                          each arm shows capacity, used slots, remaining, status
@@ -605,8 +645,8 @@ Commands:
   apply <session>        APPLY: integrate the result after interactive confirmation
 
 A consent statement's note comes BEFORE its optional final flag; only the exact
-tokens --commit, --branch and --max-reviews are flags, and all other tokens are
-note text. --max-reviews is valid only on consent-record.
+tokens --commit, --branch, --max-reviews and --paths are flags, and all other
+tokens are note text. --max-reviews and --paths are valid only on consent-record.
 
 consent-record --max-reviews sends the banner day as expectedDay (the plain
 path sends no day). The broker computes its own local day in the same write
@@ -619,7 +659,15 @@ Typed --max-reviews refusals:
   CONSENT_MAX_REVIEWS_INVALID                 missing or invalid value
   CONSENT_MAX_REVIEWS_DUPLICATE               the flag is repeated
   CONSENT_MAX_REVIEWS_UNSUPPORTED             any command other than consent-record
-  CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED   combined with --commit or --branch`);
+  CONSENT_MAX_REVIEWS_CANDIDATE_UNSUPPORTED   combined with --commit or --branch
+
+Typed --paths refusals:
+  CONSENT_PATHS_INVALID                       a bad, duplicate or missing pattern
+  CONSENT_PATHS_DUPLICATE                     the flag is repeated
+  CONSENT_PATHS_UNSUPPORTED                   any command other than consent-record
+  CONSENT_PATHS_CANDIDATE_UNSUPPORTED         combined with --commit or --branch
+  CONSENT_PATHS_BUDGET_REQUIRED               --max-reviews is missing
+  CONSENT_PATHS_TREE_LABEL                    a label names a candidate tree`);
     process.exit(command === "--help" || command === "-h" ? 0 : 2);
   }
 
@@ -630,6 +678,9 @@ Typed --max-reviews refusals:
   // consent-list, which has no statement parser of its own.
   if (command !== "consent-record" && args.includes("--max-reviews")) {
     throw new Error(`--max-reviews is not accepted by ${command} (CONSENT_MAX_REVIEWS_UNSUPPORTED)`);
+  }
+  if (command !== "consent-record" && args.includes("--paths")) {
+    throw new Error(`--paths is not accepted by ${command} (CONSENT_PATHS_UNSUPPORTED)`);
   }
   // Q145: refuse a non-interactive force-release before any broker contact.
   if (command === "force-release" && (!stdin.isTTY || !stdout.isTTY)) {
@@ -650,6 +701,7 @@ Typed --max-reviews refusals:
         note: string;
         candidate?: ConsentCandidate;
         maxReviews?: number;
+        paths?: string[];
       }
     | undefined;
   let consentListDir: string | undefined;
@@ -785,7 +837,7 @@ Typed --max-reviews refusals:
         if (consentStatement === undefined) {
           throw new Error(`consent-record requires ${CONSENT_STATEMENT_USAGE}`);
         }
-        const { projectDir, labels, note, candidate, maxReviews } = consentStatement;
+        const { projectDir, labels, note, candidate, maxReviews, paths } = consentStatement;
         const target = describeConsentTarget(candidate, "record");
         // Remember the day shown in the banner; the answer is checked against
         // it after confirmation so a cross-midnight "y" cannot record a day the
@@ -797,9 +849,13 @@ Typed --max-reviews refusals:
           maxReviews === undefined
             ? ""
             : `\nBudget:   ${maxReviews} PER LABEL — ${labels.join(", ")} each receive ${maxReviews} review slots (not a shared pool).\nScope:    broker-local day ${shownDay}, until end of that day (23:59:59 local). Unused capacity does not carry forward.\nNotice:   Review consent does not authorize host apply or commit.`;
+        const pathNotice =
+          paths === undefined
+            ? ""
+            : `\nPaths:    a stage may change only these\n${paths.map((path) => `  - ${escapeForTerminal(path)}`).join("\n")}`;
         console.log(
           candidate === undefined
-            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}${budgetNotice}`
+            ? `Project: ${projectDir}\nLabels:  ${labels.join(", ")}\nNote:    ${note}${budgetNotice}${pathNotice}`
             : `Project:   ${projectDir}\nLabels:    ${labels.join(", ")}\nCandidate: ${target}\nNote:      ${note}${budgetNotice}`,
         );
         const question =
@@ -819,6 +875,7 @@ Typed --max-reviews refusals:
           note,
           ...(candidate === undefined ? {} : { candidate }),
           ...(maxReviews === undefined ? {} : { maxReviews }),
+          ...(paths === undefined ? {} : { paths }),
           // Fix 3: send the day the owner actually saw ONLY on the
           // --max-reviews path, the one whose banner prints that day. The
           // BROKER recomputes its own day in the same write and refuses a
@@ -827,7 +884,7 @@ Typed --max-reviews refusals:
           // plain banner shows no day, so the whole request keeps its pre-Q175
           // fields and order (no expectedDay, no maxReviews).
           ...(maxReviews === undefined ? {} : { expectedDay: shownDay }),
-          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate, maxReviews),
+          ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate, maxReviews, paths),
         });
         console.log(JSON.stringify(result, null, 2));
         break;
