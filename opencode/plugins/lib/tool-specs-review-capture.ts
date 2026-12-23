@@ -52,14 +52,16 @@ export const reviewCaptureToolSpecs = {
     description:
       "Start a review lifecycle run (orchestrator-only mutation; requires human " +
       "approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: " +
-      "every start must name the commit or ref the review is based on explicitly (it is " +
+      "every start must name the commit the review is based on explicitly (it is " +
       "never derived from HEAD, a parent, target evidence, stored consent, or provider " +
-      "output). Typical committed-range call: pass baseRef, contract, target, " +
+      "output). Give a full lowercase 40-hex commit id: the broker refuses a branch name, a short " +
+      "id and HEAD~1. consent is accepted and ignored, because only the owner decides; " +
+      "to decline, do not call this tool. Typical committed-range call: pass baseRef, contract, target, " +
       "targetEvidence, projection and " +
       "expectedUntrackedInventory exactly as " +
       "the preflight host_review_status next_transition returned them, untrackedScope " +
       "\"exclude\", and lenses (comma list of risk|resilience|readability|reliability) " +
-      "with a one-sentence lensesReason. Example: { baseRef: \"origin/main\", " +
+      "with a one-sentence lensesReason. Example: { baseRef: \"<40-hex commit id>\", " +
       "committedOnly: true, contract: ... , target: ..., targetEvidence: ..., " +
       "projection: <provider projection>, " +
       "expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: " +
@@ -147,7 +149,7 @@ export const reviewCaptureToolSpecs = {
   host_review_capture_result: defineTool({
     description:
       "Capture a review result (orchestrator-only mutation; requires human approval). " +
-      "Provide exactly one of input (a project-relative path or '-') or inputJson " +
+      "Provide exactly one of input (a project-relative path) or inputJson " +
       "(an inline JSON body); the broker stages a private immutable snapshot " +
       "outside the project tree. A staged review needs inputJson, not a file path. Returns JSON.",
     args: {

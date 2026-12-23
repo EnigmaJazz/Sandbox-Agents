@@ -1,5 +1,6 @@
 import { afterAll, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { CHAIN_LABEL_RE } from "../src/validation.ts";
 
 // Characterization of the V1 plugin surface (P0, docs/upgrades/opencode-v2.md): the registered
 // tool names, their order, descriptions and argument keys must not change while the tool logic
@@ -89,4 +90,15 @@ test("approval prompts are preserved: 26 ctx.ask call sites (the 20 of the pre-P
   for (const required of ["sandbox_apply", "sandbox_copy_out", "sandbox_copy_in", "host_git_commit", "host_git_push", "host_git_branch", "host_register_project", "host_codex_review"]) {
     expect(gated).toContain(required);
   }
+});
+
+test("host_chain_create gives the agent the same label pattern that the broker applies", () => {
+  const source = readFileSync(`${import.meta.dir}/../../opencode/plugins/lib/tool-specs-host-ops.ts`, "utf-8");
+  expect(source).toContain(`label: z.string().regex(${String(CHAIN_LABEL_RE)}).optional()`);
+});
+
+test("host_review_start tells the agent to give a full commit id as baseRef, as the broker requires (Q192)", async () => {
+  const start = (await surface()).tools.find((t) => t.name === "host_review_start")!;
+  expect(start.description).toContain("full lowercase 40-hex commit id");
+  expect(start.description).not.toContain("origin/main");
 });

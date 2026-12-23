@@ -58,11 +58,11 @@ async function stageDecisionAsk(
 export const hostOpsToolSpecs = {
   host_git_commit: defineTool({
     description:
-      "Commit exactly an applied B→C result's paths (orchestrator-only mutation; " +
+      "Commit exactly the paths of an applied or installed B→C result (orchestrator-only mutation; " +
       "requires human approval). The broker derives paths from the persisted baseline/result " +
       "refs, rejects protected paths (S17) and an empty result, and never uses `git add -A`. " +
-      "By default the caller's own applied result is committed; sandboxSessionID commits " +
-      "the applied result of that delegated sandbox session instead. Returns JSON.",
+      "By default the caller's own result is committed; sandboxSessionID commits " +
+      "the result of that delegated sandbox session instead. Repository hooks do not run. Returns JSON.",
     args: {
       message: z.string().min(1).max(4096),
       sandboxSessionID: sessionIdArg.optional(),
@@ -94,6 +94,7 @@ export const hostOpsToolSpecs = {
       "(orchestrator-only mutation; requires human approval). The broker resolves the base to a " +
       "commit, refuses an existing branch, an invalid name, a flag-shaped or unresolvable base, " +
       "and verifies the created ref. Never overwrites, deletes, force-moves or pushes a branch. " +
+      "Refuses to switch when the base changes a protected (S17) path. " +
       "Returns JSON.",
     args: {
       name: z.string().min(1).max(255),
@@ -212,7 +213,7 @@ export const hostOpsToolSpecs = {
       "Push the current branch with the broker-resolved remote/branch (orchestrator-only " +
       "mutation; requires human approval). Refuses detached HEAD, missing upstream without " +
       "setUpstream, main/master without allowProtectedBranch, and force/delete/refspec forms. " +
-      "Returns JSON.",
+      "Returns JSON. A push that git refuses returns pushed: false, not an error: read pushed.",
     args: {
       remote: z.string().regex(/^[A-Za-z0-9._-]{1,255}$/).optional(),
       setUpstream: z.boolean().optional(),
@@ -242,7 +243,8 @@ export const hostOpsToolSpecs = {
     description:
       "Create a GitHub issue with fixed argv (orchestrator-only mutation; requires human " +
       "approval). Only `gh issue create --repo <repo> --title <title> --body <body>` runs; " +
-      "values are capped (repo/title 256 bytes, body 65536 bytes). Returns JSON.",
+      "values are capped (repo/title 256 bytes, body 65536 bytes). Returns JSON. " +
+      "If gh fails, the result is created: false, not an error: read created.",
     args: {
       repo: z.string().min(1).max(256),
       title: z.string().min(1).max(256),
@@ -282,6 +284,9 @@ export const hostOpsToolSpecs = {
     description:
       "Replace one allowlisted odd/tasks or odd/mini plan document using an expected revision. " +
       "Plan text is not authority; trust decisions remain in host_gate_verdict and host_task_mark. " +
+      "expectedRevision is 0 for a new document; a stale revision is refused and the refusal gives the current one. " +
+      "Do not put a ## Revisions, ## Ticks or ## Gates section, or a tier or gate frontmatter key, in content: the " +
+      "broker owns them. A route frontmatter key is permitted only for target mini, and never with the value Sol. " +
       "No approval is requested because the revision log is the compensating control. Returns JSON.",
     args: {
       target: z.enum(["tasks", "mini"]),
@@ -306,11 +311,12 @@ export const hostOpsToolSpecs = {
   host_plan_archive: defineTool({
     description:
       "Archive one finished odd/tasks or odd/mini plan document by moving it to " +
-      "odd/<target>/archive/<name>.md and committing exactly that move " +
+      "odd/<target>/archive/<name>.md and recording exactly that move on a side ref " +
       "(docs(odd): archive <target>/<name>). The move is fixed and same-repository; the caller " +
-      "cannot choose a path or argv. No approval is requested because the commit record is the " +
+      "cannot choose a path or argv. HEAD and the index do not change. No approval is requested because the commit record is the " +
       "compensating control. Refuses a missing source, occupied destination, escaping/protected " +
-      "path, and a staged/conflicted entry on either path; a commit failure rolls the move back. " +
+      "path, and a staged/conflicted entry on either path; a failed record rolls the move back. " +
+      "PLAN_ARCHIVE_COMMIT_UNCERTAIN keeps the move, because the record can exist. " +
       "Returns JSON.",
     args: {
       target: z.enum(["tasks", "mini"]),
@@ -362,6 +368,7 @@ export const hostOpsToolSpecs = {
     description:
       "Record a planner gate verdict in the append-only gate log at the end of an existing task document. " +
       "Plan text is not authority; the broker validates the planner identity and preserves every prior verdict. " +
+      "refinementPlan (one line) is required for REFINE and refused for PASS and ESCALATE. " +
       "No approval is requested because the append-only gate log is the compensating control. Returns JSON.",
     args: {
       name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
@@ -416,6 +423,7 @@ export const hostOpsToolSpecs = {
       "requires human approval). doc is an enum: todo -> docs/TODO.md, plan -> docs/PLAN.md. " +
       "The broker preserves existing bytes, creates the document when absent, and writes " +
       "atomically; optional heading inserts before the next heading of equal or higher level. " +
+      "Give the heading text without # marks. Content must not contain tabs or carriage returns. " +
       "Returns JSON.",
     args: {
       doc: z.enum(["todo", "plan"]),
@@ -485,7 +493,7 @@ export const hostOpsToolSpecs = {
 
   host_stage_list: defineTool({
     description:
-      "List the stages of one staging chain (stage-review agent only; read-only, no approval). " +
+      "List the stages of one staging chain (stage-review agent or gentle-orchestrator only; read-only, no approval). " +
       "Each stage reports its number, state (BUILDING or READY), baseline, result commit, " +
       "changed paths and whether it touches a protected (S17) path. The broker reads the " +
       "pinned stage refs, never a session result ref. Returns JSON.",
@@ -499,7 +507,7 @@ export const hostOpsToolSpecs = {
 
   host_stage_show: defineTool({
     description:
-      "Show one stage of a staging chain (stage-review agent only; read-only, no approval): " +
+      "Show one stage of a staging chain (stage-review agent or gentle-orchestrator only; read-only, no approval): " +
       "the chain header plus the stage's state, baseline, result commit, changed paths and " +
       "protected-path (S17) flag, from the pinned stage ref. Returns JSON.",
     args: {
@@ -520,7 +528,7 @@ export const hostOpsToolSpecs = {
       "1. create the chain; 2. start the writer with a prompt that asks only for the reply READY, and read its " +
       "child sessionID; 3. host_chain_attach; 4. continue the same writer session with the real brief. " +
       "Stage decisions belong to the owner, in a stage-review session. Returns JSON.",
-    args: { lane: z.enum(["feature", "fix"]), label: z.string().min(1).optional() },
+    args: { lane: z.enum(["feature", "fix"]), label: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/).optional() },
     execute: async (args, ctx) => {
       const c = await client();
       const result = await c.request("chainCreate", ctx.sessionID, {

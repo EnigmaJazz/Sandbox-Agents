@@ -155,7 +155,8 @@ export const sandboxToolSpecs = {
       "counts and context: changed-line hunks need unchanged context; EOF append-only hunks may " +
       "end on added lines. Include a final newline. The first useful mutation " +
       "activates the worker naturally—no dummy sandbox_bash; no approval is required and the " +
-      "host stays unchanged.",
+      "host stays unchanged. Do not change odd/tasks/ or odd/mini/ here: the broker can refuse the " +
+      "full result later. Use host_plan_write for those files.",
     args: { patch: z.string().min(1).max(4 * 1024 * 1024) },
     execute: async (args, ctx) => {
       assertNotOrchestrator(ctx.agent, "sandbox_apply_patch");
@@ -177,7 +178,8 @@ export const sandboxToolSpecs = {
       "; & | < > $ ` or a backslash in single quotes. Run one command on one line for each call. " +
       "A command that fails, times out or has no exit code says so on the first line of its " +
       "result. Do not edit files or run " +
-      "git apply/reset/checkout. Optional cwd is relative to the sandbox project root, never " +
+      "git apply/reset/checkout. A change under odd/tasks/ or odd/mini/ can make the broker refuse the " +
+      "full result later. Optional cwd is relative to the sandbox project root, never " +
       "absolute. The first useful execution activates the worker naturally—no dummy activation.",
     args: {
       command: z.string().min(1).max(64 * 1024),

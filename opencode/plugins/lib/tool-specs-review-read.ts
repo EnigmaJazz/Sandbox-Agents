@@ -276,8 +276,8 @@ export const reviewReadToolSpecs = {
   host_review_materialize: defineTool({
     description:
       "This tool materializes a git range into the broker-owned run store, writes nothing into the " +
-      "project, and returns only a bounded index (never diff text). reviewers are expected " +
-      "to fetch slices separately.",
+      "project, and returns only a bounded index (never diff text). Only the session " +
+      "that made the run can read its slices.",
     args: {
       baseRef: z.string().min(1).max(4096),
       headRef: z.string().min(1).max(4096).optional(),

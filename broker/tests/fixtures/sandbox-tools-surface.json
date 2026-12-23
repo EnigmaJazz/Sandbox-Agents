@@ -56,7 +56,7 @@
     },
     {
       "name": "sandbox_apply_patch",
-      "description": "Apply ONLY a complete plain-text Git unified diff in the worker-only sandbox. No Markdown fences, *** Begin Patch envelopes, shell commands, or code snippets. Patch paths are relative to the sandbox project root, never /work or absolute/traversal, and must match the current worker checkout. git apply --check runs first. If rejected, check hunk line counts and context: changed-line hunks need unchanged context; EOF append-only hunks may end on added lines. Include a final newline. The first useful mutation activates the worker naturally—no dummy sandbox_bash; no approval is required and the host stays unchanged.",
+      "description": "Apply ONLY a complete plain-text Git unified diff in the worker-only sandbox. No Markdown fences, *** Begin Patch envelopes, shell commands, or code snippets. Patch paths are relative to the sandbox project root, never /work or absolute/traversal, and must match the current worker checkout. git apply --check runs first. If rejected, check hunk line counts and context: changed-line hunks need unchanged context; EOF append-only hunks may end on added lines. Include a final newline. The first useful mutation activates the worker naturally—no dummy sandbox_bash; no approval is required and the host stays unchanged. Do not change odd/tasks/ or odd/mini/ here: the broker can refuse the full result later. Use host_plan_write for those files.",
       "args": [
         "patch"
       ],
@@ -65,7 +65,7 @@
     },
     {
       "name": "sandbox_bash",
-      "description": "Run a read-only command in the isolated worker only. The command becomes an argv vector, never a shell: no pipes, redirection, globbing, or expansion. Put literal text that has ; & | < > $ ` or a backslash in single quotes. Run one command on one line for each call. A command that fails, times out or has no exit code says so on the first line of its result. Do not edit files or run git apply/reset/checkout. Optional cwd is relative to the sandbox project root, never absolute. The first useful execution activates the worker naturally—no dummy activation.",
+      "description": "Run a read-only command in the isolated worker only. The command becomes an argv vector, never a shell: no pipes, redirection, globbing, or expansion. Put literal text that has ; & | < > $ ` or a backslash in single quotes. Run one command on one line for each call. A command that fails, times out or has no exit code says so on the first line of its result. Do not edit files or run git apply/reset/checkout. A change under odd/tasks/ or odd/mini/ can make the broker refuse the full result later. Optional cwd is relative to the sandbox project root, never absolute. The first useful execution activates the worker naturally—no dummy activation.",
       "args": [
         "command",
         "cwd",
@@ -134,7 +134,7 @@
     },
     {
       "name": "host_sandbox_result_install",
-      "description": "Install a sandbox result ref into the working tree (orchestrator-only mutation; requires human approval). Reads the result first and binds the install to the exact previewed commit: if the ref moves between preview and install the broker refuses (result-commit-mismatch). The broker derives every path from the result's own diff; deleted paths are removed and present paths are restored, and the index is never staged. Never accepts a raw ref or a path list. Returns JSON.",
+      "description": "Install a sandbox result ref into the working tree (orchestrator-only mutation; requires human approval). Reads the result first and binds the install to the exact previewed commit: if the ref moves between preview and install the broker refuses (result-commit-mismatch). The broker derives every path from the result's own diff; deleted paths are removed and present paths are restored, and the index is never staged. Refuses when a target path in the working tree differs from the baseline, and when the result changes a protected plan path (odd/tasks/, odd/mini/). An S17 path can install, but host_git_commit then refuses it. Never accepts a raw ref or a path list. Returns JSON.",
       "args": [
         "sandboxSessionID"
       ],
@@ -241,7 +241,7 @@
     },
     {
       "name": "host_review_materialize",
-      "description": "This tool materializes a git range into the broker-owned run store, writes nothing into the project, and returns only a bounded index (never diff text). reviewers are expected to fetch slices separately.",
+      "description": "This tool materializes a git range into the broker-owned run store, writes nothing into the project, and returns only a bounded index (never diff text). Only the session that made the run can read its slices.",
       "args": [
         "baseRef",
         "headRef",
@@ -253,7 +253,7 @@
     },
     {
       "name": "host_git_commit",
-      "description": "Commit exactly an applied B→C result's paths (orchestrator-only mutation; requires human approval). The broker derives paths from the persisted baseline/result refs, rejects protected paths (S17) and an empty result, and never uses `git add -A`. By default the caller's own applied result is committed; sandboxSessionID commits the applied result of that delegated sandbox session instead. Returns JSON.",
+      "description": "Commit exactly the paths of an applied or installed B→C result (orchestrator-only mutation; requires human approval). The broker derives paths from the persisted baseline/result refs, rejects protected paths (S17) and an empty result, and never uses `git add -A`. By default the caller's own result is committed; sandboxSessionID commits the result of that delegated sandbox session instead. Repository hooks do not run. Returns JSON.",
       "args": [
         "message",
         "sandboxSessionID"
@@ -263,7 +263,7 @@
     },
     {
       "name": "host_git_branch",
-      "description": "Create a new local branch at a base commit (default HEAD), optionally switching to it (orchestrator-only mutation; requires human approval). The broker resolves the base to a commit, refuses an existing branch, an invalid name, a flag-shaped or unresolvable base, and verifies the created ref. Never overwrites, deletes, force-moves or pushes a branch. Returns JSON.",
+      "description": "Create a new local branch at a base commit (default HEAD), optionally switching to it (orchestrator-only mutation; requires human approval). The broker resolves the base to a commit, refuses an existing branch, an invalid name, a flag-shaped or unresolvable base, and verifies the created ref. Never overwrites, deletes, force-moves or pushes a branch. Refuses to switch when the base changes a protected (S17) path. Returns JSON.",
       "args": [
         "name",
         "base",
@@ -317,7 +317,7 @@
     },
     {
       "name": "host_git_push",
-      "description": "Push the current branch with the broker-resolved remote/branch (orchestrator-only mutation; requires human approval). Refuses detached HEAD, missing upstream without setUpstream, main/master without allowProtectedBranch, and force/delete/refspec forms. Returns JSON.",
+      "description": "Push the current branch with the broker-resolved remote/branch (orchestrator-only mutation; requires human approval). Refuses detached HEAD, missing upstream without setUpstream, main/master without allowProtectedBranch, and force/delete/refspec forms. Returns JSON. A push that git refuses returns pushed: false, not an error: read pushed.",
       "args": [
         "remote",
         "setUpstream",
@@ -328,7 +328,7 @@
     },
     {
       "name": "host_gh_issue_create",
-      "description": "Create a GitHub issue with fixed argv (orchestrator-only mutation; requires human approval). Only `gh issue create --repo <repo> --title <title> --body <body>` runs; values are capped (repo/title 256 bytes, body 65536 bytes). Returns JSON.",
+      "description": "Create a GitHub issue with fixed argv (orchestrator-only mutation; requires human approval). Only `gh issue create --repo <repo> --title <title> --body <body>` runs; values are capped (repo/title 256 bytes, body 65536 bytes). Returns JSON. If gh fails, the result is created: false, not an error: read created.",
       "args": [
         "repo",
         "title",
@@ -348,7 +348,7 @@
     },
     {
       "name": "host_plan_write",
-      "description": "Replace one allowlisted odd/tasks or odd/mini plan document using an expected revision. Plan text is not authority; trust decisions remain in host_gate_verdict and host_task_mark. No approval is requested because the revision log is the compensating control. Returns JSON.",
+      "description": "Replace one allowlisted odd/tasks or odd/mini plan document using an expected revision. Plan text is not authority; trust decisions remain in host_gate_verdict and host_task_mark. expectedRevision is 0 for a new document; a stale revision is refused and the refusal gives the current one. Do not put a ## Revisions, ## Ticks or ## Gates section, or a tier or gate frontmatter key, in content: the broker owns them. A route frontmatter key is permitted only for target mini, and never with the value Sol. No approval is requested because the revision log is the compensating control. Returns JSON.",
       "args": [
         "target",
         "name",
@@ -361,7 +361,7 @@
     },
     {
       "name": "host_plan_archive",
-      "description": "Archive one finished odd/tasks or odd/mini plan document by moving it to odd/<target>/archive/<name>.md and committing exactly that move (docs(odd): archive <target>/<name>). The move is fixed and same-repository; the caller cannot choose a path or argv. No approval is requested because the commit record is the compensating control. Refuses a missing source, occupied destination, escaping/protected path, and a staged/conflicted entry on either path; a commit failure rolls the move back. Returns JSON.",
+      "description": "Archive one finished odd/tasks or odd/mini plan document by moving it to odd/<target>/archive/<name>.md and recording exactly that move on a side ref (docs(odd): archive <target>/<name>). The move is fixed and same-repository; the caller cannot choose a path or argv. HEAD and the index do not change. No approval is requested because the commit record is the compensating control. Refuses a missing source, occupied destination, escaping/protected path, and a staged/conflicted entry on either path; a failed record rolls the move back. PLAN_ARCHIVE_COMMIT_UNCERTAIN keeps the move, because the record can exist. Returns JSON.",
       "args": [
         "target",
         "name",
@@ -388,7 +388,7 @@
     },
     {
       "name": "host_gate_verdict",
-      "description": "Record a planner gate verdict in the append-only gate log at the end of an existing task document. Plan text is not authority; the broker validates the planner identity and preserves every prior verdict. No approval is requested because the append-only gate log is the compensating control. Returns JSON.",
+      "description": "Record a planner gate verdict in the append-only gate log at the end of an existing task document. Plan text is not authority; the broker validates the planner identity and preserves every prior verdict. refinementPlan (one line) is required for REFINE and refused for PASS and ESCALATE. No approval is requested because the append-only gate log is the compensating control. Returns JSON.",
       "args": [
         "name",
         "taskId",
@@ -417,7 +417,7 @@
     },
     {
       "name": "host_plan_append",
-      "description": "Append approved content to an allowlisted plan document (orchestrator-only mutation; requires human approval). doc is an enum: todo -> docs/TODO.md, plan -> docs/PLAN.md. The broker preserves existing bytes, creates the document when absent, and writes atomically; optional heading inserts before the next heading of equal or higher level. Returns JSON.",
+      "description": "Append approved content to an allowlisted plan document (orchestrator-only mutation; requires human approval). doc is an enum: todo -> docs/TODO.md, plan -> docs/PLAN.md. The broker preserves existing bytes, creates the document when absent, and writes atomically; optional heading inserts before the next heading of equal or higher level. Give the heading text without # marks. Content must not contain tabs or carriage returns. Returns JSON.",
       "args": [
         "doc",
         "content",
@@ -446,7 +446,7 @@
     },
     {
       "name": "host_stage_list",
-      "description": "List the stages of one staging chain (stage-review agent only; read-only, no approval). Each stage reports its number, state (BUILDING or READY), baseline, result commit, changed paths and whether it touches a protected (S17) path. The broker reads the pinned stage refs, never a session result ref. Returns JSON.",
+      "description": "List the stages of one staging chain (stage-review agent or gentle-orchestrator only; read-only, no approval). Each stage reports its number, state (BUILDING or READY), baseline, result commit, changed paths and whether it touches a protected (S17) path. The broker reads the pinned stage refs, never a session result ref. Returns JSON.",
       "args": [
         "chainID"
       ],
@@ -455,7 +455,7 @@
     },
     {
       "name": "host_stage_show",
-      "description": "Show one stage of a staging chain (stage-review agent only; read-only, no approval): the chain header plus the stage's state, baseline, result commit, changed paths and protected-path (S17) flag, from the pinned stage ref. Returns JSON.",
+      "description": "Show one stage of a staging chain (stage-review agent or gentle-orchestrator only; read-only, no approval): the chain header plus the stage's state, baseline, result commit, changed paths and protected-path (S17) flag, from the pinned stage ref. Returns JSON.",
       "args": [
         "chainID",
         "n"
@@ -563,7 +563,7 @@
     },
     {
       "name": "host_review_start",
-      "description": "Start a review lifecycle run (orchestrator-only mutation; requires human approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: every start must name the commit or ref the review is based on explicitly (it is never derived from HEAD, a parent, target evidence, stored consent, or provider output). Typical committed-range call: pass baseRef, contract, target, targetEvidence, projection and expectedUntrackedInventory exactly as the preflight host_review_status next_transition returned them, untrackedScope \"exclude\", and lenses (comma list of risk|resilience|readability|reliability) with a one-sentence lensesReason. Example: { baseRef: \"origin/main\", committedOnly: true, contract: ... , target: ..., targetEvidence: ..., projection: <provider projection>, expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: \"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; see the native review call card in odd-and-review.md. Staged review of one chain stage: pass only chainID, stage, committedOnly: true, baseRef (the stage baseline from host_chain_status), agent, lenses and lensesReason. Omit target, targetEvidence and every other argument, and run no host_review_status preflight first: the broker negotiates the candidate and derives every other value. Returns JSON.",
+      "description": "Start a review lifecycle run (orchestrator-only mutation; requires human approval). Provider-issued tokens are forwarded verbatim. baseRef is REQUIRED: every start must name the commit the review is based on explicitly (it is never derived from HEAD, a parent, target evidence, stored consent, or provider output). Give a full lowercase 40-hex commit id: the broker refuses a branch name, a short id and HEAD~1. consent is accepted and ignored, because only the owner decides; to decline, do not call this tool. Typical committed-range call: pass baseRef, contract, target, targetEvidence, projection and expectedUntrackedInventory exactly as the preflight host_review_status next_transition returned them, untrackedScope \"exclude\", and lenses (comma list of risk|resilience|readability|reliability) with a one-sentence lensesReason. Example: { baseRef: \"<40-hex commit id>\", committedOnly: true, contract: ... , target: ..., targetEvidence: ..., projection: <provider projection>, expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: \"risk,reliability\", lensesReason: ..., }. Never look up these values elsewhere; see the native review call card in odd-and-review.md. Staged review of one chain stage: pass only chainID, stage, committedOnly: true, baseRef (the stage baseline from host_chain_status), agent, lenses and lensesReason. Omit target, targetEvidence and every other argument, and run no host_review_status preflight first: the broker negotiates the candidate and derives every other value. Returns JSON.",
       "args": [
         "agent",
         "contract",
@@ -592,7 +592,7 @@
     },
     {
       "name": "host_review_capture_result",
-      "description": "Capture a review result (orchestrator-only mutation; requires human approval). Provide exactly one of input (a project-relative path or '-') or inputJson (an inline JSON body); the broker stages a private immutable snapshot outside the project tree. A staged review needs inputJson, not a file path. Returns JSON.",
+      "description": "Capture a review result (orchestrator-only mutation; requires human approval). Provide exactly one of input (a project-relative path) or inputJson (an inline JSON body); the broker stages a private immutable snapshot outside the project tree. A staged review needs inputJson, not a file path. Returns JSON.",
       "args": [
         "agent",
         "input",
@@ -729,7 +729,7 @@
     },
     {
       "name": "host_register_project",
-      "description": "Register a new project with the agentic sandbox system (host-side, creates .atl, updates profile/broker/launcher). Path must be absolute. With worktreeRoot=true the path is <root>/<project>: the project folder is created and the ROOT is registered (no git init, .atl or .codegraph), so every worktree under it is covered.",
+      "description": "Register a new project with the agentic sandbox system (host-side, creates .atl, updates profile/broker/launcher). Path must be absolute and must exist, unless worktreeRoot=true. With worktreeRoot=true the path is <root>/<project>: the project folder is created and the ROOT is registered (no git init, .atl or .codegraph), so every worktree under it is covered.",
       "args": [
         "path",
         "dryRun",
