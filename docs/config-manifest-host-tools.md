@@ -525,8 +525,9 @@ active and no owner answer and requires exactly one probe, the client's line tha
 the host asked for the permission, no granting START, never `owner-approved`, and
 a typed `CONSENT_OWNER_DECLINED` refusal. The owner consent request carries
 `metadata.required: true`: `run --auto` does not approve such a request (tested on
-V2 2.5.1). The TUI "auto accept" mode has the same rule in the 2.5.1 program code;
-no test runs it.
+V2 2.5.1). A second gated test runs the real TUI in "auto accept" mode in a
+pseudo-terminal: the TUI answers an ordinary `sandbox_apply` request, and leaves
+the owner consent request pending on the screen (tested on V2 2.5.1).
 Without that mark `--auto` answers `once`, which the plugin cannot distinguish
 from the owner. `--auto`/yolo is NEVER evidence. The gated suite must run again
 after each OpenCode upgrade, because the mark is a host convention; a skip is not
