@@ -297,8 +297,9 @@ describe("S3: every field is validated broker-side", () => {
     reject({ dispatchId: `ctx_${"a".repeat(13)}` }, /dispatch id/);
   });
 
-  test("outcome is one of succeeded, failed, blocked", () => {
+  test("outcome is one of succeeded, failed: Orca itself refuses blocked", () => {
     for (const outcome of ["done", "SUCCEEDED", "ok", ""]) reject({ outcome }, /outcome/);
+    reject({ outcome: "blocked" }, /must be one of succeeded, failed.*blocked work is failed/);
   });
 
   test("subject is required, at most 120 characters, and one line", () => {
