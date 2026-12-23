@@ -69,13 +69,20 @@ function startProvider(script: Step[]) {
 interface BrokerCall { operation: string; sessionID: string; agent?: string; payload?: any }
 const ALLOWED_TOOLS = new Set(["read", "grep", "glob", "webfetch", "question", "skill", "task"]);
 
-function startBroker(socketPath: string, state: { worker: string; review?: string }) {
+function startBroker(socketPath: string, state: { worker: string; review?: string; refuseBinding?: boolean }) {
   const calls: BrokerCall[] = [];
   const reply = (operation: string, envelope: any): unknown => {
     switch (operation) {
       case "workerStatus": return { state: state.worker };
       case "policy": return { approvedExternalReadRoots: [] };
-      case "bindSessionAgent": return {};
+      case "bindSessionAgent":
+        if (state.refuseBinding) {
+          throw Object.assign(
+            new Error(`session agent binding refused: "${envelope.payload.agent}" is neither a host-authoritative identity nor a known role`),
+            { code: "policy" },
+          );
+        }
+        return {};
       case "ensureWorker": return {};
       case "readFile": return { content: "FAKE_FILE_CONTENT" };
       case "prepareResult": return {};
@@ -133,7 +140,9 @@ function startBroker(socketPath: string, state: { worker: string; review?: strin
           try {
             response = { version: 1, id: envelope.id, ok: true, result: reply(envelope.operation, envelope) };
           } catch (error) {
-            response = { version: 1, id: envelope.id, ok: false, error: { code: "unexpected", message: String(error) } };
+            response = { version: 1, id: envelope.id, ok: false, error: (error as any).code === "policy"
+              ? { code: "policy", message: (error as Error).message }
+              : { code: "unexpected", message: String(error) } };
           }
           socket.write(JSON.stringify(response) + "\n");
         }
@@ -151,7 +160,7 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), "v2-host-test-")));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 let counter = 0;
-interface RunOptions { script: Step[]; worker?: string; agent?: string; auto?: boolean; brokerUp?: boolean; review?: "ask" | "preapproved" }
+interface RunOptions { script: Step[]; worker?: string; agent?: string; auto?: boolean; brokerUp?: boolean; review?: "ask" | "preapproved"; refuseBinding?: boolean }
 
 interface Prepared {
   project: string; env: Record<string, string>; provider: ReturnType<typeof startProvider>;
@@ -176,7 +185,7 @@ function prepare(options: RunOptions): Prepared {
   cpSync(ZOD, join(configDir, "node_modules/zod"), { recursive: true });
 
   const provider = startProvider(options.script);
-  const state = { worker: options.worker ?? "HOST_READ_ONLY", review: options.review };
+  const state = { worker: options.worker ?? "HOST_READ_ONLY", review: options.review, refuseBinding: options.refuseBinding };
   const socketPath = join(home, "broker.sock");
   const broker = options.brokerUp === false ? { calls: [] as BrokerCall[], stop: () => {} } : startBroker(socketPath, state);
 
@@ -534,6 +543,14 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(read[0]!.agent).toBe("build");
     expect(r.calls.indexOf(bind[0]!)).toBeLessThan(r.calls.indexOf(read[0]!));
     expect(r.toolResults.join("\n")).toContain("FAKE_FILE_CONTENT");
+  });
+
+  test("a refused agent name is sent once for a session, and its sandbox tools still run", async () => {
+    const step: Step = { tool_call: { name: "sandbox_read", arguments: { path: "notes.txt" } } };
+    const r = await runV2({ script: [step, step, step, { text: "done" }], refuseBinding: true });
+    expect(r.exitCode).toBe(0);
+    expect(used(r.calls, "readFile")).toHaveLength(3);
+    expect(used(r.calls, "bindSessionAgent")).toHaveLength(1);
   });
 
   test("the guard asks the broker to admit a non-sandbox tool and refuses Code Mode's execute", async () => {

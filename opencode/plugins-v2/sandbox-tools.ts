@@ -19,7 +19,7 @@ import { reviewReadToolSpecs } from "../plugins/lib/tool-specs-review-read.ts";
 import { hostOpsToolSpecs } from "../plugins/lib/tool-specs-host-ops.ts";
 import { hostResultToolSpecs } from "../plugins/lib/tool-specs-host-result.ts";
 import { sandboxToolSpecs } from "../plugins/lib/tool-specs-sandbox.ts";
-import { BIND_SESSION_AGENT_OPERATION, hostSessionBinding } from "../plugins/lib/session-agent-binding.ts";
+import { createSessionBinder, hostSessionBinding } from "../plugins/lib/session-agent-binding.ts";
 import { adaptToolSpec, type HostToolSpecLike, type V2AdapterDeps } from "./lib/v2-adapter.ts";
 
 const SPECS: Record<string, HostToolSpecLike> = {
@@ -43,14 +43,14 @@ interface V2Context {
 export default {
   id: "sandbox-tools",
   async setup(ctx: V2Context) {
+    const bindSession = createSessionBinder();
     const deps: V2AdapterDeps = {
       toInputSchema: (args) => z.object(args as any),
       bindSessionAgent: async (sessionID, agent) => {
         // The host supplies sessionID and agent on every tool call; authorization stays in the broker role matrix.
         const binding = hostSessionBinding({ sessionID, agent }, [agent]);
         if (!binding) return;
-        const c = await client();
-        await c.request(BIND_SESSION_AGENT_OPERATION, binding.sessionID, { agent: binding.agent });
+        await bindSession(await client(), binding);
       },
       assertPermission: (request) => ctx.permission.assert(request),
       sessionDirectory: async (sessionID) => {

@@ -7,9 +7,9 @@ import {
   type GuardBroker,
 } from "../../opencode/plugins-v2/lib/guard-core.ts";
 import { TOOL_CLASSIFICATION_INVENTORY } from "../src/role-policy.ts";
-import { buildToolAdmissionOp, buildWorkerStatusOp, type OpContext } from "../src/service.ts";
+import { bindSessionAgent, buildToolAdmissionOp, buildWorkerStatusOp, type OpContext } from "../src/service.ts";
 import { StateCorruptionError } from "../src/state.ts";
-import { isUnknownSessionError } from "../../opencode/plugins/lib/session-agent-binding.ts";
+import { createSessionBinder, isUnknownSessionError } from "../../opencode/plugins/lib/session-agent-binding.ts";
 
 const SESSION = "ses_guard1";
 const ROOTS = ["/home/james/reference"];
@@ -394,5 +394,60 @@ describe("system rule", () => {
     expect(SYSTEM_RULE).toContain("sandbox_read / sandbox_list / sandbox_grep");
     expect(SYSTEM_RULE).toContain("shell/edit/write");
     expect(SYSTEM_RULE).not.toContain("bash/edit/write");
+  });
+});
+
+describe("a refused agent name (log noise: one refusal for each tool call)", () => {
+  const config = { readOnlyAgents: ["gentle-orchestrator"] };
+  /** The real broker rule on a fake store, so that the remembered message is always the broker's own. */
+  function realRule() {
+    const records = new Map<string, Record<string, unknown>>();
+    const store = {
+      get: (id: string) => records.get(id),
+      touch: (id: string, patch: object) => { const r = { state: "HOST_READ_ONLY", ...records.get(id), ...patch }; records.set(id, r); return r; },
+    };
+    const calls: string[] = [];
+    const broker = { request: async (_operation: string, sessionID: string, payload?: unknown) => {
+      calls.push(`${sessionID}/${(payload as { agent: string }).agent}`);
+      return bindSessionAgent({ store, config } as never, sessionID, payload);
+    } };
+    return { broker, calls, records };
+  }
+
+  test("is asked once for each session and agent, and fails the same way each time", async () => {
+    const { broker, calls } = realRule();
+    const bind = createSessionBinder();
+    const refused = /"gentle-ai-worker" is neither a host-authoritative identity nor a known role/;
+    for (let i = 0; i < 3; i++) await expect(bind(broker, { sessionID: "ses_a", agent: "gentle-ai-worker" })).rejects.toThrow(refused);
+    await expect(bind(broker, { sessionID: "ses_b", agent: "gentle-ai-worker" })).rejects.toThrow(refused);
+    await bind(broker, { sessionID: "ses_a", agent: "gentle-orchestrator" }); // another agent of the session is still asked
+    expect(calls).toEqual(["ses_a/gentle-ai-worker", "ses_b/gentle-ai-worker", "ses_a/gentle-orchestrator"]);
+  });
+
+  test("each other failure is asked again: it can end", async () => {
+    const { broker, calls, records } = realRule();
+    const bind = createSessionBinder();
+    records.set("ses_a", { state: "SANDBOX_ACTIVE" });
+    for (let i = 0; i < 2; i++) await expect(bind(broker, { sessionID: "ses_a", agent: "worker" })).rejects.toThrow(/entered the worker lifecycle/);
+    expect(calls).toHaveLength(2);
+    records.delete("ses_a");
+    await bind(broker, { sessionID: "ses_a", agent: "worker" });
+    let tries = 0;
+    const down = { request: async () => { tries++; throw new Error("broker down"); } };
+    for (let i = 0; i < 2; i++) await expect(bind(down, { sessionID: "ses_c", agent: "worker" })).rejects.toThrow("broker down");
+    expect(tries).toBe(2);
+  });
+
+  test("the guard still decides the session as unbound and shows the cause", async () => {
+    const b = bindingBroker();
+    const { broker: rule, calls } = realRule();
+    const broker: GuardBroker = { request: (operation, sessionID, payload) =>
+      operation === "bindSessionAgent" ? rule.request(operation, sessionID, payload) : b.broker.request(operation, sessionID, payload) };
+    const guard = createRoutingGuard({ broker: async () => broker });
+    for (let i = 0; i < 2; i++) {
+      await expect(guard.before(withAgent("host_git_commit", "gentle-ai-worker")))
+        .rejects.toThrow(/UNBOUND_SESSION_MUTATION_DENIED; the session binding also failed: .*neither a host-authoritative/);
+    }
+    expect(calls).toHaveLength(1);
   });
 });
