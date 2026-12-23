@@ -38,6 +38,11 @@ describe("detailRows", () => {
     expect(text).toBe("message: a\uFFFD[2Jb\uFFFDc\uFFFDd\uFFFDe  f");
   });
 
+  test("shows invisible characters outside the format class, also at the end of a value", () => {
+    expect(plain(detailRows(ask({ name: "main\u3164", title: "bug\uFEFF", x: "a\uFE0F\u2800" }), 80, 20)))
+      .toEqual(["name: main\uFFFD", "title: bug\uFFFD", "x: a\uFFFD\uFFFD"]);
+  });
+
   test("no row is wider than the panel, also with wide characters", () => {
     for (const row of plain(detailRows(ask({ message: "漢字".repeat(40), emoji: "\u2764\uFE0F".repeat(40) + "hidden", other: "x".repeat(200) }), 30, 100))) {
       expect(Bun.stringWidth(row)).toBeLessThanOrEqual(30);

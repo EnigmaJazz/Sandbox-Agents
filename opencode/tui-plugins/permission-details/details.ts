@@ -62,7 +62,7 @@ function textOf(value: unknown): string {
 }
 
 export function clean(line: string): string {
-  return line.replaceAll("\t", "  ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "\uFFFD");
+  return line.replaceAll("\t", "  ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu, "\uFFFD");
 }
 
 function wrap(line: string, width: number): string[] {
@@ -86,7 +86,8 @@ function wrap(line: string, width: number): string[] {
 function fieldsOf(metadata: Record<string, unknown>): [string, string][] {
   const fields = Object.entries(metadata)
     .filter(([name, value]) => !MARKS.has(name) && value !== undefined && value !== null)
-    .map(([name, value]): [string, string] => [name, textOf(value).replace(/\r\n?/g, "\n").trimEnd() || "(empty)"])
+    .map(([name, value]): [string, string] => [name, textOf(value).replace(/\r\n?/g, "\n").replace(/\n+$/, "")])
+    .map(([name, text]): [string, string] => [name, /[^ \n]/.test(text) ? text : "(empty)"])
     .filter(([name, text]) => {
       if (name === "projectRoot") return text !== metadata.projectDir;
       if (name === "summary" && typeof metadata.headline === "string") return !text.startsWith(metadata.headline);
