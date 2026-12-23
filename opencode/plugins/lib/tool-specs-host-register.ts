@@ -14,7 +14,7 @@ import {
 
 export const hostRegisterToolSpecs = {
   host_register_project: defineTool({
-    description: "Register a new project with the agentic sandbox system (host-side, creates .atl, updates profile/broker/launcher). Path must be absolute. With worktreeRoot=true the path is <root>/<project>: the project folder is created and the ROOT is registered (no git init, .atl or .codegraph), so every worktree under it is covered.",
+    description: "Register a new project with the agentic sandbox system (host-side, creates .atl, updates profile/broker/launcher). Path must be absolute and must exist, unless worktreeRoot=true. With worktreeRoot=true the path is <root>/<project>: the project folder is created and the ROOT is registered (no git init, .atl or .codegraph), so every worktree under it is covered.",
     args: { path: pathArg, dryRun: z.boolean().optional(), createRemote: z.boolean().optional(), makePublic: z.boolean().optional(), worktreeRoot: z.boolean().optional() },
     execute: async (args, ctx) => {
       await ctx.ask(

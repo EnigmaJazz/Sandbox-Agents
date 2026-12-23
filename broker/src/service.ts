@@ -2299,11 +2299,17 @@ export function buildListDirOp(ctx: OpContext): OpHandler {
     const worker = requireActiveWorker(record);
     const result = await ctx.adapter.exec(
       worker,
-      ["ls", "-la", payload.path as string],
+      ["ls", "-la", "--", payload.path as string],
       {
         timeoutMs: 30_000,
       },
     );
+    // A failed listing must not look like an empty directory.
+    if (result.status !== 0) {
+      throw new MsbError(
+        `listDir failed in worker (status ${result.status}): ${result.stderr.trim()}`,
+      );
+    }
     return { listing: result.stdout };
   };
 }

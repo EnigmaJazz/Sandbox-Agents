@@ -467,8 +467,8 @@ test("host_review_materialize exposes only a bounded index and preserves broker 
   expect(sandboxTools).toContain('c.request("reviewMaterialize", ctx.sessionID, payload, ctx.agent)');
   expect(sandboxTools).toContain("materializes a git range into the broker-owned run store");
   expect(sandboxTools).toContain("returns only a bounded index");
-  expect(sandboxTools).toContain("reviewers are expected");
-  expect(sandboxTools).toContain("fetch slices separately");
+  // The broker refuses a slice read from another session (review_diff_foreign_session).
+  expect(sandboxTools).toContain("that made the run can read its slices");
   expect(sandboxTools).toContain("host_review_materialize failed");
   expect(sandboxTools).toContain("typeof code === \"string\"");
 });

@@ -47,7 +47,9 @@ export const hostResultToolSpecs = {
       "previewed commit: if the ref moves between preview and install the broker refuses " +
       "(result-commit-mismatch). The broker derives every path from the result's own diff; " +
       "deleted paths are removed and present paths are restored, and the index is never " +
-      "staged. Never accepts a raw ref or a path list. Returns JSON.",
+      "staged. Refuses when a target path in the working tree differs from the baseline, and when " +
+      "the result changes a protected plan path (odd/tasks/, odd/mini/). An S17 path can install, " +
+      "but host_git_commit then refuses it. Never accepts a raw ref or a path list. Returns JSON.",
     args: {
       sandboxSessionID: sessionIdArg.optional(),
     },

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { MsbAdapter, getSpawnImpl, setSpawnImpl } from "../src/msb.ts";
-import { buildCopyInOp, buildEnsureWorkerOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
+import { buildCopyInOp, buildEnsureWorkerOp, buildListDirOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
@@ -163,7 +163,7 @@ function session(): SessionRecord {
   };
 }
 
-function request(operation: "readFile" | "writeFile" | "copyIn", payload: Record<string, unknown>): BrokerRequestEnvelope {
+function request(operation: "listDir" | "readFile" | "writeFile" | "copyIn", payload: Record<string, unknown>): BrokerRequestEnvelope {
   return { version: 1, id: `req-${operation}`, operation, sessionID: "integrity-session", payload } as BrokerRequestEnvelope;
 }
 
@@ -225,6 +225,24 @@ describe("readFile returns the exact bytes or refuses", () => {
     const worker = new FakeWorker();
     worker.file("empty.txt", "");
     expect((await read(worker, "empty.txt")).content).toBe("");
+  });
+});
+
+describe("listDir reports a failed listing", () => {
+  const list = (worker: FakeWorker, path: string) =>
+    buildListDirOp(makeContext(worker))(request("listDir", { path })) as Promise<{ listing: string }>;
+
+  test("a missing directory is an error, never an empty listing", async () => {
+    const worker = new FakeWorker();
+    worker.override = (argv) => (argv[0] === "ls" ? fail("ls: cannot access 'gone': No such file or directory", 2) : undefined);
+    await expect(list(worker, "gone")).rejects.toThrow("listDir failed in worker (status 2): ls: cannot access 'gone'");
+  });
+
+  test("an empty directory still lists", async () => {
+    const worker = new FakeWorker();
+    worker.override = (argv) => (argv[0] === "ls" ? ok("total 0\n") : undefined);
+    expect(await list(worker, "empty")).toEqual({ listing: "total 0\n" });
+    expect(worker.commands.at(-1)).toEqual(["ls", "-la", "--", "empty"]); // a path is never an option
   });
 });
 
