@@ -67,7 +67,7 @@ function startProvider(script: Step[]) {
 
 // --- fake broker -------------------------------------------------------------------------------------------------
 interface BrokerCall { operation: string; sessionID: string; agent?: string; payload?: any }
-const ALLOWED_TOOLS = new Set(["read", "grep", "glob", "webfetch", "question", "skill", "task"]);
+const ALLOWED_TOOLS = new Set(["read", "grep", "glob", "webfetch", "question", "skill", "task", "host_review_start"]);
 
 function startBroker(socketPath: string, state: { worker: string; review?: string; refuseBinding?: boolean }) {
   const calls: BrokerCall[] = [];
@@ -216,10 +216,11 @@ async function runV2(options: RunOptions) {
   const timeout = setTimeout(() => proc.kill(), 90_000);
   const exitCode = await proc.exited;
   clearTimeout(timeout);
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   p.provider.stop();
   p.broker.stop();
   const toolResults = p.provider.log.flatMap((entry) => entry.messages.filter((m) => m.role === "tool").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))));
-  return { exitCode, calls: p.broker.calls, provider: p.provider.log, toolResults, stderr: await new Response(proc.stderr).text() };
+  return { exitCode, calls: p.broker.calls, provider: p.provider.log, toolResults, stdout, stderr };
 }
 
 // --- Q173-C: real permission-button transport ---------------------------------------------------------------
@@ -240,7 +241,7 @@ async function freePort(): Promise<number> {
 async function api(base: string, method: string, path: string, body?: unknown): Promise<any> {
   const response = await fetch(base + path, {
     method,
-    headers: { "content-type": "application/json", authorization: "Bearer probe-not-a-secret" },
+    headers: { "content-type": "application/json", authorization: `Basic ${btoa("opencode:probe-not-a-secret")}` },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
@@ -413,6 +414,9 @@ async function runV2Server(options: RunOptions & { reply?: "once" | "always" | "
   const proof: TurnProof = turnProof ?? { status: "unavailable", detail: "turn completion was not proven before the fixture stopped" };
   return { calls: p.broker.calls, permission, permissions: [...seenPermissions.values()], context, turnProof: proof };
 }
+
+/** The V2 client prints this only when the host asked it for the permission and it did not approve: proof of a real host request. */
+const HOST_ASKED_FOR_CONSENT = /permission requested: host_review_start \(\*\); auto-rejecting/;
 
 const used = (calls: BrokerCall[], operation: string) => calls.filter((call) => call.operation === operation);
 
@@ -622,25 +626,26 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(trace.granting).toHaveLength(0);
     const out = r.toolResults.join("\n");
     expect(out).toContain("owner_consent_local");
-    expect(out).toMatch(/CONSENT_OWNER_(DECLINED|UNAVAILABLE)/);
+    expect(r.stdout + r.stderr).toMatch(HOST_ASKED_FOR_CONSENT);
+    expect(out).toContain("CONSENT_OWNER_DECLINED"); // UNAVAILABLE can come from a fault before the host request
     expect(out).not.toContain("owner-approved");
   });
 
-  // BL-1 (void-continue differential): `--auto` answers the config `ask` with no
-  // owner. The safe invariant is that a void continuation is NEVER read as owner
-  // consent: either the deferred assertion never runs (zero probes -> channel
-  // unavailable, fail closed) or it resolves to a plugin-local refusal. Gated
-  // with the rest of this suite; without a V2 binary it is skipped and stays
-  // PENDING owner verification, never fabricated as a pass.
+  // BL-1 (void-continue differential): an `--auto` client answers each permission
+  // request with no owner, except a request with `metadata.required: true`. The
+  // owner consent request has that mark, so it becomes a plugin-local refusal.
+  // The client output must show the host request: the probe comes before the
+  // request, so a probe alone does not prove that the consent step ran. Gated
+  // with the rest of this suite; a skip is not a pass.
   test("BL-1 void-continue differential: an active --auto run with no owner answer sends no granting START", async () => {
     const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }], auto: true });
     const trace = startTrace(r.calls);
     const out = r.toolResults.join("\n");
     expect(trace.granting).toHaveLength(0);
     expect(out).not.toContain("owner-approved");
-    if (trace.probes.length > 0) {
-      expect(out).toMatch(/CONSENT_OWNER_(DECLINED|UNAVAILABLE)/);
-    }
+    expect(trace.probes).toHaveLength(1);
+    expect(r.stdout + r.stderr).toMatch(HOST_ASKED_FOR_CONSENT);
+    expect(out).toContain("CONSENT_OWNER_DECLINED"); // UNAVAILABLE can come from a fault before the host request
   });
 
   // BL-3: NOT a live owner-button proof. The harness is an external API client:
@@ -681,7 +686,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     const starts = used(r.calls, "reviewStart");
     expect(starts.indexOf(trace.probes[0]!)).toBeLessThan(starts.indexOf(trace.granting[0]!));
     expect(r.context).toContain("owner-approved");
-  });
+  }, 100_000);
 
   test("a rejected owner answer sends exactly one non-granting probe, no granting START, and a typed local refusal", async () => {
     const r = await runV2Server({
@@ -697,7 +702,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(trace.granting).toHaveLength(0);
     expect(r.context).toContain("CONSENT_OWNER_DECLINED");
     expect(r.context).not.toContain("owner-approved");
-  });
+  }, 100_000);
 
   // F3/R4-void: these two channels are asserted equivalent to reject nowhere.
   // The non-interactive no-owner case above is real host evidence for a prompt
@@ -733,5 +738,5 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
     expect(trace.granting).toHaveLength(0);
     expect(r.context).toContain("preapproved");
-  });
+  }, 100_000);
 });

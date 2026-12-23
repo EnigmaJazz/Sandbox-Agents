@@ -474,8 +474,10 @@ That test is a STATIC model, not runtime proof. Only the gated real-host fixture
 The S3 ordering shape is explicit: with no owner answer the handler sends
 EXACTLY ONE sanitized non-granting probe (no `consent`, no `hostApproval`) that
 PRECEDES any granting START, then returns a typed local refusal — one probe, not
-zero, is the ordering evidence that the plugin's own deferred assertion ran
-rather than a pre-handler config rejection. A static guard checks the
+zero, is the evidence that the handler ran rather than a pre-handler config
+rejection. The probe comes before the owner assertion, so it does not prove that
+the assertion ran: the no-owner tests also require the V2 client's own line that
+the host asked for the `host_review_start` permission. A static guard checks the
 probe-before-grant order (a grant-first trace fails), and the static model reads
 the three fragments in the launcher's declared `V2_FRAGMENT_FILES` order, so a
 reordered install cannot silently keep the old proof. An owner `once` answer
@@ -519,12 +521,16 @@ and the real owner click stay owner-verified in the install checklist, and no
 live proof is claimed from this harness.
 
 BL-1 (void-continue differential): a gated test runs the same START with `--auto`
-active and no owner answer and requires the safe invariant — no granting START,
-never `owner-approved`, and, if the deferred assertion ran, a typed
-`CONSENT_OWNER_DECLINED`/`CONSENT_OWNER_UNAVAILABLE` fail-closed refusal.
-`--auto`/yolo is NEVER evidence: it answers the config `ask` with no owner, so it
-is only a control. The check is PENDING while the gated suite has no V2 binary; a
-skip is not a pass. If a host cannot produce a rejection or the differential, the
+active and no owner answer and requires exactly one probe, the client's line that
+the host asked for the permission, no granting START, never `owner-approved`, and
+a typed `CONSENT_OWNER_DECLINED` refusal. The owner consent request carries
+`metadata.required: true`: `run --auto` does not approve such a request (tested on
+V2 2.5.1). The TUI "auto accept" mode has the same rule in the 2.5.1 program code;
+no test runs it.
+Without that mark `--auto` answers `once`, which the plugin cannot distinguish
+from the owner. `--auto`/yolo is NEVER evidence. The gated suite must run again
+after each OpenCode upgrade, because the mark is a host convention; a skip is not
+a pass. If a host cannot produce a rejection or the differential, the
 fixture marks the channel unavailable and fails closed rather than weaken the
 check.
 

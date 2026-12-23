@@ -445,6 +445,7 @@ describe("Q173-B owner consent prompt and assertion", () => {
       "Approve only this review START; not sandbox_apply, host apply, commit, standing consent, or future retries. Tier 2 must not answer this prompt.",
     );
     expect(ask.metadata.ownerConsent).toBe("yes");
+    expect(ask.metadata.required).toBe(true); // `--auto` clients skip only this exact mark
     expect(ask.metadata.ownerOnly).toBe("yes");
     expect(ask.metadata.hostOperation).toBe("reviewStart");
     expect(ask.metadata).not.toHaveProperty("details");
