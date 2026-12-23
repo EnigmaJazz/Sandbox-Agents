@@ -225,3 +225,52 @@ test("the chain tools forward only their own fields, ask nothing and state the o
   expect(description).toContain("before the colon");
   expect(description).toContain("owner");
 });
+
+/**
+ * S14: the V2 entry reads the target session from the host and only a direct child of the caller gets
+ * `childAgent`. Runs in a subprocess so the module mocks stay local.
+ */
+test("S14: the V2 host_chain_attach sends childAgent for a direct child only, never a model value", async () => {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    const requests = [];
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (operation, sessionID, payload) => { if (operation === "chainAttach") requests.push(payload); return {}; },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-s14.sock",
+    }));
+    const sessions = {
+      child: { parentID: "orch", agent: "gentle-ai-worker" },
+      stranger: { parentID: "other", agent: "gentle-ai-worker" },
+      root: { agent: "gentle-ai-worker" },
+      noagent: { parentID: "orch" },
+      empty: { parentID: "orch", agent: "" },
+    };
+    const tools = {};
+    const { default: plugin } = await import("./opencode/plugins-v2/sandbox-tools.ts");
+    await plugin.setup({
+      location: { directory: "/tmp/sweep-project" },
+      permission: { assert: async () => {} },
+      session: { get: async ({ sessionID }) => { if (sessionID === "broken") throw new Error("read failed"); return sessions[sessionID]; } },
+      tool: { transform: async (fn) => fn({ add: (tool) => { tools[tool.name] = tool; } }) },
+    });
+    for (const sessionID of ["child", "stranger", "root", "noagent", "empty", "broken", "absent"]) {
+      await tools.host_chain_attach.execute({ chainID: "c0123456789ab", sessionID, childAgent: "forged" }, { sessionID: "orch", agent: "gentle-orchestrator" });
+    }
+    console.log(JSON.stringify(requests));
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`S14 probe failed: ${stderr}`);
+  const base = { chainID: "c0123456789ab" };
+  expect(JSON.parse(stdout.trim().split("\n").pop()!)).toEqual([
+    { ...base, sessionID: "child", childAgent: "gentle-ai-worker" },
+    ...["stranger", "root", "noagent", "empty", "broken", "absent"].map((sessionID) => ({ ...base, sessionID })),
+  ]);
+});

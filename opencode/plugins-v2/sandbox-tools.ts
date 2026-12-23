@@ -34,7 +34,7 @@ const SPECS: Record<string, HostToolSpecLike> = {
 interface V2Context {
   location: { directory: string };
   permission: { assert(request: unknown): Promise<unknown> };
-  session: { get(input: { sessionID: string }): Promise<{ location?: { directory?: string } } | undefined> };
+  session: { get(input: { sessionID: string }): Promise<{ location?: { directory?: string }; parentID?: string; agent?: string } | undefined> };
   tool: {
     transform(fn: (editor: { add(tool: unknown): void }) => void): Promise<unknown>;
   };
@@ -58,6 +58,14 @@ export default {
           return (await ctx.session.get({ sessionID }))?.location?.directory ?? ctx.location.directory;
         } catch {
           return ctx.location.directory; // setup runs once per directory, so this is the session's directory
+        }
+      },
+      childSessionAgent: async (parentID, childID) => {
+        try {
+          const child = await ctx.session.get({ sessionID: childID });
+          return child?.parentID === parentID && typeof child.agent === "string" && child.agent !== "" ? child.agent : undefined;
+        } catch {
+          return undefined; // the broker then decides from its own record
         }
       },
     };

@@ -45,6 +45,7 @@ import {
   buildApplyPreview,
   ensureCompleteApplyPreview,
   hostDivergence,
+  isFinishing,
   planRootPatterns,
   projectDirFor,
   rawChangesBetween,
@@ -176,7 +177,7 @@ function loadChain(ctx: OpContext, id: string): ChainRecord {
 }
 
 /** The chain's project repository, as a git argv runner (GIT_DIR pinned like the other snapshot code). */
-function gitFor(ctx: OpContext, chain: ChainRecord) {
+function gitFor(ctx: OpContext, chain: Pick<ChainRecord, "projectID">) {
   const repoDir = projectDirFor(ctx, chain.projectID);
   return (argv: string[], options?: { maxOutputBytes?: number }) =>
     ctx.git.spawn(argv, {
@@ -463,16 +464,21 @@ export async function nextStageSnapshot(ctx: OpContext, id: string): Promise<Non
   throw new StateError(`chain ${id} has no next snapshot${"refuse" in target ? `: ${target.refuse}` : ""}`);
 }
 
-/** Refuse unless this record can be put on a chain before it has a worker. */
-function assertPendingEligible(ctx: OpContext, chain: ChainRecord, session: SessionRecord | undefined, sessionID: string): void {
-  if (!session || session.state !== "HOST_READ_ONLY" || !session.agent) throw new StateError(`no active session ${sessionID}`);
-  if (ctx.config.readOnlyAgents.includes(session.agent) || isStageReviewAgent(session.agent, ctx.config) || isGateRouterAgent(session.agent, ctx.config)) {
+/**
+ * Refuse unless this session can be put on a chain before it has a worker. `childAgent` is the agent name that the
+ * host reports for a child of the caller: it stands in only for a name the record does not have, and is never stored.
+ */
+function assertPendingEligible(ctx: OpContext, chain: ChainRecord, session: SessionRecord | undefined, sessionID: string, childAgent: string | undefined): void {
+  const agent = session?.agent ?? childAgent;
+  if ((session && session.state !== "HOST_READ_ONLY") || !agent) throw new StateError(`no active session ${sessionID}`);
+  if (childAgent !== undefined && childAgent !== agent) throw new StateError(`childAgent differs from the agent bound to session ${sessionID}`);
+  if (ctx.config.readOnlyAgents.includes(agent) || isStageReviewAgent(agent, ctx.config) || isGateRouterAgent(agent, ctx.config)) {
     throw new StateError(`session ${sessionID} is bound to an agent that may not hold a worker`);
   }
-  if (session.workerName) throw new StateError(`session ${sessionID} already has a worker`);
-  if (session.chain) throw new StateError(`session ${sessionID} is already in a chain`);
-  if (session.chainPending) throw new StateError(`session ${sessionID} is already pending on a chain`);
-  if (session.projectID !== undefined && session.projectID !== chain.projectID) throw new StateError("session does not belong to the chain's project");
+  if (session?.workerName) throw new StateError(`session ${sessionID} already has a worker`);
+  if (session?.chain) throw new StateError(`session ${sessionID} is already in a chain`);
+  if (session?.chainPending) throw new StateError(`session ${sessionID} is already pending on a chain`);
+  if (session?.projectID !== undefined && session.projectID !== chain.projectID) throw new StateError("session does not belong to the chain's project");
 }
 
 /**
@@ -486,16 +492,16 @@ function assertPendingEligible(ctx: OpContext, chain: ChainRecord, session: Sess
  * creation then derives the snapshot and calls this again with `bind`, the only
  * caller that may consume a pending chain.
  */
-export async function chainAttach(ctx: OpContext, id: string, sessionID: string, opts: { bind?: boolean } = {}): Promise<{ pending: true } | undefined> {
+export async function chainAttach(ctx: OpContext, id: string, sessionID: string, opts: { bind?: boolean; childAgent?: string } = {}): Promise<{ pending: true } | undefined> {
   assertSessionID(sessionID);
   if (ctx.git.runnerMode !== "real") throw new StateError("chain staging requires the real git runner");
   const chain = loadChain(ctx, id);
   const session = ctx.store.get(sessionID);
-  if (session?.state === "HOST_READ_ONLY" && !opts.bind) {
-    assertPendingEligible(ctx, chain, session, sessionID);
+  if ((!session || session.state === "HOST_READ_ONLY") && !opts.bind) {
+    assertPendingEligible(ctx, chain, session, sessionID, opts.childAgent);
     await nextStageSnapshot(ctx, id);
     // Re-read after the await: the session can have started its creation. Check and write without a further await.
-    assertPendingEligible(ctx, chain, ctx.store.get(sessionID), sessionID);
+    assertPendingEligible(ctx, chain, ctx.store.get(sessionID), sessionID, opts.childAgent);
     ctx.store.touch(sessionID, { chainPending: { id } }, "chainAttach");
     return { pending: true };
   }
@@ -529,6 +535,8 @@ export async function chainAttach(ctx: OpContext, id: string, sessionID: string,
       throw new StateError(`stage ${target.n} was claimed by another session while this session was attaching`);
     }
   }
+  // A sweep, finish or release that holds this worker decided on a session with no chain (a bind runs inside its own creation claim).
+  if (!opts.bind && isFinishing(ctx, sessionID)) throw new StateError(`another operation owns session ${sessionID}; attach it again when that operation ends`);
   const live = ctx.store.get(sessionID);
   if (live?.state !== "SANDBOX_ACTIVE" || live.chain) throw new StateError(`session ${sessionID} changed while it was attaching`);
   ctx.store.touch(sessionID, { chain: { id, n: target.n, baseline, ...attemptField(target) }, chainPending: undefined }, "chainAttach");
@@ -549,6 +557,53 @@ export async function registerChainStage(ctx: OpContext, record: SessionRecord, 
   if (based.status !== 0) throw new StateError("result is not based on the stage baseline");
   if (member.n === 1 && attemptOf(member) === 1) await pin(git, `${REF_ROOT}/${member.id}/base`, member.baseline);
   await pin(git, `${REF_ROOT}/${member.id}/stage/${stageKey(member.n, attemptOf(member))}`, result);
+}
+
+/** The commit of a ref, or undefined when git says that it does not exist. Any other failure throws: "cannot read" is never "absent". */
+async function readRef(git: Git, ref: string): Promise<string | undefined> {
+  const r = await git(["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (r.status === 0 && SHA_RE.test(r.stdout.trim())) return r.stdout.trim();
+  if (r.status === 1 && r.stdout.trim() === "" && r.stderr.trim() === "") {
+    // The peel is also silent when the ref exists but its object does not: only a name that does not resolve is absent.
+    const name = await git(["git", "rev-parse", "--verify", "--quiet", ref]);
+    if (name.status === 1 && name.stdout.trim() === "" && name.stderr.trim() === "") return undefined;
+    throw new StateError(`cannot read ${ref}: its commit is missing`);
+  }
+  throw new StateError(`cannot read ${ref}: ${r.stderr.trim() || `git exit ${r.status}`}`);
+}
+
+/**
+ * The commit pinned for this session's chain stage; undefined when it is not registered, or outside any chain.
+ * Refuses when a ref cannot be read, or when the session result (`ref`) is not the pinned commit.
+ */
+export async function registeredStageCommit(ctx: OpContext, record: SessionRecord, ref: string): Promise<string | undefined> {
+  const member = record.chain;
+  // The chain record is not read: a session whose chain record is lost must stay releasable and discardable.
+  if (!member || !record.projectID || ctx.git.runnerMode !== "real") return undefined;
+  const git = gitFor(ctx, { projectID: record.projectID });
+  const pinnedRef = stageRef(member.id, member.n, attemptOf(member));
+  const pinned = await readRef(git, pinnedRef);
+  if (pinned && (await readRef(git, ref)) !== pinned) throw new StateError(`${pinnedRef} is already pinned to a different commit than ${ref}`);
+  return pinned;
+}
+
+/** The refusal of an export that would move a registered stage's result away from it. */
+export function stageMoved(record: SessionRecord, pinned: string): StateError {
+  const member = record.chain!;
+  return new StateError(
+    `${stageRef(member.id, member.n, attemptOf(member))} is already pinned to a different commit: the worker changed after stage ${member.n} was registered; ` +
+      `worker retained. Restore the worker files to commit ${pinned}, then finish again`,
+  );
+}
+
+/** Refuse unless `ref` is the commit pinned for this session's chain stage (a finish with no worker left to export). */
+export async function assertStageRegistered(ctx: OpContext, record: SessionRecord, ref: string): Promise<void> {
+  const member = record.chain!;
+  const git = gitFor(ctx, loadChain(ctx, member.id));
+  const pinnedRef = stageRef(member.id, member.n, attemptOf(member));
+  const pinned = await commitOf(git, pinnedRef);
+  if (!pinned) throw new StateError(`stage ${member.n} is not registered: run one sandbox command, then finish again`);
+  if (pinned !== (await commitOf(git, ref))) throw new StateError(`${pinnedRef} is already pinned to a different commit`);
 }
 
 const TREE_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -1157,7 +1212,11 @@ export function buildChainAttachOp(ctx: OpContext): OpHandler {
   return async (req) => {
     authorizeHostDispatch(ctx, "chainAttach", req.sessionID, req.agent);
     const p = payloadFor("chainAttach", req.payload);
-    const pending = await chainAttach(ctx, strictString(p.chainID, "chainID"), strictString(p.sessionID, "sessionID"));
+    const childAgent = p.childAgent === undefined ? undefined : strictString(p.childAgent, "childAgent");
+    if (childAgent !== undefined && (childAgent.length === 0 || childAgent.length > 128)) {
+      throw new ValidationError("childAgent must have 1 to 128 characters");
+    }
+    const pending = await chainAttach(ctx, strictString(p.chainID, "chainID"), strictString(p.sessionID, "sessionID"), childAgent === undefined ? {} : { childAgent });
     if (pending) return { chainID: p.chainID, sessionID: p.sessionID, ...pending };
     return { chainID: p.chainID, sessionID: p.sessionID, n: ctx.store.get(p.sessionID as string)?.chain?.n };
   };

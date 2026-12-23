@@ -541,7 +541,13 @@ export const hostOpsToolSpecs = {
     args: { chainID: z.string().regex(/^c[0-9a-f]{12}$/), sessionID: sessionIdArg },
     execute: async (args, ctx) => {
       const c = await client();
-      const result = await c.request("chainAttach", ctx.sessionID, { chainID: args.chainID, sessionID: args.sessionID }, ctx.agent);
+      // Only the V2 host supplies `childAgent`; it never comes from the model's arguments.
+      const childAgent = await (ctx as { childAgent?: (childID: string) => Promise<string | undefined> }).childAgent?.(args.sessionID);
+      const result = await c.request("chainAttach", ctx.sessionID, {
+        chainID: args.chainID,
+        sessionID: args.sessionID,
+        ...(childAgent !== undefined ? { childAgent } : {}),
+      }, ctx.agent);
       return JSON.stringify(result, null, 2);
     },
   }),
