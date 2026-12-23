@@ -18,7 +18,6 @@ astra-sol-upgrade           local    /x/plugins/astra-sol-upgrade.ts
 opencode-magic-context      0.49.30  @cortexkit/opencode-magic-context@~0.49.29
 rate-limit-fallback-mapped  local    /x/vendor/opencode-rate-limit-fallback-mapped
 systematic                  3.27.2   @fro.bot/systematic@~3.27.2
-systematic-routing-guard    local    /x/plugins/systematic-routing-guard.ts
 workflow-health-check       local    /x/plugins/workflow-health-check.ts
 sandbox-tools               local    /x/plugins/sandbox-tools.ts
 routing-guard               local    /x/plugins/00-routing-guard.ts
@@ -30,7 +29,7 @@ const failures = (agents: AgentInfo[], table: string) => evaluate(agents, parseP
 describe("parsePluginList", () => {
   test("reads the table into ids", () => {
     expect(parsePluginList(PLUGIN_TABLE)).toContain("sandbox-tools");
-    expect(parsePluginList(PLUGIN_TABLE)).toHaveLength(10);
+    expect(parsePluginList(PLUGIN_TABLE)).toHaveLength(9);
   });
   test("a plugin that failed to load shows as '-'", () => {
     expect(parsePluginList("ID VERSION SOURCE\n-  1.0.0  x\n")).toEqual(["-"]);

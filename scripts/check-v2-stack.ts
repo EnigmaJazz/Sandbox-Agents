@@ -23,7 +23,7 @@ export interface CheckResult { name: string; ok: boolean; detail: string }
 const RELAY = ["risk", "resilience", "readability", "reliability", "refuter", "validator"].map((n) => `asi-review-${n}`);
 export const EXPECTED_PLUGINS = [
   "aft-opencode", "astra-sol-upgrade", "opencode-magic-context", "rate-limit-fallback-mapped", "systematic",
-  "systematic-routing-guard", "workflow-health-check", "sandbox-tools", "routing-guard", "reviewer-relay-transport",
+  "workflow-health-check", "sandbox-tools", "routing-guard", "reviewer-relay-transport",
 ];
 
 /** The ids in a `plugin list` table (a plugin that failed to load has the id `-`, except Orca's TUI status plugins). */
