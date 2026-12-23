@@ -212,3 +212,63 @@ test("timeout terminates the process group within timeout plus grace", async () 
   await expect(op(request(root))).resolves.toMatchObject({ timedOut: true });
   expect(Date.now() - started).toBeLessThan(4000);
 });
+
+for (const [name, script, timeoutMs, expected] of [
+  ["a normal exit", "setsid sleep 8 & echo $! > escaped.pid; echo done", 5000, { exitCode: 0, timedOut: false }],
+  ["a timeout", "setsid sleep 8 & echo $! > escaped.pid; echo done; sleep 8", 1000, { timedOut: true }],
+] as const) {
+  test(`S6 ${name} settles while an escaped child holds the pipes`, async () => {
+    const root = tempRoot();
+    await initializeRepo(root);
+    const op = buildTestRunOp(context(root, [runner(root, ["/bin/sh", "-c", script], { timeoutMs })]));
+    const escaped = () => Number(readFileSync(join(root, "escaped.pid"), "utf8"));
+    const pids: number[] = [];
+    try {
+      for (let run = 0; run < 2; run++) {
+        const started = Date.now();
+        await expect(op(request(root))).resolves.toMatchObject({ ...expected, stdoutTail: "done\n" });
+        pids.push(escaped());
+        expect(Date.now() - started).toBeLessThan(4500);
+      }
+    } finally {
+      for (const pid of [...pids, escaped()]) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+  }, 30_000);
+}
+
+test("S6 a child that stays in the runner group is killed when the pipes are dropped", async () => {
+  const root = tempRoot();
+  await initializeRepo(root);
+  const script = "(trap '' TERM; exec sleep 8) & echo $! > child.pid";
+  const op = buildTestRunOp(context(root, [runner(root, ["/bin/sh", "-c", script])]));
+  await expect(op(request(root))).resolves.toMatchObject({ exitCode: 0, timedOut: false });
+  await Bun.sleep(100);
+  const pid = Number(readFileSync(join(root, "child.pid"), "utf8"));
+  const alive = (() => { try { return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } })();
+  if (alive) process.kill(pid, "SIGKILL");
+  expect(alive).toBe(false);
+}, 30_000);
+
+test("S7 worktree digest covers each file in a new directory", async () => {
+  const root = tempRoot();
+  await initializeRepo(root);
+  mkdirSync(join(root, "fresh"));
+  writeFileSync(join(root, "fresh", "a.txt"), "first\n");
+  const first = testRunProvenance(root, {});
+  writeFileSync(join(root, "fresh", "a.txt"), "second\n");
+  const second = testRunProvenance(root, {});
+  expect(first.dirtyPaths).toEqual(["fresh/a.txt"]);
+  expect(second.worktreeDigest).not.toBe(first.worktreeDigest);
+});
+
+test("S6 a truncated run that ignores SIGTERM is killed on time and does not report a timeout", async () => {
+  const root = tempRoot();
+  await initializeRepo(root);
+  const script = "trap '' TERM; head -c 4096 /dev/zero | tr '\\0' A; while :; do sleep 0.2; done";
+  const op = buildTestRunOp(context(root, [runner(root, ["/bin/sh", "-c", script], { timeoutMs: 1000, maxOutputBytes: 1024 })]));
+  const started = Date.now();
+  await expect(op(request(root))).resolves.toMatchObject({ truncated: true, timedOut: false });
+  expect(Date.now() - started).toBeLessThan(2800);
+}, 30_000);

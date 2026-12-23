@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
-import { buildGateVerdictOp, buildTaskMarkOp, readLatestGateVerdict } from "../src/service.ts";
+import { buildGateVerdictOp, buildPlanDocWriteOp, buildTaskMarkOp, readLatestGateVerdict } from "../src/service.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
 const ORCHESTRATOR = "gentle-orchestrator";
@@ -325,5 +325,64 @@ describe("taskMark", () => {
     expect(text.match(/^T5 passed evidence=/gm)).toHaveLength(2);
     expect(text).toContain("- r2 ");
     expect(text).toContain("- r3 ");
+  }));
+
+  test("S1 S4 accepts every layout of write, gate, mark, write, mark, gate, write", withProject(async (root, commit) => {
+    const path = join(root, "odd", "tasks", "phase-five.md");
+    const read = () => readFileSync(path, "utf8");
+    const write = (expectedRevision: number) => buildPlanDocWriteOp(makeContext(root, "planner"))({
+      version: 1, id: "write", operation: "planDocWrite", sessionID: "session-task-mark", agent: "planner",
+      payload: { projectDir: root, target: "tasks", name: "phase-five", content: `# Plan ${expectedRevision}`, expectedRevision, note: "n", agent: "planner" },
+    } as BrokerRequestEnvelope);
+    const owned = (text: string, heading: string) => new RegExp(`^## ${heading}\\n(?:(?!## ).+\\n)*`, "m").exec(text)?.[0];
+    const rewrite = async (expectedRevision: number) => {
+      const before = read();
+      await write(expectedRevision);
+      const after = read();
+      expect(owned(after, "Ticks")).toBe(owned(before, "Ticks"));
+      expect(owned(after, "Gates")).toBe(owned(before, "Gates"));
+      expect(readLatestGateVerdict(after, "T5")).toEqual(readLatestGateVerdict(before, "T5"));
+      expect(after).not.toContain("\n\n\n");
+      expect(after.indexOf("## Revisions")).toBeLessThan(after.indexOf("## Ticks"));
+      expect(after.indexOf("## Ticks")).toBeLessThan(after.indexOf("## Gates"));
+    };
+
+    await write(0);
+    const first = await runGate(root);
+    await runMark(root, commit, { gateRef: first });
+    await rewrite(2);
+    await runMark(root, commit, { gateRef: first });
+    await runGate(root);
+    await rewrite(4);
+    expect(read().match(/^T5 passed /gm)).toHaveLength(2);
+    expect(read().match(/^- T5 PASS /gm)).toHaveLength(2);
+  }));
+
+  test("S9 a mark appends to the one Ticks section in each layout", withProject(async (root, commit) => {
+    const path = preparePlan(root, "# Plan\n\n## Tasks\n- T5\n");
+    await runMark(root, commit);
+    await runMark(root, commit);
+    let text = readFileSync(path, "utf8");
+    expect(text.match(/^## Ticks$/gm)).toHaveLength(1);
+    expect(text).toMatch(/\n## Ticks\nT5 [^\n]*\nT5 [^\n]*\n\n## Revisions\n- r1 [^\n]*\n- r2 [^\n]*\n$/);
+
+    preparePlan(root, "# Plan\n\n## Revisions\n- r1 2026-01-01T00:00:00Z planner: a\n");
+    const gateRef = await runGate(root);
+    writeFileSync(path, `${readFileSync(path, "utf8")}\n## Ticks\nT4 passed\n`);
+    await runMark(root, commit, { gateRef });
+    text = readFileSync(path, "utf8");
+    expect(text).toMatch(/\n## Gates\n- T5 PASS [^\n]*\n\n## Ticks\nT4 passed\nT5 passed [^\n]*\n$/);
+    expect(text.match(/^## Ticks$/gm)).toHaveLength(1);
+  }));
+
+  test("S5 refuses a document that ends inside a fence before it writes", withProject(async (root, commit) => {
+    for (const text of [
+      "# Phase five\n\n```\nopen\n",
+      "---\nroute: odd\n---\n# Phase five\n\n```\n## Gates\n- T5 PASS 2026-01-01T00:00:00Z planner\n",
+    ]) {
+      const path = preparePlan(root, text);
+      await expect(runMark(root, commit)).rejects.toThrow(/TASK_MARK_UNBALANCED_FENCE/);
+      expect(readFileSync(path, "utf8")).toBe(text);
+    }
   }));
 });
