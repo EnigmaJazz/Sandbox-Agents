@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { OWNER_ASSERTION_APPROVED } from "../../opencode/plugins/lib/host-tool-approval.ts";
+import { classifyOwnerAssertionError, OWNER_ASSERTION_APPROVED } from "../../opencode/plugins/lib/host-tool-approval.ts";
 
 // Q173-B: the V2 adapter now imports the shared owner-consent helper from
 // tool-runtime.ts, which also declares zod argument schemas. The broker has no
@@ -34,6 +34,7 @@ function deps(overrides: Partial<V2AdapterDeps> = {}): { deps: V2AdapterDeps; ca
       bindSessionAgent: async (sessionID, agent) => void calls.bind.push({ sessionID, agent }),
       assertPermission: async (request) => void calls.assert.push(request),
       sessionDirectory: async () => "/work/project",
+      isRootSession: async () => true,
       ...overrides,
     },
   };
@@ -186,6 +187,19 @@ describe("adaptToolSpec", () => {
     }), d);
     await expect(tool.execute({}, toolCtx)).rejects.toThrow(/permission\.rejected/);
     expect(after).toBe(false);
+  });
+
+  test("an owner consent request never reaches the host from a session that can have a parent; other requests do", async () => {
+    const { deps: d, calls } = deps({ isRootSession: async () => false });
+    const ask = (metadata: Record<string, unknown>) => adaptToolSpec("t", spec(async (_a, ctx) => {
+      await ctx.ask({ permission: "p", metadata });
+      return "done";
+    }), d).execute({}, toolCtx);
+    const refusal = await ask({ ownerConsent: "yes" }).then(() => undefined, (error: unknown) => error);
+    expect(calls.assert).toHaveLength(0);
+    expect(classifyOwnerAssertionError(refusal)).toMatchObject({ kind: "unavailable", detail: expect.stringContaining("main session") });
+    expect(await ask({ summary: "s" })).toEqual({ content: "done" });
+    expect(calls.assert).toHaveLength(1);
   });
 
   test("S14: ctx.childAgent reads the target for the calling session only", async () => {

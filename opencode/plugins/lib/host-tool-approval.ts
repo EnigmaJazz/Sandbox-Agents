@@ -929,12 +929,18 @@ export function isOwnerConsentAsk(request: unknown): boolean {
     (metadata as Record<string, unknown>).ownerConsent === "yes";
 }
 
+/** The adapter throws this instead of an owner consent request that a client could answer with the mode of a parent session. */
+export class OwnerConsentUnavailableError extends Error {
+  readonly code = "OWNER_CONSENT_UNAVAILABLE" as const;
+}
+
 /**
  * Q173-B: classify a thrown host assertion. A recognized rejection/cancellation
  * is a decline; everything else is unavailable. This is used ONLY to build a
  * local refusal — a catch here can never return `approved`.
  */
 export function classifyOwnerAssertionError(error: unknown): Exclude<OwnerAssertionOutcome, { kind: "approved" }> {
+  if (error instanceof OwnerConsentUnavailableError) return { kind: "unavailable", detail: error.message };
   const record = (error ?? {}) as { code?: unknown; name?: unknown; message?: unknown };
   const text = [record.code, record.name, record.message]
     .filter((value): value is string => typeof value === "string")

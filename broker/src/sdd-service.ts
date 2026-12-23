@@ -16,6 +16,7 @@ import type {
 import { assertExpectedUntrackedInventory, assertPayloadKeys, assertReviewBaseRef, baseProjectID, findProject, hasPathSegmentPrefix, isWithin, resolveProjectID, ValidationError } from "./validation.ts";
 import { authorizeHostDispatch, resolveCanonicalProjectRoot, reviewStageAtClone, type OpContext } from "./service.ts";
 import { redact } from "./logging.ts";
+import { openChamberAnswersFor } from "./openchamber-mode.ts";
 import {
   consentNamesOtherTree,
   finalizeReviewConsent,
@@ -1387,6 +1388,12 @@ function buildApprovalContext(
   };
 }
 
+/** Refuse the owner consent path while OpenChamber can answer the request in place of the owner. */
+function assertOnlyOwnerAnswers(ctx: SddOpContext, sessionID: string): void {
+  const reason = openChamberAnswersFor(ctx.config.openChamberSettingsPath, sessionID);
+  if (reason !== undefined) throw consentRefusal("CONSENT_START_REFUSED", reason);
+}
+
 /** S2 C/E: mint one correlation ID and the bounded pending entry behind it. */
 function createPendingApproval(
   ctx: SddOpContext,
@@ -1396,6 +1403,7 @@ function createPendingApproval(
   identity: StartIdentity,
   candidate: ReviewStartCandidateEvidence,
 ): OwnerConsentRequired {
+  assertOnlyOwnerAnswers(ctx, req.sessionID);
   const now = Date.now();
   pruneExpiredApprovals(now);
   if (pendingApprovals.size >= OWNER_APPROVAL_MAX) {
@@ -1618,6 +1626,8 @@ export function buildReviewStartOp(ctx: SddOpContext) {
         : undefined;
     const burned =
       rawHostApproval === undefined ? undefined : burnHostApproval(ctx, req, rawHostApproval);
+    // Again after the answer: a change of the mode answers a request that is already pending. The ID is spent.
+    if (burned !== undefined) assertOnlyOwnerAnswers(ctx, req.sessionID);
     const payload = payloadOf(req);
     const projectDir = requireProjectDir(payload);
     // Q172: START must name its base explicitly — never derived from session state,

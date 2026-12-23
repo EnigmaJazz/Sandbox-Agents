@@ -1366,6 +1366,36 @@ test("F2 residual: the same session with a different agent refuses without consu
   expect(h.calls).toHaveLength(1);
 });
 
+test("OpenChamber guard: no owner prompt, and no START after an answer, while OpenChamber can answer for the session", async () => {
+  resetOwnerApprovalStore();
+  const h = harness();
+  const settings = join(h.base, "settings.json");
+  const setMode = (mode: string) =>
+    writeFileSync(settings, JSON.stringify({ permissionAutoAccept: { sessions: { orch: mode } }, permissionDefaultMode: "ask" }));
+  h.ctx.config.openChamberSettingsPath = settings;
+
+  setMode("auto");
+  expect(((await refusalOf(h.dispatch(startPayload(h)))) as Error).message).toMatch(/CONSENT_START_REFUSED: OpenChamber can answer/);
+
+  // The mode changes while the request is pending: OpenChamber then answers it. The START is refused and the ID is spent.
+  setMode("ask");
+  const first = await h.dispatch(startPayload(h));
+  expect(first.kind).toBe("owner_consent_required");
+  setMode("safety");
+  const granted = startPayload(h, { hostApproval: { approvalID: first.approvalID } });
+  expect(((await refusalOf(h.dispatch(granted))) as Error).message).toMatch(/CONSENT_START_REFUSED: OpenChamber can answer/);
+  setMode("ask");
+  expect(((await refusalOf(h.dispatch(granted))) as Error).message).toMatch(/CONSENT_APPROVAL_INVALID/);
+  expect(h.calls).toHaveLength(0);
+
+  // The consent that the owner recorded before does not use a prompt, so the mode has no effect on it.
+  setMode("auto");
+  recordLabel(h, ["change-a"]);
+  const chain = chainWith(h, "repo", "change-a");
+  expect((await h.dispatch(startPayload(h, { chainID: chain.id }))).status).toBe(0);
+  expect(h.calls).toHaveLength(1);
+});
+
 test("F2 residual: the 256-entry cap is a typed refusal, never an eviction", async () => {
   resetOwnerApprovalStore();
   const h = harness();
@@ -1492,6 +1522,7 @@ function v2(sessionID, captured) {
     bindSessionAgent: async () => {},
     assertPermission: (request) => makeAsk(sessionID, captured)(request),
     sessionDirectory: async () => projectDir,
+    isRootSession: async () => true,
   });
   return async (args) => tool.execute(args, { sessionID, agent: "pm-odd" });
 }
