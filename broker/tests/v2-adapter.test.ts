@@ -53,7 +53,7 @@ describe("askToPermission", () => {
     expect(request).toEqual({
       action: "sandbox_apply",
       resources: ["*"],
-      metadata: { summary: "apply it", totalLines: 3, description: "apply it.", content: "totalLines: 3" },
+      metadata: { summary: "apply it", totalLines: 3, description: "apply it.", content: "▸ totalLines: 3" },
       sessionID: SESSION,
       agent: "pm-odd",
     });

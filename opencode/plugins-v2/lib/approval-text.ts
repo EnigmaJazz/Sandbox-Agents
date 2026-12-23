@@ -6,7 +6,10 @@
  * drops "Show details". The two texts together therefore hold EVERY metadata field: nothing that the owner approves is hidden.
  *
  * Parts of the metadata come from an agent (a commit message, a rejection note). Control and invisible characters are made
- * visible, and each row of a multi-line value starts with a bar: a value cannot look like a different field.
+ * visible BEFORE any trim. Only a real field starts with the field mark, and each row of a multi-line value starts with a
+ * bar: a value cannot look like a different field, also when the card wraps a long row.
+ *
+ * Delivery is manual (S17): the USER reviews this diff and installs the exact bytes.
  */
 
 /** Keys that the card reads itself. A tool value under one of these would replace or hide the text built here. */
@@ -20,8 +23,11 @@ const LAST = ["ownerConsent", "ownerOnly", "required", "host_review_start", "hos
 /** Fields that `content` leaves out, but only if the paragraph shows their exact text. */
 const IN_PARAGRAPH = new Set(["headline", "summary", "consentText"]);
 
+const MARK = "▸";
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800▸]/gu;
+
 function clean(line: string): string {
-  return line.replaceAll("\t", "  ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "\uFFFD");
+  return line.replaceAll("\t", "  ").replace(HIDDEN, "\uFFFD");
 }
 
 function textOf(value: unknown): string {
@@ -31,9 +37,9 @@ function textOf(value: unknown): string {
 }
 
 function fieldText(name: string, value: unknown): string {
-  const lines = textOf(value).replace(/\r\n?/g, "\n").trimEnd().split("\n").map(clean);
-  if (lines.length === 1) return `${clean(name)}: ${lines[0] || "(empty)"}`;
-  return [`${clean(name)}:`, ...lines.map((line) => `│ ${line}`)].join("\n");
+  const lines = textOf(value).replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n").map(clean);
+  if (lines.length === 1) return `${MARK} ${clean(name)}: ${lines[0]!.trim() ? lines[0] : "(empty)"}`;
+  return [`${MARK} ${clean(name)}:`, ...lines.map((line) => `│ ${line}`)].join("\n");
 }
 
 /** The metadata of a V2 permission request, plus the two texts that the card shows. The original fields stay as they are. */
@@ -46,10 +52,10 @@ export function withApprovalText(metadata: Record<string, unknown>): Record<stri
   const rank = (name: string) => (FIRST.includes(name) ? FIRST.indexOf(name) : LAST.includes(name) ? FIRST.length + 1 + LAST.indexOf(name) : FIRST.length);
   const description = [metadata.summary, metadata.consentText]
     .filter((text): text is string => typeof text === "string" && text.trim() !== "")
-    .map((text) => clean(text.replace(/\s+/g, " ").trim()).replace(/(?<![.!?])$/, "."))
+    .map((text) => text.split(/\r\n?|\n/).map(clean).join(" ").replace(/ +/g, " ").trim().replace(/(?<![.!?])$/, "."))
     .join(" ");
   const content = fields
-    .filter(([name, value]) => !(IN_PARAGRAPH.has(name) && typeof value === "string" && value !== "" && description.includes(value)))
+    .filter(([name, value]) => !(IN_PARAGRAPH.has(name) && typeof value === "string" && value !== "" && description.includes(value) && (name !== "headline" || String(metadata.summary).startsWith(value))))
     .sort(([a], [b]) => rank(a) - rank(b))
     .map(([name, value]) => fieldText(name, value))
     .join("\n");

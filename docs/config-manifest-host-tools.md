@@ -546,7 +546,8 @@ sessions that can call `host_review_start` in the "ask" mode.
 Approval text: for a plugin tool, the OpenChamber card shows only the tool name
 and a closed "Show details" line. `opencode/plugins-v2/lib/approval-text.ts` adds
 `metadata.description` (the summary and the consent text) and `metadata.content`
-(all other fields, one on each row), which the card shows without a tap. It keeps
+(all other fields), which the card shows without a tap. Only a real field starts
+with `▸`. It keeps
 the original fields, except that a tool field with a name that the card reads
 (`command`, `content`, `action`, `operation`, `description`) gets the prefix
 `tool_`. The V1 host does not use this module.
