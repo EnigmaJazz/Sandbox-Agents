@@ -6710,6 +6710,10 @@ async function withPlanDocLock<T>(key: string, fn: () => Promise<T> | T): Promis
 }
 
 function scanPlanDocHeadings(existing: string): PlanDocHeading[] {
+  return scanPlanDoc(existing).headings;
+}
+
+function scanPlanDoc(existing: string): { headings: PlanDocHeading[]; endsInFence: boolean } {
   const headings: PlanDocHeading[] = [];
   const lines = existing.split("\n");
   let offset = 0;
@@ -6733,7 +6737,7 @@ function scanPlanDocHeadings(existing: string): PlanDocHeading[] {
     }
     offset += line.length + 1;
   }
-  return headings;
+  return { headings, endsInFence: fence !== undefined };
 }
 
 /**
@@ -7084,7 +7088,7 @@ export function testRunProvenance(
     const headResult = git(["rev-parse", "--verify", "HEAD"]);
     const headText = headResult.status === 0 ? headResult.stdout.trim() : "";
     const gitHead = /^[0-9a-f]{40}$/.test(headText) ? headText : null;
-    const status = git(["status", "--porcelain=v1", "-z"]);
+    const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     if (status.status !== 0) return { ...empty, ...(provenanceTruncated ? { provenanceTruncated: true as const } : {}) };
     const records = status.stdout.split("\0").filter(Boolean);
     const paths = new Set<string>();
@@ -7273,10 +7277,22 @@ async function runTestCommand(
     let truncated = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const terminateGroup = () => {
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const killGroup = (signal: NodeJS.Signals) => {
       if (!child.pid) return;
-      try { process.kill(-child.pid, "SIGTERM"); } catch { /* process already exited */ }
-      graceTimer = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* process already exited */ } }, 2000);
+      try { process.kill(-child.pid, signal); } catch { /* process already exited */ }
+    };
+    const terminateGroup = () => {
+      // The first cause (timeout or output cap) decides the result and the SIGKILL time.
+      clearTimeout(timer);
+      if (graceTimer !== undefined) return;
+      killGroup("SIGTERM");
+      graceTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
+    };
+    const clearTimers = () => { clearTimeout(timer); clearTimeout(graceTimer); clearTimeout(drainTimer); };
+    const settle = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      clearTimers();
+      resolvePromise({ exitCode, signal, timedOut, truncated, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
     };
     const collect = (target: Buffer[], chunk: Buffer) => {
       const remaining = Math.max(0, maxOutputBytes - captured);
@@ -7286,18 +7302,26 @@ async function runTestCommand(
     };
     child.stdout.on("data", (chunk: Buffer) => collect(stdout, chunk));
     child.stderr.on("data", (chunk: Buffer) => collect(stderr, chunk));
-    child.once("error", (error) => { clearTimeout(timer); clearTimeout(graceTimer); reject(error); });
+    child.once("error", (error) => { clearTimers(); reject(error); });
     timer = setTimeout(() => { timedOut = true; terminateGroup(); }, timeoutMs);
-    child.once("close", (exitCode, signal) => {
+    // `close` waits for every holder of the pipes, and a child in another session can hold them for ever.
+    child.once("exit", (exitCode, signal) => {
       clearTimeout(timer);
       clearTimeout(graceTimer);
-      resolvePromise({ exitCode, signal, timedOut, truncated, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      drainTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        settle(exitCode, signal);
+      }, 2000);
     });
+    child.once("close", settle);
   });
 }
 
 const PLAN_DOC_WRITE_MAX_BYTES = 256 * 1024;
 const PLAN_DOC_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const PLAN_DOC_BROKER_SECTIONS = ["Revisions", "Ticks", "Gates"];
 
 function assertPlanDocWriteName(value: unknown): asserts value is string {
   if (typeof value !== "string" || !PLAN_DOC_NAME_RE.test(value)) {
@@ -7326,6 +7350,36 @@ function assertPlanDocWriteNoSymlinks(projectRoot: string, destination: string):
       throw new ValidationError(`PLAN_WRITE_SYMLINK_REFUSED: ${path}`);
     }
   }
+}
+
+/** The broker-owned sections a plan write keeps, or a refusal when a rewrite would lose bytes. */
+function planDocCarriedSections(existing: string, destination: string): { ticks: string; gates: string } {
+  const { headings, endsInFence } = scanPlanDoc(existing);
+  if (endsInFence) {
+    throw new ValidationError(`PLAN_WRITE_EXISTING_UNBALANCED_FENCE: ${destination} ends inside a code fence`);
+  }
+  const owned = (name: string) => {
+    const found = headings.filter((heading) => heading.level === 2 && heading.text === name);
+    if (found.length > 1) throw new ValidationError(`PLAN_WRITE_MULTIPLE_${name.toUpperCase()}_SECTIONS: ${destination}`);
+    return found[0];
+  };
+  owned("Revisions");
+  const ticks = owned("Ticks");
+  const gates = owned("Gates");
+  const isOwned = (heading: PlanDocHeading) => heading.level === 2 && PLAN_DOC_BROKER_SECTIONS.includes(heading.text);
+  const firstOwned = headings.find(isOwned);
+  const foreign = firstOwned && headings.find((heading) => heading.index > firstOwned.index && heading.level <= 2 && !isOwned(heading));
+  if (foreign) {
+    throw new ValidationError(`PLAN_WRITE_BROKER_SECTIONS_NOT_AT_END: ${destination}: move "${foreign.text}" above ## ${firstOwned.text}`);
+  }
+  const section = (start: PlanDocHeading | undefined) => {
+    if (!start) return "";
+    const next = headings.find((heading) => heading.index > start.index && heading.level <= 2);
+    if (!next) return existing.slice(start.offset);
+    return existing.slice(start.offset, next.offset).replace(/\n(?:[ \t\r]*\n)+$/, "\n");
+  };
+  const ticksText = section(ticks);
+  return { ticks: ticksText && !ticksText.endsWith("\n") ? `${ticksText}\n` : ticksText, gates: section(gates) };
 }
 
 function planDocRevisionSection(existing: string): { revision: number; lines: string[] } {
@@ -7364,30 +7418,18 @@ async function writePlanDocAtomically(
   }
   const existingBytes = existingStat ? readFileSync(destination) : undefined;
   const existing = existingBytes?.toString("utf8") ?? "";
+  const carried = planDocCarriedSections(existing, destination);
   const section = planDocRevisionSection(existing);
-  const headings = scanPlanDocHeadings(existing);
-  const gateHeadings = headings.filter((heading) => heading.level === 2 && heading.text === "Gates");
-  if (gateHeadings.length > 1) {
-    throw new ValidationError(`PLAN_WRITE_MULTIPLE_GATES_SECTIONS: ${destination}`);
-  }
-  const finalGateHeading = gateHeadings[0];
-  const finalSectionHeading = finalGateHeading && headings.find((heading) =>
-    heading.index > finalGateHeading.index && heading.level <= 2,
-  );
-  const carriedGates = finalGateHeading && !finalSectionHeading
-    ? existing.slice(finalGateHeading.offset)
-    : "";
   if (section.revision !== expectedRevision) {
     throw new ValidationError(`PLAN_WRITE_STALE_REVISION: current=${section.revision} expected=${expectedRevision}`);
   }
   const revision = section.revision + 1;
   const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   const revisionLine = `- r${revision} ${timestamp} ${agent}: ${note.trim()}`;
-  const priorLines = section.lines.filter((line, index) =>
-    !(index === section.lines.length - 1 && line === ""),
-  );
+  const priorLines = [...section.lines];
+  while (priorLines.length > 0 && priorLines.at(-1)!.trim() === "") priorLines.pop();
   const revisionsText = `${body}\n\n## Revisions\n${[...priorLines, revisionLine].join("\n")}\n`;
-  const nextText = carriedGates ? `${revisionsText}\n${carriedGates}` : revisionsText;
+  const nextText = [revisionsText, carried.ticks, carried.gates].filter(Boolean).join("\n");
   const tempPath = join(parent, `.plan-doc-${randomUUID()}.tmp`);
   let tempWritten = false;
   try {
@@ -7775,7 +7817,8 @@ export function readLatestGateVerdict(document: string, taskId: string): LatestG
 }
 
 function appendGateLine(existing: string, line: string): { text: string; gates: number } {
-  const headings = scanPlanDocHeadings(existing);
+  const { headings, endsInFence } = scanPlanDoc(existing);
+  if (endsInFence) throw new ValidationError("GATE_VERDICT_UNBALANCED_FENCE: the plan document ends inside a code fence");
   const gatesHeading = headings.find((heading) => heading.level === 2 && heading.text === "Gates");
   if (gatesHeading && headings.some((heading) => heading.index > gatesHeading.index && heading.level <= 2)) {
     throw new ValidationError("GATE_VERDICT_GATES_SECTION_NOT_AT_END: ## Gates must be the final section");
@@ -7912,11 +7955,11 @@ const TEST_RUN_LOG_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
  * collectStageTestEvidence: runners run in the worker sandbox on the stage content); a host `testRun`
  * log carries none, so it is never evidence for an unapplied stage and the tests check ignores it.
  */
-const TEST_RUN_LOG_HEADER_RE = /^runner=(\S+) exitCode=(-?\d+|null) signal=\S+ timedOut=(true|false) truncated=(?:true|false)(?: project=(\S+) tree=([0-9a-f]{40}|[0-9a-f]{64}))?\\nstdout/;
+const TEST_RUN_LOG_HEADER_RE = /^runner=(\S+) exitCode=(-?\d+|null) signal=\S+ timedOut=(true|false) truncated=(true|false)(?: project=(\S+) tree=([0-9a-f]{40}|[0-9a-f]{64}))?\\nstdout/;
 
 interface TestRunLog { command: string; exitCode: number; project?: string; tree?: string; mtimeSeconds: number }
 
-/** A broker-written testRun log: the runner id and its exit status (-1 when it timed out or had no exit code), plus its optional binding. */
+/** A broker-written testRun log: the runner id and its exit status (-1 when it timed out, its output was truncated or it had no exit code), plus its optional binding. */
 function readTestRunLog(stateDir: string, id: string): TestRunLog | undefined {
   const path = join(stateDir, "test-runs", `${id}.log`);
   try {
@@ -7930,8 +7973,8 @@ function readTestRunLog(stateDir: string, id: string): TestRunLog | undefined {
       if (!match) return undefined;
       return {
         command: match[1]!,
-        exitCode: match[3] === "true" || match[2] === "null" ? -1 : Number(match[2]),
-        ...(match[4] === undefined ? {} : { project: match[4], tree: match[5]! }),
+        exitCode: match[3] === "true" || match[4] === "true" || match[2] === "null" ? -1 : Number(match[2]),
+        ...(match[5] === undefined ? {} : { project: match[5], tree: match[6]! }),
         mtimeSeconds: Math.floor(entry.mtimeMs / 1000),
       };
     } finally {
@@ -8176,11 +8219,15 @@ export function buildPlanDocWriteOp(ctx: OpContext): OpHandler {
         throw new ValidationError(`PLAN_WRITE_BROKER_FRONTMATTER_REFUSED: ${refusedKeys.join(", ")}`);
       }
     }
-    const embeddedSection = scanPlanDocHeadings(payload.content).find((heading) =>
-      heading.level === 2 && (heading.text === "Revisions" || heading.text === "Gates"),
+    const scanned = scanPlanDoc(payload.content);
+    const embeddedSection = scanned.headings.find((heading) =>
+      heading.level === 2 && PLAN_DOC_BROKER_SECTIONS.includes(heading.text),
     );
     if (embeddedSection) {
       throw new ValidationError(`PLAN_WRITE_CONTENT_SECTION_REFUSED: ## ${embeddedSection.text}`);
+    }
+    if (scanned.endsInFence) {
+      throw new ValidationError("PLAN_WRITE_UNBALANCED_FENCE: a code fence is not closed, or a fence starts in a list item on the same line as the list marker");
     }
     if (typeof payload.note !== "string" || payload.note.trim().length === 0 || payload.note.trim().length > 200 || /[\r\n]/.test(payload.note)) {
       throw new ValidationError("PLAN_WRITE_NOTE_INVALID: note must be non-empty, at most 200 characters, and contain no newline");
@@ -8537,7 +8584,14 @@ async function taskMarkTier(ctx: OpContext, projectRoot: string, evidenceCommit:
   }
 }
 
+function assertTaskMarkFenceClosed(existing: string): void {
+  if (scanPlanDoc(existing).endsInFence) {
+    throw new ValidationError("TASK_MARK_UNBALANCED_FENCE: the plan document ends inside a code fence");
+  }
+}
+
 function appendTaskMarkTick(existing: string, taskId: string, status: "passed" | "failed", evidenceCommit: string, gate: string | undefined, tier: ReviewTier, agent: string, note: string): { text: string; revision: number } {
+  assertTaskMarkFenceClosed(existing);
   const headings = scanPlanDocHeadings(existing);
   const ticks = headings.filter((entry) => entry.level === 2 && entry.text === "Ticks");
   if (ticks.length > 1) throw new ValidationError("TASK_MARK_MULTIPLE_TICKS_SECTIONS: plan document has ambiguous Ticks sections");
@@ -8547,25 +8601,16 @@ function appendTaskMarkTick(existing: string, taskId: string, status: "passed" |
   const tickLine = `${taskId} ${status} evidence=${evidenceCommit}${gateField} tier=${tier} ${timestamp} ${agent}${note.length > 0 ? `: ${note}` : ""}`;
   let text = existing;
   const finalGate = gates[0];
-  const ticksBeforeGate = ticks[0] && finalGate && ticks[0].index < finalGate.index;
-  if (finalGate) {
-    if (ticksBeforeGate) {
-      const tick = ticks[0]!;
-      const nextHeading = headings.find((entry) => entry.index > tick.index && entry.level <= 2);
-      const endOffset = nextHeading?.offset ?? existing.length;
-      const before = existing.slice(0, endOffset).replace(/\s*$/, "");
-      text = `${before}\n${tickLine}\n\n${existing.slice(endOffset).replace(/^\s*/, "")}`;
-    } else {
-      const before = existing.slice(0, finalGate.offset).replace(/\s*$/, "");
-      text = `${before}\n\n## Ticks\n${tickLine}\n\n${existing.slice(finalGate.offset)}`;
-    }
-  } else if (ticks.length === 0) {
-    text = `${existing.replace(/\s*$/, "")}\n\n## Ticks\n${tickLine}\n`;
+  const tick = ticks[0];
+  if (tick) {
+    const endOffset = headings.find((entry) => entry.index > tick.index && entry.level <= 2)?.offset ?? existing.length;
+    const after = existing.slice(endOffset).replace(/^\s*/, "");
+    text = `${existing.slice(0, endOffset).replace(/\s*$/, "")}\n${tickLine}\n${after && `\n${after}`}`;
+  } else if (finalGate) {
+    const before = existing.slice(0, finalGate.offset).replace(/\s*$/, "");
+    text = `${before}\n\n## Ticks\n${tickLine}\n\n${existing.slice(finalGate.offset)}`;
   } else {
-    const tick = ticks[0]!;
-    const nextHeading = headings.find((entry) => entry.index > tick.index && entry.level <= 2);
-    if (nextHeading) throw new ValidationError("TASK_MARK_TICKS_NOT_FINAL: Ticks must be the final section");
-    text = `${existing.replace(/\s*$/, "")}\n${tickLine}\n`;
+    text = `${existing.replace(/\s*$/, "")}\n\n## Ticks\n${tickLine}\n`;
   }
 
   const section = planDocRevisionSection(text);
@@ -8668,6 +8713,7 @@ export function buildTaskMarkOp(ctx: OpContext): OpHandler {
       const currentStat = lstatIfExists(destination);
       if (currentStat === undefined || !currentStat.isFile()) throw new ValidationError("TASK_MARK_DOCUMENT_MISSING: plan document must already exist as a regular file");
       const current = readFileSync(destination, "utf8");
+      assertTaskMarkFenceClosed(current);
       const frontmatter = leadingPlanFrontmatter(current);
       const route = frontmatter === null ? null : frontmatterValue(frontmatter, "route");
       const gateSectionExists = scanPlanDocHeadings(current).some((heading) => heading.level === 2 && heading.text === "Gates");

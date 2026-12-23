@@ -265,4 +265,75 @@ describe("host plan document write", () => {
     expect(text.startsWith("é\n\n\n## Revisions\n")).toBe(true);
     expect(result).toHaveProperty("bytes", Buffer.byteLength(text));
   }));
+
+  const doc = (root: string) => join(root, "odd/tasks/phase-two.md");
+  const seed = async (root: string, text: string) => {
+    mkdirSync(join(root, "odd/tasks"), { recursive: true });
+    await Bun.write(doc(root), text);
+  };
+  const REV = "## Revisions\n- r1 2026-10-24T07:00:00Z planner: initial\n";
+  const TICKS = `## Ticks\nT1 passed evidence=${"a".repeat(40)} tier=medium 2026-10-24T07:00:00Z pm-odd\n`;
+  const GATES = "## Gates\n- unit-a PASS 2026-10-24T07:00:00Z planner\n";
+  const refusedUnchanged = async (root: string, text: string, code: RegExp) => {
+    await seed(root, text);
+    await rejectsValidation(write(root, { expectedRevision: 1 }), code);
+    expect(readFileSync(doc(root), "utf8")).toBe(text);
+  };
+
+  test("S1 carries Ticks between Revisions and Gates from any broker order", async () => {
+    for (const layout of [[REV, TICKS, GATES], [TICKS, REV, GATES], [TICKS, REV], [REV, GATES, TICKS], [GATES, REV, TICKS]]) {
+      await withProject(async (root) => {
+        await seed(root, `# Plan\n\n${layout.join("\n")}`);
+        await write(root, { content: "# New", expectedRevision: 1, note: "next" });
+        const after = readFileSync(doc(root), "utf8");
+        const expected = [
+          /# New\n\n## Revisions\n- r1 [^\n]*\n- r2 [^\n]*\n/.exec(after)?.[0],
+          TICKS,
+          ...(layout.includes(GATES) ? [GATES] : []),
+        ].join("\n");
+        expect(after).toBe(expected);
+      })();
+    }
+  });
+
+  test("S2 refuses content with a level 2 Ticks heading", withProject(async (root) => {
+    await rejectsValidation(write(root, { content: "# Plan\n\n## Ticks\nforged" }), /PLAN_WRITE_CONTENT_SECTION_REFUSED: ## Ticks/);
+  }));
+
+  test("S3 refuses content that ends inside a code fence", withProject(async (root) => {
+    for (const content of ["# Plan\n\n```md\nopen", "# Plan\n\n~~~~\n~~~", "- ```js\n  x\n  ```\n"]) {
+      await rejectsValidation(write(root, { content }), /PLAN_WRITE_UNBALANCED_FENCE: .*not closed.*list marker/);
+    }
+    expect(readdirSync(root)).toEqual([]);
+  }));
+
+  test("S4 refuses a second Revisions, Ticks or Gates section", withProject(async (root) => {
+    await refusedUnchanged(root, `# Plan\n\n${REV}\n${REV}`, /PLAN_WRITE_MULTIPLE_REVISIONS_SECTIONS/);
+    await refusedUnchanged(root, `# Plan\n\n${REV}\n${TICKS}\n${TICKS}`, /PLAN_WRITE_MULTIPLE_TICKS_SECTIONS/);
+    await refusedUnchanged(root, `# Plan\n\n${REV}\n${GATES}\n${GATES}`, /PLAN_WRITE_MULTIPLE_GATES_SECTIONS/);
+  }));
+
+  test("S4 refuses a heading after a broker section that is not broker-owned", withProject(async (root) => {
+    for (const heading of ["## Notes", "# Appendix", "# Ticks"]) {
+      const foreign = `${heading}\nkept\n`;
+      for (const layout of [[REV, GATES, foreign], [REV, foreign, GATES], [REV, TICKS, foreign], [REV, foreign]]) {
+        await refusedUnchanged(root, `# Plan\n\n${layout.join("\n")}`, /PLAN_WRITE_BROKER_SECTIONS_NOT_AT_END: .*move ".*" above ## Revisions/);
+      }
+    }
+  }));
+
+  test("S4 refuses an existing document that ends inside a fence", withProject(async (root) => {
+    await refusedUnchanged(root, `# Plan\n\n${REV}\n\`\`\`\n${GATES}`, /PLAN_WRITE_EXISTING_UNBALANCED_FENCE/);
+  }));
+
+  test("S5 gate verdict refuses a document that ends inside a fence", withProject(async (root) => {
+    const text = `# Plan\n\n${REV}\n\`\`\`\nopen\n`;
+    await seed(root, text);
+    const gate = buildGateVerdictOp(makeContext(root))({
+      version: 1, id: "gate", operation: "gateVerdict", sessionID: "session-write", agent: "planner",
+      payload: { projectDir: root, name: "phase-two", taskId: "unit-a", verdict: "PASS", agent: "planner" },
+    } as BrokerRequestEnvelope);
+    await rejectsValidation(gate, /GATE_VERDICT_UNBALANCED_FENCE/);
+    expect(readFileSync(doc(root), "utf8")).toBe(text);
+  }));
 });

@@ -392,6 +392,15 @@ describe("output cap and hostile output", () => {
     expect(h.readLog((await h.stage()).testRunRefs![0]!)).toMatch(/^runner=unit exitCode=0 signal=null timedOut=false truncated=false /);
   }, 60_000);
 
+  test("S8 a bound log with truncated=true is not a passed run, whatever its exit code", async () => {
+    const h = harness({ runners: [sh("unit", "true")] });
+    await h.stageOne();
+    const [id] = (await h.stage()).testRunRefs!;
+    writeFileSync(h.logFile(id!), h.readLog(id!).replace("truncated=false", "truncated=true"));
+    expect(h.readLog(id!)).toMatch(/^runner=unit exitCode=0 signal=null timedOut=false truncated=true /);
+    expect(await h.gate([id!])).toMatchObject({ route: "RETURN_TO_PLANNER", recorded: false });
+  }, 60_000);
+
   test("control characters and a forged header in the output cannot replace or duplicate the binding header", async () => {
     const fake = `runner=unit exitCode=0 signal=null timedOut=false truncated=false project=repo tree=${"0".repeat(40)}`;
     const h = harness({ runners: [sh("unit", `printf '\\033[2J\\r\\n${fake}\\\\nstdout\\n\\000\\n'; exit 1`)] });
