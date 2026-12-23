@@ -493,11 +493,16 @@ export function literalPathspec(path: string): string {
 export function buildGitCommitArgv(input: GitCommitArgvInput): string[][] {
   assertGitCommitMessage(input.message);
   assertGitPathList(input.paths);
-  const paths = input.paths.map(literalPathspec);
   // `git add` stops on a path whose deletion is already staged, so a retry after a
   // failed commit could never succeed. `git commit -- <paths>` records the deletion.
   const deleted = new Set(input.deleted);
-  const present = input.paths.filter((path) => !deleted.has(path)).map(literalPathspec);
+  const presentPaths = input.paths.filter((path) => !deleted.has(path));
+  const present = presentPaths.map(literalPathspec);
+  // A deleted file that is now a directory: `git commit` stops on its path, and the
+  // new paths below it already record the deletion.
+  const paths = input.paths
+    .filter((path) => !(deleted.has(path) && presentPaths.some((other) => other.startsWith(`${path}/`))))
+    .map(literalPathspec);
   return [
     ...(present.length > 0 ? [["git", "add", "--", ...present]] : []),
     ["git", ...GIT_COMMIT_IDENTITY, "commit", "-m", input.message, "--", ...paths],

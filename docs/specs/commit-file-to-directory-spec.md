@@ -7,7 +7,7 @@ Facts (tested, git on this host): `git commit -- a a/b` stops with `'a' does not
 Threat model: in scope: a commit that takes a file that the result does not hold; a commit that loses a deletion. Out of scope: a hostile local user.
 Risk: medium (host commit path). Review: Gemini.
 
-- **S1** `assertWorktreeMatchesResult` accepts a deleted path that is now a directory only if each entry in it, at any depth, is a path of the result. Use `directoryHoldsOther`. Else it refuses and names the path, as now. A symlink at the deleted path is not a directory.
+- **S1** `assertWorktreeMatchesResult` accepts a deleted path that is now a directory only if the directory is not empty and each entry in it, at any depth, is a path of the result. Use `directoryHoldsOther`. Else it refuses and names the path, as now. A symlink at the deleted path is not a directory.
 - **S2** `buildGitCommitArgv` leaves a deleted path out of `git commit -- <paths>` if a present path is below it. All other deleted paths stay in the list.
 - **S3** The commit holds exactly the changed paths of the result: the deletion of `a` and each new file. Other staged and changed files are not in the commit.
 - **S4** The opposite change, an ordinary deletion, and a retry after a failed commit continue to work.
