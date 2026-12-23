@@ -209,3 +209,31 @@ The reaper then removes `workers/oc-sandbox-<sessionID>`. It removes a worker
 disk only when `msb` does not list the sandbox, no session record or pool slot
 claims it, and nothing in it changed for 24 hours. If `msb list` fails, it
 removes nothing.
+
+## 11. Bun upgrade on the host
+
+The broker service and the host tests use `/home/linuxbrew/.linuxbrew/bin/bun`.
+`/usr/local/bin/bun` is a link to it.
+
+Before the upgrade, test the new version from a temporary folder. Run each
+broker test file in one process at umask 0002, then 0022. Then run
+`scripts/test-v2-reviewer`.
+
+The owner runs these commands in this order:
+
+```sh
+/home/linuxbrew/.linuxbrew/bin/npm install -g bun@<version>
+bun --version
+systemctl --user restart sandbox-broker.service
+cli/sandboxctl doctor
+```
+
+To return to the previous version, install it with the same `npm` command and
+restart the broker.
+
+The worker image has its own Bun version, set in `scripts/build-worker-image`.
+A host upgrade does not change it.
+
+WARNING: from Bun 1.4, `spawnSync` waits until each process that holds the
+output pipes exits, as Node does. If a test starts a background process, close
+that process's output.
