@@ -26,8 +26,8 @@ set -euo pipefail
 NAME=worker-image-build
 MSB="${MSB_BINARY:-$HOME/.local/bin/msb}"
 DEST="${BROKER_WORKER_ROOT_DISK:-$HOME/.local/share/opencode-sandbox/worker-image/worker.ext4}"
-# Pin the bun version installed in the image (host runs bun 1.3.14).
-BUN_VERSION="${BUN_VERSION:-1.3.14}"
+# Pin the bun version installed in the image (the same version as the host).
+BUN_VERSION="${BUN_VERSION:-1.4.5}"
 
 echo "[build-worker-image] building '$DEST' from debian + git + bun + python3/pytest"
 "$MSB" stop "$NAME" >/dev/null 2>&1 || true
