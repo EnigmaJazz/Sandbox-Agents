@@ -46,7 +46,6 @@ const V2_ONLY_READS = [
   "$HOME/.local/share/opencode-v2/prefix",
   "$HOME/.local/share/opencode-v2/config",
   "$HOME/.local/share/claude",
-  "$HOME/.local/state/opencode-sandbox/review-clones",
   ADDED_READINESS_READ,
 ];
 
@@ -138,7 +137,7 @@ describe("V2 nono profile", () => {
   });
 
   test("reaches the same hosts and project roots as V1, with the same isolation", () => {
-    // V2 adds api.anthropic.com for the Claude Agent provider (verified 2026-10-31: claude.ai is not needed) and read access to the Claude binary tree. V2 also reads the broker's shared review clones (Q102 OPEN-1, read-only).
+    // V2 adds api.anthropic.com for the Claude Agent provider (verified 2026-10-31: claude.ai is not needed) and read access to the Claude binary tree. The broker's shared review clones are a write grant (Q204) with its own test below.
     // Owner ruling 2026-11-14: platform.claude.com is a deliberate V2 host (the claude-agent provider needs its console host when required; api.anthropic.com remains the API host). Subtracting exactly these two documented hosts must still equal V1, so any OTHER addition fails.
     expect(v2.network.allow_domain.filter((d: string) => !V2_ONLY_HOSTS.includes(d))).toEqual(V1_PROFILE.network.allow_domain);
     for (const host of V2_ONLY_HOSTS) expect(v2.network.allow_domain).toContain(host);
@@ -150,13 +149,17 @@ describe("V2 nono profile", () => {
     expect(v2.workdir).toEqual(V1_PROFILE.workdir);
   });
 
-  test("grants read access to the broker's shared review clones and nothing wider", () => {
+  test("grants write access to the broker's shared review clones and nothing wider (Q204)", () => {
     const reviewClones = "$HOME/.local/state/opencode-sandbox/review-clones";
     expect(v2.meta.version).toBe(PROFILE_VERSION);
-    expect(v2.filesystem.read).toContain(reviewClones);
+    // Q204, owner 2026-12-23: the reviewer transport reserves each lens in the clone's own review store. With a
+    // read grant the provider refused every lens of a staged review with binding_mismatch.
+    expect(v2.filesystem.allow.filter((p: string) => p === reviewClones)).toHaveLength(1);
+    expect(v2.filesystem.read).not.toContain(reviewClones);
     const writable = [...v2.filesystem.allow, ...(v2.filesystem.allow_file ?? [])];
-    expect(writable).not.toContain(reviewClones);
-    // Only the narrow, disposable clone subtree is readable: neither the broker
+    // No other entry under the broker state root is writable.
+    expect(writable.filter((p: string) => p.includes("/.local/state/opencode-sandbox"))).toEqual([reviewClones]);
+    // Only the narrow, disposable clone subtree is granted: neither the broker
     // state root nor any parent may be granted read or write.
     for (const parent of ["$HOME/.local/state", "$HOME/.local/state/opencode-sandbox"]) {
       expect(v2.filesystem.read).not.toContain(parent);
@@ -555,6 +558,34 @@ describe("start-secure-opencode-v2", () => {
     }
     expect(args).toContain("OPENCODE_DISABLE_CLAUDE_CODE=1");
     expect(args).toMatch(/ env [A-Z_]+=/);
+  });
+
+  test("makes the review clone root, mode 0700, before nono reads the grants (Q204)", () => {
+    // nono drops a grant for a path that does not exist at start, and the broker makes the root only at the first staged review.
+    const s = setup("review-clone-root");
+    const root = join(s.home, ".local/state/opencode-sandbox/review-clones");
+    writeFileSync(s.fakeNono, `#!/bin/sh\n[ -d "${root}" ] || exit 9\nexit 0\n`);
+    expect(launch(s).code).toBe(0);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+    expect(statSync(join(root, "..")).mode & 0o777).toBe(0o700);
+    writeFileSync(join(root, "kept"), "x");
+    expect(launch(s).code).toBe(0); // an existing root and its content stay
+    expect(existsSync(join(root, "kept"))).toBe(true);
+    chmodSync(root, 0o755);
+    expect(launch(s).code).toBe(0); // the broker refuses any other mode, so the launcher corrects it
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+  });
+
+  test("refuses a review clone root that is a symbolic link (exit 4, Q204)", () => {
+    const s = setup("review-clone-link");
+    const state = join(s.home, ".local/state/opencode-sandbox");
+    mkdirSync(state, { recursive: true });
+    mkdirSync(join(s.home, "elsewhere"));
+    symlinkSync(join(s.home, "elsewhere"), join(state, "review-clones"));
+    const r = launch(s);
+    expect(r.code).toBe(4);
+    expect(r.err).toContain("review clone root");
+    expect(existsSync(s.log)).toBe(false);
   });
 
   test("runs the server with its own HOME and the routing guard's state root inside the V2 data root", () => {

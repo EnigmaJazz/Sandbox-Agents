@@ -8,7 +8,7 @@
  */
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { guardExternalLensCapture } from "../src/advisor-relay.ts";
@@ -30,6 +30,7 @@ import { SessionStore } from "../src/state.ts";
 import { assertStageReviewEligible, chainCreate, loadChainForBinding, STAGE_NOT_REVIEW_ELIGIBLE, stagePinState, stageRef } from "../src/staging-chain.ts";
 import type { BrokerRequestEnvelope } from "../src/types.ts";
 import { ValidationError } from "../src/validation.ts";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 const CHAIN = "c0123456789ab";
 const roots: string[] = [];
@@ -260,7 +261,7 @@ test("Q192: an inexact staged review base ref refuses before consent is reserved
 test("parseReviewClonePath returns the derived identity of a canonical leaf", () => {
   const f = fixture();
   const leaf = reviewClonePathFor(f.stateDir, "repo", CHAIN, 1, 1);
-  mkdirSync(leaf, { recursive: true });
+  makeFakeGitDir(leaf);
   expect(parseReviewClonePath(reviewCloneRoot(f.stateDir), leaf)).toEqual({
     root: reviewCloneRoot(f.stateDir), path: leaf, projectID: "repo", chainID: CHAIN, n: 1, attempt: 1,
   });
@@ -281,21 +282,69 @@ test.each([
   ["a foreign root", (root: string, _leaf: string) => {
     const foreign = join(dirname(root), "foreign-state");
     const candidate = reviewClonePathFor(foreign, "repo", CHAIN, 1, 1);
-    mkdirSync(candidate, { recursive: true });
+    makeFakeGitDir(candidate);
     return candidate;
   }],
 ] as const)("parseReviewClonePath refuses %s", (_label, pathFor) => {
   const f = fixture();
   const leaf = reviewClonePathFor(f.stateDir, "repo", CHAIN, 1, 1);
-  mkdirSync(leaf, { recursive: true });
+  makeFakeGitDir(leaf);
   const root = reviewCloneRoot(f.stateDir);
   expect(parseReviewClonePath(root, pathFor(root, leaf))).toBeUndefined();
 });
 test("parseReviewClonePath accepts the control leaf that every negative arm shadows", () => {
   const f = fixture();
   const leaf = reviewClonePathFor(f.stateDir, "repo", CHAIN, 1, 1);
-  mkdirSync(leaf, { recursive: true });
+  makeFakeGitDir(leaf);
   expect(parseReviewClonePath(reviewCloneRoot(f.stateDir), leaf)).toBeDefined();
+});
+
+/** Q204: the V2 server can write a clone. Each entry makes the Git metadata of a real clone unsafe. */
+const UNSAFE_METADATA: ReadonlyArray<readonly [string, (clone: string, base: string) => void]> = [
+  ["a filter command in the config", (clone) => void gitIn(clone, ["config", "filter.example.clean", "touch ran; cat"])],
+  ["a commondir that names another repository", (clone, base) => {
+    expect(gitIn(base, ["init", "--quiet", "foreign"]).status).toBe(0);
+    writeFileSync(join(clone, ".git", "commondir"), `${join(base, "foreign", ".git")}\n`);
+  }],
+  ["no .git", (clone) => renameSync(join(clone, ".git"), join(clone, "moved"))],
+  // Git ignores a `.git` directory that is not a valid repository and uses one from a parent folder.
+  ...["HEAD", "objects", "refs"].map((name) => [`a .git without ${name} below a planted repository`, (clone: string) => {
+    renameSync(join(clone, ".git", name), join(clone, ".git", "moved"));
+    expect(gitIn(dirname(clone), ["init", "--quiet"]).status).toBe(0);
+    expect(gitIn(clone, ["rev-parse", "--git-dir"]).stdout.trim()).toBe(join(dirname(clone), ".git"));
+  }] as const),
+  ["a HEAD that is not a detached commit", (clone) => writeFileSync(join(clone, ".git", "HEAD"), "ref: refs/heads/main\n")],
+  ["a .git link", (clone, base) => {
+    renameSync(join(clone, ".git"), join(base, "moved"));
+    symlinkSync(join(base, "moved"), join(clone, ".git"));
+  }],
+  ["a .git file", (clone, base) => {
+    renameSync(join(clone, ".git"), join(base, "moved"));
+    writeFileSync(join(clone, ".git"), `gitdir: ${join(base, "moved")}\n`);
+  }],
+];
+
+test.each(UNSAFE_METADATA)("Q204: %s refuses parse, START, STATUS and captures before any Git or provider call", async (_label, plant) => {
+  const s = await staged();
+  recordLineageOwner(s.ctx, "repo", "review-q204", "orch", "gentle-orchestrator", cloneRecordFor(s, "repo"));
+  const { calls, sddCtx } = recording(s.ctx);
+  const cwds: string[] = [];
+  const spawn = sddCtx.git.spawn;
+  sddCtx.git = { ...sddCtx.git, spawn: (argv, options) => { cwds.push(options?.cwd ?? ""); return spawn(argv, options); } };
+  const start = () => resolveReviewStartBinding(sddCtx, s.clonePath, "orch", s.chainID);
+  await start(); // control: the same clone is accepted, and Git runs in it
+  expect(cwds).toContain(s.clonePath);
+  cwds.length = 0;
+  plant(s.clonePath, s.base);
+  expect(parseReviewClonePath(reviewCloneRoot(s.stateDir), s.clonePath)).toBeUndefined();
+  expect(await refusal(start)).toContain("not a derived review clone identity");
+  for (const [op, build, extra] of ROUTED) {
+    for (const projectDir of [s.repo, s.clonePath]) {
+      expect(await bindingError(() => build(sddCtx)(as(op, "orch", { projectDir, lineage: "review-q204", ...extra }))), `${op} ${projectDir}`).toContain("refused");
+    }
+  }
+  expect(cwds).not.toContain(s.clonePath);
+  expect(calls).toHaveLength(0);
 });
 
 test("stageRef pins attempt 1 and rebuilds, and refuses non-positive stage numbers", () => {
@@ -956,7 +1005,7 @@ test("B2 a bound STATUS authorizes the owner, passes dispatch, and refuses a str
 test("B3a a capture naming a different clone than the owner record refuses before any provider read", async () => {
   const { s, sddCtx, calls, lineage } = await startStaged();
   const otherPath = reviewClonePathFor(s.stateDir, "repo", s.chainID, 2, 1);
-  mkdirSync(otherPath, { recursive: true });
+  makeFakeGitDir(otherPath);
   const before = calls.filter((c) => c.op === "reviewStatus").length;
   expect(await bindingError(() => buildReviewCaptureResultOp(sddCtx)(request("reviewCaptureResult", {
     projectDir: otherPath, lineage, expectedRevision: "rev-1", input: "-",

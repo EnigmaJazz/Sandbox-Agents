@@ -4,7 +4,7 @@
 # The V2 twin of scripts/start-secure-opencode: same control-directory refusal rules, but its own binary, XDG roots,
 # port (4097), nono profile and password. It never touches the V1 tree, binary or port.
 #
-# Exit codes: 3 refused start directory, 4 missing or wrong binary/profile, 6 missing or unsafe password file.
+# Exit codes: 3 refused start directory, 4 missing or wrong binary/profile or an unsafe review clone root, 6 missing or unsafe password file.
 # NOT INSTALLED - delivery is manual (S17).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +71,12 @@ OPENCODE_SERVER_PASSWORD="$(<"$V2_PASSWORD_FILE")"
 V2_CLAUDE_CONFIG_DIR="$V2_XDG_DATA_HOME/claude-config"
 mkdir -p "$CONTROL_DIR" "$V2_XDG_CONFIG_HOME" "$V2_XDG_DATA_HOME" "$V2_XDG_STATE_HOME" "$V2_XDG_CACHE_HOME" "$V2_XDG_DATA_HOME/tmp" "$V2_CLAUDE_CONFIG_DIR"
 chmod 700 "$CONTROL_DIR" "$V2_ROOT" "$V2_CLAUDE_CONFIG_DIR"
+# The broker's shared review clones (Q204). nono drops a grant for a path that does not exist at start, and the broker makes
+# this folder only at the first staged review, so it is made here. A link would move the write grant to its target.
+REVIEW_CLONE_ROOT="$HOME/.local/state/opencode-sandbox/review-clones"
+[[ ! -L "$REVIEW_CLONE_ROOT" ]] || { echo "refusing: the review clone root is a symbolic link: $REVIEW_CLONE_ROOT" >&2; exit 4; }
+(umask 077; mkdir -p "$REVIEW_CLONE_ROOT")
+chmod 700 "$REVIEW_CLONE_ROOT" # the broker refuses any other mode
 echo "validating nono profile..."
 "$NONO_BIN" profile validate "$PROFILE_FILE" >/dev/null
 "$NONO_BIN" run --dry-run --profile "$PROFILE_FILE" -- true >/dev/null

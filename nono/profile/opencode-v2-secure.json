@@ -19,6 +19,7 @@
   },
   "filesystem": {
     "allow": [
+      "$HOME/.local/state/opencode-sandbox/review-clones",
       "$HOME/.local/share/opencode-sandbox-control",
       "$HOME/.local/share/opencode-v2/data",
       "$HOME/.local/share/opencode-v2/state",
@@ -119,7 +120,6 @@
       "/home/james/mem-opt",
       "/home/james/agent-sandbox-integration",
       "/home/james/.nanobot/workspace",
-      "$HOME/.local/state/opencode-sandbox/review-clones",
       "$HOME/.local/share/opencode-v2/prefix",
       "$HOME/.local/share/opencode-v2/config",
       "$HOME/.local/share/claude",

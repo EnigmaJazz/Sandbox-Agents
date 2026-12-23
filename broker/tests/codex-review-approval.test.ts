@@ -28,6 +28,7 @@ import {
   type CodexReviewApprovalParams,
   checkCodexReviewApproval,
 } from "../src/codex-review-approval.ts";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 interface Call {
   argv: string[];
@@ -161,7 +162,7 @@ function cloneOf(result: string, patch: Record<string, unknown> = {}): Record<st
 }
 function makeDerivedPath(project = PROJECT, chain = CHAIN, n = 1, attempt = 1): string {
   const path = reviewClonePathFor(stateDir, project, chain, n, attempt);
-  mkdirSync(path, { recursive: true });
+  makeFakeGitDir(path);
   return path;
 }
 function makeOrdinaryPath(name: string): string {
@@ -253,6 +254,14 @@ describe("Q195 U2 S7 approval", () => {
     expect(statusCalls.length).toBe(1);
     expect(statusCalls[0]!.options.cwd).toBe(clonePath);
     expect(statusCalls[0]!.argv[statusCalls[0]!.argv.indexOf("--base-ref") + 1]).toBe(BASE);
+  });
+
+  test("a staged lineage whose clone has a command in its git config runs no STATUS there (Q204)", async () => {
+    writeOwner(LINEAGE, { clone: cloneOf(HEAD) });
+    statusFn = async () => statusResult({ ...approved(), schema: STATUS_V1 });
+    writeFileSync(join(clonePath, ".git", "config"), '[filter "example"]\n\tclean = cat\n');
+    await refuse(run(), "codex_review_native_not_approved");
+    expect(statusCalls.length).toBe(0);
   });
 
   test("records for another session, another project or another staged result cannot authorize", async () => {

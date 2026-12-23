@@ -28,6 +28,7 @@ import {
   buildSddTaskResultArgv,
   cleanupStaleReviewInputs,
 } from "../src/sdd-runtime.ts";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 const projectRoot = realpathSync(resolve(import.meta.dir, "../.."));
 const configuredProjectRoot = `${projectRoot}/broker/..`;
@@ -1335,6 +1336,7 @@ describe("review-clone project roots", () => {
       // Create the leaf itself: a missing directory would be refused by the
       // realpath step and mask the identity check each case is meant to hit.
       mkdirSync(path, { recursive: true, mode: 0o700 });
+      makeFakeGitDir(path);
     }
     return { stateDir, root, leaf };
   }
@@ -1364,6 +1366,16 @@ describe("review-clone project roots", () => {
         cwd: leaf,
       },
     ]);
+  });
+
+  test("assess and status refuse a clone with unsafe git metadata before any provider call (Q204)", async () => {
+    const calls: SpawnCall[] = [];
+    const { root, leaf } = cloneFixture();
+    writeFileSync(join(leaf, ".git", "config"), '[filter "example"]\n\tclean = cat\n');
+    const executor = cloneExecutor(root, calls);
+    await expect(executor.reviewAssess({ projectDir: leaf })).rejects.toThrow("git metadata is not safe");
+    await expect(executor.reviewStatus({ projectDir: leaf })).rejects.toThrow("git metadata is not safe");
+    expect(calls).toHaveLength(0);
   });
 
   test("an approved project root still uses ordinary resolution, and no clone root refuses the clone", async () => {

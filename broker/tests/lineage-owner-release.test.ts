@@ -36,6 +36,7 @@ import { SessionStore } from "../src/state.ts";
 import { ALLOWED_PAYLOAD_KEYS, baseProjectID, HOST_MUTATION_OPERATIONS, HOST_READ_OPERATIONS } from "../src/validation.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { parseReleaseArgs } from "../../cli/sandboxctl";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 /** Q196: the candidate tree the stub provider negotiates; the consent label names it. */
 const CANDIDATE_TREE = "f".repeat(40);
@@ -471,7 +472,7 @@ describe("S4 source and binding", () => {
     });
     const chainID = "cabcdef123456";
     const clonePath = reviewClonePathFor(state, "repo", chainID, 1, 1);
-    mkdirSync(clonePath, { recursive: true });
+    makeFakeGitDir(clonePath);
     const clone = {
       root: reviewCloneRoot(state), path: clonePath, projectID: "repo", chainID,
       n: 1, attempt: 1, ref: "refs/opencode-sandbox/chain/cabcdef123456/stage/1", result: BASE_COMMIT,

@@ -1,6 +1,6 @@
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { GitGuardError } from "./gitguard.ts";
+import { GitGuardError, assertRepositoryLocalConfigSafe } from "./gitguard.ts";
 import { spawnExec } from "./msb.ts";
 import { findProject } from "./validation.ts";
 
@@ -9,6 +9,7 @@ export const REVIEW_CLONE_DIR_NAME = "review-clones";
 
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const COMMIT_ID = /^[0-9a-f]{40}(?![\s\S])/;
+const DETACHED_HEAD = /^[0-9a-f]{40}\n?(?![\s\S])/;
 const CHAIN_ID = /^c[0-9a-f]{12}(?![\s\S])/;
 const PROJECT_ID = /^[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)*(?![\s\S])/;
 /** Default and hard upper bound for one Git leg's timeout (SPEC-POST-N1). */
@@ -73,11 +74,36 @@ export interface ReviewCloneIdentity {
 }
 
 /**
+ * Q204: the V2 server can write a clone, so the broker checks its Git metadata before each use. False when:
+ * - `.git` is not a real directory, or not a repository that Git accepts (Git would read a parent or another repository).
+ *   Git needs `objects`, `refs` and a valid `HEAD`; the broker makes each clone with a detached `HEAD`;
+ * - `.git/commondir` exists (Git would read the config and refs of another repository; a clone never has one);
+ * - the local config has a key that can start a command, or cannot be read.
+ */
+export function hasSafeCloneMetadata(clonePath: string): boolean {
+  try {
+    const gitDir = join(clonePath, ".git");
+    if (!lstatSync(gitDir).isDirectory()) return false;
+    if (lstatSync(join(gitDir, "commondir"), { throwIfNoEntry: false }) !== undefined) return false;
+    for (const name of ["objects", "refs"]) {
+      if (!lstatSync(join(gitDir, name)).isDirectory()) return false;
+      accessSync(join(gitDir, name), constants.X_OK); // the same test as Git
+    }
+    if (!lstatSync(join(gitDir, "HEAD")).isFile() || !DETACHED_HEAD.test(readFileSync(join(gitDir, "HEAD"), "utf8"))) return false;
+    assertRepositoryLocalConfigSafe(clonePath, REVIEW_CLONE_GIT_ENV);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Parse a canonical clone path back into its derived identity. Returns
  * `undefined` for ANY path that is not exactly the canonical
  * `reviewClonePathFor` result of its own components (non-canonical spelling,
  * symlink, `.`/`..`/`//`/trailing slash, wrong depth, malformed stage
- * component, foreign project or chain shape). Callers MUST treat `undefined`
+ * component, foreign project or chain shape), and for a clone whose Git
+ * metadata is not safe to use on the host (Q204). Callers MUST treat `undefined`
  * as a refusal: this function never falls back to an ordinary project root.
  *
  * Dormant until S0-b wires the staged-START resolver into the START op.
@@ -111,7 +137,7 @@ export function parseReviewClonePath(cloneRoot: string, candidate: string): Revi
   } catch {
     return undefined;
   }
-  if (expected !== candidate) return undefined;
+  if (expected !== candidate || !hasSafeCloneMetadata(canonical)) return undefined;
   return { root, path: candidate, projectID: parts[0]!, chainID: parts[1]!, n, attempt };
 }
 
@@ -521,8 +547,8 @@ async function verifyReusableClone(
   timeoutMs: number,
 ): Promise<void> {
   verifyReservedLeaf(clonePath);
-  // Before any Git leg: without its own `.git` directory Git would answer from a parent repository.
-  if (!lstatSync(join(clonePath, ".git")).isDirectory()) throw new ReviewCloneError("leaf", "no git directory");
+  // Before any Git leg: `status` runs a local clean filter, and the Git guard does not check `status`.
+  if (!hasSafeCloneMetadata(clonePath)) throw new ReviewCloneError("leaf", "the clone's git metadata is not safe");
   await verifyPinnedCommits(clonePath, baseline, result, spawn, timeoutMs);
   const read = async (args: string[], maxOutputBytes?: number): Promise<string> =>
     (await runGit("postcondition", ["git", ...args], clonePath, spawn, timeoutMs, maxOutputBytes)).stdout;

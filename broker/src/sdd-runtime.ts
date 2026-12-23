@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, basename, dirname, relative, resolve, sep } from "node:path";
 import type { ProjectConfig } from "./config.ts";
-import { parseReviewClonePath, REVIEW_CLONE_DIR_NAME, reviewClonePathFor, type ReviewCloneIdentity } from "./review-clone.ts";
+import { hasSafeCloneMetadata, parseReviewClonePath, REVIEW_CLONE_DIR_NAME, reviewClonePathFor, type ReviewCloneIdentity } from "./review-clone.ts";
 import { addClosureGuidance, addOperatorGuidance } from "./review-guidance.ts";
 import type { SpawnFn } from "./msb.ts";
 import type { ReviewLens } from "./types.ts";
@@ -803,6 +803,7 @@ export class SddRuntimeExecutor {
       throw new ValidationError("review clone identity is invalid");
     }
     if (expected !== canonical) throw new ValidationError("review clone path is not a derived clone identity");
+    if (!hasSafeCloneMetadata(canonical)) throw new ValidationError("review clone git metadata is not safe");
     return canonical;
   }
 

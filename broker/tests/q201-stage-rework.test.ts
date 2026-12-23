@@ -21,6 +21,7 @@ import { buildEnsureWorkerOp, buildPrepareResultOp, buildToolAdmissionOp, type O
 import { chainAttach, chainCreate, chainStatus } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, STAGE_DECISION_OPERATIONS } from "../src/validation.ts";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 const GiB = 1024 ** 3;
 const ORCH = "gentle-orchestrator";
@@ -147,7 +148,7 @@ function env() {
     const id = o.id ?? `review-r${statuses.size + 1}`;
     const c = { projectID: "repo", chainID: chain, n, attempt: found.attempt ?? 1, result: found.result!, ...o.clone };
     const path = reviewClonePathFor(stateDir, c.projectID, c.chainID, c.n, c.attempt);
-    mkdirSync(path, { recursive: true });
+    makeFakeGitDir(path);
     mkdirSync(lineageDir, { recursive: true });
     const ref = `refs/opencode-sandbox/chain/${c.chainID}/stage/${c.attempt === 1 ? c.n : `${c.n}.${c.attempt}`}`;
     writeFileSync(

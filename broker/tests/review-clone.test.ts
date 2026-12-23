@@ -24,6 +24,7 @@ import {
   type ReviewClonePhase,
   type ReviewCloneSpawn,
 } from "../src/review-clone.ts";
+import { makeFakeGitDir } from "./helpers/fake-git-dir.ts";
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -263,6 +264,11 @@ function scriptedAdapter(
     if (argv[1] === "clone" || argv[1] === "checkout") return ok();
     return ok(`${argv.includes("HEAD^{commit}") ? RESULT : BASELINE}\n`);
   };
+}
+
+/** The scripted clone writes no files, but a clone path is accepted only with a valid `.git` directory (Q204). */
+function fakeCloneGitDir(argv: string[]): undefined {
+  if (argv[1] === "clone") makeFakeGitDir(argv.at(-1)!);
 }
 
 function materializeDirs() {
@@ -650,7 +656,7 @@ describe("reviewStageAtClone refusals", () => {
       input: { chainID: CHAIN, n: 1, acquire: async () => ({ chain, stage }) },
       seams: {
         // Test-only injection: the decision trigger never supplies these legs.
-        gitSpawn: scriptedAdapter(gitCalls),
+        gitSpawn: scriptedAdapter(gitCalls, fakeCloneGitDir),
         reviewSpawn: (async (argv: string[]) => {
           reviewCalls.push(argv);
           return {
@@ -713,7 +719,7 @@ describe("reviewStageAtClone refusals", () => {
       const caught = await reviewStageAtClone(
         ctx,
         { chainID: CHAIN, n: 1, acquire: async () => ({ chain: chainRecord(), stage: stageRecord() }) },
-        { gitSpawn: scriptedAdapter(gitCalls), reviewSpawn },
+        { gitSpawn: scriptedAdapter(gitCalls, fakeCloneGitDir), reviewSpawn },
       ).catch((error) => error);
       expect(caught).toBeInstanceOf(SddRuntimeError);
       expect(gitCalls).toHaveLength(4);
@@ -734,7 +740,7 @@ describe("reviewStageAtClone refusals", () => {
         ctx,
         { chainID: CHAIN, n: 1, acquire: async () => ({ chain: chainRecord(), stage: stageRecord() }) },
         {
-          gitSpawn: scriptedAdapter(gitCalls),
+          gitSpawn: scriptedAdapter(gitCalls, fakeCloneGitDir),
           reviewSpawn: (async (argv: string[]) => {
             reviewCalls.push(argv);
             return { status: 0, stdout: JSON.stringify(json), stderr: "", timedOut: false };
@@ -1147,6 +1153,19 @@ describe("Q201 U2: worktree clone reuse", () => {
     damage(w);
     await refusedLeaf(w.make);
     expect(existsSync(join(w.leaf, ".git"))).toBe(true);
+  });
+
+  test("Q204: a filter command planted in the clone's git config never runs on the host", async () => {
+    const w = worktree();
+    await w.make();
+    const marker = join(w.base, "ran");
+    git(w.leaf, "config", "filter.x.clean", `touch ${marker}; cat`);
+    writeFileSync(join(w.leaf, ".git", "info", "attributes"), "* filter=x\n");
+    writeFileSync(join(w.leaf, "file.txt"), "stage\n"); // same content, new stat data: status reads the file again
+    await refusedLeaf(w.make);
+    expect(existsSync(marker)).toBe(false);
+    git(w.leaf, "status", "--porcelain"); // positive control: an unguarded status runs the command
+    expect(existsSync(marker)).toBe(true);
   });
 
   test("S9: reuses a clone whose tracked path list is larger than the default output limit", async () => {
