@@ -348,8 +348,9 @@ New or extended items to write before any code:
   stage-review role, never from a session with a worker in the chain, behind an `ask` prompt,
   bound to the result commit. Residual risk stated above; S17 stages excluded.
 - **Persuasion by the review agent:** it summarises the work the user is approving, so a wrong
-  or manipulated summary could mislead. Mitigated: the approval prompt shows the real diff from
-  the broker, not the agent's summary, and the checker verdict comes from broker records.
+  or manipulated summary could mislead. Mitigated: the approval request carries the stage identity,
+  the pinned commit and the changed paths from the broker, not the
+  agent's summary, and the checker verdict comes from broker records.
   Stage content is untrusted input to the review agent (prompt injection): it has no write or
   decision capability to be steered into using.
 - **Stale or reordered apply:** applying stage n without n-1, or after the host moved.

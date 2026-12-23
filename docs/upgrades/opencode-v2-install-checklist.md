@@ -158,6 +158,11 @@ journalctl --user -u secure-opencode-v2.service -n 50
 Status: steps 3–7 were performed by the owner before 2026-11-01 (owner-attested). The manual gates below are the user-owned acceptance list in `docs/manual-verification.md`; this page does not certify them, and which gates have been signed off is an owner record.
 
 Then run the manual gates on V2 (the list in `docs/upgrades/opencode-v2.md`, "Cutover" step 2): host read routing and mutation blocking, lazy worker activation, `sandbox_edit`, `sandbox_apply` approval with the full preview, a `host_git_commit` approval, native review end to end (needs the broker and `gentle-ai` v4), Code Mode cannot bypass approval, no `~/.claude` content visible.
+Approval details in the TUI: the V2 prompt shows only `Call tool <name>` for a plugin tool. Add the absolute path of
+`opencode/tui-plugins/permission-details` in this checkout to `plugins` in `~/.config/opencode/cli.json`, then start the TUI
+again. The panel above the prompt shows the request metadata. The plugin runs in the TUI client, outside the sandbox, so
+its folder is a protected path (S17). It never answers a request.
+
 After the first TUI start: confirm `cli.json` has no V1-only plugins, run `herdr integration status`.
 
 ## Rollback at any point

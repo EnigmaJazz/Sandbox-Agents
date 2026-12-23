@@ -427,6 +427,8 @@ async function runV2Tui(options: RunOptions) {
     cwd: p.project, stdin: "ignore", stdout: "ignore", stderr: "ignore",
     env: { ...p.env, OPENCODE_SERVER_PASSWORD: "probe-not-a-secret" },
   });
+  // The owner's configuration step: the details plugin in cli.json, by the absolute path of its folder.
+  writeFileSync(join(p.env.XDG_CONFIG_HOME!, "opencode/cli.json"), JSON.stringify({ plugins: [join(ROOT, "opencode/tui-plugins/permission-details")] }));
   let tui: ReturnType<typeof Bun.spawn> | undefined;
   let screen = "";
   const until = async (condition: () => boolean | Promise<boolean>, ms: number) => {
@@ -449,7 +451,7 @@ async function runV2Tui(options: RunOptions) {
     // The TUI replies to an acceptable request at once; this window gives it time to do so.
     await Bun.sleep(5_000);
     const pending = await listPendingPermissions(base, sessionID);
-    return { calls: [...p.broker.calls], attached, asked, pending, text: text(), tuiAlive: tui.exitCode === null };
+    return { calls: [...p.broker.calls], attached, asked, pending, text: text(), screen, tuiAlive: tui.exitCode === null };
   } finally {
     tui?.kill();
     server.kill();
@@ -711,6 +713,12 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(r.tuiAlive).toBe(true);
     expect(r.pending.filter(isOwnerConsentPermission)).toHaveLength(1);
     expect(r.text).toMatch(/Permission required[\s\S]*Tool: host_review_start/);
+    // The host prompt names only the tool. The TUI plugin shows what the owner approves.
+    expect(r.text).toContain("Approval details: host_review_start");
+    expect(r.text).toContain(REVIEW_OWNER_CONSENT_HEADLINE);
+    expect(r.text).toMatch(/baseCommit: [0-9a-f]{40}/);
+    expect(r.text).not.toContain("Approval details are not available");
+    if (process.env.TUI_SCREEN_OUT) writeFileSync(process.env.TUI_SCREEN_OUT, r.screen);
   }, 120_000);
 
   // BL-3: NOT a live owner-button proof. The harness is an external API client:

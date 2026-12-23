@@ -428,6 +428,7 @@ describe("R5 — live security mutation denied", () => {
     const cfg = defaultConfig();
     expect(cfg.protectedSecurityFiles).toContain("broker/src/**");
     expect(cfg.protectedSecurityFiles).toContain("opencode/plugins/**");
+    expect(cfg.protectedSecurityFiles).toContain("opencode/tui-plugins/**");
   });
 });
 
