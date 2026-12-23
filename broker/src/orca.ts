@@ -27,6 +27,7 @@ import {
   ORCA_DISPATCH_ID_RE,
   ORCA_OUTCOMES,
   ORCA_TASK_ID_RE,
+  ORCA_TERMINAL_RE,
   type OrcaOutcome,
 } from "./validation.ts";
 import {
@@ -972,6 +973,7 @@ function parseCodexWorkspacePath(value: unknown, code: CodexReviewCode): string 
 export interface OrcaCodexReviewLiveDispatch {
   dispatchId: string;
   taskId: string;
+  terminal: string;
 }
 
 export interface OrcaCodexReviewWorkerListPage {
@@ -982,8 +984,10 @@ export interface OrcaCodexReviewWorkerListPage {
 /**
  * Every worker entry must keep the captured shape and stay inside this Run.
  * Only an entry that is not live can have no workspace.
- * One live entry must use this worktree. The cursor is validated before the
- * page is returned so no later page is driven by a malformed value.
+ * One live OpenCode entry with an open dispatch must use this worktree: Orca lets
+ * only such a worker (or the coordinator) start another worker (Q207). The
+ * cursor is validated before the page is returned so no later page is driven by
+ * a malformed value.
  */
 export function parseOrcaCodexReviewWorkerList(
   stdout: string,
@@ -1022,8 +1026,17 @@ export function parseOrcaCodexReviewWorkerList(
     // Q206: a dispatch abandoned before its launch has no workspace. It is never the live dispatch.
     if (!Object.hasOwn(worker, "workspace") && worker.liveness !== "live") continue;
     const path = parseCodexWorkspacePath(worker.workspace, code);
-    if (worker.liveness === "live" && path === projectRoot && dispatch === undefined) {
-      dispatch = { dispatchId: worker.dispatchId as string, taskId: worker.taskId as string };
+    if (
+      dispatch === undefined &&
+      worker.liveness === "live" &&
+      worker.outcome === "in_progress" &&
+      path === projectRoot &&
+      typeof worker.agent === "string" &&
+      worker.agent.split("/")[0] === "opencode2" &&
+      typeof worker.terminal === "string" &&
+      ORCA_TERMINAL_RE.test(worker.terminal)
+    ) {
+      dispatch = { dispatchId, taskId, terminal: worker.terminal };
     }
   }
   const rawCursor = reply.result.nextCursor;
@@ -1046,7 +1059,7 @@ export async function verifyOrcaCodexReviewRun(
   spawn: SpawnFn,
   input: { runId: unknown; projectRoot: unknown },
   binary: string = ORCA_BINARY,
-): Promise<{ runId: string }> {
+): Promise<{ runId: string; terminal: string }> {
   const code: CodexReviewCode = "codex_review_run_refused";
   const runId = assertCodeRunId(input.runId, code);
   const projectRoot = assertCodeRoot(input.projectRoot, code, true);
@@ -1072,7 +1085,7 @@ export async function verifyOrcaCodexReviewRun(
       refuseCode(code);
     }
     const parsed = parseOrcaCodexReviewWorkerList(codeStdout(list, code), projectRoot, runId);
-    if (parsed.dispatch !== undefined) return { runId };
+    if (parsed.dispatch !== undefined) return { runId, terminal: parsed.dispatch.terminal };
     if (parsed.nextCursor === undefined) refuseCode(code);
     cursor = parsed.nextCursor;
   }
@@ -1085,6 +1098,8 @@ export interface OrcaCodexReviewStartInput {
   runId: unknown;
   projectRoot: unknown;
   headCommit: unknown;
+  /** Terminal of the live master, only from the verified Run list. Never a caller value. */
+  fromTerminal: unknown;
   brief: unknown;
   effortFlags?: unknown;
 }
@@ -1105,6 +1120,8 @@ export function buildOrcaCodexReviewStartArgv(
   const headCommit = assertCodeHead(input.headCommit, code);
   const brief = assertCodeBrief(input.brief, code);
   const effortFlags = assertCodeEffortFlags(input.effortFlags, code);
+  const fromTerminal = input.fromTerminal;
+  if (typeof fromTerminal !== "string" || !ORCA_TERMINAL_RE.test(fromTerminal)) refuseCode(code);
   return [
     binary,
     "orchestration",
@@ -1115,6 +1132,8 @@ export function buildOrcaCodexReviewStartArgv(
     "codex",
     "--run",
     runId,
+    "--from",
+    fromTerminal,
     "--task-title",
     `Q195 Codex review ${headCommit.slice(0, 7)}`,
     "--spec",

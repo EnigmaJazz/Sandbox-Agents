@@ -109,18 +109,18 @@ Acceptance: check each effort row, including absent and unknown risk. Check conf
 
 File, S17-protected: `broker/src/orca.ts`. Test: new `broker/tests/orca-codex-review.test.ts`.
 
-**S12. Verify the existing Run.** Use the fixed `ORCA_BINARY` and a fixed read-only probe from U0. The Run must exist, be open and hold at least one live dispatch whose worktree path equals the canonical project root. This is a worktree binding, not a session-to-Run ownership proof.
+**S12. Verify the existing Run.** Use the fixed `ORCA_BINARY` and a fixed read-only probe from U0. The Run must exist, be open and hold at least one live `opencode2` worker with an open dispatch, whose worktree path equals the canonical project root (Q207 S1). This is a worktree binding, not a session-to-Run ownership proof.
 
-Acceptance: accept a matching open Run with a live dispatch in that worktree. Refuse a failed probe, missing or closed Run, no live dispatch, or matches only in other worktrees. No refusal starts a worker.
+Acceptance: accept a matching open Run with such a worker in that worktree. Refuse a failed probe, missing or closed Run, no such worker, or matches only in other worktrees. No refusal starts a worker.
 
 **S13. Start with fixed argv.** Use this exact argument layout without a shell:
 
 ```text
-<ORCA_BINARY> orchestration worker-start --worktree path:<projectRoot> --agent codex --run <runId>
+<ORCA_BINARY> orchestration worker-start --worktree path:<projectRoot> --agent codex --run <runId> --from <master terminal>
 --task-title "Q195 Codex review <head short>" --spec <brief> [effort flags] --json
 ```
 
-Do not pass `--terminal`, `--spec-file`, `--from` or caller flags. Use one attempt. Require a well-formed receipt with the requested Run and the new dispatch and task IDs.
+`--from` is the terminal that S12 found (Q207, `q207-launch-sender-spec.md`). Do not pass `--terminal`, `--spec-file` or caller flags. Use one attempt. Require a well-formed receipt with the requested Run and the new dispatch and task IDs.
 
 Acceptance: compare the argv vector including the one `--spec` value. Refuse an absent binary, failed command, malformed receipt, no Run or a different Run. Assert no retry or alternative launch.
 
@@ -173,7 +173,7 @@ Acceptance: the workflow handoff states the stop rule for all refusal codes, and
 | `codex_review_candidate_mismatch` | Approved status does not bind the requested base and head trees. |
 | `codex_review_test_evidence_missing` | No broker test-run log binds the project and head tree. |
 | `codex_review_role_contract_missing` | Role contract is missing, nonregular, oversized, blank or lacks its marker. |
-| `codex_review_run_refused` | Run probe fails, the Run is not open, or no live dispatch uses this worktree. |
+| `codex_review_run_refused` | Run probe fails, the Run is not open, or no live OpenCode master with an open dispatch uses this worktree. |
 | `codex_review_launch_failed` | Orca binary is missing, start fails, or receipt is malformed or has an absent or different Run. |
 | `codex_review_timed_out` | Launch call deadline passes before settlement. Carries the dispatch ID only when the broker observed one. |
 | `codex_review_verdict_invalid` | Reserved for the settlement/verdict reader; not used by the receipt route. Carries the broker-observed dispatch ID when used. |

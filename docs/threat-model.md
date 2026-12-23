@@ -276,7 +276,9 @@ copy, or restores the prior files.
    candidate, owned native approval, bound test evidence, the Run worktree
    binding, the fixed brief and one `worker-start`, never retried. Receipt mode
    returns at launch: the broker reads no inbox and no verdict; Codex sends its
-   own `worker_done` to the Run inbox and Tier 2 tells the master.
+   own `worker_done` and Tier 2 tells the master. The launch names the live
+   master of the worktree as its sender (Q207), so Orca sends the report to the
+   master while its dispatch is open, and to the Run inbox after that.
 
 ## §29 adversarial checklist (review guide for the reviewer agent)
 

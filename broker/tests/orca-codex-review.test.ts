@@ -39,7 +39,7 @@ const CURSOR = "eyJvZmZzZXQiOjEwMH0";
 const BRIEF = "Q195 Tier 4 brief\nReview the candidate and report a verdict.";
 const BOUND_BODY = `${"x".repeat(70 * 1024)}\nVerdict: PASS`;
 const BOUND = { runId: RUN, dispatchId: DISPATCH, taskId: TASK };
-const START = { runId: RUN, projectRoot: ROOT, headCommit: HEAD, brief: BRIEF, effortFlags: ["--model", "gpt-6.2-sol", "--effort", "low"] };
+const START = { runId: RUN, projectRoot: ROOT, fromTerminal: TERMINAL, headCommit: HEAD, brief: BRIEF, effortFlags: ["--model", "gpt-6.2-sol", "--effort", "low"] };
 
 interface Call {
   argv: string[];
@@ -79,9 +79,9 @@ function runShow(patch: Record<string, unknown> = {}) {
 }
 function liveWorker(patch: Record<string, unknown> = {}) {
   return {
-    dispatchId: DISPATCH, taskId: TASK, state: "succeeded", liveness: "live",
-    agent: "codex/gpt-6.2-sol", terminal: TERMINAL, terminalState: "reclaimable",
-    workspace: `${UUID}::${ROOT}`, host: "local", autoReleaseAt: "2026-12-19T08:36:18Z",
+    dispatchId: DISPATCH, taskId: TASK, state: "ready", outcome: "in_progress", liveness: "live",
+    agent: "opencode2", terminal: TERMINAL, terminalState: "retained",
+    workspace: `${UUID}::${ROOT}`, host: "local",
     ...patch,
   };
 }
@@ -160,7 +160,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
   test("accepts an open Run with a live dispatch in the canonical worktree", async () => {
     expect(ORCA_RUN_ID_RE.test(RUN)).toBe(true);
     const { spawn, calls } = scripted([reply(runShow()), reply(workerList([liveWorker(), otherWorker()]))]);
-    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN });
+    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN, terminal: TERMINAL });
     expect(calls.map((call) => call.argv)).toEqual([
       [BINARY, "orchestration", "run-show", "--id", RUN, "--json"],
       [BINARY, "orchestration", "worker-list", "--run", RUN, "--json"],
@@ -195,7 +195,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
     const page1 = workerList([otherWorker()], { nextCursor: CURSOR });
     const page2 = workerList([liveWorker()]);
     const { spawn, calls } = scripted([reply(runShow()), reply(page1), reply(page2)]);
-    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN });
+    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN, terminal: TERMINAL });
     expect(calls.length).toBe(3);
     expect(calls[1]!.argv).toEqual([BINARY, "orchestration", "worker-list", "--run", RUN, "--json"]);
     expect(calls[2]!.argv).toEqual([BINARY, "orchestration", "worker-list", "--run", RUN, "--cursor", CURSOR, "--json"]);
@@ -204,7 +204,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
   test("accepts a live dispatch on page one even when nextCursor is present", async () => {
     const page = workerList([liveWorker()], { nextCursor: CURSOR });
     const { spawn, calls } = scripted([reply(runShow()), reply(page)]);
-    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN });
+    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN, terminal: TERMINAL });
     expect(calls.length).toBe(2);
   });
 
@@ -254,7 +254,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
       verifyOrcaCodexReviewRun(
         scripted([reply(runShow()), reply(workerList(workers))]).spawn, { runId: RUN, projectRoot: ROOT }, BINARY,
       );
-    expect(await probe([abandoned, liveWorker()])).toEqual({ runId: RUN });
+    expect(await probe([abandoned, liveWorker()])).toEqual({ runId: RUN, terminal: TERMINAL });
     await refuse(probe([abandoned]), "codex_review_run_refused");
     for (const bad of [
       { ...abandoned, liveness: "live" },
@@ -264,6 +264,27 @@ describe("Q195 U4 S12: verify the existing Run", () => {
       { ...abandoned, runId: "run_ffffffffffff" },
     ]) {
       await refuse(probe([bad, liveWorker()]), "codex_review_run_refused");
+    }
+  });
+
+  test("only the active OpenCode dispatch of this worktree gives the sender terminal", async () => {
+    // Captured 23/12/26 (Q207): Orca refuses a sender whose dispatch is settled (`consumer_fenced`).
+    const other = "term_00000000-0000-4000-8000-000000000001";
+    const settled = without(liveWorker({ state: "failed", terminal: other }), "outcome");
+    const codex = liveWorker({ agent: "codex/gpt-6.2-sol", terminal: other });
+    const elsewhere = liveWorker({ workspace: `${UUID}::${OTHER_ROOT}`, terminal: other });
+    const probe = (workers: unknown[]) =>
+      verifyOrcaCodexReviewRun(
+        scripted([reply(runShow()), reply(workerList(workers))]).spawn, { runId: RUN, projectRoot: ROOT }, BINARY,
+      );
+    expect(await probe([settled, codex, elsewhere, liveWorker()])).toEqual({ runId: RUN, terminal: TERMINAL });
+    expect(await probe([liveWorker({ agent: "opencode2/some-model" })])).toEqual({ runId: RUN, terminal: TERMINAL });
+    for (const only of [
+      settled, codex, elsewhere,
+      without(liveWorker(), "terminal"), liveWorker({ terminal: "--json" }), liveWorker({ terminal: 1 }),
+      without(liveWorker(), "agent"), liveWorker({ agent: "opencode2x" }), liveWorker({ outcome: "failed" }),
+    ]) {
+      await refuse(probe([only]), "codex_review_run_refused");
     }
   });
 
@@ -306,7 +327,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
     ];
     for (const show of accepted) {
       const { spawn, calls } = scripted([reply(show), reply(workerList([liveWorker()]))]);
-      expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN });
+      expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN, terminal: TERMINAL });
       expect(calls.length).toBe(2);
     }
   });
@@ -381,7 +402,7 @@ describe("Q195 U4 S12: verify the existing Run", () => {
 
   test("valid captured dispatch and task forms remain accepted", async () => {
     const { spawn } = scripted([reply(runShow()), reply(workerList([liveWorker(), otherWorker()]))]);
-    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN });
+    expect(await verifyOrcaCodexReviewRun(spawn, { runId: RUN, projectRoot: ROOT }, BINARY)).toEqual({ runId: RUN, terminal: TERMINAL });
   });
 });
 
@@ -390,12 +411,12 @@ describe("Q195 U4 S13: fixed worker-start", () => {
     const argv = buildOrcaCodexReviewStartArgv(BINARY, START);
     expect(argv).toEqual([
       BINARY, "orchestration", "worker-start", "--worktree", `path:${ROOT}`,
-      "--agent", "codex", "--run", RUN, "--task-title", `Q195 Codex review ${HEAD.slice(0, 7)}`,
+      "--agent", "codex", "--run", RUN, "--from", TERMINAL, "--task-title", `Q195 Codex review ${HEAD.slice(0, 7)}`,
       "--spec", BRIEF, "--model", "gpt-6.2-sol", "--effort", "low", "--json",
     ]);
     expect(argv.filter((item) => item === "--spec")).toHaveLength(1);
     expect(argv[argv.indexOf("--spec") + 1]).toBe(BRIEF);
-    for (const flag of ["--terminal", "--spec-file", "--from"]) expect(argv).not.toContain(flag);
+    for (const flag of ["--terminal", "--spec-file"]) expect(argv).not.toContain(flag);
     expect(buildOrcaCodexReviewStartArgv(BINARY, { ...START, effortFlags: [] })).not.toContain("--model");
   });
 
@@ -449,6 +470,7 @@ describe("Q195 U4 S13: fixed worker-start", () => {
   test("invalid inputs and an absent binary refuse before any spawn", async () => {
     const badInputs: unknown[] = [
       { ...START, runId: "run_xyz" }, { ...START, headCommit: "abc" },
+      { ...START, fromTerminal: undefined }, { ...START, fromTerminal: "--json" },
       { ...START, brief: "" }, { ...START, brief: "x".repeat(65537) },
       { ...START, brief: "a\u0000b" },
       { ...START, effortFlags: ["--model", "gpt-6.2-sol"] },

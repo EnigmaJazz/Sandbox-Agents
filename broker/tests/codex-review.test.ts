@@ -117,9 +117,9 @@ const statusSpawn: SpawnFn = async (argv, options) => {
 };
 function liveWorker(): Record<string, unknown> {
   return {
-    dispatchId: DISPATCH, taskId: TASK, state: "succeeded", liveness: "live",
-    agent: `codex/${MODEL}`, terminal: TERMINAL, terminalState: "reclaimable",
-    workspace: `${UUID}::${projectRoot}`, host: "local", autoReleaseAt: "2026-12-19T08:36:18Z",
+    dispatchId: DISPATCH, taskId: TASK, state: "ready", outcome: "in_progress", liveness: "live",
+    agent: "opencode2", terminal: TERMINAL, terminalState: "retained",
+    workspace: `${UUID}::${projectRoot}`, host: "local",
   };
 }
 function startReceipt(patch: Record<string, unknown> = {}): Record<string, unknown> {
@@ -268,12 +268,15 @@ describe("Q195 U5 S15/S17: successful launch and exact receipt", () => {
     expect(statusArgv).toContain("--committed-only");
     expect(statusArgv).toContain("--base-ref");
     expect(statusArgv[statusArgv.indexOf("--base-ref") + 1]).toBe(baseCommit);
+    // Q207: the launch names the terminal of the live master, from the Run list.
+    const startArgv = orcaCalls[2]!.argv;
+    expect(startArgv[startArgv.indexOf("--from") + 1]).toBe(TERMINAL);
     // The --spec value is the brief; its report instructions are not broker calls.
     for (const call of orcaCalls) {
       const idx = call.argv.indexOf("--spec");
       const commandArgv = idx < 0 ? call.argv : [...call.argv.slice(0, idx), ...call.argv.slice(idx + 2)];
       for (const token of commandArgv) {
-        for (const banned of ["inbox", "worker-show", "send", "--from"]) {
+        for (const banned of ["inbox", "worker-show", "send"]) {
           expect(token.includes(banned)).toBe(false);
         }
       }

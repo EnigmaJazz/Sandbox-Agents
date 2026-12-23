@@ -81,7 +81,7 @@ export function buildCodexReviewHandler(ctx: OpContext, deps?: CodexReviewDeps):
     }
 
     // 5. Bind an existing Run to the canonical project root. Never create one.
-    await verifyOrcaCodexReviewRun(
+    const run = await verifyOrcaCodexReviewRun(
       orcaSpawn,
       { runId: input.runId, projectRoot: gate.projectRoot },
       orcaBinary,
@@ -108,6 +108,7 @@ export function buildCodexReviewHandler(ctx: OpContext, deps?: CodexReviewDeps):
         runId: input.runId,
         projectRoot: gate.projectRoot,
         headCommit: gate.headCommit,
+        fromTerminal: run.terminal,
         brief: brief.brief,
         effortFlags: brief.effortFlags,
       },

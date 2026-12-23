@@ -891,7 +891,8 @@ base ancestry, nonempty diff), owned native approval (gentle-ai STATUS with
 trees both exact, no consent record read or written), bound test evidence
 (broker test-run logs for the project and head tree; no raw output in the brief),
 existing Run binding (Orca `run-show` + `worker-list`; worktree-level, NOT a
-session-to-Run ownership proof), fixed brief and role contract
+session-to-Run ownership proof; the entry must be a live `opencode2` worker with an open dispatch, and its
+terminal is the `--from` of the launch, Q207), fixed brief and role contract
 (`~/ai-workspace/workflow_optimisation-main/roles/tier-4.md` default, contains
 `# Tier 4: Codex`), then exactly one `worker-start`, never retried. Receipt mode
 returns at launch: no inbox read, no send and no verdict wait. See
@@ -928,7 +929,7 @@ allows and is never invented; no `CONSENT_*` code.
 | `codex_review_candidate_mismatch` | Approved status does not bind the requested base and head trees. |
 | `codex_review_test_evidence_missing` | No broker test-run log binds the project and head tree. |
 | `codex_review_role_contract_missing` | Role contract is missing, nonregular, oversized, blank or lacks its marker. |
-| `codex_review_run_refused` | Run probe fails, the Run is not open, or no live dispatch uses this worktree. |
+| `codex_review_run_refused` | Run probe fails, the Run is not open, or no live OpenCode master with an open dispatch uses this worktree. |
 | `codex_review_launch_failed` | Orca binary is missing, start fails, or receipt is malformed or has an absent or different Run. |
 | `codex_review_timed_out` | Launch call deadline passes before settlement. In receipt mode no dispatch ID was observed, so the refusal carries none. |
 | `codex_review_verdict_invalid` | Reserved for the settlement/verdict reader; not used by the receipt route. Carries the broker-observed dispatch ID when used. |
