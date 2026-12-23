@@ -10518,7 +10518,8 @@ server.serve_forever()
       "  fi",
       "}",
       // A process-substitution pipe: the frame goes out at once, the terminator at 2s, and the writer exits at 4s.
-      `exec 3< <(printf '%s' ${shq(line)}; sleep 2; printf '\\n'; sleep 2)`,
+      // The writer closes stderr: Bun 1.4 and Node wait in spawnSync until every holder of the output pipes exits.
+      `exec 3< <(exec 2>/dev/null; printf '%s' ${shq(line)}; sleep 2; printf '\\n'; sleep 2)`,
       "ATTEMPT",
     ].join("\n");
     const started = Date.now();
