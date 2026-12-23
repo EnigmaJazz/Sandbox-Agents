@@ -27,7 +27,12 @@
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
 import { isAbsolute, resolve, sep } from "node:path";
-import { BIND_SESSION_AGENT_OPERATION, hostSessionBinding } from "../../plugins/lib/session-agent-binding.ts";
+import {
+  BIND_SESSION_AGENT_OPERATION,
+  hostSessionBinding,
+  isUnknownSessionError,
+  unknownWorkerStateMessage,
+} from "../../plugins/lib/session-agent-binding.ts";
 
 export interface GuardBroker {
   request(operation: string, sessionID: string, payload?: unknown, agent?: string): Promise<unknown>;
@@ -178,12 +183,14 @@ export function createRoutingGuard(deps: GuardDeps) {
       if (APPLY_PREVIEW_TOOLS.has(tool)) return;
 
       if (READ_TOOLS.has(tool)) {
-        const broker = await deps.broker(); // rejects when unreachable: the call fails (fail closed)
+        let broker: GuardBroker;
         let status: { state: string };
         try {
+          broker = await deps.broker(); // rejects when unreachable: the call fails (fail closed)
           status = (await broker.request("workerStatus", sessionID, undefined, undefined)) as { state: string };
-        } catch {
-          return; // unknown session: host reads are the intended pre-activation mode (S3)
+        } catch (error) {
+          if (isUnknownSessionError(error, sessionID)) return; // host reads are the intended pre-activation mode (S3)
+          throw new Error(unknownWorkerStateMessage(tool, error)); // a worker can be active: fail closed (S5, S14)
         }
         if (status.state !== "SANDBOX_ACTIVE" && status.state !== "RESULT_READY") return;
         const roots = await approvedRoots(broker);

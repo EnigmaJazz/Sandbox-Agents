@@ -162,7 +162,8 @@ export type SandboxGuardClass =
 
 export const SANDBOX_GUARD_CLASS = {
   ensureWorker: "sandbox-handler-guard",
-  workerStatus: "sandbox-dispatch-guard",
+  // The routing guard asks this before each host read, for every agent. It only reads the session record.
+  workerStatus: "exempt-from-sandbox-guard",
   exec: "sandbox-dispatch-guard",
   readFile: "sandbox-dispatch-guard",
   writeFile: "sandbox-dispatch-guard",

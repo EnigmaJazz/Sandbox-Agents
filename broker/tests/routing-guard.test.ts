@@ -58,6 +58,11 @@ beforeAll(() => {
             })}\n`);
             continue;
           }
+          if (request.operation === "workerStatus" && ["read-unknown", "read-corrupt"].includes(request.sessionID)) {
+            const message = request.sessionID === "read-unknown" ? "unknown session read-unknown" : "corrupt state file";
+            sock.write(`${JSON.stringify({ id: request.id, ok: false, error: { code: "state", message } })}\n`);
+            continue;
+          }
           if (request.operation === "workerStatus") {
             sock.write(`${JSON.stringify({ id: request.id, ok: true, result: { state: "HOST_READ_ONLY" } })}\n`);
             continue;
@@ -107,6 +112,24 @@ describe("routing guard tool admission", () => {
 
   test("unreachable broker throws instead of allowing the call", async () => {
     await expect(before({ tool: "broker_unreachable_tool", sessionID: "offline-session" }, { args: {} })).rejects.toThrow();
+  });
+
+  test("a host read runs for a read-only or unknown session, and stops when the state is not known", async () => {
+    const read = (sessionID: string) => before({ tool: "read", sessionID }, { args: { filePath: "/project/a.ts" } });
+    await expect(read("read-only")).resolves.toBeUndefined();
+    await expect(read("read-unknown")).resolves.toBeUndefined();
+    await expect(read("read-corrupt")).rejects.toThrow("did not report the sandbox state of this session (corrupt state file)");
+  });
+
+  test("a host read stops with the same message when the broker socket is absent", async () => {
+    const original = process.env.BROKER_SOCKET;
+    process.env.BROKER_SOCKET = join(tmpdir(), `routing-guard-absent-${randomUUID()}.sock`);
+    try {
+      await expect(before({ tool: "read", sessionID: "read-only" }, { args: { filePath: "/project/a.ts" } }))
+        .rejects.toThrow("did not report the sandbox state of this session (");
+    } finally {
+      process.env.BROKER_SOCKET = original;
+    }
   });
 
   test("caches the broker answer per session and tool", async () => {

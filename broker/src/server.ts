@@ -297,6 +297,7 @@ const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
  * Operations that must never create or persist a session record.
  *
  * - resultDiff is a strict read.
+ * - workerStatus is a strict read that the routing guard sends before each host read.
  * - reviewPersistPreflight/toolAdmission are probes.
  * - P1e t2 (F2): the three owner-only consent operations authorize ONLY by the
  *   broker-provisioned owner proof (owner-auth.ts), never by session identity.
@@ -306,6 +307,7 @@ const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
  */
 const NO_SESSION_TOUCH_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>([
   "resultDiff",
+  "workerStatus",
   "reviewPersistPreflight",
   "toolAdmission",
   "reviewConsentRecord",
@@ -948,6 +950,7 @@ export class BrokerServer {
    * Enforce bound-identity restrictions for sandbox operations. ensureWorker
    * also keeps its handler-level refusal for an allowlisted envelope claim
    * before any store touch; unbound sessions remain eligible under handler policy.
+   * workerStatus only reads the session record, so every agent may ask it.
    * metrics, sandboxResult, and sandboxResultInstall intentionally use separate
    * dispatch policy paths and are not members of SANDBOX_OPERATIONS.
    */

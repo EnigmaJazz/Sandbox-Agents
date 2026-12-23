@@ -8,6 +8,7 @@
  * from the host plugin's `chat.params` identity, never from a model tool
  * argument, and the operation is absent from the model-facing tool surface.
  */
+import { createBrokerClient } from "../../opencode/plugins/lib/broker-client.ts";
 import { describe, expect, jest, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,7 +44,7 @@ const PM_AGENTS = ["pm-odd", "pm-systematic", "pm-sdd", "pm-odd-astra", "pm-syst
 const HOST_IDENTITIES = [ORCHESTRATOR, ...PM_AGENTS] as const;
 // Independent review fixture: never derive this list from production guard policy.
 const EXPECTED_SANDBOX_OPERATIONS = [
-  "ensureWorker", "workerStatus", "exec", "readFile", "writeFile", "applyPatch",
+  "ensureWorker", "exec", "readFile", "writeFile", "applyPatch",
   "listDir", "grep", "diff", "prepareResult", "applyResult", "discardResult",
   "keepResult", "destroyWorker", "listWorkers", "copyInInfo", "copyIn",
   "copyOutInfo", "copyOut",
@@ -952,6 +953,35 @@ describe("PM host identity policy", () => {
     }
   });
 
+  test("a workerStatus request leaves the session record unchanged, also for an agent without sandbox access", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "worker-status-read-"));
+    const socketPath = join(dir, "broker.sock");
+    const server = new BrokerServer(defaultConfig({
+      stateDir: join(dir, "state"), socketPath, stageReviewAgents: ["stage-review"], gateRouterAgents: ["gate-router"],
+    }));
+    await server.start();
+    const client = await createBrokerClient({ socketPath });
+    try {
+      const store = (server as unknown as { ctx: { store: SessionStore } }).ctx.store;
+      for (const agent of [ORCHESTRATOR, "stage-review", "gate-router", "general"]) {
+        const sessionID = `status-${agent}`;
+        const before = store.touch(sessionID, { agent, lastOperation: "bindSessionAgent" });
+        expect(await client.request("workerStatus", sessionID, {}, agent))
+          .toEqual({ sessionID, state: "HOST_READ_ONLY", worker: null, workerState: null });
+        if (agent !== "general") {
+          for (const operation of ["diff", "prepareResult"]) {
+            await expect(client.request(operation, sessionID, {}, agent)).rejects.toMatchObject({ code: "policy" });
+          }
+        }
+        expect(store.get(sessionID)).toEqual(before);
+      }
+    } finally {
+      client.close();
+      server.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("every sandbox dispatch refuses each bound allowlisted identity before handlers run", async () => {
     const operations = EXPECTED_SANDBOX_OPERATIONS;
     const dir = mkdtempSync(join(tmpdir(), "sandbox-dispatch-binding-"));
@@ -988,6 +1018,9 @@ describe("PM host identity policy", () => {
               : `orchestrator agent "${agent}" is not allowed to use sandbox operation "${operation}" (orchestrator-readonly)`,
           });
         }
+        // The routing guard asks this before each host read; a refusal here would log an error for each read.
+        await expect(dispatch({ version: 1, id: `status-${agent}`, operation: "workerStatus", sessionID, payload: {} }))
+          .resolves.toEqual({ sessionID, state: "HOST_READ_ONLY", worker: null, workerState: null });
       }
 
       await expect(dispatch({

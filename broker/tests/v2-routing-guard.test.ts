@@ -7,7 +7,9 @@ import {
   type GuardBroker,
 } from "../../opencode/plugins-v2/lib/guard-core.ts";
 import { TOOL_CLASSIFICATION_INVENTORY } from "../src/role-policy.ts";
-import { buildToolAdmissionOp } from "../src/service.ts";
+import { buildToolAdmissionOp, buildWorkerStatusOp, type OpContext } from "../src/service.ts";
+import { StateCorruptionError } from "../src/state.ts";
+import { isUnknownSessionError } from "../../opencode/plugins/lib/session-agent-binding.ts";
 
 const SESSION = "ses_guard1";
 const ROOTS = ["/home/james/reference"];
@@ -43,7 +45,7 @@ function fake(): Fake {
         calls.push({ operation, sessionID, payload });
         if (down.value) throw new Error("broker down");
         if (operation === "workerStatus") {
-          if (state.value === "unknown") throw new Error("unknown session");
+          if (state.value === "unknown") throw Object.assign(new Error(`unknown session ${sessionID}`), { code: "state" });
           return { state: state.value };
         }
         if (operation === "policy") return { approvedExternalReadRoots: ROOTS };
@@ -83,6 +85,24 @@ describe("read routing", () => {
     await guardFor(f).before(ev("read", { path: "/home/james/project/a.ts" }));
   });
 
+  test("only the broker's real unknown-session answer counts as unknown", async () => {
+    const store = { get: () => undefined };
+    const status = buildWorkerStatusOp({ store } as unknown as OpContext);
+    const error = await status({ version: 1, id: "1", operation: "workerStatus", sessionID: SESSION, payload: {} }).catch((e) => e);
+    expect(isUnknownSessionError(error, SESSION)).toBe(true);
+    expect(isUnknownSessionError(error, "ses_other")).toBe(false);
+    expect(isUnknownSessionError(new StateCorruptionError(SESSION, "bad JSON"), SESSION)).toBe(false);
+    expect(isUnknownSessionError(new Error(`unknown session ${SESSION}`), SESSION)).toBe(false);
+  });
+
+  test("a broker that fails to report the state stops the read and shows the cause", async () => {
+    const f = fake();
+    f.down.value = true;
+    await expect(guardFor(f).before(ev("read", { path: "/home/james/project/a.ts" }))).rejects.toThrow(
+      'Tool "read" is refused: the broker did not report the sandbox state of this session (broker down)',
+    );
+  });
+
   for (const state of ["SANDBOX_ACTIVE", "RESULT_READY"]) {
     test(`blocks a project read in ${state} with the redirect message`, async () => {
       const f = fake();
@@ -117,11 +137,10 @@ describe("read routing", () => {
   });
 
   test("fails closed when the broker is unreachable", async () => {
-    const f = fake();
-    f.down.value = true;
-    // workerStatus failing means "unknown session" only for a reachable broker; a refused connection must block
-    const guard = createRoutingGuard({ broker: async () => { throw new Error("connect ECONNREFUSED"); } });
-    await expect(guard.before(ev("read", { path: "/x" }))).rejects.toThrow(/ECONNREFUSED/);
+    const guard = createRoutingGuard({ broker: async () => { throw new Error("connect\r\nECONNREFUSED"); } });
+    await expect(guard.before(ev("read", { path: "/x" }))).rejects.toThrow(
+      "the broker did not report the sandbox state of this session (connect ECONNREFUSED)",
+    );
   });
 });
 
