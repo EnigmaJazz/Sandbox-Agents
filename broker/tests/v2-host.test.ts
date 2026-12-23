@@ -736,6 +736,9 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     expect(r.permissions).toHaveLength(1);
     expect(r.permission?.metadata?.headline).toBe(REVIEW_OWNER_CONSENT_HEADLINE);
     expect(r.permission?.metadata?.consentText).toBe(REVIEW_OWNER_CONSENT_TEXT);
+    // The OpenChamber card shows these two texts without a tap.
+    expect(r.permission?.metadata?.description).toContain(REVIEW_OWNER_CONSENT_TEXT);
+    expect(r.permission?.metadata?.content).toMatch(/^candidate: commit [0-9a-f]{40}\nbaseCommit: [0-9a-f]{40}\n/);
     // PENDING owner rendering gate (BL-3, Tier 2): these are transport metadata
     // fields. This harness answers through the permission API but does not render
     // the TUI prompt, so exact on-screen rendering and the real owner click are

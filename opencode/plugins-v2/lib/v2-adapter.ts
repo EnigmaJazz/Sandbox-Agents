@@ -17,6 +17,7 @@
  *
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
+import { withApprovalText } from "./approval-text.ts";
 import { isOwnerConsentAsk, markOwnerApproval } from "../../plugins/lib/tool-runtime.ts";
 
 /** Structural twin of HostToolSpec (opencode/plugins/lib/tool-runtime.ts), without importing its zod dependency. */
@@ -73,7 +74,7 @@ export function askToPermission(ask: any, sessionID: string, agent: string | und
   return {
     action: ask.permission,
     resources: Array.isArray(ask.patterns) && ask.patterns.length > 0 ? ask.patterns : ["*"],
-    metadata: ask.metadata && typeof ask.metadata === "object" ? ask.metadata : {},
+    metadata: ask.metadata && typeof ask.metadata === "object" ? withApprovalText(ask.metadata) : {},
     sessionID,
     ...(agent ? { agent } : {}),
   };
