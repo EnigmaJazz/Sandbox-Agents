@@ -37,5 +37,8 @@ describe("openChamberAnswersFor", () => {
     expect(openChamberAnswersFor(join(dir, "none.json"), "ses_1")).toBeUndefined();
     expect(openChamberAnswersFor(dir, "ses_1")).toMatch(/cannot be read/);
     for (const text of ["{", "[]", "null"]) expect(answers(text)).toMatch(/cannot be read/);
+    for (const policy of [[], "auto", true, { sessions: [] }, { sessions: "auto" }]) {
+      expect(answers({ permissionAutoAccept: policy, permissionDefaultMode: "ask" })).toMatch(/cannot be read/);
+    }
   });
 });

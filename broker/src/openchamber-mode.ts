@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+const UNREADABLE = "the OpenChamber permission mode of this session cannot be read";
 const CHANGE_MODE = 'the owner must set this session to the "ask" permission mode in OpenChamber, then start the review again';
 
 /** The reason to refuse, or undefined if only the owner can answer. No settings file: OpenChamber is not in use. */
@@ -22,11 +23,13 @@ export function openChamberAnswersFor(settingsPath: string, sessionID: string): 
     settings = JSON.parse(readFileSync(settingsPath, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    return "the OpenChamber permission mode of this session cannot be read";
+    return UNREADABLE;
   }
-  if (!isRecord(settings)) return "the OpenChamber permission mode of this session cannot be read";
-  const policy = settings.permissionAutoAccept;
-  const sessions = isRecord(policy) && isRecord(policy.sessions) ? policy.sessions : {};
+  if (!isRecord(settings)) return UNREADABLE;
+  const policy = settings.permissionAutoAccept ?? {};
+  if (!isRecord(policy)) return UNREADABLE;
+  const sessions = policy.sessions ?? {};
+  if (!isRecord(sessions)) return UNREADABLE;
   const own = Object.hasOwn(sessions, sessionID) ? sessions[sessionID] : undefined;
   if (own === "ask" || own === false) return undefined;
   if (own !== undefined && own !== null) {

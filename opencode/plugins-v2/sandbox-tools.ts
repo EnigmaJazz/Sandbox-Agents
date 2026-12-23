@@ -63,7 +63,7 @@ export default {
       isRootSession: async (sessionID) => {
         try {
           const session = await ctx.session.get({ sessionID });
-          return session !== undefined && session !== null && !session.parentID;
+          return typeof session === "object" && session !== null && (session.parentID === undefined || session.parentID === null);
         } catch {
           return false;
         }

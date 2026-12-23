@@ -328,6 +328,7 @@ const RECORD_SOURCE = [
   "  bindSessionAgent: async () => {},",
   "  assertPermission: async (request) => { permissions.push(request); },",
   "  sessionDirectory: async () => '/work/project',",
+  "  isRootSession: async () => true,",
   "});",
   "const v2Schema = v2.input;",
   "",
