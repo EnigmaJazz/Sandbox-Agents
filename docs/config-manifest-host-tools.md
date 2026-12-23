@@ -528,6 +528,9 @@ a typed `CONSENT_OWNER_DECLINED` refusal. The owner consent request carries
 V2 2.5.1). A second gated test runs the real TUI in "auto accept" mode in a
 pseudo-terminal: the TUI answers an ordinary `sandbox_apply` request, and leaves
 the owner consent request pending on the screen (tested on V2 2.5.1).
+The same test loads the `opencode/tui-plugins/permission-details` plugin and checks that
+the screen shows the consent headline and the base commit; the host prompt itself names
+only the tool.
 Without that mark `--auto` answers `once`, which the plugin cannot distinguish
 from the owner. `--auto`/yolo is NEVER evidence. The gated suite must run again
 after each OpenCode upgrade, because the mark is a host convention; a skip is not

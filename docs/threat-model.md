@@ -199,7 +199,7 @@ is created because nono cannot create it, exactly as `.atl` already is.
 that sits on or beside the S17 set — `nono/profile/opencode-secure.json`,
 `$HOME/.config/opencode-sandbox/broker.env`, and
 `scripts/secure-launcher.conf`. Any agent-produced change under
-`broker/src/**`, `nono/profile/**`, `systemd-user/**`, `opencode/plugins/**`,
+`broker/src/**`, `nono/profile/**`, `systemd-user/**`, `opencode/plugins/**`, `opencode/tui-plugins/**`,
 `opencode/config-fragments/**`, `scripts/**`, `tests/security/**`,
 `tests/acceptance/**`, or this document is rejected at apply time and requires
 explicit manual review.
@@ -385,7 +385,7 @@ from the worker or the review agent. The review agent has no write or decision c
 | Approval forgery: an agent approves or applies its own stage | A stage never applies without the owner's approval. Approve, apply and reconcile come only from the stage-review role, never from a session with a worker in the chain, behind an `ask` prompt bound to the result commit. Reject comes from that role too, with one exception (next row). |
 | Master rework used to discard good work or to avoid an owner decision (Q201 U5) | `stageRework` is for the broker-stored read-only orchestrator only, with no `ask` prompt. It rejects only the newest `READY` attempt of a stage of the same project, and only when a native STATUS at the review clone of that attempt, for a review of this session, gives `correction_required` and none gives `approved`. An owner decision wins, also one that arrives during STATUS; a later decided stage refuses it. It writes no approval and spends no consent; each new review needs consent. Residual: the broker proves the provider state, not that the finding is correct. |
 | Orchestrator's read grant widened to a diff or a decision | The pinned content diff is attached only for the broker-bound stage-review identity; a broker-derived read-only orchestrator gets the two stage reads and no diff; `authorizeHostDispatch` refuses every decision from that identity with `STAGE_REVIEW_ONLY`. `stageRework` is a separate operation, not one of these decisions. |
-| Persuasion by the review agent: a wrong or manipulated summary | The approval prompt shows the stage identity, the pinned result commit, the changed paths and the S17 flag, not the diff text; no broker decision is based on the agent's summary. |
+| Persuasion by the review agent: a wrong or manipulated summary | The approval request carries the stage identity, the pinned result commit, the changed paths and the S17 flag, not the diff text. OpenChamber shows them under "Show details"; the OpenCode V2 TUI shows them only with the `opencode/tui-plugins/permission-details` plugin (its own prompt names only the tool); no broker decision is based on the agent's summary. |
 | Stale or reordered apply: stage n without n-1, or after the host moved | Stages apply in order only, reusing the existing divergence check (S16). A rejection marks dependent stages `STALE`; they are re-run from the current tip, with no merge-tree replay. |
 | S17 content in a stage | Protected paths (S17) stay rejected at apply; S17 stages are excluded from the stage-review path and keep the manual review. |
 | Chain growth as a denial of service | Stage and line limits per lane (broker configuration). |
