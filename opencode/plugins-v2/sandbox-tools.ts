@@ -60,6 +60,14 @@ export default {
           return ctx.location.directory; // setup runs once per directory, so this is the session's directory
         }
       },
+      isRootSession: async (sessionID) => {
+        try {
+          const session = await ctx.session.get({ sessionID });
+          return typeof session === "object" && session !== null && (session.parentID === undefined || session.parentID === null);
+        } catch {
+          return false;
+        }
+      },
       childSessionAgent: async (parentID, childID) => {
         try {
           const child = await ctx.session.get({ sessionID: childID });

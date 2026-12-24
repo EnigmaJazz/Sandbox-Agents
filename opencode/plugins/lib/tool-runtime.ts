@@ -305,6 +305,7 @@ export {
   classifyOwnerAssertion,
   classifyOwnerAssertionError,
   isOwnerConsentAsk,
+  OwnerConsentUnavailableError,
   markOwnerApproval,
   type OwnerApprovalContext,
   type OwnerAssertionOutcome,

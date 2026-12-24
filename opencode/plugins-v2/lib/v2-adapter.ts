@@ -18,7 +18,7 @@
  * Gate 1: NOT installed. Delivery is manual (S17): the USER reviews this diff and installs the exact bytes by hand.
  */
 import { withApprovalText } from "./approval-text.ts";
-import { isOwnerConsentAsk, markOwnerApproval } from "../../plugins/lib/tool-runtime.ts";
+import { isOwnerConsentAsk, markOwnerApproval, OwnerConsentUnavailableError } from "../../plugins/lib/tool-runtime.ts";
 
 /** Structural twin of HostToolSpec (opencode/plugins/lib/tool-runtime.ts), without importing its zod dependency. */
 export interface HostToolSpecLike {
@@ -56,6 +56,8 @@ export interface V2AdapterDeps {
   bindSessionAgent: (sessionID: string, agent: string) => Promise<void>;
   assertPermission: (request: V2PermissionRequest) => Promise<unknown>;
   sessionDirectory: (sessionID: string) => Promise<string | undefined>;
+  /** True only if the host confirms that the session has no parent. A client can give a subagent the mode of its parent. */
+  isRootSession: (sessionID: string) => Promise<boolean>;
   childSessionAgent?: (parentID: string, childID: string) => Promise<string | undefined>;
 }
 
@@ -111,7 +113,12 @@ export function adaptToolSpec(name: string, spec: HostToolSpecLike, deps: V2Adap
         // a void `permission.assert` becomes the internal approval sentinel so
         // the shared classifier never guesses from truthiness; every other tool
         // keeps the host's raw answer.
-        ask: (request) => {
+        ask: async (request) => {
+          if (isOwnerConsentAsk(request) && !(await deps.isRootSession(sessionID))) {
+            throw new OwnerConsentUnavailableError(
+              "the owner consent request needs a main session, and the host did not confirm that this session has no parent",
+            );
+          }
           const assertion = deps.assertPermission(askToPermission(request, sessionID, agent));
           return isOwnerConsentAsk(request) ? assertion.then(markOwnerApproval) : assertion;
         },

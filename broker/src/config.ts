@@ -8,7 +8,7 @@
  * report. They are not authoritative until the manual gates pass (see
  * docs/manual-verification.md). No secrets live here.
  */
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { resolveBrokerStateDir, registerOwnerCredentialAgentRoots } from "./owner-auth.ts";
 import { reviewCloneRoot } from "./review-clone.ts";
@@ -175,6 +175,8 @@ export interface RoleModelsConfig {
 export interface BrokerConfig {
   socketPath: string;
   stateDir: string;
+  /** OpenChamber `settings.json`, read for the owner consent guard (openchamber-mode.ts). Empty: no check. */
+  openChamberSettingsPath: string;
   /**
    * Broker-private review-run store root (review-run-foundation U1b-1).
    * Defaults to <stateDir>/review-runs, a directory the confined OpenCode
@@ -506,6 +508,10 @@ export function defaultConfig(
   const cfg: BrokerConfig = {
     socketPath: join(runtimeDir, "opencode-sandbox-broker.sock"),
     stateDir,
+    // A test never reads the settings of the owner; a test of the guard sets the path.
+    openChamberSettingsPath:
+      process.env.BROKER_OPENCHAMBER_SETTINGS ??
+      (process.env.NODE_ENV === "test" ? "" : join(homedir(), ".config/openchamber/settings.json")),
     reviewRunRoot: resolve(
       process.env.BROKER_REVIEW_RUN_ROOT ?? join(stateDir, "review-runs"),
     ),

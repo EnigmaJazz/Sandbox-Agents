@@ -543,8 +543,20 @@ isolated V2 2.5.1 server and OpenChamber). If the owner sets a session to its
 "auto" permission mode, OpenChamber answers `once` to the owner consent request,
 and a granting START follows with no owner answer. The "safety" mode sends the
 request to a classifier, which can also accept it; without a classifier it holds
-the request. The plugin cannot distinguish these answers from the owner. Keep the
-sessions that can call `host_review_start` in the "ask" mode.
+the request. The plugin cannot distinguish these answers from the owner.
+
+The broker therefore reads the OpenChamber settings (`broker/src/openchamber-mode.ts`)
+before it returns the owner continuation, and again when the answer arrives. If the
+session is in a mode other than "ask", or has no mode and the default is not "ask",
+the broker returns `CONSENT_START_REFUSED` and the reason. The second check spends the
+approval ID. A settings file that cannot be read is also a refusal; no file means that
+OpenChamber is not in use. A subagent session takes the mode of its parent, which the
+file does not show, so the V2 adapter refuses the owner consent request in a session
+that has a parent. Consent that the owner recorded before (Q162) uses no prompt, and
+the guard does not apply to it. The path is `~/.config/openchamber/settings.json`;
+`BROKER_OPENCHAMBER_SETTINGS` replaces it, and an empty value stops the check. Limits:
+the guard does not cover other approval requests, or an OpenChamber with a different
+data directory. Test it again after each OpenChamber upgrade.
 
 Approval text: for a plugin tool, the OpenChamber card shows only the tool name
 and a closed "Show details" line. `opencode/plugins-v2/lib/approval-text.ts` adds
