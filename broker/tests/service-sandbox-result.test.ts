@@ -8,7 +8,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config.ts";
 import { bundlePathFor, GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
 import {
@@ -36,6 +36,10 @@ const IDENTITY_7 =
   "0123456789abcdef0123456789abcdef01234567\u00002026-09-23T10:00:00+00:00\u0000fix: worker seven";
 const IDENTITY_8 =
   "89abcdef0123456789abcdef0123456789abcdef\u00002026-09-23T11:30:00+00:00\u0000fix: worker eight";
+
+// The result read writes preview files. Without this, they go to the live broker state folder.
+const testStateDir = mkdtempSync(join(tmpdir(), "service-sandbox-result-"));
+afterAll(() => rmSync(testStateDir, { recursive: true, force: true }));
 
 function request(payload: Record<string, unknown>): BrokerRequestEnvelope {
   return {
@@ -69,6 +73,7 @@ function makeCtx(
   records: Record<string, SessionRecord>,
 ): OpContext {
   const config = defaultConfig({
+    stateDir: testStateDir,
     readOnlyAgents: [ORCHESTRATOR],
     projects: [{ id: "test", path: projectRoot }],
   });
@@ -503,6 +508,7 @@ function statefulCtx(
 ): { ctx: OpContext; record: () => SessionRecord } {
   let record = initial;
   const config = defaultConfig({
+    stateDir: testStateDir,
     ...(overrides.stateDir ? { stateDir: overrides.stateDir } : {}),
     readOnlyAgents: [ORCHESTRATOR],
     projects: [{ id: "test", path: overrides.projectPath ?? projectRoot }],
