@@ -162,7 +162,7 @@ Approval details in the TUI: the V2 prompt shows only `Call tool <name>` for a p
 `opencode/tui-plugins/permission-details` in this checkout to `plugins` in `~/.config/opencode/cli.json`, then start the TUI
 again. The panel above the prompt shows the request metadata. The plugin runs in the TUI client, outside the sandbox, so
 its folder is a protected path (S17). It never answers a request. If `~/.config/opencode-sandbox/broker.env` sets
-`BROKER_PROTECTED_SECURITY_FILES`, add `opencode/tui-plugins/**` to that list: it replaces the default list.
+`BROKER_PROTECTED_SECURITY_FILES`, add `opencode/plugins-v2/**` and `opencode/tui-plugins/**` to that list: it replaces the default list.
 
 After the first TUI start: confirm `cli.json` has no V1-only plugins, run `herdr integration status`.
 

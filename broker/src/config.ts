@@ -351,6 +351,7 @@ export const DEFAULT_PROTECTED_SECURITY_FILES: string[] = [
   "broker/tsconfig.json",
   "nono/profile/**",
   "opencode/plugins/**",
+  "opencode/plugins-v2/**",
   "opencode/tui-plugins/**",
   "opencode/config-fragments/**",
   "systemd-user/**",
