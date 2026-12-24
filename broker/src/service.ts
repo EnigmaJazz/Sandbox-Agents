@@ -27,7 +27,7 @@ import {
 import { copyFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { runnersForProject, type BrokerConfig, type TestRunnerConfig } from "./config.ts";
+import { runnersForProject, type BrokerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
 import { assertStageRegistered, chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, registeredStageCommit, stageMoved, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
