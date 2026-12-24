@@ -21,6 +21,10 @@ import { boundedStageView, chainAttach, chainCreate, chainStatus, stageList } fr
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_OPERATIONS, HOST_READ_OPERATIONS, HostToolPolicy, ValidationError, hostToolAccess } from "../src/validation.ts";
 
+// Without this, the default configuration uses the live broker state folder.
+const testStateDir = mkdtempSync(join(tmpdir(), "staging-stage-ops-state-"));
+afterAll(() => rmSync(testStateDir, { recursive: true, force: true }));
+
 const roots: string[] = [];
 afterAll(() => {
   for (const r of roots) rmSync(r, { recursive: true, force: true });
@@ -205,9 +209,9 @@ describe("stage-review role policy (deny by default)", () => {
 
   test("config: stageReviewAgents must be non-empty names disjoint from readOnlyAgents", () => {
     expect(defaultConfig().stageReviewAgents).toEqual(["stage-review"]);
-    expect(() => new BrokerServer(defaultConfig({ stageReviewAgents: [ORCH], readOnlyAgents: [ORCH] }))).toThrow(/stageReviewAgents/);
-    expect(() => new BrokerServer(defaultConfig({ stageReviewAgents: [""] }))).toThrow(/stageReviewAgents/);
-    expect(() => new BrokerServer(defaultConfig({ stageReviewAgents: "x" as unknown as string[] }))).toThrow(/stageReviewAgents/);
+    expect(() => new BrokerServer(defaultConfig({ stateDir: testStateDir, stageReviewAgents: [ORCH], readOnlyAgents: [ORCH] }))).toThrow(/stageReviewAgents/);
+    expect(() => new BrokerServer(defaultConfig({ stateDir: testStateDir, stageReviewAgents: [""] }))).toThrow(/stageReviewAgents/);
+    expect(() => new BrokerServer(defaultConfig({ stateDir: testStateDir, stageReviewAgents: "x" as unknown as string[] }))).toThrow(/stageReviewAgents/);
   });
 });
 
@@ -223,7 +227,7 @@ describe("H4: chainStatus and stage-review config hardening", () => {
 
   test("stageReviewAgents refuses plan roles, plan writers, orchestrator identities and duplicates", () => {
     const make = (stageReviewAgents: unknown, extra: Record<string, unknown> = {}) =>
-      () => new BrokerServer(defaultConfig({ stageReviewAgents: stageReviewAgents as string[], ...extra }));
+      () => new BrokerServer(defaultConfig({ stateDir: testStateDir, stageReviewAgents: stageReviewAgents as string[], ...extra }));
     for (const name of ["planner", "pm", "pm-odd", "worker", "gentle-orchestrator", "has space"]) {
       expect(make([name]), name).toThrow(/stageReviewAgents/);
     }
@@ -250,7 +254,7 @@ describe("H4: chainStatus and stage-review config hardening", () => {
   });
 
   test("a hand-built config without gateRouterAgents starts with the gate router denied", () => {
-    const config = defaultConfig() as Record<string, unknown>;
+    const config = defaultConfig({ stateDir: testStateDir }) as Record<string, unknown>;
     delete config.gateRouterAgents;
     const server = new BrokerServer(config as never);
     expect((server as unknown as { ctx: { config: { gateRouterAgents: string[] } } }).ctx.config.gateRouterAgents).toEqual([]);

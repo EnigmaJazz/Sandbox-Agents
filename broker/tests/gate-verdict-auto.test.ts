@@ -30,6 +30,10 @@ import {
   hostToolAccess,
 } from "../src/validation.ts";
 
+// Without this, the default configuration uses the live broker state folder.
+const testStateDir = mkdtempSync(join(tmpdir(), "gate-verdict-auto-state-"));
+afterAll(() => rmSync(testStateDir, { recursive: true, force: true }));
+
 const roots: string[] = [];
 afterAll(() => {
   for (const r of roots) rmSync(r, { recursive: true, force: true });
@@ -348,7 +352,7 @@ describe("only the router identity may call it (deny by default)", () => {
 
 describe("config: gateRouterAgents", () => {
   const make = (gateRouterAgents: unknown, extra: Record<string, unknown> = {}) =>
-    () => new BrokerServer(defaultConfig({ gateRouterAgents: gateRouterAgents as string[], readOnlyAgents: [ORCH], ...extra }));
+    () => new BrokerServer(defaultConfig({ stateDir: testStateDir, gateRouterAgents: gateRouterAgents as string[], readOnlyAgents: [ORCH], ...extra }));
   test("empty by default; refuses overlap with every other authority and non-names", () => {
     expect(defaultConfig().gateRouterAgents).toEqual([]);
     expect(make([ROUTER])).not.toThrow();
