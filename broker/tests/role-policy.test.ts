@@ -404,6 +404,7 @@ describe("R5 — live security mutation denied", () => {
   test("isSecurityMutation detects protected paths", () => {
     expect(isSecurityMutation("broker/src/service.ts")).toBe(true);
     expect(isSecurityMutation("opencode/plugins/sandbox-tools.ts")).toBe(true);
+    expect(isSecurityMutation("opencode/plugins-v2/lib/v2-adapter.ts")).toBe(true);
     expect(isSecurityMutation("opencode/tui-plugins/permission-details/tui.tsx")).toBe(true);
     expect(isSecurityMutation("nono/profile/opencode-secure.json")).toBe(true);
     expect(isSecurityMutation("scripts/test.sh")).toBe(true);
@@ -429,6 +430,7 @@ describe("R5 — live security mutation denied", () => {
     const cfg = defaultConfig();
     expect(cfg.protectedSecurityFiles).toContain("broker/src/**");
     expect(cfg.protectedSecurityFiles).toContain("opencode/plugins/**");
+    expect(cfg.protectedSecurityFiles).toContain("opencode/plugins-v2/**");
     expect(cfg.protectedSecurityFiles).toContain("opencode/tui-plugins/**");
   });
 });

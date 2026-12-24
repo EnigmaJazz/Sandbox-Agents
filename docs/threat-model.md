@@ -199,7 +199,7 @@ is created because nono cannot create it, exactly as `.atl` already is.
 that sits on or beside the S17 set — `nono/profile/opencode-secure.json`,
 `$HOME/.config/opencode-sandbox/broker.env`, and
 `scripts/secure-launcher.conf`. Any agent-produced change under
-`broker/src/**`, `nono/profile/**`, `systemd-user/**`, `opencode/plugins/**`, `opencode/tui-plugins/**`,
+`broker/src/**`, `nono/profile/**`, `systemd-user/**`, `opencode/plugins/**`, `opencode/plugins-v2/**`, `opencode/tui-plugins/**`,
 `opencode/config-fragments/**`, `scripts/**`, `tests/security/**`,
 `tests/acceptance/**`, or this document is rejected at apply time and requires
 explicit manual review.

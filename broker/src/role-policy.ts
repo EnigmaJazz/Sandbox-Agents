@@ -292,6 +292,7 @@ const PROTECTED_SECURITY_PREFIXES: readonly string[] = [
   "broker/src/",
   "nono/profile/",
   "opencode/plugins/",
+  "opencode/plugins-v2/",
   "opencode/tui-plugins/",
   "opencode/config-fragments/",
   "systemd-user/",
