@@ -1060,7 +1060,7 @@ test("B5 an agentless staged START refuses before any reserve or provider call",
   const payload = stagedPayload(s);
   delete payload.agent;
   expect(await refusal(() => buildReviewStartOp(sddCtx)(request("reviewStart", payload)))).toBe(
-    "CONSENT_START_REFUSED: an agentless staged review start has no internal capture path in this unit",
+    "CONSENT_START_REFUSED: a review start requires agent (the runtime that runs the reviewers, for example opencode)",
   );
   expect(calls).toHaveLength(0);
   expect(consentFile(s).records[0]!.events.some((e) => e.event === "RESERVED")).toBe(false);

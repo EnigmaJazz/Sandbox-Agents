@@ -321,6 +321,11 @@ stored consent, an export baseline, or provider output. Re-entry into START
 `baseRef` too; a continuation that omits it is refused rather than filled in from
 `targetEvidence` or a provider default.
 
+**Every START names its agent.** `host_review_start` requires `agent` (`opencode`
+here). The broker refuses a start without it (`CONSENT_START_REFUSED`) before the
+owner prompt and before a stored consent is spent. Without an agent, gentle-ai asks
+for reviewer results as files, and no reviewer relay captures them.
+
 **Q192 — START binds an exact commit id.** `host_review_start` requires `baseRef`
 to be exactly `/^[0-9a-f]{40}$/` (raw value, lowercase only; no trim or case fold)
 on both the approved-root and the staged path, and requires git to resolve that

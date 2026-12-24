@@ -658,13 +658,13 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
   // transport is OpenCode's real server API and the plugin's real ctx.permission.assert (no ctx.ask/makeAsk stub).
   // `--auto` is never evidence for a grant; the BL-1 differential below uses it only as a control.
   test("no owner answer: exactly one sanitized non-granting probe, zero granting START and a typed local refusal", async () => {
-    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }], auto: false });
+    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } }, { text: "done" }], auto: false });
     const trace = startTrace(r.calls);
     // Exactly ONE probe is the ordering evidence: the plugin reached its own
     // deferred assertion. A pre-handler config rejection sends ZERO probes and
     // fails here (S3-forbidden ordering), so this is deliberately not "at least one".
     expect(trace.probes).toHaveLength(1);
-    expect(Object.keys(trace.probes[0]!.payload).sort()).toEqual(["baseRef", "projectDir"]);
+    expect(Object.keys(trace.probes[0]!.payload).sort()).toEqual(["agent", "baseRef", "projectDir"]);
     expect(trace.probes[0]!.payload.consent).toBeUndefined();
     expect(trace.probes[0]!.payload.hostApproval).toBeUndefined();
     expect(trace.granting).toHaveLength(0);
@@ -682,7 +682,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
   // request, so a probe alone does not prove that the consent step ran. Gated
   // with the rest of this suite; a skip is not a pass.
   test("BL-1 void-continue differential: an active --auto run with no owner answer sends no granting START", async () => {
-    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }], auto: true });
+    const r = await runV2({ script: [{ tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } }, { text: "done" }], auto: true });
     const trace = startTrace(r.calls);
     const out = r.toolResults.join("\n");
     expect(trace.granting).toHaveLength(0);
@@ -698,7 +698,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
     const r = await runV2Tui({
       script: [
         { tool_call: { name: "sandbox_apply", arguments: {} } },
-        { tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } },
+        { tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } },
         { text: "done" },
       ],
       worker: "RESULT_READY",
@@ -731,7 +731,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
   // fails closed as pending owner verification.
   test("an owner 'once' answer through the real permission API carries the exact S3 metadata and is the only granting path", async () => {
     const r = await runV2Server({
-      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      script: [{ tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } }, { text: "done" }],
       review: "ask", reply: "once",
     });
     // F4 residual: inspect every observed pending entry, not only ownerConsent
@@ -766,7 +766,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
 
   test("a rejected owner answer sends exactly one non-granting probe, no granting START, and a typed local refusal", async () => {
     const r = await runV2Server({
-      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      script: [{ tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } }, { text: "done" }],
       review: "ask", reply: "reject",
     });
     expect(r.turnProof.status).toBe("completed");
@@ -796,7 +796,7 @@ suite("V2 host fixture (real OpenCode V2, installed plugins, fake broker)", () =
 
   test("a real Q162 pre-approval leaves no permission request pending at any poll (full-turn completeness PENDING)", async () => {
     const r = await runV2Server({
-      script: [{ tool_call: { name: "host_review_start", arguments: { baseRef: "main" } } }, { text: "done" }],
+      script: [{ tool_call: { name: "host_review_start", arguments: { agent: "opencode", baseRef: "main" } } }, { text: "done" }],
       review: "preapproved",
     });
     // F4 residual: this asserts only what a snapshot poller can prove — no

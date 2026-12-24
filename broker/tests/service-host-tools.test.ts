@@ -275,7 +275,7 @@ describe("review trace path guard", () => {
     try {
       const handler = buildReviewStartOp(ctx);
       await expect(
-        handler(request("reviewStart", { projectDir: projectRoot, baseRef: START_BASE, trace: join(projectRoot, "trace.json") })),
+        handler(request("reviewStart", { projectDir: projectRoot, agent: "opencode", baseRef: START_BASE, trace: join(projectRoot, "trace.json") })),
       ).rejects.toThrow(
         "reviewStart trace must resolve unambiguously outside the project root",
       );
@@ -291,6 +291,7 @@ describe("review trace path guard", () => {
       const trace = join(root, "outside-trace.json");
       await buildReviewStartOp(ctx)(request("reviewStart", {
         projectDir: projectRoot,
+        agent: "opencode",
         baseRef: START_BASE,
         chainID: fundStart(ctx, "repo"),
         trace,
@@ -309,7 +310,7 @@ describe("review trace path guard", () => {
     const { root, projectRoot, ctx } = traceContext();
     try {
       await expect(
-        buildReviewStartOp(ctx)(request("reviewStart", { projectDir: projectRoot, baseRef: START_BASE, trace: String.fromCharCode(0) })),
+        buildReviewStartOp(ctx)(request("reviewStart", { projectDir: projectRoot, agent: "opencode", baseRef: START_BASE, trace: String.fromCharCode(0) })),
       ).rejects.toThrow(
         "reviewStart trace must resolve unambiguously outside the project root",
       );
@@ -1687,6 +1688,7 @@ describe("host review lifecycle routing", () => {
           "reviewStart",
           {
             projectDir: process.cwd(),
+            agent: "opencode",
             baseRef: START_BASE,
             chainID: fundStart(ctx, "repo"),
             contract: "Contract-TOKEN.:v2",

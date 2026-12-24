@@ -743,7 +743,7 @@ describe("S5 quarantine", () => {
       return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
     };
     const start = (sid: string) => buildReviewStartOp(ctx)(req("reviewStart", sid, {
-      projectDir: project, target: TARGET, baseRef: BASE_COMMIT, chainID: fund(),
+      projectDir: project, agent: "opencode", target: TARGET, baseRef: BASE_COMMIT, chainID: fund(),
     }));
     const release = (sid: string) => {
       const ownerProof = buildOwnerProof(readOwnerCredential(state), "reviewLineageRelease", {
@@ -878,7 +878,7 @@ describe("S6 ownership and recovery", () => {
       return chainCreate(ctx, { projectID: "repo", lane: "feature", label }).id;
     };
     const start = (sid: string) => buildReviewStartOp(ctx)(req("reviewStart", sid, {
-      projectDir: projectPath, target: TARGET,
+      projectDir: projectPath, agent: "opencode", target: TARGET,
       baseRef: BASE_COMMIT, chainID: fund(),
     }));
     const recover = buildReviewRecoverOp(ctx);

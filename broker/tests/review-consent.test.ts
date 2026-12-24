@@ -590,11 +590,11 @@ function startHarness(
   } as unknown as SddOpContext;
   const dispatch = (payload: Record<string, unknown>) =>
     buildReviewStartOp(sddCtx)(
-      req("reviewStart", "orch", { baseRef: START_BASE, ...payload }),
+      req("reviewStart", "orch", { agent: "opencode", baseRef: START_BASE, ...payload }),
     ) as Promise<SddRuntimeResult>;
   /** Q172: the same handler with NO default base, so omission can be exercised. */
   const dispatchRaw = (payload: Record<string, unknown>) =>
-    buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<SddRuntimeResult>;
+    buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { agent: "opencode", ...payload })) as Promise<SddRuntimeResult>;
   return { base, repo, other, stateDir, store, ctx, calls, dispatch, dispatchRaw };
 }
 
@@ -642,6 +642,21 @@ describe("P1e t3: an active record supplies granted at review start", () => {
   // Q172: START must name its base. The refusal happens at the broker operation,
   // after projectDir validation and BEFORE the trace assert, the consent
   // reservation, any git work, the runtime dispatch, or a lineage write.
+  test("a start without agent is refused before an owner prompt and before the armed record is burned", async () => {
+    const h = startHarness();
+    const unfunded = await refusalOf(h.dispatch({ projectDir: h.repo, agent: undefined }));
+    expect((unfunded as Error).message).toMatch(/CONSENT_START_REFUSED.*requires agent/);
+    recordFor(h.ctx, ["change-a"]);
+    const chain = chainOf(h.ctx, "change-a");
+    const funded = await refusalOf(h.dispatch({ projectDir: h.repo, agent: undefined, chainID: chain.id }));
+    expect((funded as Error).message).toMatch(/CONSENT_START_REFUSED.*requires agent/);
+    expect(h.calls).toHaveLength(0);
+    expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual(["RECORDED"]);
+    // Positive control: the same record funds the start when the agent is present.
+    await h.dispatch({ projectDir: h.repo, chainID: chain.id });
+    expect(h.calls[0]).toMatchObject({ agent: "opencode", consent: "granted" });
+  });
+
   test("Q172: an omitted baseRef is refused before the armed record is burned", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
@@ -2044,11 +2059,11 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(
-        req("reviewStart", "orch", { baseRef: tip, ...payload }),
+        req("reviewStart", "orch", { agent: "opencode", baseRef: tip, ...payload }),
       ) as Promise<SddRuntimeResult>;
     /** Q172: the same handler with NO default base, so omission can be exercised. */
     const dispatchRaw = (payload: Record<string, unknown>) =>
-      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<SddRuntimeResult>;
+      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { agent: "opencode", ...payload })) as Promise<SddRuntimeResult>;
     return { base, repo, other, stateDir, ctx, calls, tip, dispatch, dispatchRaw };
   }
 
@@ -2233,7 +2248,7 @@ describe("Q162 AC3: a direct commit consumes its day-scoped consent", () => {
       },
     } as unknown as SddOpContext;
     const restartedResult = (await buildReviewStartOp(restarted)(
-      req("reviewStart", "orch", { projectDir: h.repo, committedOnly: true, baseRef: h.tip }),
+      req("reviewStart", "orch", { projectDir: h.repo, agent: "opencode", committedOnly: true, baseRef: h.tip }),
     )) as { kind?: string };
     expect(restartedResult.kind).toBe("owner_consent_required");
     expect(restartCalls).toHaveLength(0);
@@ -2648,7 +2663,7 @@ describe("Q167: the consented commit must survive the provider START", () => {
       },
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
-      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { baseRef: BASE_COMMIT, ...payload })) as Promise<SddRuntimeResult>;
+      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { agent: "opencode", baseRef: BASE_COMMIT, ...payload })) as Promise<SddRuntimeResult>;
     return { h: { repo, stateDir, ctx, sddCtx, calls, tip: commitA, dispatch }, commitB, tree, evidence, runtimeCalls, candidateCalls };
   }
 
@@ -3150,7 +3165,7 @@ describe("S1 per-label consent budget", () => {
     } as unknown as SddOpContext;
     const dispatch = (payload: Record<string, unknown>) =>
       buildReviewStartOp(sddCtx)(
-        req("reviewStart", "orch", { baseRef: tip, ...payload }),
+        req("reviewStart", "orch", { agent: "opencode", baseRef: tip, ...payload }),
       ) as Promise<SddRuntimeResult>;
     reviewConsentRecord(ctx, "repo", {
       labels: ["change-a"],
