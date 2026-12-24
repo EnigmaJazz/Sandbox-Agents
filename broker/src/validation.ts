@@ -1829,59 +1829,6 @@ export function assertReviewProjection(value: unknown): asserts value is "worksp
   }
 }
 
-
-/** Allowlisted `review start` focus. */
-export function assertReviewFocus(
-  value: unknown,
-): asserts value is "risk" | "resilience" | "readability" | "reliability" {
-  if (
-    value !== "risk" &&
-    value !== "resilience" &&
-    value !== "readability" &&
-    value !== "reliability"
-  ) {
-    throw new ValidationError("focus must be risk, resilience, readability, or reliability");
-  }
-}
-
-/** Allowlisted `review start` consent. */
-export function assertReviewConsent(value: unknown): asserts value is "relay" | "granted" | "declined" {
-  if (value !== "relay" && value !== "granted" && value !== "declined") {
-    throw new ValidationError("consent must be relay, granted, or declined");
-  }
-}
-
-/** Allowlisted `review start` locale. */
-export function assertReviewLocale(value: unknown): asserts value is "en" | "es" {
-  if (value !== "en" && value !== "es") {
-    throw new ValidationError("locale must be en or es");
-  }
-}
-
-/** Allowlisted `review validate` gate. */
-export function assertReviewGate(
-  value: unknown,
-): asserts value is "post-apply" | "pre-commit" | "pre-push" | "pre-pr" | "release" {
-  if (
-    value !== "post-apply" &&
-    value !== "pre-commit" &&
-    value !== "pre-push" &&
-    value !== "pre-pr" &&
-    value !== "release"
-  ) {
-    throw new ValidationError("gate must be post-apply, pre-commit, pre-push, pre-pr, or release");
-  }
-}
-
-/** Allowlisted `review recover` disposition. */
-export function assertReviewDisposition(
-  value: unknown,
-): asserts value is "scope_changed" | "invalidated" | "escalated" {
-  if (value !== "scope_changed" && value !== "invalidated" && value !== "escalated") {
-    throw new ValidationError("disposition must be scope_changed, invalidated, or escalated");
-  }
-}
-
 /** Maximum bytes for a provider-issued opaque review token. */
 export const REVIEW_TOKEN_MAX_BYTES = 4096;
 /** Maximum bytes for `reviewRecover.focus`. */

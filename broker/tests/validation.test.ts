@@ -36,14 +36,9 @@ import {
   assertMaintainerAuthorization,
   assertOptionalBoolean,
   assertReviewBaseRef,
-  assertReviewConsent,
   assertReviewCorrectionLines,
-  assertReviewDisposition,
-  assertReviewFocus,
-  assertReviewGate,
   assertReviewInputJson,
   assertReviewLens,
-  assertReviewLocale,
   assertReviewOrder,
   assertReviewProjection,
   assertReviewSha256,
@@ -937,16 +932,6 @@ describe("host review lifecycle validators", () => {
   test("enum domains are exact", () => {
     for (const value of ["workspace", "staged"]) expect(() => assertReviewProjection(value)).not.toThrow();
     expect(() => assertReviewProjection("x")).toThrow(ValidationError);
-    for (const value of ["risk", "resilience", "readability", "reliability"]) expect(() => assertReviewFocus(value)).not.toThrow();
-    expect(() => assertReviewFocus("smartness")).toThrow(ValidationError);
-    for (const value of ["relay", "granted", "declined"]) expect(() => assertReviewConsent(value)).not.toThrow();
-    expect(() => assertReviewConsent("maybe")).toThrow(ValidationError);
-    for (const value of ["en", "es"]) expect(() => assertReviewLocale(value)).not.toThrow();
-    expect(() => assertReviewLocale("fr")).toThrow(ValidationError);
-    for (const value of ["post-apply", "pre-commit", "pre-push", "pre-pr", "release"]) expect(() => assertReviewGate(value)).not.toThrow();
-    expect(() => assertReviewGate("whenever")).toThrow(ValidationError);
-    for (const value of ["scope_changed", "invalidated", "escalated"]) expect(() => assertReviewDisposition(value)).not.toThrow();
-    expect(() => assertReviewDisposition("nope")).toThrow(ValidationError);
   });
 
   test("provider tokens, refs, order, and hashes are bounded", () => {
