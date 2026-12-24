@@ -345,7 +345,7 @@ project root and requires it to equal the consented commit A. A different commit
 is a typed refusal (`SddRuntimeError`, code `internal`, message exactly `frozen
 review commit does not match the consented commit`); a failed or unreadable read
 is `cannot establish frozen review commit identity`. Both run before lineage
-ownership, the external-lens marker and `CONSUMED`, so this failure path records
+ownership and `CONSUMED`, so this failure path records
 exactly one terminal event, `CONSUME_FAILED`, for the burned (arm, slot), with no
 refund and no ownership. The general rule is separate: for each (arm, slot)
 there is AT MOST ONE terminal event (`CONSUMED` or `CONSUME_FAILED`), and a
@@ -402,8 +402,7 @@ consent (`--commit`/`--branch`) is unchanged, because it already pins a commit.
 The pending approval is a process-memory-only correlation record (10-minute
 expiry, at most 256, never persisted; a restart invalidates every ID). It is NOT
 a bearer credential: a foreign session/agent cannot spend it, and the exact
-sanitized START arguments — including the broker-side `externalLenses` start kind,
-which is never forwarded to the provider argv — plus the freshly resolved base
+sanitized START arguments plus the freshly resolved base
 commit and HEAD commit must match.
 
 The record also binds the EXACT candidate content, not just HEAD. Before a prompt
@@ -435,9 +434,7 @@ for a failing attempt is never refunded: it receives its terminal
 is refused before a reservation is made. Any changed base/candidate/target/
 evidence/projection/untracked scope/start kind, provider failure, timeout, lost
 result or retry ends that approval's utility; nothing is auto-resent and no
-approved boolean is cached. An agentless external-lens start has no owner-button
-channel: with no Q162 reservation it is a typed `CONSENT_START_REFUSED`, and that
-refusal does not depend on whether an approval was consumed.
+approved boolean is cached.
 
 Trust boundary (S17: these broker files are protected paths the owner reviews and
 installs by hand). The broker does NOT cryptographically verify the owner button.

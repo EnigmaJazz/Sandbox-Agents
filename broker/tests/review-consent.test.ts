@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CAPTURE_LINEAGE_UNKNOWN, CaptureBindingError, isExternalLensLineage, readLineageOwner } from "../src/advisor-lineages.ts";
+import { CAPTURE_LINEAGE_UNKNOWN, CaptureBindingError, readLineageOwner } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   assertOwnerProof,
@@ -684,11 +684,11 @@ describe("P1e t3: an active record supplies granted at review start", () => {
 });
 
 describe("Q158 ownership at review start", () => {
-  test("an external-lens start spends the reserved consent record AND records ownership before the marker", async () => {
+  test("a start spends the reserved consent record AND records ownership", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
     const chain = chainOf(h.ctx, "change-a");
-    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
+    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id });
     expect(started.status).toBe(0);
     // Consent: the reservation is spent with the lineage this start established.
     expect(h.calls).toHaveLength(1);
@@ -699,30 +699,21 @@ describe("Q158 ownership at review start", () => {
     expect(record!.events[2]).toMatchObject({ event: "CONSUMED", lineage: "review-lineage1" });
     // Ownership: recorded for this start under the project the broker resolved.
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
-    // Marker: applied from that recorded projectId, so the external-lens flow accepts the lineage.
-    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
-  });
-
-  test("an external-lens start without a reservation is a hard refusal; a funded one still records ownership", async () => {
-    const refused = startHarness();
-    const error = await refusalOf(refused.dispatch({ projectDir: refused.repo, externalLenses: true }));
-    // Q173: the owner-button channel cannot bind an agentless external-lens start.
-    expect((error as Error).message).toMatch(/CONSENT_START_REFUSED/);
-    expect(refused.calls).toHaveLength(0);
-
-    // Positive control: the same start funded by its chain record is unchanged.
-    const h = startHarness();
-    recordFor(h.ctx, ["change-a"]);
-    const chain = chainOf(h.ctx, "change-a");
-    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
-    expect(started.status).toBe(0);
-    expect(h.calls[0]).toMatchObject({ consent: "granted" });
-    expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
-    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
   });
 });
 
 describe("P1e t3: the label comes from the stored chain, never from the payload", () => {
+  test("the removed external advisor fields are refused as unknown", async () => {
+    const h = startHarness();
+    recordFor(h.ctx, ["change-a"]);
+    const chain = chainOf(h.ctx, "change-a");
+    await expect(h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true })).rejects.toThrow("unexpected field 'externalLenses'");
+    await expect(buildReviewCaptureResultOp(h.ctx as SddOpContext)(
+      req("reviewCaptureResult", "orch", { projectDir: h.repo, inputFromAdvisorResponse: "adv-0123456789abcdef" }),
+    )).rejects.toThrow("unexpected field 'inputFromAdvisorResponse'");
+    expect(h.calls).toHaveLength(0);
+  });
+
   test("a payload `label` is refused by the allowlist; the same request without it is accepted", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
@@ -1028,7 +1019,7 @@ describe("Q160: ownership is recorded before the consent's terminal outcome", ()
     // A regular file where the advisor state root belongs: every owner write fails.
     writeFileSync(join(h.stateDir, "advisor"), "not a directory");
 
-    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true }));
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id }));
     expect(error).toBeInstanceOf(CaptureBindingError);
     expect((error as CaptureBindingError).code).toBe("capture_lineage_unknown");
     // Premise: the start itself ran under the reservation.
@@ -1042,20 +1033,19 @@ describe("Q160: ownership is recorded before the consent's terminal outcome", ()
 
     // Replay: the burned arm never funds the same chain again, and gains no event.
     const replay = await refusalOf(
-      h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay", externalLenses: true }),
+      h.dispatch({ projectDir: h.repo, chainID: chain.id, consent: "relay" }),
     );
     expect((replay as Error).message).toMatch(/CONSENT_START_REFUSED/);
     expect(h.calls).toHaveLength(1);
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events).toHaveLength(3);
 
-    // Nothing half-recorded: with the block lifted, no owner record and no marker exist.
+    // Nothing half-recorded: with the block lifted, no owner record exists.
     rmSync(join(h.stateDir, "advisor"));
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toBeUndefined();
-    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(false);
 
     // Positive control on the same fixture: an owner re-arm consumes and records ownership.
     recordFor(h.ctx, ["change-a"]);
-    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true });
+    const started = await h.dispatch({ projectDir: h.repo, chainID: chain.id });
     expect(started.status).toBe(0);
     expect(h.calls[1]).toMatchObject({ consent: "granted" });
     expect(reviewConsentList(h.ctx, "repo").records[0]!.events.map((event) => event.event)).toEqual([
@@ -1067,23 +1057,21 @@ describe("Q160: ownership is recorded before the consent's terminal outcome", ()
       "CONSUMED",
     ]);
     expect(readLineageOwner(h.ctx, "repo", "review-lineage1")).toMatchObject({ projectId: "repo", sessionID: "orch" });
-    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(true);
   });
 
-  test("an UNREADABLE owner record: CONSUME_FAILED once, the record is left as found, and no marker is written", async () => {
+  test("an UNREADABLE owner record: CONSUME_FAILED once, the record is left as found", async () => {
     const h = startHarness();
     recordFor(h.ctx, ["change-a"]);
     const chain = chainOf(h.ctx, "change-a");
     const ownerPath = corruptOwnerRecord(h.stateDir);
 
-    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id, externalLenses: true }));
+    const error = await refusalOf(h.dispatch({ projectDir: h.repo, chainID: chain.id }));
     expect(error).toBeInstanceOf(CaptureBindingError);
     expect((error as CaptureBindingError).code).toBe("capture_lineage_unknown");
     const [record] = reviewConsentList(h.ctx, "repo").records;
     expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
     expect(consentActive(record!, new Date())).toBe(false);
     expect(readFileSync(ownerPath, "utf8")).toBe("{corrupt");
-    expect(isExternalLensLineage(h.ctx, "repo", "review-lineage1")).toBe(false);
   });
 });
 
@@ -2692,7 +2680,6 @@ describe("Q167: the consented commit must survive the provider START", () => {
     expect(f.h.calls).toHaveLength(1);
     expect(f.runtimeCalls.filter((call) => call.argv[2] === "start")).toHaveLength(1);
     expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
-    expect(isExternalLensLineage(f.h.ctx, "repo", "review-lineage1")).toBe(false);
 
     const [record] = reviewConsentList(f.h.ctx, "repo").records;
     expect(record!.events.map((event) => event.event)).toEqual(["RECORDED", "RESERVED", "CONSUME_FAILED"]);
@@ -2769,16 +2756,14 @@ describe("Q167: the consented commit must survive the provider START", () => {
     expect(record!.consumedAt).toBeDefined();
   });
 
-  test("Q167 Test 6: a refused external-lens start leaves no owner or marker and captures stay refused", async () => {
+  test("Q167 Test 6: a refused start leaves no owner and captures stay refused", async () => {
     const f = frozenFixture(({ commitB }) => commitB);
     recordCandidate(f);
 
-    const error = await refusalOf(directStart(f.h, { externalLenses: true }));
+    const error = await refusalOf(directStart(f.h));
     expect((error as Error).message).toBe("frozen review commit does not match the consented commit");
     expect(f.h.calls[0]).toMatchObject({ consent: "granted", pinnedHead: f.h.tip });
-    expect(f.h.calls[0]).not.toHaveProperty("agent"); // external-lens starts are agentless
     expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
-    expect(isExternalLensLineage(f.h.ctx, "repo", "review-lineage1")).toBe(false);
 
     const lineageDir = join(f.h.stateDir, "advisor", "repo", "external-lineages");
     const listing = () => (existsSync(lineageDir) ? readdirSync(lineageDir) : []);
@@ -2812,19 +2797,6 @@ describe("Q167: the consented commit must survive the provider START", () => {
       expect((refused as CaptureBindingError).code).toBe(CAPTURE_LINEAGE_UNKNOWN);
     }
 
-    // The relay refuses before any capture: the refused start wrote no
-    // external-lens marker, so no relayable advisory response for this lineage
-    // can exist. Nothing is created and then revoked.
-    const relay = await refusalOf(
-      buildReviewCaptureResultOp(f.h.sddCtx)(
-        req("reviewCaptureResult", "orch", {
-          projectDir: f.h.repo,
-          inputFromAdvisorResponse: "adv-0123456789abcdef",
-        }),
-      ),
-    );
-    expect(relay).toBeInstanceOf(ValidationError);
-    expect((relay as Error).message).toMatch(/advisory request not found/);
     expect(listing()).toEqual([]);
     expect(readLineageOwner(f.h.ctx, "repo", "review-lineage1")).toBeUndefined();
   });

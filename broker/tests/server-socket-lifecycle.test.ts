@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { advisorSocketPath } from "../src/advisor-socket.ts";
 import { defaultConfig } from "../src/config.ts";
 import { BrokerServer, raceProbeTimeout } from "../src/server.ts";
 
@@ -12,7 +11,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function setup(advisorProjects: string[] = []) {
+function setup() {
   const root = mkdtempSync(join(tmpdir(), "server-socket-lifecycle-"));
   roots.push(root);
   const projectPath = join(root, "repo");
@@ -22,7 +21,6 @@ function setup(advisorProjects: string[] = []) {
     stateDir: join(root, "state"),
     socketPath,
     projects: [{ id: "repo", path: projectPath }],
-    advisorProjects,
   }));
   return { root, socketPath, server };
 }
@@ -101,16 +99,13 @@ describe("BrokerServer socket lifecycle", () => {
     }
   });
 
-  test("shutdown removes main and advisor socket files", async () => {
-    const { socketPath, server } = setup(["repo"]);
-    const advisorPath = advisorSocketPath(socketPath, "repo");
+  test("shutdown removes the socket file", async () => {
+    const { socketPath, server } = setup();
     await server.start();
     expect(existsSync(socketPath)).toBe(true);
-    expect(existsSync(advisorPath)).toBe(true);
 
     server.shutdown();
     expect(existsSync(socketPath)).toBe(false);
-    expect(existsSync(advisorPath)).toBe(false);
   });
 
   test("refuses an existing non-socket path without deleting it", async () => {

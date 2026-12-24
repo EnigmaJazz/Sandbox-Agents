@@ -110,7 +110,6 @@ function startBroker(socketPath: string, state: { worker: string; review?: strin
             targetEvidence: "probe-target-evidence",
             committedOnly: true,
             workspaceOverlay: false,
-            externalLenses: false,
             sessionID: envelope.sessionID,
             agent: envelope.agent ?? "build",
           },

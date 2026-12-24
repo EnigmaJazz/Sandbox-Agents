@@ -142,15 +142,7 @@ export type Operation =
   | "stageReject"
   | "stageRework"
   | "stageApply"
-  | "stageReconcile"
-  // External advisors (advisor-records.ts): evidence records, never authority.
-  | "resultDiff"
-  | "advisorAsk"
-  | "advisorGet"
-  | "advisorList"
-  | "advisorRead"
-  | "advisorRespond"
-  | "evidenceKeep";
+  | "stageReconcile";
 
 /**
  * Exhaustive guard-policy partition. Labels follow the current dispatch case
@@ -255,13 +247,6 @@ export const SANDBOX_GUARD_CLASS = {
   stageRework: "exempt-from-sandbox-guard",
   stageApply: "exempt-from-sandbox-guard",
   stageReconcile: "exempt-from-sandbox-guard",
-  resultDiff: "exempt-from-sandbox-guard",
-  advisorAsk: "exempt-from-sandbox-guard",
-  advisorGet: "exempt-from-sandbox-guard",
-  advisorList: "exempt-from-sandbox-guard",
-  advisorRead: "exempt-from-sandbox-guard",
-  advisorRespond: "exempt-from-sandbox-guard",
-  evidenceKeep: "exempt-from-sandbox-guard",
 } as const satisfies Record<Operation, SandboxGuardClass>;
 
 export const SANDBOX_OPERATIONS: readonly Operation[] = Object.entries(SANDBOX_GUARD_CLASS)
@@ -362,13 +347,6 @@ export const OPERATIONS: readonly Operation[] = [
   "stageRework",
   "stageApply",
   "stageReconcile",
-  "resultDiff",
-  "advisorAsk",
-  "advisorGet",
-  "advisorList",
-  "advisorRead",
-  "advisorRespond",
-  "evidenceKeep",
 ];
 
 /** Worker policy fields the LLM must NEVER be able to supply (§7, §11). */
@@ -436,10 +414,6 @@ export interface SandboxResultPatchMetrics {
 // ---------------------------------------------------------------------------
 // Per-operation payloads (validated by validation.ts against exact key sets)
 // ---------------------------------------------------------------------------
-
-export interface ResultDiffPayload {
-  ref: string;
-}
 
 export interface EnsureWorkerPayload {
   /** Project directory (from ToolContext.directory); mapped to a projectID via the trusted allowlist. */
@@ -835,12 +809,6 @@ export interface ApprovalContext {
   projection?: ReviewProjection;
   committedOnly: boolean;
   workspaceOverlay: boolean;
-  /**
-   * Q173 F01: the broker-side start kind. `externalLenses` is never a provider
-   * START argument (the frozen argv carries no such flag), but it decides WHICH
-   * review the owner is authorizing, so it is bound here and in `startArgs`.
-   */
-  externalLenses: boolean;
   untrackedScope?: "exclude" | "select";
   expectedUntrackedInventory?: string;
   intendedUntracked?: string[];
@@ -851,8 +819,7 @@ export interface ApprovalContext {
   agent?: string;
   /**
    * The complete sanitized START binding (public wire allowlist) plus the
-   * broker-side selectors that decide the authorized review (`chainID`,
-   * `externalLenses`). Those selectors are never forwarded to the provider argv.
+   * broker-side selector `chainID`, which is never forwarded to the provider argv.
    */
   startArgs: Record<string, unknown>;
 }

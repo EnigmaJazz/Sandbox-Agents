@@ -91,9 +91,9 @@ Nothing is installed at Gate 1 — rolling back Gate 1 is `git clean` of this
 repository only. Later gates each have their own rollback path (manual
 checklists in manual-verification.md) plus the scripts above.
 
-## 8. External review stopped: lineage owner session
+## 8. Review stopped: lineage owner session
 
-The broker binds each external-lens review lineage to one OpenCode session.
+The broker binds each review lineage to one OpenCode session.
 The binding is in
 `~/.local/state/opencode-sandbox/advisor/worktrees/external-lineages/<lineage>.owner`
 (schema `advisor-lineage-owner/v1`, fields `sessionID`, `agent`, `projectId`).

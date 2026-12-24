@@ -1,7 +1,6 @@
 /**
  * Q158 capture binding: a review capture belongs to the exact broker session
- * that started the external-lens lineage. The gate is marker-scoped, so
- * internal lineages keep their existing behaviour.
+ * that started the lineage.
  *
  * Codes are asserted BY NAME; refusal messages must never echo a session id.
  */
@@ -16,8 +15,6 @@ import {
   CAPTURE_REVISION_MISMATCH,
   CAPTURE_REVISION_MISSING,
   CaptureBindingError,
-  isExternalLensLineage,
-  markExternalLensLineage,
   readLineageOwner,
   recordLineageOwner,
 } from "../src/advisor-lineages.ts";
@@ -150,8 +147,7 @@ function setup() {
   } as unknown as SddOpContext;
   /**
    * Q173: a review start dispatches only when Q162 consent funds it or the owner
-   * button approved it. An agentless external-lens start has NO owner-button
-   * channel (F01), so the harness funds every start with one STORED chain label
+   * button approved it. The harness funds every start with one STORED chain label
    * that the broker resolves server-side and burns exactly once.
    */
   const fund = (projectID = "repo"): string => {
@@ -161,11 +157,10 @@ function setup() {
   };
   const mark = (owner = OWNER) => {
     recordLineageOwner(ctx, "repo", LINEAGE, owner, ORCH);
-    markExternalLensLineage(ctx, "repo", LINEAGE);
   };
   const req = (operation: BrokerRequestEnvelope["operation"], sessionID: string, payload: Record<string, unknown>) =>
     ({ version: 1, id: "r", operation, sessionID, payload }) as BrokerRequestEnvelope;
-  /** An ordinary (internal) start: no external-lens marker, ownership recorded. */
+  /** An ordinary start: ownership recorded. */
   const startInternal = async () => {
     await buildReviewStartOp(ctx)(
       req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", baseRef: BASE_COMMIT, chainID: fund() }),
@@ -222,16 +217,8 @@ describe("the gate binds the owning session on every lineage", () => {
     for (const [operation, builder] of Object.entries(BUILDERS)) {
       const { ctx, projectPath, calls, mark, req } = setup();
       mark();
-      if (operation === "reviewCaptureResult") {
-        // A free-form capture on an external lineage is still refused one layer
-        // later; reaching that refusal proves the ownership gate passed.
-        await expect(
-          builder(ctx)(req(operation, OWNER, { projectDir: projectPath, ...PAYLOADS[operation] })),
-        ).rejects.toThrow(/external-lens/);
-      } else {
-        await builder(ctx)(req(operation, OWNER, { projectDir: projectPath, ...PAYLOADS[operation] }));
-        expect(calls.filter((call) => call.method === operation)).toHaveLength(1);
-      }
+      await builder(ctx)(req(operation, OWNER, { projectDir: projectPath, ...PAYLOADS[operation] }));
+      expect(calls.filter((call) => call.method === operation)).toHaveLength(1);
     }
   });
 
@@ -281,7 +268,10 @@ describe("the gate binds the owning session on every lineage", () => {
 
   test("a legacy empty marker and a corrupt owner record are unknown, never migrated", async () => {
     const legacy = setup();
-    markExternalLensLineage(legacy.ctx, "repo", LINEAGE);
+    // The removed external advisor system left empty marker files without the owner suffix.
+    legacy.mark();
+    rmSync(ownerPath(legacy.stateDir));
+    writeFileSync(ownerPath(legacy.stateDir).slice(0, -".owner".length), "");
     const noRecord = await refusal(
       buildReviewCaptureRefuterOp(legacy.ctx)(
         legacy.req("reviewCaptureRefuter", OWNER, { projectDir: legacy.projectPath, ...PAYLOADS.reviewCaptureRefuter }),
@@ -379,8 +369,6 @@ describe("the internal-lineage bypass is gone: every lineage is gated", () => {
     const owned = setup();
     await owned.startInternal();
     expect(readLineageOwner(owned.ctx, "repo", LINEAGE)).toMatchObject({ sessionID: OWNER });
-    // The marker still means external-lens; ownership is recorded without it.
-    expect(isExternalLensLineage(owned.ctx, "repo", LINEAGE)).toBe(false);
     await buildReviewCaptureUnachievableOp(owned.ctx)(
       owned.req("reviewCaptureUnachievable", OWNER, {
         projectDir: owned.projectPath,
@@ -498,19 +486,18 @@ describe("the owner record is written at lineage creation", () => {
   test("a successful start records the envelope session exclusively, mode 0600", async () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
+      req("reviewStart", OWNER, { projectDir: projectPath, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
     );
     const path = ownerPath(stateDir);
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(readLineageOwner(ctx, "repo", LINEAGE)).toMatchObject({ sessionID: OWNER, agent: ORCH, projectId: "repo" });
-    expect(isExternalLensLineage(ctx, "repo", LINEAGE)).toBe(true);
   });
 
   test("a repeated start by the owner is idempotent; another session cannot take over", async () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     const start = (sessionID: string) =>
       buildReviewStartOp(ctx)(
-        req("reviewStart", sessionID, { projectDir: projectPath, externalLenses: true, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
+        req("reviewStart", sessionID, { projectDir: projectPath, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
       );
     await start(OWNER);
     const before = readFileSync(ownerPath(stateDir), "utf8");

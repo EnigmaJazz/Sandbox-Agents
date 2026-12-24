@@ -1,25 +1,19 @@
 /**
- * External-lens lineage registry (odd/tasks/external-advisors.md A3b/A4;
- * odd/tasks/q158-capture-binding.md).
+ * Review lineage ownership records (odd/tasks/q158-capture-binding.md).
  *
- * A review lineage started WITHOUT a runtime agent asks gentle-ai for reviewer
- * results as files, which is how external advisors take part. The broker
- * records such lineages here (A4's reviewStart with externalLenses), and only
- * a recorded lineage may carry review-lens advisory requests or, later,
- * stored-response relays. Markers are private files under
- * <stateDir>/advisor/<projectId>/external-lineages/, created exclusively.
+ * Each record names the exact broker session (envelope `sessionID`, resolved
+ * through the broker session store) that started the lineage, plus the
+ * session-store agent string as an AUDIT field only. Ownership is never
+ * inferred from the caller payload, and a record is written for EVERY
+ * supported start/materialize route.
  *
- * Q158 adds a sibling ownership record beside the marker: the exact broker
- * session (envelope `sessionID`, resolved through the broker session store)
- * that started the lineage, plus the session-store agent string as an AUDIT
- * field only. Ownership is never inferred from the caller payload. The record
- * is created first, and it is written for EVERY supported start/materialize
- * route, so an unmarked (internal) lineage is gated exactly like an
- * external-lens one; a marker without a record is refused fail-closed.
+ * The file name, the schema name and the folder
+ * <stateDir>/advisor/<projectId>/external-lineages/ come from the external
+ * advisor system (removed 2026-12-24). They stay because live records use them.
  */
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, realpathSync, readFileSync, unlinkSync, writeFileSync,
+  chmodSync, linkSync, lstatSync, mkdirSync, realpathSync, readFileSync, unlinkSync, writeFileSync,
   type Stats,
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -203,9 +197,7 @@ export function inspectLineageOwner(
 
 /**
  * Record the owning session for a lineage the broker established. It covers
- * EVERY supported start/materialize route that yields a lineage id, not only
- * external-lens starts: the marker is an advisor-flow selector, never an
- * ownership bypass. The write is the single create-only primitive
+ * EVERY supported start/materialize route that yields a lineage id. The write is the single create-only primitive
  * (O_CREAT|O_EXCL) on the FINAL path — never a temp file plus rename, which
  * would clobber an existing record. Same-session re-start is idempotent; a
  * different session is refused as a takeover.
@@ -260,20 +252,6 @@ export function readLineageOwner(
   lineage: string,
 ): LineageOwnerRecord | undefined {
   return readOwnerRecord(join(lineagesDir(ctx, projectId), assertLineage(lineage) + OWNER_SUFFIX));
-}
-
-/** Record a lineage as external-lens. Idempotent. */
-export function markExternalLensLineage(ctx: Pick<OpContext, "config">, projectId: string, lineage: string): void {
-  const path = join(lineagesDir(ctx, projectId), assertLineage(lineage));
-  try {
-    writeFileSync(path, "", { mode: 0o600, flag: "wx" });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
-}
-
-export function isExternalLensLineage(ctx: Pick<OpContext, "config">, projectId: string, lineage: string): boolean {
-  return existsSync(join(lineagesDir(ctx, projectId), assertLineage(lineage)));
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ All tests run from `broker/` with Bun (>= 1.3). The broker has no dependencies, 
 
 ```sh
 cd broker && bun test                                  # full offline suite
-cd broker && bun test tests/advisor-relay.test.ts      # one file
+cd broker && bun test tests/policy.test.ts             # one file
 cd broker && bun test tests/policy.test.ts -t "name"   # one test by name pattern
 scripts/test-v2-reviewer                               # v2-reviewer-server.test.ts while the live reviewer holds port 4198
 cd broker && bun build src/main.ts --target=bun --outfile <path outside the repo>   # compile check
@@ -51,12 +51,9 @@ The only worker-to-host write channel is the git boundary: a synthetic baseline 
 `refs/opencode-sandbox/baseline/<sessionID>`, a result under `.../result/<sessionID>`, then a
 divergence check, protected-path check and `git apply` on approval.
 
-**External advisors (`broker/src/advisor-*.ts`)** use a second, per-project socket. Each connection
-is bound to a broker-assigned session and a narrow operation allowlist (`advisor-socket.ts`).
-Requests, claims and responses are write-once files published by exclusive hard link
-(`advisor-records.ts`). A review started with `externalLenses` accepts reviewer results only by
-relaying a stored advisor response (`advisor-relay.ts`), never free-form input. Plan and contract:
-`docs/advisor/`.
+**Review ownership (`broker/src/advisor-lineages.ts`)** records which session started each review
+lineage; only that session may capture results for it. The `advisor` names in this file, its schema
+and its state folder come from the removed external advisor system. Live records use them, so keep them.
 
 **OpenCode plugins**: the working OpenCode V2 stack uses sources in
 `opencode/plugins-v2/` plus shared logic in `opencode/plugins/lib/`. The user-managed

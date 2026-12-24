@@ -97,7 +97,7 @@ export const reviewCaptureToolSpecs = {
     execute: async (args, ctx) => {
       const projectDir = currentProjectDirectory(ctx.directory);
       // Q173-B: ONE public snapshot. Caller `consent`, the internal
-      // `hostApproval`, the broker selector `externalLenses` and every
+      // `hostApproval` and every
       // direct-execute extra are dropped before the first broker call.
       //
       // Ordering caveat (owner deployment): the config fragments still mark
