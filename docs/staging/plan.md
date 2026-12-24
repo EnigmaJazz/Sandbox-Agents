@@ -2,6 +2,11 @@
 
 Status: **accepted and implemented at the D24 scope.** Task record: `odd/tasks/staging-chains.md`.
 
+## Update 2026-12-24: external advisors removed
+
+Orca now runs the external reviewers and advisers, and the broker code for `docs/advisor/` is removed.
+Ignore the external advisor channel, hooks and records in the text below.
+
 ## Update 2026-11-05: D24 scope and P0 spike result
 
 Owner decision D24 (multi-tier orchestration spec, OPEN-18) narrows the build to: "P0-P2, a
