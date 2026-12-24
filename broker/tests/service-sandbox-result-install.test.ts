@@ -5,7 +5,7 @@
  * between the previewed and installed result commit, deletion handling, and
  * that no install ever stages the index.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -31,6 +31,10 @@ import { assertResultDiffPaths, buildResultRestoreArgv } from "../src/sandbox-re
 import { StateError } from "../src/state.ts";
 import { ValidationError } from "../src/validation.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
+
+// Without this, the default configuration uses the live broker state folder.
+const testStateDir = mkdtempSync(join(tmpdir(), "sandbox-result-install-state-"));
+afterAll(() => rmSync(testStateDir, { recursive: true, force: true }));
 
 const ORCHESTRATOR = "gentle-orchestrator";
 const projectRoot = process.cwd();
@@ -81,6 +85,7 @@ function makeCtx(
   records: Record<string, SessionRecord>,
 ): OpContext {
   const config = defaultConfig({
+    stateDir: testStateDir,
     readOnlyAgents: [ORCHESTRATOR],
     projects: [{ id: "test", path: projectRoot }],
   });
@@ -667,6 +672,7 @@ function makeLiveCtx(
   records: Record<string, SessionRecord>,
 ): OpContext {
   const config = defaultConfig({
+    stateDir: testStateDir,
     readOnlyAgents: [ORCHESTRATOR],
     projects: [{ id: "test", path: repo }],
   });
