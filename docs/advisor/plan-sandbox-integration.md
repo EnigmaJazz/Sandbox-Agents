@@ -1,6 +1,6 @@
 # Plan A: build the external advisor system (agent-sandbox-integration)
 
-Status: **in progress**. Done: the security core: A0, A1 (`cb29902`), A3 (`8cf78d9`, `0b402f3`) and A4 (relay). Next: A2, A5–A9. Task record: `odd/tasks/external-advisors.md`. Executor: the OpenCode sandbox agents of this repository, following
+Status: **superseded by the Orca setup (owner, 2026-12-24); kept as a record**. Earlier status: **in progress**. Done: the security core: A0, A1 (`cb29902`), A3 (`8cf78d9`, `0b402f3`) and A4 (relay). Next: A2, A5–A9. Task record: `odd/tasks/external-advisors.md`. Executor: the OpenCode sandbox agents of this repository, following
 WORKFLOW.md (ODD tracker first, work-unit commits under the 400-line cap, review per slice).
 
 Most paths here are **S17** (`broker/src/**`, `opencode/plugins/**`, `nono/profile/**`,

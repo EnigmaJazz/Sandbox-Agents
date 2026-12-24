@@ -294,6 +294,12 @@ Socket: `$XDG_RUNTIME_DIR/opencode-sandbox-broker.sock` (0600, user-only,
 spec §6). State: `~/.local/state/opencode-sandbox/` (sessions, bundles,
 patches, tmp — all 0700/0600).
 
+`apply-preview/<session>.diff` holds the complete diff that an approval request
+shows, and `<session>.ansi.diff` holds the same diff with colour. The files are
+not redacted, because the owner must approve the exact bytes. The approval
+metadata gives their paths. If the short preview is cut and the plain file does
+not exist, the plugin refuses to ask for approval.
+
 ## Logging (§26)
 
 JSONL. Every operation logs: `ts, sessionID, agent, projectID, workerID,

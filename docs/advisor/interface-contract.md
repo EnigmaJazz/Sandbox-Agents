@@ -1,6 +1,6 @@
 # External advisor interface contract
 
-Status: **proposed**. Nothing is installed. This contract is the boundary between the two
+Status: **superseded by the Orca setup (owner, 2026-12-24); kept as a record**. Earlier status: **proposed**. Nothing is installed. This contract is the boundary between the two
 implementation plans:
 
 - [`plan-sandbox-integration.md`](plan-sandbox-integration.md) builds the system (broker,
