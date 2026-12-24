@@ -325,9 +325,7 @@ export const stagedStageArg = z.number().int().min(1).max(99);
 /**
  * Q173-B: the explicit public START allowlist. `consent` is absent because caller
  * consent is never authority; `hostApproval` is absent because it is assembled
- * by this handler only after the owner assertion; `externalLenses` is absent
- * because the model schema never declares it, so a direct-execute call must not
- * smuggle a broker selector through a public tool. `chainID` and `stage` select a
+ * by this handler only after the owner assertion. `chainID` and `stage` select a
  * staged start and go only together (Q201): a plain-root chain start stays dead.
  */
 export const REVIEW_START_PUBLIC_KEYS = [
@@ -410,7 +408,7 @@ export function parseOwnerConsentContinuation(result: unknown): OwnerConsentRequ
   if (!isRecord(candidate) || (candidate.kind !== "commit" && candidate.kind !== "branch")) {
     throw new Error("owner_consent_required context does not carry a candidate identity");
   }
-  for (const key of ["committedOnly", "workspaceOverlay", "externalLenses"]) {
+  for (const key of ["committedOnly", "workspaceOverlay"]) {
     if (typeof context[key] !== "boolean") throw new Error(`owner_consent_required context is missing ${key}`);
   }
   return {

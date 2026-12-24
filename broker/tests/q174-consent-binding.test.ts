@@ -11,8 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { guardExternalLensCapture } from "../src/advisor-relay.ts";
-import { CaptureBindingError, markExternalLensLineage, readLineageOwner, recordLineageOwner, type LineageCloneRecord } from "../src/advisor-lineages.ts";
+import { CaptureBindingError, readLineageOwner, recordLineageOwner, type LineageCloneRecord } from "../src/advisor-lineages.ts";
 import { defaultConfig } from "../src/config.ts";
 import { PolicyError } from "../src/policy.ts";
 import {
@@ -480,18 +479,6 @@ test("reviewStatus with a verified binding runs in the clone and refuses contrad
   expect(calls).toHaveLength(0);
 });
 
-test("guardExternalLensCapture uses a verified project id when the path does not resolve", () => {
-  const f = fixture();
-  markExternalLensLineage(f.ctx, "repo", "review-ext");
-  const message = "an external-lens lineage accepts reviewer results only through inputFromAdvisorResponse (no free-form input, no agent)";
-  const missing = join(f.base, "missing-root");
-  expect(existsSync(missing)).toBe(false);
-  expect(() => guardExternalLensCapture(f.ctx, missing, { lineage: "review-ext", input: "free" }, "repo")).toThrow(PolicyError);
-  expect(() => guardExternalLensCapture(f.ctx, missing, { lineage: "review-ext", input: "free" }, "repo")).toThrow(message);
-  expect(() => guardExternalLensCapture(f.ctx, f.repo, { lineage: "review-ext", input: "free" }, "repo")).toThrow(message);
-  expect(() => guardExternalLensCapture(f.ctx, f.repo, { lineage: "review-ext", input: "free" })).toThrow(message);
-});
-
 test("S0.8 a namespace path that is not a derived clone refuses without a store effect", async () => {
   const s = await staged();
   const calls: Record<string, unknown>[] = [];
@@ -722,21 +709,6 @@ test("S0.4c bound STATUS and capture dispatch into the verified clone", async ()
   expect((capture?.options as { verifiedReviewClone?: { projectRoot?: string } })?.verifiedReviewClone?.projectRoot).toBe(s.clonePath);
 });
 
-test("S0.7 an external-lens capture with a verified binding is refused by the guard", async () => {
-  const { s, sddCtx, calls, lineage } = await startStaged();
-  markExternalLensLineage(s.ctx, "repo", lineage);
-  const req = request("reviewCaptureResult", { projectDir: s.clonePath, lineage, input: "free", expectedRevision: "rev-1" });
-  let caught: unknown;
-  try {
-    await buildReviewCaptureResultOp(sddCtx)(req);
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught).toBeInstanceOf(PolicyError);
-  expect((caught as Error).message).toBe("an external-lens lineage accepts reviewer results only through inputFromAdvisorResponse (no free-form input, no agent)");
-  expect(calls.filter((c) => c.op === "reviewCaptureResult")).toHaveLength(0);
-});
-
 test("a REJECTED event written after base negotiation refuses at the synchronous reserve", async () => {
   const s = await staged();
   reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174" });
@@ -798,30 +770,6 @@ test("a staged start with no usable consent throws instead of returning an owner
   expect((caught as Error).message).toBe("CONSENT_START_REFUSED: the staged review's chain consent cannot fund this start");
   expect((caught as { kind?: unknown }).kind).toBeUndefined();
   expect(calls).toHaveLength(0);
-  expect(existsSync(join(s.stateDir, "advisor"))).toBe(false);
-});
-
-test("a staged START with externalLenses refuses before any resolution or reserve", async () => {
-  const s = await staged();
-  reviewConsentRecord(s.ctx, "repo", { labels: [treeLabel(s)], note: "q174 s0b" });
-  const calls: StartCall[] = [];
-  const sddCtx = {
-    ...s.ctx,
-    sddRuntime: {
-      reviewStart: async (payload: Record<string, unknown>, opts?: unknown) => {
-        calls.push({ op: "reviewStart", payload, options: opts });
-        return { status: 0, json: { lineage_id: "review-ext" } };
-      },
-    },
-  } as unknown as SddOpContext;
-  // External-lens is agentless by definition; drop the staged helper's agent so
-  // the staged external-lens refusal, not the global agent conflict, is tested.
-  const req = request("reviewStart", { ...stagedPayload(s), agent: undefined, externalLenses: true });
-  expect(await refusal(() => buildReviewStartOp(sddCtx)(req))).toBe(
-    "CONSENT_START_REFUSED: a staged review start has no external-lens routing (the stored consent funds only the runtime review)",
-  );
-  expect(calls).toHaveLength(0);
-  expect(consentFile(s).records[0]!.events.some((e) => e.event === "RESERVED")).toBe(false);
   expect(existsSync(join(s.stateDir, "advisor"))).toBe(false);
 });
 

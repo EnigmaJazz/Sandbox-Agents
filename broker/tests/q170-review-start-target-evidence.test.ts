@@ -456,7 +456,6 @@ interface OwnerContinuationContext {
   readonly projection?: string;
   readonly committedOnly: boolean;
   readonly workspaceOverlay: boolean;
-  readonly externalLenses: boolean;
   readonly sessionID: string;
   readonly agent?: string;
   readonly startArgs: Record<string, unknown>;
@@ -508,7 +507,6 @@ async function recordReviewStart(): Promise<RecordedRun> {
       ...(typeof projection === "string" ? { projection } : {}),
       committedOnly: request.payload.committedOnly === true,
       workspaceOverlay: request.payload.workspaceOverlay === true,
-      externalLenses: false,
       sessionID: request.sessionID,
       ...(typeof agent === "string" ? { agent } : {}),
       // Faithful to startArgsSnapshot(projectDir, payload): the exact sanitized

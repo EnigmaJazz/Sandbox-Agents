@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ADVISOR_ALLOWED_OPERATIONS } from "../src/advisor-socket.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { SpawnFn, SpawnResult } from "../src/msb.ts";
 import { buildServiceLogsOp } from "../src/service.ts";
@@ -185,9 +184,8 @@ describe("serviceLogs access", () => {
   };
   const request = (payload: unknown) => ({ id: "1", operation: "hostServiceLogs", sessionID: "ses_1", payload }) as never;
 
-  test("is a read operation and is not on the advisor socket", () => {
+  test("is a read operation", () => {
     expect(HOST_READ_OPERATIONS).toContain("hostServiceLogs");
-    expect(ADVISOR_ALLOWED_OPERATIONS.has("hostServiceLogs")).toBe(false);
   });
 
   test("the operation refuses unknown keys and a disabled program", async () => {

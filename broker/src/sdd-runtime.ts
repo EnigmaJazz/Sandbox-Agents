@@ -1210,8 +1210,8 @@ export class SddRuntimeExecutor {
     );
     // Q167 (mitigation): on the advance-granted pinned path, a provider START
     // that succeeded must still see the consented commit at HEAD once it has
-    // frozen its candidate. This runs BEFORE the service records ownership,
-    // applies the external-lens marker or appends CONSUMED, so a refusal yields
+    // frozen its candidate. This runs BEFORE the service records ownership
+    // or appends CONSUMED, so a refusal yields
     // exactly one CONSUME_FAILED for the burned arm, with no refund.
     //
     // It is NOT provenance: an A->B->A sequence across the provider freeze passes

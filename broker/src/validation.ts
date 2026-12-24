@@ -1106,8 +1106,6 @@ export const HOST_READ_OPERATIONS: readonly string[] = [
   "hostServiceLogs",
   "reviewPersistPreflight",
   "sandboxResult",
-  "advisorGet",
-  "advisorList",
   "toolAdmission",
   "orcaReport",
   // Staging chains: the two stage reads are restricted at dispatch (stage-review role, plus the read-only orchestrator's O4 grant); decisions stay reviewer-only.
@@ -1169,7 +1167,6 @@ export const HOST_MUTATION_OPERATIONS: readonly string[] = [
   "reviewPipelineRun",
   "reviewPersist",
   "sandboxResultInstall",
-  "advisorAsk",
   "chainCreate",
   "chainAttach",
 ];
@@ -1379,8 +1376,6 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
     // broker validates its exact shape and one-call correlation itself.
     "hostApproval",
     "locale", "policy", "trace",
-    // External advisors (A4): start without a runtime agent and register the lineage.
-    "externalLenses",
     // P1e t3: the chain whose STORED label may supply advance consent. Resolved
     // broker-side and never forwarded to the runtime; a payload label is refused.
     "chainID",
@@ -1390,8 +1385,6 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   reviewCaptureResult: [
     "projectDir", "agent", "input", "inputJson", "lens", "order", "target", "lineage",
     "expectedRevision", "repositoryContext", "subjectHash", "materialize", "preflight",
-    // External advisors (A4): relay a stored advisory response; exclusive with everything above but projectDir.
-    "inputFromAdvisorResponse",
   ],
   reviewCaptureUnachievable: [
     "projectDir", "target", "lineage", "expectedRevision", "repositoryContext",
@@ -1435,7 +1428,6 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   gitPush: ["projectDir", "remote", "setUpstream", "allowProtectedBranch"],
   ghIssueCreate: ["projectDir", "repo", "title", "body"],
   sandboxResult: ["projectDir", "sandboxSessionID", "compareSandboxSessionID"],
-  resultDiff: ["ref"],
   toolAdmission: ["projectDir", "tool"],
   sandboxResultInstall: ["projectDir", "sandboxSessionID", "expectedResultCommit"],
   hostSystemSummary: [],
@@ -1474,16 +1466,6 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   stageReject: ["chainID", "n", "result", "note"],
   stageApply: ["chainID", "n", "result", "confirm"],
   stageReconcile: ["chainID", "n", "result"],
-  // External advisors (advisor-records.ts). No field may carry an acknowledgement token.
-  advisorAsk: [
-    "projectDir", "kind", "binding", "snapshot", "host", "selection", "group", "parentId",
-    "question", "evidenceRefs", "review",
-  ],
-  advisorGet: ["projectDir", "id"],
-  advisorList: ["projectDir", "task", "step", "status"],
-  advisorRead: ["id"],
-  advisorRespond: ["id", "status", "verdict", "findings", "reviewerResult"],
-  evidenceKeep: ["requestId", "paths"],
   // P1e t2: owner-only advance consent (sandboxctl only; never an agent tool). No lineage or chain field
   // is accepted from a request: the broker derives consumption itself.
   // `ownerProof` is the broker-verified request proof (owner-auth.ts); it is never echoed back.
@@ -1753,7 +1735,7 @@ export function gitDirFor(repoDir: string): string {
   return verified;
 }
 
-/** The registered root's id for any project id, virtual or not (advisor sockets and records are keyed per root). */
+/** The registered root's id for any project id, virtual or not (owner records are keyed per root). */
 export function baseProjectID(id: string): string {
   return id.split(WORKTREE_ID_SEP, 1)[0]!;
 }

@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { buildGitClearCommitIntentOp, buildGitCommitOp, withLifecycleClaim, type OpContext } from "../src/service.ts";
 import { sweepIdle } from "../src/reaper.ts";
-import { ADVISOR_ALLOWED_OPERATIONS } from "../src/advisor-socket.ts";
 import { StateError } from "../src/state.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_OPERATIONS, HostToolPolicy, ValidationError } from "../src/validation.ts";
 import { OPERATIONS, type BrokerRequestEnvelope, type SessionRecord } from "../src/types.ts";
@@ -196,7 +195,6 @@ describe("gitClearCommitIntent", () => {
     expect(OPERATIONS).toContain("gitClearCommitIntent");
     expect(ALLOWED_PAYLOAD_KEYS.gitClearCommitIntent).toEqual(["projectDir", "sandboxSessionID"]);
     expect(HOST_MUTATION_OPERATIONS).toContain("gitClearCommitIntent");
-    expect(ADVISOR_ALLOWED_OPERATIONS.has("gitClearCommitIntent")).toBe(false);
     expect(new HostToolPolicy([ORCHESTRATOR]).decide("gitClearCommitIntent", "worker-agent").allowed).toBe(false);
     expect(new HostToolPolicy([ORCHESTRATOR]).decide("gitClearCommitIntent", ORCHESTRATOR).allowed).toBe(true);
     const ctx = makeCtx(async () => ({ status: 0, stdout: "", stderr: "", timedOut: false }), {

@@ -422,7 +422,6 @@ describe("Q173-B owner consent prompt and assertion", () => {
     projection: "staged" as const,
     committedOnly: false,
     workspaceOverlay: false,
-    externalLenses: false,
     untrackedScope: "select" as const,
     expectedUntrackedInventory: `sha256:${"e".repeat(64)}`,
     intendedUntracked: ["src/a.ts", "src/b.ts"],
@@ -483,7 +482,6 @@ describe("Q173-B owner consent prompt and assertion", () => {
     expect(() => buildReviewOwnerConsentAsk(noTarget as never)).toThrow(HostToolAskError);
     expect(() => buildReviewOwnerConsentAsk({ ...context, agent: undefined } as never)).toThrow(HostToolAskError);
     expect(() => buildReviewOwnerConsentAsk({ ...context, baseCommit: "abc" } as never)).toThrow(HostToolAskError);
-    expect(() => buildReviewOwnerConsentAsk({ ...context, externalLenses: true })).toThrow(HostToolAskError);
     expect(() => buildReviewOwnerConsentAsk({ ...context, workspaceOverlay: true, committedOnly: true })).toThrow(HostToolAskError);
     expect(() => buildReviewOwnerConsentAsk({ ...context, untrackedScope: "select", intendedUntracked: [] })).toThrow(HostToolAskError);
     expect(() => buildReviewOwnerConsentAsk({ ...context, untrackedScope: "select", expectedUntrackedInventory: undefined })).toThrow(HostToolAskError);

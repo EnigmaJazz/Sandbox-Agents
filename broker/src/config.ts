@@ -247,11 +247,6 @@ export interface BrokerConfig {
   /** Optional apply-time protection for planner-owned ODD roots; defaults off. */
   planRootProtection: boolean;
   /**
-   * Registered project ids that get an external-advisor socket
-   * (advisor-socket.ts). Empty means no advisor listener at all.
-   */
-  advisorProjects: string[];
-  /**
    * Idle reaper (Feature 1): sweep interval in ms. Every interval, workers
    * whose records are untouched for reapIdleMs are released.
    */
@@ -559,7 +554,6 @@ export function defaultConfig(
     planMiniWriterAgents: (process.env.BROKER_PLAN_MINI_WRITER_AGENTS ?? "pm-odd,pm-systematic").split(",").map((agent) => agent.trim()).filter(Boolean),
     stageReviewAgents: agentNamesEnv("BROKER_STAGE_REVIEW_AGENTS", "stage-review"),
     gateRouterAgents: agentNamesEnv("BROKER_GATE_ROUTER_AGENTS", ""),
-    advisorProjects: [],
     reapIntervalMs: positiveIntEnv("BROKER_REAP_INTERVAL_MS", 60_000),
     reapIdleMs: positiveIntEnv("BROKER_REAP_IDLE_MS", 3_600_000),
     artifactGraceMs: positiveIntEnv("BROKER_ARTIFACT_GRACE_MS", 3_600_000),

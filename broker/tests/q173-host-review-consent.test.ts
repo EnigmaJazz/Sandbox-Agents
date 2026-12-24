@@ -694,69 +694,6 @@ test("R8: read-only STATUS and a bound acknowledgement never create owner consen
 // R9 — cycle-1 hardening: start-kind binding, terminal audit, consume-regardless
 // ---------------------------------------------------------------------------
 
-test("F01: an approval for one start kind cannot fund the other (externalLenses is bound)", async () => {
-  const h = harness();
-  const pending = await h.dispatch(startPayload(h, { lenses: "risk", lensesReason: "one review" }));
-  expect(pending.kind).toBe("owner_consent_required");
-  const context = pending.approvalContext as {
-    externalLenses: boolean;
-    startArgs: Record<string, unknown>;
-  };
-  expect(context.externalLenses).toBe(false);
-  expect(context.startArgs.externalLenses).toBeUndefined();
-
-  // Adding the broker-side start kind AFTER the owner answered is a scope change.
-  const widened = await refusalOf(
-    h.dispatch(
-      startPayload(h, {
-        lenses: "risk",
-        lensesReason: "one review",
-        externalLenses: true,
-        hostApproval: { approvalID: pending.approvalID },
-      }),
-    ),
-  );
-  expect(widened).toBeInstanceOf(ValidationError);
-  expect((widened as Error).message).toMatch(/CONSENT_APPROVAL_STALE/);
-  expect(h.calls).toHaveLength(0);
-
-  // The burn stands: the same ID cannot be replayed without the flag either.
-  const replay = await refusalOf(
-    h.dispatch(
-      startPayload(h, {
-        lenses: "risk",
-        lensesReason: "one review",
-        hostApproval: { approvalID: pending.approvalID },
-      }),
-    ),
-  );
-  expect((replay as Error).message).toMatch(/CONSENT_APPROVAL_INVALID|CONSENT_APPROVAL_STALE/);
-  expect(h.calls).toHaveLength(0);
-
-  // An agentless external-lens start is never prompted and never funded: the
-  // refusal does not depend on whether an approval was consumed.
-  const noChannel = await refusalOf(h.dispatch(startPayload(h, { externalLenses: true, consent: "relay" })));
-  expect(noChannel).toBeInstanceOf(ValidationError);
-  expect((noChannel as Error).message).toMatch(/CONSENT_START_REFUSED/);
-  expect(h.calls).toHaveLength(0);
-
-  // Success control on the same harness: a no-lens approval still starts once,
-  // with broker-selected consent, and the broker-side flag never reaches argv.
-  const fresh = await h.dispatch(startPayload(h, { lenses: "risk", lensesReason: "one review" }));
-  expect(fresh.kind).toBe("owner_consent_required");
-  const started = await h.dispatch(
-    startPayload(h, {
-      lenses: "risk",
-      lensesReason: "one review",
-      hostApproval: { approvalID: fresh.approvalID },
-    }),
-  );
-  expect(started.status).toBe(0);
-  expect(h.calls).toHaveLength(1);
-  expect(h.calls[0]).toMatchObject({ consent: "granted", lenses: "risk", lensesReason: "one review" });
-  expect(h.calls[0]).not.toHaveProperty("externalLenses");
-});
-
 test("F2: an unrecognized ID is refused before a funded reservation is made", async () => {
   const h = harness();
   recordCommit(h, h.tip);
@@ -1459,7 +1396,6 @@ function q173bContext(sessionID: string): Record<string, unknown> {
     projection: "staged",
     committedOnly: true,
     workspaceOverlay: false,
-    externalLenses: false,
     untrackedScope: "exclude",
     expectedUntrackedInventory: `sha256:${"c".repeat(64)}`,
     lenses: "risk,reliability",

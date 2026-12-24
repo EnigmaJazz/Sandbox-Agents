@@ -868,7 +868,6 @@ export interface OwnerApprovalContext {
   projection?: "workspace" | "staged";
   committedOnly: boolean;
   workspaceOverlay: boolean;
-  externalLenses: boolean;
   untrackedScope?: "exclude" | "select";
   expectedUntrackedInventory?: string;
   intendedUntracked?: string[];
@@ -1031,9 +1030,6 @@ export function buildReviewOwnerConsentAsk(context: OwnerApprovalContext): HostT
   const targetEvidence = boundedText(context.targetEvidence, "targetEvidence");
   const sessionID = boundedText(context.sessionID, "sessionID", 64);
   const agent = boundedText(context.agent, "agent", 128);
-  if (context.externalLenses === true) {
-    throw new HostToolAskError("an agentless external-lens start has no owner prompt");
-  }
   if (context.workspaceOverlay && context.committedOnly) {
     throw new HostToolAskError("review scope must not be both committed-only and a workspace overlay");
   }

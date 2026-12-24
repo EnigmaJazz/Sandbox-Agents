@@ -578,8 +578,8 @@ function unescape(value: string): string {
  * Allowlisted shapes:
  * - `<cwd>/.git` is a DIRECTORY: an ordinary checkout; returned as-is.
  * - `GIT_DIR` in the spawn environment: trusted because it is broker-pinned.
- *   Every host-git spawn site in `service.ts`, `staging-chain.ts` and
- *   `advisor-records.ts` derives it from `gitDirFor` (which verifies a `.git`
+ *   Every host-git spawn site in `service.ts` and `staging-chain.ts`
+ *   derives it from `gitDirFor` (which verifies a `.git`
  *   FILE identically), never from agent input. Audited 2026-11-16 for q150.
  * - `<cwd>/.git` is a FILE: followed ONLY when `verifiedLinkedGitDir` proves
  *   git's own back-link — the target is an existing `<X>/.git/worktrees/<name>`

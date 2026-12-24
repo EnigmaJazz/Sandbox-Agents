@@ -46,22 +46,7 @@ import {
   buildSddTaskResultOp,
 } from "./sdd-service.ts";
 import { Logger, durationMs, startTimer } from "./logging.ts";
-import {
-  buildAdvisorAskOp,
-  buildAdvisorGetOp,
-  buildAdvisorEvidenceKeepOp,
-  buildAdvisorListOp,
-  buildAdvisorReadOp,
-  buildAdvisorRespondOp,
-} from "./advisor-records.ts";
-import {
-  advisorSocketPath,
-  bindAdvisorRequest,
-  newAdvisorSessionID,
-  refuseAdvisorSessionOnMain,
-  type AdvisorBinding,
-} from "./advisor-socket.ts";
-import { HOST_MUTATION_IDENTITY_OPERATIONS, ValidationError, assertPayloadKeys, findProject } from "./validation.ts";
+import { HOST_MUTATION_IDENTITY_OPERATIONS, ValidationError, assertPayloadKeys } from "./validation.ts";
 import { isRole, normalizeRoleKey } from "./role-policy.ts";
 import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
@@ -121,7 +106,6 @@ import {
   buildReviewPersistPreflightOp,
   buildPrepareResultOp,
   buildReadFileOp,
-  buildResultDiffOp,
   buildRegisterProjectOp,
   buildSandboxResultInstallOp,
   buildSandboxResultOp,
@@ -296,7 +280,6 @@ const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
 /**
  * Operations that must never create or persist a session record.
  *
- * - resultDiff is a strict read.
  * - workerStatus is a strict read that the routing guard sends before each host read.
  * - reviewPersistPreflight/toolAdmission are probes.
  * - P1e t2 (F2): the three owner-only consent operations authorize ONLY by the
@@ -306,7 +289,6 @@ const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
  *   touch path entirely.
  */
 const NO_SESSION_TOUCH_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>([
-  "resultDiff",
   "workerStatus",
   "reviewPersistPreflight",
   "toolAdmission",
@@ -419,10 +401,6 @@ export class BrokerServer {
   private readonly deadSockets = new WeakSet<SocketLike>();
   /** Sessions each socket has dispatched requests for (disconnect cleanup). */
   private readonly sessionsBySocket = new WeakMap<SocketLike, Set<string>>();
-  /** Advisor connections and the one session each is bound to (advisor-socket.ts). */
-  private readonly advisorBindings = new WeakMap<SocketLike, AdvisorBinding>();
-  private readonly advisorListeners: Array<{ stop(closeActive?: boolean): void }> = [];
-  private readonly advisorSocketPaths: string[] = [];
   private listener: { stop(): void } | null = null;
   private reaper: ReaperHandle | null = null;
 
@@ -562,49 +540,7 @@ export class BrokerServer {
     });
     this.listener = listener;
     chmodSync(socketPath, 0o600);
-    await this.startAdvisorListeners();
     this.logger.log({ operation: "broker.start", result: "ok" });
-  }
-
-  /**
-   * One 0600 listener per configured advisor project. Each connection is bound
-   * at open to a fresh broker-assigned session; see advisor-socket.ts.
-   */
-  private async startAdvisorListeners(): Promise<void> {
-    for (const projectId of this.config.advisorProjects) {
-      const project = findProject(this.config.projects, projectId);
-      if (!project) {
-        throw new ValidationError(`advisor project '${projectId}' is not a registered project`);
-      }
-      const path = advisorSocketPath(this.config.socketPath, projectId);
-      await recoverStaleSocket(path);
-      const listener = await Bun.listen({
-        unix: path,
-        socket: {
-          open: (socket) => {
-            const sessionID = newAdvisorSessionID(projectId);
-            this.advisorBindings.set(socket as unknown as SocketLike, {
-              projectId,
-              projectPath: project.path,
-              sessionID,
-            });
-            this.logger.log({ operation: "advisor.connect", sessionID, result: "ok" });
-          },
-          data: (socket, data: Buffer) => this.onData(socket as unknown as SocketLike, data),
-          drain: (socket) => {
-            this.drainSocketWrites(socket as unknown as SocketLike);
-          },
-          close: (socket) => this.onSocketClose(socket as unknown as SocketLike),
-          error: (socket, err) => {
-            this.logger.log({ operation: "advisor.connection", result: "error", error: String(err?.message ?? err) });
-            this.onSocketClose(socket as unknown as SocketLike);
-          },
-        },
-      });
-      this.advisorListeners.push(listener);
-      this.advisorSocketPaths.push(path);
-      chmodSync(path, 0o600);
-    }
   }
 
   /**
@@ -633,25 +569,11 @@ export class BrokerServer {
       /* already closed */
     }
     this.listener = null;
-    for (const listener of this.advisorListeners.splice(0)) {
-      try {
-        listener.stop();
-      } catch {
-        /* already closed */
-      }
-    }
     if (ownsMainSocket) {
       try {
         unlinkSync(this.config.socketPath);
       } catch {
         /* best-effort cleanup */
-      }
-    }
-    for (const path of this.advisorSocketPaths.splice(0)) {
-      try {
-        unlinkSync(path);
-      } catch {
-        /* one advisor socket must not prevent the rest of shutdown */
       }
     }
   }
@@ -761,17 +683,6 @@ export class BrokerServer {
         return;
       }
       envelope = parsed.envelope;
-      // The connection, not the request, decides an advisor's session and agent.
-      try {
-        const advisor = this.advisorBindings.get(socket);
-        envelope = advisor ? bindAdvisorRequest(envelope, advisor) : refuseAdvisorSessionOnMain(envelope);
-      } catch (err) {
-        writeFinal(this.errorResponse(envelope.id, err));
-        try {
-          this.logger.log({ sessionID: envelope.sessionID, operation: envelope.operation, result: "error", error: String((err as Error).message) });
-        } catch { /* Logging failure must not change the response. */ }
-        return;
-      }
       // Track the session on this socket so a close can cancel parked entries.
       const sessions = this.sessionsBySocket.get(socket) ?? new Set<string>();
       sessions.add(envelope.sessionID);
@@ -1077,8 +988,6 @@ export class BrokerServer {
         return buildGitReadOp(this.ctx)(req);
       case "ghIssueCreate":
         return buildGhIssueCreateOp(this.ctx)(req);
-      case "resultDiff":
-        return buildResultDiffOp(this.ctx)(req);
       case "sandboxResult":
         return buildSandboxResultOp(this.ctx)(req);
       case "sandboxResultInstall":
@@ -1169,18 +1078,6 @@ export class BrokerServer {
         return buildStageApplyOp(this.ctx)(req);
       case "stageReconcile":
         return buildStageReconcileOp(this.ctx)(req);
-      case "advisorAsk":
-        return buildAdvisorAskOp(this.ctx)(req);
-      case "advisorGet":
-        return buildAdvisorGetOp(this.ctx)(req);
-      case "advisorList":
-        return buildAdvisorListOp(this.ctx)(req);
-      case "advisorRead":
-        return buildAdvisorReadOp(this.ctx)(req);
-      case "advisorRespond":
-        return buildAdvisorRespondOp(this.ctx)(req);
-      case "evidenceKeep":
-        return buildAdvisorEvidenceKeepOp(this.ctx)(req);
       default: {
         const exhaustive: never = op;
         throw new ValidationError(`unsupported operation '${exhaustive}'`);
