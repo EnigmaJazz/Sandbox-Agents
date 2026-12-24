@@ -1,6 +1,6 @@
 # Plan B: mandate and wire in advice (workflow_optimisation)
 
-Status: **proposed**. Executor: the OpenCode sandbox agents of
+Status: **superseded by the Orca setup (owner, 2026-12-24); kept as a record**. Earlier status: **proposed**. Executor: the OpenCode sandbox agents of
 `~/ai-workspace/workflow_optimisation`, following its WORKFLOW.md. This file is written in
 agent-sandbox-integration; the user carries it into workflow_optimisation (for example as
 `docs/EXTERNAL-ADVISORS-PLAN.md`) together with `interface-contract.md`, and an ODD tracker is
