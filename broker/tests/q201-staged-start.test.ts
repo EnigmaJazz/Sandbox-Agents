@@ -260,7 +260,7 @@ describe("T5 (S11, S12, S14)", () => {
     for (const stage of [0, 100, 1.5, "1", null]) await refusedUnspent(f, { stage }, "stage must be an integer from 1 to 99");
     await refusedUnspent(f, { committedOnly: false }, "requires committedOnly");
     await refusedUnspent(f, { workspaceOverlay: true }, "requires committedOnly");
-    await refusedUnspent(f, { agent: undefined }, "agentless staged review start");
+    await refusedUnspent(f, { agent: undefined }, "a review start requires agent");
     await refusedUnspent(f, { baseRef: f.result }, "does not resolve to the staged baseline");
     await f.start();
     expect(f.calls).toHaveLength(1);

@@ -486,7 +486,7 @@ describe("the owner record is written at lineage creation", () => {
   test("a successful start records the envelope session exclusively, mode 0600", async () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     await buildReviewStartOp(ctx)(
-      req("reviewStart", OWNER, { projectDir: projectPath, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
+      req("reviewStart", OWNER, { projectDir: projectPath, agent: "opencode", target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
     );
     const path = ownerPath(stateDir);
     expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -497,7 +497,7 @@ describe("the owner record is written at lineage creation", () => {
     const { ctx, projectPath, stateDir, req, fund } = setup();
     const start = (sessionID: string) =>
       buildReviewStartOp(ctx)(
-        req("reviewStart", sessionID, { projectDir: projectPath, target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
+        req("reviewStart", sessionID, { projectDir: projectPath, agent: "opencode", target: TARGET, baseRef: BASE_COMMIT, chainID: fund() }),
       );
     await start(OWNER);
     const before = readFileSync(ownerPath(stateDir), "utf8");
@@ -516,6 +516,7 @@ describe("a linked worktree keys capture binding by the base project id", () => 
     await buildReviewStartOp(ctx)(
       req("reviewStart", OWNER, {
         projectDir,
+        agent: "opencode",
         target: TARGET,
         baseRef: BASE_COMMIT,
         chainID: fund(resolveProjectID(projectDir, ctx.config.projects)),

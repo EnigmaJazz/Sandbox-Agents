@@ -203,7 +203,7 @@ function harness(overrides: RuntimeStub = {}): Harness {
     },
   } as unknown as SddOpContext;
   const dispatchAs = (sessionID: string, payload: Record<string, unknown>) =>
-    buildReviewStartOp(sddCtx)(req("reviewStart", sessionID, { baseRef: tip, ...payload })) as Promise<
+    buildReviewStartOp(sddCtx)(req("reviewStart", sessionID, { agent: "opencode", baseRef: tip, ...payload })) as Promise<
       Record<string, unknown>
     >;
   return {
@@ -220,7 +220,7 @@ function harness(overrides: RuntimeStub = {}): Harness {
     dispatch: (payload) => dispatchAs("orch", payload),
     dispatchAs,
     dispatchRaw: (payload) =>
-      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", payload)) as Promise<Record<string, unknown>>,
+      buildReviewStartOp(sddCtx)(req("reviewStart", "orch", { agent: "opencode", ...payload })) as Promise<Record<string, unknown>>,
     setReviewStartCandidate: (fn) => {
       (sddCtx.sddRuntime as unknown as Record<string, unknown>).reviewStartCandidate = fn;
     },
@@ -1423,7 +1423,7 @@ const inject = process.env.INJECT || "none";
 const askMode = process.env.ASK || "approve";
 const recordFile = process.env.RECORD_FILE;
 const spec = reviewCaptureToolSpecs.host_review_start;
-const baseArgs = { baseRef, target: "target-1", targetEvidence: "evidence-1", projection: "staged", committedOnly: true, lenses: "risk,reliability", lensesReason: "one review" };
+const baseArgs = { agent: "opencode", baseRef, target: "target-1", targetEvidence: "evidence-1", projection: "staged", committedOnly: true, lenses: "risk,reliability", lensesReason: "one review" };
 function wire(sessionID) {
   if (!fs.existsSync(recordFile)) return [];
   return fs.readFileSync(recordFile, "utf8").trim().split("\\n").filter(Boolean).map((line) => JSON.parse(line)).filter((r) => r.sessionID === sessionID);
@@ -1784,7 +1784,7 @@ test("R1/R2: a real owner approval sends exactly one grant with the broker ID; t
     expect(grant!.responded).toBe("start");
     expect(grant!.payload.consent).toBe("granted");
     expect(grant!.payload.hostApproval).toEqual({ approvalID: first!.approvalID });
-    for (const key of ["baseRef", "target", "targetEvidence", "projection", "committedOnly", "lenses", "lensesReason"]) {
+    for (const key of ["agent", "baseRef", "target", "targetEvidence", "projection", "committedOnly", "lenses", "lensesReason"]) {
       expect(grant!.payload[key]).toEqual(first!.payload[key]);
     }
     const prompt = q173bPrompt(facts, side);

@@ -936,6 +936,7 @@ async function directGitStdout(ctx: SddOpContext, projectRoot: string, args: rea
 }
 
 const DIRECT_COMMIT_RE = /^[0-9a-f]{40}$/;
+const START_AGENT_DETAIL = "a review start requires agent (the runtime that runs the reviewers, for example opencode)";
 /** Q192: raw, lowercase-only full commit id required of every START base. */
 const START_REF_DETAIL = "the review base ref must be a full 40-hex commit id";
 
@@ -1614,17 +1615,16 @@ export function buildReviewStartOp(ctx: SddOpContext) {
       projectRoot: projectDir,
       ...reviewOptional(payload, REVIEW_START_FORWARD_KEYS),
     });
+    // An agentless START makes gentle-ai ask for reviewer results as files, which no reviewer relay captures.
+    // The preflight STATUS and the owner prompt would show an agent that the provider never received.
+    if (payload.agent === undefined) {
+      throw consentRefusal("CONSENT_START_REFUSED", START_AGENT_DETAIL);
+    }
     // Q174 staged START: the clone namespace is prefix-committed. Everything that
     // can fail settles before the synchronous reserve; the reserve has no await.
     // Q201 S14: `stage` selects the same route from the plain project directory.
     const staged = payload.stage !== undefined;
     if (staged || classifyProjectDir(ctx.config.stateDir, projectDir) === "inside") {
-      if (payload.agent === undefined) {
-        throw consentRefusal(
-          "CONSENT_START_REFUSED",
-          "an agentless staged review start has no internal capture path in this unit",
-        );
-      }
       // The staged dispatch always pins the provider to the staged result, and a
       // pinned start requires committed-only content. Refuse the argument shape
       // BEFORE the reserve so an input mistake never consumes the owner's consent.

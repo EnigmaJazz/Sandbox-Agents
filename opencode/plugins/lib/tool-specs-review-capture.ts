@@ -56,12 +56,13 @@ export const reviewCaptureToolSpecs = {
       "never derived from HEAD, a parent, target evidence, stored consent, or provider " +
       "output). Give a full lowercase 40-hex commit id: the broker refuses a branch name, a short " +
       "id and HEAD~1. consent is accepted and ignored, because only the owner decides; " +
-      "to decline, do not call this tool. Typical committed-range call: pass baseRef, contract, target, " +
+      "to decline, do not call this tool. agent is REQUIRED: it names the runtime that runs the " +
+      "reviewers, \"opencode\" here. Typical committed-range call: pass agent, baseRef, contract, target, " +
       "targetEvidence, projection and " +
       "expectedUntrackedInventory exactly as " +
       "the preflight host_review_status next_transition returned them, untrackedScope " +
       "\"exclude\", and lenses (comma list of risk|resilience|readability|reliability) " +
-      "with a one-sentence lensesReason. Example: { baseRef: \"<40-hex commit id>\", " +
+      "with a one-sentence lensesReason. Example: { agent: \"opencode\", baseRef: \"<40-hex commit id>\", " +
       "committedOnly: true, contract: ... , target: ..., targetEvidence: ..., " +
       "projection: <provider projection>, " +
       "expectedUntrackedInventory: ..., untrackedScope: \"exclude\", lenses: " +
@@ -72,7 +73,7 @@ export const reviewCaptureToolSpecs = {
       "targetEvidence and every other argument, and run no host_review_status preflight " +
       "first: the broker negotiates the candidate and derives every other value. Returns JSON.",
     args: {
-      agent: reviewAgentArg.optional(),
+      agent: reviewAgentArg,
       contract: reviewTokenArg.optional(),
       target: reviewTokenArg.optional(),
       targetEvidence: reviewTokenArg.optional(),
