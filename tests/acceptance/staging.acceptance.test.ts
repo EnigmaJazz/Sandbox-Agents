@@ -12,7 +12,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../../broker/src/config.ts";
 import { spawnArgv } from "../../broker/src/msb.ts";
@@ -24,6 +24,8 @@ const DRY = process.env.STAGING_ACCEPTANCE === "dry";
 const STACK = GATE === "staging" || GATE === "all";
 const enabled = DRY || STACK;
 const GiB = 1024 ** 3;
+// The installed broker gets this disk from broker.env. Without it a worker starts from the plain image, which has no git.
+const WORKER_DISK = process.env.BROKER_WORKER_ROOT_DISK || join(homedir(), ".local/share/opencode-sandbox/worker-image/worker.ext4");
 const ORCH = "gentle-orchestrator";
 const REVIEWER = "stage-review";
 
@@ -42,6 +44,9 @@ interface Env {
 }
 
 function env(): Env {
+  if (STACK && !DRY && !existsSync(WORKER_DISK)) {
+    throw new Error(`prepared worker disk missing: ${WORKER_DISK} (run scripts/build-worker-image first)`);
+  }
   const root = mkdtempSync(join(tmpdir(), "staging-acceptance-"));
   roots.push(root);
   const repo = join(root, "repo");
@@ -56,7 +61,7 @@ function env(): Env {
   git(repo, "commit", "-q", "-m", "init");
 
   const server = new BrokerServer(
-    defaultConfig({ stateDir: join(root, "state"), projects: [{ id: "repo", path: repo }], readOnlyAgents: [ORCH], stageReviewAgents: [REVIEWER] }),
+    defaultConfig({ stateDir: join(root, "state"), projects: [{ id: "repo", path: repo }], readOnlyAgents: [ORCH], stageReviewAgents: [REVIEWER], ...(DRY ? {} : { workerRootDisk: WORKER_DISK }) }),
   );
   const internals = server as unknown as { ctx: any; dispatch(req: BrokerRequestEnvelope): Promise<unknown> };
   const ctx = internals.ctx;
