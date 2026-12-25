@@ -1,10 +1,92 @@
-# Manual verification — Gates 0–13
+# Manual verification — Gates 0–14
 
 Status: the OpenCode V2 cutover is complete (owner-attested, before
 2026-11-01). Manual gate sign-off remains user-owned; do not infer completion
 from this document. The V2 gates to perform or review are listed in
 [`docs/upgrades/opencode-v2.md`](upgrades/opencode-v2.md), **Cutover, step 2**.
 Per SYSTEM_PROMPT.md §27, agents must never self-certify a manual gate.
+
+## Open checks, sorted 2026-12-25
+
+An agent sorted the 35 open checks below against the live setup, the logs and the tests. This is
+evidence, not sign-off: **no box was ticked, and only the owner signs a gate.** Checks are numbered in
+the order in which they appear in each gate. Gates 0, 1, 3 to 8 and 14 have no open check.
+
+Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 4198, OpenChamber 2.7.3 on
+8789, gentle-ai 5.3.0, nono 0.74.0. The V1 service (`secure-opencode.service`) is inactive and disabled.
+
+### A. Out of date: proposed to retire (4 checks and Gate 11)
+
+| Check | Reason |
+|---|---|
+| Gate 9.1 | It names port 4096 (V1). V2 uses 4097, and one process listens there. |
+| Gate 9.3 | It names OpenChamber 1.18.4 and the V1 attach method. `scripts/start-openchamber-v2` replaced it. |
+| Gate 12, precondition 1 | It names gentle-ai 5.0.0. The host has 5.3.0. |
+| Gate 12, precondition 4 | It is about past `gentle-ai sync` runs, and nobody can prove it now. Preconditions 2 and 3 check the result. |
+| Gate 11 (no boxes) | It installs the relay into the V1 plugin folder. Gates 12 to 14 cover V2. |
+
+### B. Evidence exists: ready for owner sign-off (25 checks)
+
+Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tests, and 614 in
+`v2-reviewer-server.test.ts`, at umask 0002 and 0022). Tests use fixtures. They are not a live observation.
+
+| Check | Evidence |
+|---|---|
+| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. See N1 for three old grants. |
+| Gate 9.2 | Live: OpenChamber runs, and the only OpenCode servers are main V2 and the reviewer. `v2-openchamber-launch.test.ts`: skip-start attach, and refusal of a server that is not under nono. |
+| Gate 12, precondition 3 | Live: the upstream transport file is not in the V2 plugin folder. |
+| Gate 12, precondition 5 | Live: `scripts/install-user-files-v2 --dry-run` reports the relay files unchanged. |
+| Gate 12, precondition 6 | Live: the V2 `opencode.json` has all six `asi-review-*` agents. |
+| Gate 12, live check 1 | Live: native reviews completed on V2 between 12/12 and 23/12/26. `reviewer-relay-transport.test.ts` covers the nonce. No separate live record for the refuter and validator was found. |
+| Gate 12, live check 2 | `v2-reviewer-relay.test.ts`, `v2-reviewer-settlement.test.ts` T5. |
+| Gate 12, live check 3 | `reviewer-relay-transport.test.ts` (malformed frame, missing envelope, partial frame, premature EOF, nonzero exit); `v2-reviewer-production.test.ts` P6b to P6d. |
+| Gate 12, live check 4 | Gate 14 item 8, ticked by the owner (live canaries). Failure and interruption: tests only (`v2-reviewer-production.test.ts` P9, `v2-reviewer-settlement.test.ts` T5). |
+| Gate 12, live check 5 | `v2-reviewer-relay.test.ts` (ordinary subagents unchanged). V1 is not in use. |
+| Gate 13.1 | `v2-reviewer-server.test.ts` group I: anchor presence and content, `--apply` scope, no secret path in the plan. |
+| Gate 13.2 | Group I: recorded backup, drift report, C3-1 (symlinked, foreign and altered backups). |
+| Gate 13.3 | Group I: "underivable plan". |
+| Gate 13.4 | Group I: R3-1 (unsafe backup store, install and rollback). |
+| Gate 13.5 | Group I: C3-T2 (0755 is reviewer-only). |
+| Gate 13.6 | Group I: C3-T2 (launcher and confs not installed). Group L: V07. |
+| Gate 13.7 | Group E: hostname, root overlap, port in use. Groups L and M: symlinked component, extra discovery file. |
+| Gate 13.8 | Group F: ambient environment dropped. |
+| Gate 13.9 | Group F: no secret in nono's environment or argv. Group L: C2-2. |
+| Gate 13.10 | Groups B and D. Live: the reviewer log shows `[reviewer-isolation] armed=true`. |
+| Gate 13.11 | Group E: credential source inside a reviewer or main grant. |
+| Gate 13.12 | Group Z3: N7b. |
+| Gate 13.13 | Group E: dispatch refusal and its positive control. |
+| Gate 13.14 | Gate 14 item 11a, ticked by the owner. |
+
+### C. Needs the owner (6 checks)
+
+| No. | Check | Action |
+|---|---|---|
+| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). Three grants name worktrees that no longer exist: `q102-r1b`, `q73-review`, `q182-u3-review`. |
+| N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
+| N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. In `tests/security/`, three of 19 tests fail because their expectations are old (see below). `tests/integration/` passes, 7 of 7. |
+| N4 | Gate 10.4 | Do the §33 example once in V2: ask it to find a bug, fix it and run the tests, then approve the apply. Then ask for the CPU temperature and for a service restart. |
+| N5 | Gate 12, precondition 2 | The file `~/.config/opencode/plugins/opencode-review-transport.ts` exists (dated 10/12/26). V1 is not in use, so it has no effect now. Remove it before a rollback to V1. |
+
+The three security tests that fail (run on 2026-12-25) do not show an open hole:
+
+- "unknown operations": the broker refuses the operation, but with the code `validation`, not `state`.
+- "exec argv attacks": quoted shell characters are permitted in worker commands since `d09c00d5`. The
+  request is refused with `state`, because the session has no worker.
+- "oversized request line": the test sends 2 MiB. The limit is now about 24 MiB, because it follows the
+  largest permitted payload (`maxRequestLineBytes` in `broker/src/server.ts`).
+
+### V2 cutover list (`docs/upgrades/opencode-v2.md`, Cutover, step 2)
+
+| Check | Evidence |
+|---|---|
+| Host read routing and mutation blocking | `v2-host.test.ts` (gated, 24 pass on 24/12/26) |
+| Lazy worker activation | `tests/integration/`, 7 of 7 on 25/12/26 |
+| `sandbox_edit` keeps the mode | `sandbox-file-integrity.test.ts` |
+| `sandbox_apply` approval | `v2-host.test.ts`; live `applyResult` on 22/12/26. The full preview was not observed again. |
+| `host_git_commit` approval | Live `gitCommit` on 22/12/26 |
+| Native review end to end | Live approval and acknowledgement on 23/12/26 |
+| Code Mode cannot bypass approval | `v2-host.test.ts` (Code Mode `execute` is refused) |
+| No `~/.claude` content visible | `nono why --profile opencode-v2-secure --path ~/.claude/CLAUDE.md --op read` answers DENIED |
 
 ## Gate 0 — Discovery ✅ (completed)
 
@@ -250,7 +332,7 @@ Checklist:
 
 ## Gate 11 — Reviewer relay transport (S17, MANUAL — user completes)
 
-Status: **prepared, not installed.** Agents produced the reviewed package and
+Status: **out of date (V1 only); see "Open checks", group A.** Agents produced the reviewed package and
 ran the unit and build gates below; the USER performs every install step. Per
 AGENTS.md constraint 3, agents never self-certify a manual gate.
 
@@ -278,7 +360,7 @@ persisted schema changes remain.
 
 ## Gate 12 — V2 reviewer relay isolation and background capture (S17, MANUAL — user completes)
 
-Status: **prepared, not installed.** Gate 11 covers the V1 entry; this gate is
+Status: **installed and in use; sign-off open (see "Open checks").** Gate 11 covers the V1 entry; this gate is
 the V2 entry and is NOT satisfied by V1 results. Agents ran the unit and build
 gates below; the USER performs every install and live-transport step. Per
 AGENTS.md constraint 3, agents never self-certify a manual gate.
@@ -313,7 +395,7 @@ plugin root and restart; V1 stays untouched. Do not restore the upstream
 
 ## Gate 13 — dedicated reviewer server: isolation, refusal matrix and readiness (S17, MANUAL — user completes)
 
-Status: **prepared, not installed.** Every artifact below is S17 source for the
+Status: **installed and in use; sign-off open (see "Open checks").** Every artifact below is S17 source for the
 USER to review, install and start; no agent installs, enables, starts or restarts
 any of it, and no agent certifies this gate. Agents ran the unit/build gates.
 
@@ -400,8 +482,8 @@ Behaviour the USER should observe before enabling anything:
         `q178-warmup-wire-v1.json`) is unchanged.
 
 Not claimed here: **attestation in production.** S2a publishes the measured readiness record
-at warm-up, but the main relay still passes `UNAVAILABLE_SWEEP`, so nothing is dispatched
-(Gate 14). A version string is not readiness, and no HTTP endpoint (`/api-version`,
+at warm-up. When this gate was written, the main relay passed `UNAVAILABLE_SWEEP` and nothing was
+dispatched. Gate 14 item 12 (owner acceptance) opened dispatch later. A version string is not readiness, and no HTTP endpoint (`/api-version`,
 `/api/info`) is consulted for the pin.
 
 Rollback: stop the reviewer unit if the USER enabled it, then
@@ -410,8 +492,8 @@ credential source are never touched by rollback.
 
 ## Gate 14 — reviewer ownership gate and orphan closure (S17, MANUAL — user completes)
 
-Status: **prepared, not observed; every item below is pending.** Each item is owner-observed
-and unchecked here. No agent certifies this gate, and no agent removes `UNAVAILABLE_SWEEP`.
+Status: **complete; the owner ticked every item (12/12/26, commit `80424695`).** Each item is
+owner-observed. No agent certifies this gate, and no agent removes `UNAVAILABLE_SWEEP`.
 Unit gates only (not installed proof): `cd broker && bun test`, which includes
 `tests/v2-reviewer-sweep.test.ts` and `tests/v2-reviewer-invocation.test.ts` (Tier 2 runs it at umask
 0002 and 0022 before each owner commit).
