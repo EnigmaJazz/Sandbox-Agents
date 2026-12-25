@@ -34,7 +34,7 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 
 | Check | Evidence |
 |---|---|
-| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. See N1 for three old grants. |
+| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. Check this again after the profile install (see N1). |
 | Gate 9.2 | Live: OpenChamber runs, and the only OpenCode servers are main V2 and the reviewer. `v2-openchamber-launch.test.ts`: skip-start attach, and refusal of a server that is not under nono. |
 | Gate 12, precondition 3 | Live: the upstream transport file is not in the V2 plugin folder. |
 | Gate 12, precondition 5 | Live: `scripts/install-user-files-v2 --dry-run` reports the relay files unchanged. |
@@ -63,7 +63,7 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 
 | No. | Check | Action |
 |---|---|---|
-| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). Three grants name worktrees that no longer exist: `q102-r1b`, `q73-review`, `q182-u3-review`. |
+| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted from the repository profiles on 25/12/26; the installed profile changes at the next install. |
 | N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
 | N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. `tests/security/` passes, 20 of 20, after three old expectations were corrected (see below). `tests/integration/` passes, 7 of 7. |
 | N4 | Gate 10.4 | Do the §33 example once in V2: ask it to find a bug, fix it and run the tests, then approve the apply. Then ask for the CPU temperature and for a service restart. |
