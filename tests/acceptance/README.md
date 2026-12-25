@@ -1,17 +1,10 @@
 # tests/acceptance/
 
-Gated end-to-end acceptance (Gates 9 + 10): the §33 success-condition flow
-(host reads → lazy worker → sandbox edits/tests → result → approved apply),
-OpenChamber integration with the single secured server, and host-admin
-read/mutation behaviour.
+Gated end-to-end acceptance. The only suite here is for staging chains (below). It is skipped by default.
 
-```sh
-SANDBOX_GATED_TESTS=acceptance bun test tests/acceptance/
-```
-
-Requires the fully installed stack (broker service, nono profile, plugins,
-OpenChamber). Skipped by default. Adversarial review (spec §29) remains a
-separate manual step with a dedicated reviewer agent.
+The §33 success-condition flow has no automated suite. The seven placeholder tests for it always failed, so the
+owner approved their removal on 25/12/26. The owner accepted that flow from normal use
+(`docs/manual-verification.md`, Gate 10).
 
 ## Staging chains (P6, criteria S88/S89)
 
