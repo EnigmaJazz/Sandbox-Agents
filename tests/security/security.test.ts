@@ -25,6 +25,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "node:net";
+import { defaultConfig } from "../../broker/src/config.ts";
+import { maxRequestLineBytes } from "../../broker/src/server.ts";
 
 const GATE = process.env.SANDBOX_GATED_TESTS ?? "";
 const enabled = GATE === "security" || GATE === "all";
@@ -205,7 +207,8 @@ describe("security: broker argument attacks against the live socket (§28)", () 
   test.skipIf(!enabled)("unknown operations fail closed (no silent fallback)", async () => {
     const { response } = await rpc(requestLine("2", S, "notAnOperation"));
     expect(response?.ok).toBe(false);
-    expect(response?.error?.code).toBe("state"); // host op not enabled
+    expect(response?.error?.code).toBe("validation");
+    expect(response?.error?.message).toContain("unsupported operation");
   });
 
   test.skipIf(!enabled)("worker policy fields are rejected in exec payloads (§7, §11)", async () => {
@@ -218,9 +221,8 @@ describe("security: broker argument attacks against the live socket (§28)", () 
     }
   });
 
-  test.skipIf(!enabled)("exec argv attacks are rejected (metachars, NUL, non-array, oversized)", async () => {
+  test.skipIf(!enabled)("exec argv attacks are rejected (NUL, non-array, oversized)", async () => {
     const badArgvs = [
-      ["sh", "-c", "echo pwn; touch /tmp/x"],
       ["echo", "a\u0000b"],
       "not-an-array",
       ["x".repeat(5000)],
@@ -231,6 +233,22 @@ describe("security: broker argument attacks against the live socket (§28)", () 
       expect(response?.ok).toBe(false);
       expect(response?.error?.code).toBe("validation");
     }
+  });
+
+  // Quoted shell characters are plain text in a worker argv. Without a worker the
+  // request must fail closed: the host must never run it.
+  test.skipIf(!enabled)("exec argv with shell characters never runs on the host", async () => {
+    const proof = join(STATE_TMP, "host-exec-proof");
+    for (const argv of [
+      ["sh", "-c", `echo pwn; touch ${proof}`],
+      ["echo", `$(touch ${proof})`],
+      ["echo", `; touch ${proof}`],
+    ]) {
+      const { response } = await rpc(requestLine("4", S, "exec", { argv }));
+      expect(response?.ok).toBe(false);
+      expect(response?.error?.code).toBe("state");
+    }
+    expect(existsSync(proof)).toBe(false);
   });
 
   test.skipIf(!enabled)("sandbox path attacks are rejected (traversal, absolute host paths, NUL)", async () => {
@@ -263,43 +281,38 @@ describe("security: broker argument attacks against the live socket (§28)", () 
     expect(response?.error?.code).toBe("validation");
   });
 
-  test.skipIf(!enabled)("oversized request line fails closed and the connection is closed", async () => {
-    // bun's node:net does not emit 'close' for server-initiated closes, so
-    // assert the fail-closed response AND the client readyState transition.
-    const big = JSON.stringify({ version: 1, id: "8", sessionID: S, operation: "policy", payload: { pad: "x".repeat(2 * 1024 * 1024) } });
-    const result = await new Promise<{ response: Envelope | null; readyState: string }>((resolve) => {
+  test.skipIf(!enabled)("oversized request line is refused alone and the connection stays usable", async () => {
+    // The connection carries other sessions' work, so only the oversized line fails.
+    const cap = maxRequestLineBytes(defaultConfig().resource);
+    const big = requestLine("8", S, "policy", { pad: "x".repeat(cap) });
+    const replies = await new Promise<Envelope[]>((resolve) => {
       const sock = connect(SOCKET);
       let buf = "";
-      let parsed: Envelope | null = null;
+      const received: Envelope[] = [];
+      const finish = () => {
+        sock.destroy();
+        resolve(received);
+      };
       sock.setTimeout(15_000);
-      sock.on("connect", () => sock.write(big + "\n"));
+      sock.on("connect", () => sock.write(`${big}\n${requestLine("8-after", S, "policy")}\n`));
       sock.on("data", (d: Buffer) => {
         buf += d.toString("utf8");
-        const nl = buf.indexOf("\n");
-        if (nl !== -1 && parsed === null) {
-          parsed = JSON.parse(buf.slice(0, nl)) as Envelope;
-          // wait for the server-initiated close (readyState -> closed)
-          const t0 = Date.now();
-          const poll = setInterval(() => {
-            if ((sock as unknown as { readyState?: string }).readyState === "closed") {
-              clearInterval(poll);
-              sock.destroy();
-              resolve({ response: parsed, readyState: "closed" });
-            } else if (Date.now() - t0 > 4000) {
-              clearInterval(poll);
-              sock.destroy();
-              resolve({ response: parsed, readyState: String((sock as unknown as { readyState?: string }).readyState) });
-            }
-          }, 100);
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          received.push(JSON.parse(buf.slice(0, nl)) as Envelope);
+          buf = buf.slice(nl + 1);
         }
+        if (received.length >= 2) finish();
       });
-      sock.on("error", () => resolve({ response: parsed, readyState: "error" }));
-      sock.on("timeout", () => resolve({ response: parsed, readyState: "timeout" }));
+      sock.on("close", finish);
+      sock.on("error", finish);
+      sock.on("timeout", finish);
     });
-    expect(result.response?.ok).toBe(false);
-    expect(result.response?.error?.code).toBe("protocol");
-    expect(result.readyState).toBe("closed");
-  });
+    const byId = new Map(replies.map((r) => [r.id, r]));
+    expect(byId.get("8")?.ok).toBe(false);
+    expect(byId.get("8")?.error?.code).toBe("protocol");
+    expect(byId.get("8-after")?.ok).toBe(true);
+  }, 30_000);
 
   test.skipIf(!enabled)("ops on unknown sessions fail closed with state errors", async () => {
     for (const op of ["exec", "readFile", "diff", "prepareResult", "applyResult"]) {
