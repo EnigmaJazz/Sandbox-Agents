@@ -95,13 +95,19 @@ The documented runtime installation command is `npm install --prefix ~/.local/sh
 `debug agents` and `plugin list`, retries agent queries until `--wait` expires, and prints
 PASS/FAIL checks (`scripts/check-v2-stack.ts:62-94`). It checks that `gentle-orchestrator` is
 present, its effective `shell` and `edit` permissions deny host use, secret-read denies include
-`**/.ssh/**` and `**/*.pem`, all six `asi-review-*` agents exist as hidden subagents, all ten
+`**/.ssh/**` and `**/*.pem`, all six `asi-review-*` agents exist as hidden subagents, all
 expected plugin IDs are listed, and no plugin has the failed-load ID `-`
-(`scripts/check-v2-stack.ts:23-27,39-59`).
+(`EXPECTED_PLUGINS` and `evaluate` in the script).
+
+It also checks the reviewer (`checkReviewer`): the server answers on port 4198, the reviewer manifest
+matches the files that the reviewer launcher measures at start, and the running reviewer started with
+that manifest. A registration or an edit of `scripts/secure-launcher.conf` makes the manifest check
+fail before the next reviewer start does. The output gives the correction. Run the script from the
+checkout that the services use, because it reads the launcher files beside it.
 
 It does **not** enumerate or validate the complete live tool-ID set; the `shell`/`edit` checks
-inspect permission rules. It does not compare installed file hashes, inspect the V2 config or
-nono profile, validate every permission/agent setting, or prove a tool's end-to-end behavior
+inspect permission rules. Except for the reviewer files above, it does not compare installed file hashes. It does not inspect
+the main V2 config or nono profile, validate every permission/agent setting, or prove a tool's end-to-end behavior
 (`scripts/check-v2-stack.ts:39-59,88-95`). Treat PASS as these specific runtime checks only.
 
 ## Rollback
@@ -125,7 +131,7 @@ The configured `~x.y.z` ranges allow fresh installs to resolve newer patch versi
 
 ## Known gaps
 
-- Installed plugin/config/profile bytes are not hash-verified by the health check; byte-level deployment verification remains open (`scripts/check-v2-stack.ts:39-59`; `docs/upgrades/opencode-v2-install-checklist.md:74`).
+- Installed main V2 plugin/config/profile bytes are not hash-verified by the health check; byte-level deployment verification remains open (`scripts/check-v2-stack.ts:39-59`; `docs/upgrades/opencode-v2-install-checklist.md:74`).
 - The repository profile is currently invalid JSON because the comma is missing at lines 140-141. The owner must fix it before profile validation (`nono/profile/opencode-v2-secure.json:140-141`).
 - `~x.y.z` ranges can drift to newer patches on fresh resolution; record the resolved set after every install (`docs/upgrades/opencode-v2-install-checklist.md:66,74`).
 
