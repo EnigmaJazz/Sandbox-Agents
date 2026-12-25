@@ -8,14 +8,16 @@ Per SYSTEM_PROMPT.md §27, agents must never self-certify a manual gate.
 
 ## Open checks, sorted 2026-12-25
 
-An agent sorted the 35 open checks below against the live setup, the logs and the tests. This is
+An agent sorted the 35 unticked checks below against the live setup, the logs and the tests. This is
 evidence, not sign-off: **no box was ticked, and only the owner signs a gate.** Checks are numbered in
 the order in which they appear in each gate. Gates 0, 1, 3 to 8 and 14 have no open check.
 
 Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 4198, OpenChamber 2.7.3 on
 8789, gentle-ai 5.3.0, nono 0.74.0. The V1 service (`secure-opencode.service`) is inactive and disabled.
 
-### A. Out of date: proposed to retire (4 checks and Gate 11)
+### A. Out of date: retired by the owner on 25/12/26 (4 checks and Gate 11)
+
+These checks did not pass. They no longer apply, so their boxes stay unticked. 31 checks stay open.
 
 | Check | Reason |
 |---|---|
@@ -320,9 +322,9 @@ scripts/start-openchamber
 
 Checklist:
 
-- [ ] Exactly one intended server on 127.0.0.1:4096 (spec §23)
+- [ ] **RETIRED 25/12/26 by the owner, not passed** (V1 port; V2 uses 4097): Exactly one intended server on 127.0.0.1:4096 (spec §23)
 - [ ] OpenChamber attaches to it; no second server spawned
-- [ ] `OPENCODE_PID` attach mechanism re-verified against OpenChamber 1.18.4
+- [ ] **RETIRED 25/12/26 by the owner, not passed** (V1 attach method; `scripts/start-openchamber-v2` replaced it): `OPENCODE_PID` attach mechanism re-verified against OpenChamber 1.18.4
 
 ## Gate 10 — Adversarial security acceptance
 
@@ -333,7 +335,7 @@ Checklist:
 
 ## Gate 11 — Reviewer relay transport (S17, MANUAL — user completes)
 
-Status: **out of date (V1 only); see "Open checks", group A.** Agents produced the reviewed package and
+Status: **RETIRED 25/12/26 by the owner, not passed.** It covers V1 only; Gates 12 to 14 cover V2. Agents produced the reviewed package and
 ran the unit and build gates below; the USER performs every install step. Per
 AGENTS.md constraint 3, agents never self-certify a manual gate.
 
@@ -375,10 +377,10 @@ bun build --target=bun src/main.ts           # must compile
 
 Preconditions (USER):
 
-- [ ] gentle-ai upgraded to the approved 5.0.0 at the agreed window
+- [ ] **RETIRED 25/12/26 by the owner, not passed** (the host has 5.3.0): gentle-ai upgraded to the approved 5.0.0 at the agreed window
 - [ ] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file
 - [ ] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
-- [ ] no unscoped `gentle-ai sync` was run into either plugin root
+- [ ] **RETIRED 25/12/26 by the owner, not passed** (past runs cannot be proved; preconditions 2 and 3 check the result): no unscoped `gentle-ai sync` was run into either plugin root
 - [ ] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
 - [ ] six `asi-review-*` agents merged from the V2 fragment into the V2 `opencode.json`
 
