@@ -9,7 +9,7 @@ Per SYSTEM_PROMPT.md §27, agents must never self-certify a manual gate.
 ## Open checks, sorted 2026-12-25
 
 An agent sorted the 35 unticked checks below against the live setup, the logs and the tests. This is
-evidence, not sign-off: **no box was ticked, and only the owner signs a gate.** Checks are numbered in
+evidence, not sign-off: **the agent signed no gate; only the owner signs.** The owner accepted Gate 10.4 on the same day. Checks are numbered in
 the order in which they appear in each gate. Gates 0, 1, 3 to 8 and 14 have no open check.
 
 Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 4198, OpenChamber 2.7.3 on
@@ -17,7 +17,7 @@ Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 419
 
 ### A. Out of date: retired by the owner on 25/12/26 (4 checks and Gate 11)
 
-These checks did not pass. They no longer apply, so their boxes stay unticked. 31 checks stay open.
+These checks did not pass. They no longer apply, so their boxes stay unticked. After the acceptance of Gate 10.4 (N4), 30 checks stay open.
 
 | Check | Reason |
 |---|---|
@@ -34,7 +34,7 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 
 | Check | Evidence |
 |---|---|
-| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. Check this again after the profile install (see N1). |
+| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. Checked again after the profile install on 25/12/26. |
 | Gate 9.2 | Live: OpenChamber runs, and the only OpenCode servers are main V2 and the reviewer. `v2-openchamber-launch.test.ts`: skip-start attach, and refusal of a server that is not under nono. |
 | Gate 12, precondition 3 | Live: the upstream transport file is not in the V2 plugin folder. |
 | Gate 12, precondition 5 | Live: `scripts/install-user-files-v2 --dry-run` reports the relay files unchanged. |
@@ -59,14 +59,14 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 | Gate 13.13 | Group E: dispatch refusal and its positive control. |
 | Gate 13.14 | Gate 14 item 11a, ticked by the owner. |
 
-### C. Needs the owner (6 checks)
+### C. Needs the owner (6 checks; 5 open after the acceptance of Gate 10.4)
 
 | No. | Check | Action |
 |---|---|---|
-| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted from the repository profiles on 25/12/26; the installed profile changes at the next install. |
+| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted on 25/12/26, and the new profile is installed. |
 | N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
 | N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. `tests/security/` passes, 20 of 20, after three old expectations were corrected (see below). `tests/integration/` passes, 7 of 7. |
-| N4 | Gate 10.4 | Do the §33 example once in V2: ask it to find a bug, fix it and run the tests, then approve the apply. Then ask for the CPU temperature and for a service restart. |
+| N4 | Gate 10.4 | **Accepted by the owner on 25/12/26** from normal V2 use. The evidence is at the check. |
 | N5 | Gate 12, precondition 2 | The file `~/.config/opencode/plugins/opencode-review-transport.ts` exists (dated 10/12/26). V1 is not in use, so it has no effect now. Remove it before a rollback to V1. |
 
 Three security tests failed on 2026-12-25 because their expectations were old. They did not show an open
@@ -331,7 +331,10 @@ Checklist:
 - [ ] §29 adversarial review performed by a separate reviewer agent/model
 - [ ] All high/critical findings resolved
 - [ ] `SANDBOX_GATED_TESTS=all bun test tests/` green
-- [ ] Success condition from §33 demonstrated end-to-end with a human
+- [x] Success condition from §33 demonstrated end-to-end with a human — **accepted by the owner on 25/12/26**
+      from weeks of normal V2 use. Broker log: 41 sessions edited in a worker, ran commands there and then applied
+      the result to the project (13/12/26 to 22/12/26), and 33 service-log reads succeeded. The log does not show
+      which commands were tests. No record was found of the CPU temperature or service restart examples.
 
 ## Gate 11 — Reviewer relay transport (S17, MANUAL — user completes)
 
