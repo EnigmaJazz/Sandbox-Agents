@@ -18,7 +18,7 @@ Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 419
 
 ### A. Out of date: retired by the owner on 25/12/26 (4 checks and Gate 11)
 
-These checks did not pass. They no longer apply, so their boxes stay unticked. Five checks stay open: see group C.
+These checks did not pass. They no longer apply, so their boxes stay unticked. Two checks stay open: Gates 2.1 and 10.3 (group C).
 
 | Check | Reason |
 |---|---|
@@ -60,15 +60,15 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 | Gate 13.13 | Group E: dispatch refusal and its positive control. |
 | Gate 13.14 | Gate 14 item 11a, ticked by the owner. |
 
-### C. Needs the owner (6 checks; 5 open after the acceptance of Gate 10.4)
+### C. Needs the owner (6 checks; 2 open: Gates 2.1 and 10.3)
 
 | No. | Check | Action |
 |---|---|---|
 | N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted on 25/12/26, and the new profile is installed. |
-| N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
-| N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. `tests/security/` passes, 20 of 20, after three old expectations were corrected (see below). `tests/integration/` passes, 7 of 7. |
+| N2 | Gate 10.1, 10.2 | **Retired by the owner on 25/12/26.** Security reviews were done for each risky change only. |
+| N3 | Gate 10.3 | The seven placeholder tests in `tests/acceptance/acceptance.test.ts` always failed. They were removed on 25/12/26 with the owner's approval. The owner now runs `SANDBOX_GATED_TESTS=all bun test ./tests/` (with `./`, because `tests/` also selects `broker/tests/`), which includes the staging suite on real workers. |
 | N4 | Gate 10.4 | **Accepted by the owner on 25/12/26** from normal V2 use. The evidence is at the check. |
-| N5 | Gate 12, precondition 2 | The file `~/.config/opencode/plugins/opencode-review-transport.ts` exists (dated 10/12/26). V1 is not in use, so it has no effect now. Remove it before a rollback to V1. |
+| N5 | Gate 12, precondition 2 | **Done on 25/12/26.** The file is in `~/orca/archive/v1-plugin-2026-12-25/`. A later `gentle-ai sync` can install it again. |
 
 Three security tests failed on 2026-12-25 because their expectations were old. They did not show an open
 hole. The tests now check the current behaviour:
@@ -329,9 +329,9 @@ Checklist:
 
 ## Gate 10 — Adversarial security acceptance
 
-- [ ] §29 adversarial review performed by a separate reviewer agent/model
-- [ ] All high/critical findings resolved
-- [ ] `SANDBOX_GATED_TESTS=all bun test tests/` green
+- [ ] **RETIRED 25/12/26 by the owner, not performed** (each risky change had its own security review; nobody reviewed the whole system in one review): §29 adversarial review performed by a separate reviewer agent/model
+- [ ] **RETIRED 25/12/26 by the owner, not performed** (it depends on the §29 review): All high/critical findings resolved
+- [ ] `SANDBOX_GATED_TESTS=all bun test ./tests/` green
 - [x] Success condition from §33 demonstrated end-to-end with a human — **accepted by the owner on 25/12/26**
       from weeks of normal V2 use. Broker log: 41 sessions edited in a worker, ran commands there and then applied
       the result to the project (13/12/26 to 22/12/26), and 33 service-log reads succeeded. The log does not show
@@ -367,7 +367,7 @@ persisted schema changes remain.
 
 ## Gate 12 — V2 reviewer relay isolation and background capture (S17, MANUAL — user completes)
 
-Status: **installed and in use. Accepted by the owner on 25/12/26, except precondition 2 (see "Open checks", N5); preconditions 1 and 4 are retired.** Gate 11 covers the V1 entry; this gate is
+Status: **installed and in use. Accepted by the owner on 25/12/26; preconditions 1 and 4 are retired.** Gate 11 covers the V1 entry; this gate is
 the V2 entry and is NOT satisfied by V1 results. Agents ran the unit and build
 gates below; the USER performs every install and live-transport step. Per
 AGENTS.md constraint 3, agents never self-certify a manual gate.
@@ -382,7 +382,7 @@ bun build --target=bun src/main.ts           # must compile
 Preconditions (USER):
 
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (the host has 5.3.0): gentle-ai upgraded to the approved 5.0.0 at the agreed window
-- [ ] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [x] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file — file moved to `~/orca/archive/v1-plugin-2026-12-25/` on 25/12/26 with the owner's approval
 - [x] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (past runs cannot be proved; preconditions 2 and 3 check the result): no unscoped `gentle-ai sync` was run into either plugin root
 - [x] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
