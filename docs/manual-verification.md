@@ -63,17 +63,18 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 |---|---|---|
 | N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). Three grants name worktrees that no longer exist: `q102-r1b`, `q73-review`, `q182-u3-review`. |
 | N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
-| N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. In `tests/security/`, three of 19 tests fail because their expectations are old (see below). `tests/integration/` passes, 7 of 7. |
+| N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. `tests/security/` passes, 20 of 20, after three old expectations were corrected (see below). `tests/integration/` passes, 7 of 7. |
 | N4 | Gate 10.4 | Do the §33 example once in V2: ask it to find a bug, fix it and run the tests, then approve the apply. Then ask for the CPU temperature and for a service restart. |
 | N5 | Gate 12, precondition 2 | The file `~/.config/opencode/plugins/opencode-review-transport.ts` exists (dated 10/12/26). V1 is not in use, so it has no effect now. Remove it before a rollback to V1. |
 
-The three security tests that fail (run on 2026-12-25) do not show an open hole:
+Three security tests failed on 2026-12-25 because their expectations were old. They did not show an open
+hole. The tests now check the current behaviour:
 
-- "unknown operations": the broker refuses the operation, but with the code `validation`, not `state`.
-- "exec argv attacks": quoted shell characters are permitted in worker commands since `d09c00d5`. The
-  request is refused with `state`, because the session has no worker.
-- "oversized request line": the test sends 2 MiB. The limit is now about 24 MiB, because it follows the
-  largest permitted payload (`maxRequestLineBytes` in `broker/src/server.ts`).
+- "unknown operations": the broker refuses the operation with the code `validation`, not `state`.
+- "exec argv": quoted shell characters are permitted in worker commands since `d09c00d5`. The test now
+  checks that such a command never runs on the host when the session has no worker.
+- "oversized request line": the limit follows the largest permitted payload (`maxRequestLineBytes` in
+  `broker/src/server.ts`, about 24 MiB). The broker refuses that line only, and the connection stays usable.
 
 ### V2 cutover list (`docs/upgrades/opencode-v2.md`, Cutover, step 2)
 
