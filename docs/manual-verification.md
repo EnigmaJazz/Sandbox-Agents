@@ -6,11 +6,11 @@ from this document. The V2 gates to perform or review are listed in
 [`docs/upgrades/opencode-v2.md`](upgrades/opencode-v2.md), **Cutover, step 2**.
 Per SYSTEM_PROMPT.md §27, agents must never self-certify a manual gate.
 
-## Open checks, sorted 2026-12-25
+## Open checks, sorted and closed 2026-12-25
 
 An agent sorted the 35 unticked checks below against the live setup, the logs and the tests. This is
 evidence, not sign-off: **the agent signed no gate; only the owner signs.** On the same day, the
-owner accepted Gate 10.4 and the 25 checks of group B. Checks are numbered in
+owner decided all 35: 29 accepted and 6 retired without a pass. Checks are numbered in
 the order in which they appear in each gate. Gates 0, 1, 3 to 8 and 14 have no open check.
 
 Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 4198, OpenChamber 2.7.3 on
@@ -18,7 +18,7 @@ Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 419
 
 ### A. Out of date: retired by the owner on 25/12/26 (4 checks and Gate 11)
 
-These checks did not pass. They no longer apply, so their boxes stay unticked. Two checks stay open: Gates 2.1 and 10.3 (group C).
+These checks did not pass. They no longer apply, so their boxes stay unticked. No other check is open.
 
 | Check | Reason |
 |---|---|
@@ -60,13 +60,13 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 | Gate 13.13 | Group E: dispatch refusal and its positive control. |
 | Gate 13.14 | Gate 14 item 11a, ticked by the owner. |
 
-### C. Needs the owner (6 checks; 2 open: Gates 2.1 and 10.3)
+### C. Decided by the owner on 25/12/26 (6 checks)
 
 | No. | Check | Action |
 |---|---|---|
-| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted on 25/12/26, and the new profile is installed. |
+| N1 | Gate 2.1 | **Accepted by the owner on 25/12/26** for the V2 profile. Write access to `.git`, `.atl` and `.codegraph` in project folders is an accepted trade-off. The grants for three removed worktrees were deleted on the same day. |
 | N2 | Gate 10.1, 10.2 | **Retired by the owner on 25/12/26.** Security reviews were done for each risky change only. |
-| N3 | Gate 10.3 | The seven placeholder tests in `tests/acceptance/acceptance.test.ts` always failed. They were removed on 25/12/26 with the owner's approval. The owner now runs `SANDBOX_GATED_TESTS=all bun test ./tests/` (with `./`, because `tests/` also selects `broker/tests/`), which includes the staging suite on real workers. |
+| N3 | Gate 10.3 | **Accepted by the owner on 25/12/26.** The seven placeholder tests were removed. The staging suite now uses the prepared worker disk, and the integration suite removes only its own workers. Use `./tests/` in the command, because `tests/` also selects `broker/tests/`. |
 | N4 | Gate 10.4 | **Accepted by the owner on 25/12/26** from normal V2 use. The evidence is at the check. |
 | N5 | Gate 12, precondition 2 | **Done on 25/12/26.** The file is in `~/orca/archive/v1-plugin-2026-12-25/`. A later `gentle-ai sync` can install it again. |
 
@@ -134,8 +134,9 @@ nono run --dry-run --profile opencode-secure -- true
 
 Checklist (user):
 
-- [ ] Resolved capability table matches intent: control dir RW, project roots
-      RO, provider domains + localhost proxy ports only
+- [x] Resolved capability table matches intent: control dir RW, project roots
+      RO, provider domains + localhost proxy ports only — **accepted by the owner on 25/12/26** for
+      `opencode-v2-secure`, with write access to `.git`, `.atl` and `.codegraph` in project folders
 - [x] Finalize placeholder grants (project roots, reference roots, domains)
 - [x] Approve and install (`install-user-files --apply`)
 
@@ -331,7 +332,7 @@ Checklist:
 
 - [ ] **RETIRED 25/12/26 by the owner, not performed** (each risky change had its own security review; nobody reviewed the whole system in one review): §29 adversarial review performed by a separate reviewer agent/model
 - [ ] **RETIRED 25/12/26 by the owner, not performed** (it depends on the §29 review): All high/critical findings resolved
-- [ ] `SANDBOX_GATED_TESTS=all bun test ./tests/` green
+- [x] `SANDBOX_GATED_TESTS=all bun test ./tests/` green — **accepted by the owner on 25/12/26**: 33 pass, 0 fail, with real workers
 - [x] Success condition from §33 demonstrated end-to-end with a human — **accepted by the owner on 25/12/26**
       from weeks of normal V2 use. Broker log: 41 sessions edited in a worker, ran commands there and then applied
       the result to the project (13/12/26 to 22/12/26), and 33 service-log reads succeeded. The log does not show
