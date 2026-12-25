@@ -99,12 +99,13 @@ function msbRun(args: string[], timeoutMs = 120_000): Promise<{ status: number |
   });
 }
 
+/** Workers of this suite only. The host can also run live workers, and the cleanup must never stop or remove them. */
 async function msbWorkerNames(): Promise<string[]> {
   const res = await msbRun(["list"]);
   return res.stdout
     .split("\n")
     .map((l) => l.split(/\s+/)[0] ?? "")
-    .filter((n) => n.startsWith("oc-sandbox-"));
+    .filter((n) => n.startsWith("oc-sandbox-g5-session-"));
 }
 
 function git(repoDir: string, args: string[]): void {
