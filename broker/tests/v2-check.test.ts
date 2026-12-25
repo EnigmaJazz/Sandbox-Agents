@@ -1,5 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { evaluate, parsePluginList, type AgentInfo } from "../../scripts/check-v2-stack.ts";
+import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { checkReviewer, evaluate, parsePluginList, type AgentInfo } from "../../scripts/check-v2-stack.ts";
 
 const rule = (action: string, effect: string, resource = "*") => ({ action, resource, effect });
 const RELAY = ["risk", "resilience", "readability", "reliability", "refuter", "validator"].map((n) => `asi-review-${n}`);
@@ -99,5 +103,86 @@ describe("evaluate", () => {
   });
   test("a plugin that failed to load fails", () => {
     expect(failures(healthyAgents(), PLUGIN_TABLE + "-  9.9.9  broken\n")).toContain("plugins: none failed to load");
+  });
+});
+
+describe("checkReviewer", () => {
+  const roots: string[] = [];
+  afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const REVIEWER = ".local/share/opencode-v2-reviewer";
+  const ANCHOR = ".local/share/opencode-v2/config/opencode/.q178-reviewer-manifest-v1.anchor";
+
+  /** A home and a scripts folder in which the reviewer runs with a current manifest. */
+  function fixture() {
+    const root = mkdtempSync(join(tmpdir(), "v2-check-"));
+    roots.push(root);
+    const home = join(root, "home");
+    const scripts = join(root, "scripts");
+    const put = (path: string, text: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); return sha(text); };
+    const manifest = JSON.stringify({
+      binary: { path: join(root, "opencode"), sha256: put(join(root, "opencode"), "binary") },
+      configSha256: put(join(home, REVIEWER, "config/opencode/opencode.json"), "config"),
+      profile: { sha256: put(join(home, ".config/nono/profiles/opencode-v2-reviewer-secure.json"), "profile") },
+      launchPolicy: {
+        reviewerConfSha256: put(join(scripts, "secure-launcher-v2-reviewer.conf"), "reviewer conf"),
+        sharedConfSha256: put(join(scripts, "secure-launcher.conf"), "shared conf"),
+        launcherSha256: put(join(scripts, "start-secure-opencode-v2-reviewer"), "launcher"),
+      },
+      plugins: { "lib/policy.ts": put(join(home, REVIEWER, "config/opencode/plugins/lib/policy.ts"), "policy") },
+    });
+    put(join(home, REVIEWER, "control/q178-reviewer-manifest-v1.json"), manifest);
+    put(join(home, ANCHOR), manifest);
+    put(join(home, REVIEWER, "readiness/ready.json"), JSON.stringify({ manifestSha256: sha(manifest) }));
+    return { home, scripts, put };
+  }
+  const failed = (home: string, scripts: string, answers = true) => checkReviewer(home, scripts, answers).filter((r) => !r.ok);
+
+  test("a running reviewer with a current manifest passes", () => {
+    const { home, scripts } = fixture();
+    expect(checkReviewer(home, scripts, true).map((r) => r.ok)).toEqual([true, true, true]);
+  });
+
+  test("a reviewer that does not answer fails", () => {
+    const { home, scripts } = fixture();
+    expect(failed(home, scripts, false).map((r) => r.name)).toEqual(["reviewer: server answers"]);
+  });
+
+  test("a changed shared launcher file fails while the old reviewer still runs, and is named with the correction", () => {
+    const { home, scripts, put } = fixture();
+    put(join(scripts, "secure-launcher.conf"), "shared conf with one more project");
+    const bad = failed(home, scripts);
+    expect(bad.map((r) => r.name)).toEqual(["reviewer: manifest is current"]);
+    expect(bad[0]!.detail).toContain("secure-launcher.conf");
+    expect(bad[0]!.detail).toContain("--mode reviewer --apply");
+  });
+
+  test.each([
+    ["the reviewer profile", ".config/nono/profiles/opencode-v2-reviewer-secure.json"],
+    ["the reviewer config", `${REVIEWER}/config/opencode/opencode.json`],
+    ["a reviewer plugin", `${REVIEWER}/config/opencode/plugins/lib/policy.ts`],
+  ])("a change to %s fails", (_name, path) => {
+    const { home, scripts, put } = fixture();
+    put(join(home, path), "changed");
+    expect(failed(home, scripts).map((r) => r.name)).toEqual(["reviewer: manifest is current"]);
+  });
+
+  test("a trusted copy that differs from the manifest fails", () => {
+    const { home, scripts, put } = fixture();
+    put(join(home, ANCHOR), "{}");
+    expect(failed(home, scripts).map((r) => r.name)).toEqual(["reviewer: manifest is current"]);
+  });
+
+  test("a reviewer that started with an older manifest fails", () => {
+    const { home, scripts, put } = fixture();
+    put(join(home, REVIEWER, "readiness/ready.json"), JSON.stringify({ manifestSha256: sha("older") }));
+    expect(failed(home, scripts).map((r) => r.name)).toEqual(["reviewer: started with this manifest"]);
+  });
+
+  test("missing or unreadable files fail and do not throw", () => {
+    const { home, scripts, put } = fixture();
+    put(join(home, REVIEWER, "readiness/ready.json"), "not json");
+    rmSync(join(home, REVIEWER, "control"), { recursive: true });
+    expect(failed(home, scripts).map((r) => r.name)).toEqual(["reviewer: manifest is current", "reviewer: started with this manifest"]);
   });
 });
