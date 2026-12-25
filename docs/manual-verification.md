@@ -9,7 +9,8 @@ Per SYSTEM_PROMPT.md §27, agents must never self-certify a manual gate.
 ## Open checks, sorted 2026-12-25
 
 An agent sorted the 35 unticked checks below against the live setup, the logs and the tests. This is
-evidence, not sign-off: **no box was ticked, and only the owner signs a gate.** Checks are numbered in
+evidence, not sign-off: **the agent signed no gate; only the owner signs.** On the same day, the
+owner accepted Gate 10.4 and the 25 checks of group B. Checks are numbered in
 the order in which they appear in each gate. Gates 0, 1, 3 to 8 and 14 have no open check.
 
 Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 4198, OpenChamber 2.7.3 on
@@ -17,7 +18,7 @@ Live setup on 2026-12-25: OpenCode V2 2.5.1 on port 4097, reviewer server on 419
 
 ### A. Out of date: retired by the owner on 25/12/26 (4 checks and Gate 11)
 
-These checks did not pass. They no longer apply, so their boxes stay unticked. 31 checks stay open.
+These checks did not pass. They no longer apply, so their boxes stay unticked. Five checks stay open: see group C.
 
 | Check | Reason |
 |---|---|
@@ -27,14 +28,14 @@ These checks did not pass. They no longer apply, so their boxes stay unticked. 3
 | Gate 12, precondition 4 | It is about past `gentle-ai sync` runs, and nobody can prove it now. Preconditions 2 and 3 check the result. |
 | Gate 11 (no boxes) | It installs the relay into the V1 plugin folder. Gates 12 to 14 cover V2. |
 
-### B. Evidence exists: ready for owner sign-off (25 checks)
+### B. Accepted by the owner on 25/12/26 from this evidence and weeks of normal use (25 checks)
 
 Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tests, and 614 in
 `v2-reviewer-server.test.ts`, at umask 0002 and 0022). Tests use fixtures. They are not a live observation.
 
 | Check | Evidence |
 |---|---|
-| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. Check this again after the profile install (see N1). |
+| Gate 2.2, 2.3 | The installed `opencode-v2-secure` profile is valid and byte-identical to the repository. Checked again after the profile install on 25/12/26. |
 | Gate 9.2 | Live: OpenChamber runs, and the only OpenCode servers are main V2 and the reviewer. `v2-openchamber-launch.test.ts`: skip-start attach, and refusal of a server that is not under nono. |
 | Gate 12, precondition 3 | Live: the upstream transport file is not in the V2 plugin folder. |
 | Gate 12, precondition 5 | Live: `scripts/install-user-files-v2 --dry-run` reports the relay files unchanged. |
@@ -59,14 +60,14 @@ Test names are in `broker/tests/`. The full suite passed on 2026-12-24 (3802 tes
 | Gate 13.13 | Group E: dispatch refusal and its positive control. |
 | Gate 13.14 | Gate 14 item 11a, ticked by the owner. |
 
-### C. Needs the owner (6 checks)
+### C. Needs the owner (6 checks; 5 open after the acceptance of Gate 10.4)
 
 | No. | Check | Action |
 |---|---|---|
-| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted from the repository profiles on 25/12/26; the installed profile changes at the next install. |
+| N1 | Gate 2.1 | Run `nono profile show opencode-v2-secure` and confirm the grants. The old text says that project roots are read-only. V2 also grants write access to project `.git` folders (accepted trade-off). The grants for three removed worktrees (`q102-r1b`, `q73-review`, `q182-u3-review`) were deleted on 25/12/26, and the new profile is installed. |
 | N2 | Gate 10.1, 10.2 | Decide if you want one full §29 adversarial review. No record of one was found. Security reviews were done for each change only. |
 | N3 | Gate 10.3 | It cannot pass now. The seven tests in `tests/acceptance/acceptance.test.ts` are placeholders that always fail. `tests/security/` passes, 20 of 20, after three old expectations were corrected (see below). `tests/integration/` passes, 7 of 7. |
-| N4 | Gate 10.4 | Do the §33 example once in V2: ask it to find a bug, fix it and run the tests, then approve the apply. Then ask for the CPU temperature and for a service restart. |
+| N4 | Gate 10.4 | **Accepted by the owner on 25/12/26** from normal V2 use. The evidence is at the check. |
 | N5 | Gate 12, precondition 2 | The file `~/.config/opencode/plugins/opencode-review-transport.ts` exists (dated 10/12/26). V1 is not in use, so it has no effect now. Remove it before a rollback to V1. |
 
 Three security tests failed on 2026-12-25 because their expectations were old. They did not show an open
@@ -135,8 +136,8 @@ Checklist (user):
 
 - [ ] Resolved capability table matches intent: control dir RW, project roots
       RO, provider domains + localhost proxy ports only
-- [ ] Finalize placeholder grants (project roots, reference roots, domains)
-- [ ] Approve and install (`install-user-files --apply`)
+- [x] Finalize placeholder grants (project roots, reference roots, domains)
+- [x] Approve and install (`install-user-files --apply`)
 
 ## Gate 3 — Microsandbox manually verified
 
@@ -323,7 +324,7 @@ scripts/start-openchamber
 Checklist:
 
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (V1 port; V2 uses 4097): Exactly one intended server on 127.0.0.1:4096 (spec §23)
-- [ ] OpenChamber attaches to it; no second server spawned
+- [x] OpenChamber attaches to it; no second server spawned
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (V1 attach method; `scripts/start-openchamber-v2` replaced it): `OPENCODE_PID` attach mechanism re-verified against OpenChamber 1.18.4
 
 ## Gate 10 — Adversarial security acceptance
@@ -331,7 +332,10 @@ Checklist:
 - [ ] §29 adversarial review performed by a separate reviewer agent/model
 - [ ] All high/critical findings resolved
 - [ ] `SANDBOX_GATED_TESTS=all bun test tests/` green
-- [ ] Success condition from §33 demonstrated end-to-end with a human
+- [x] Success condition from §33 demonstrated end-to-end with a human — **accepted by the owner on 25/12/26**
+      from weeks of normal V2 use. Broker log: 41 sessions edited in a worker, ran commands there and then applied
+      the result to the project (13/12/26 to 22/12/26), and 33 service-log reads succeeded. The log does not show
+      which commands were tests. No record was found of the CPU temperature or service restart examples.
 
 ## Gate 11 — Reviewer relay transport (S17, MANUAL — user completes)
 
@@ -363,7 +367,7 @@ persisted schema changes remain.
 
 ## Gate 12 — V2 reviewer relay isolation and background capture (S17, MANUAL — user completes)
 
-Status: **installed and in use; sign-off open (see "Open checks").** Gate 11 covers the V1 entry; this gate is
+Status: **installed and in use. Accepted by the owner on 25/12/26, except precondition 2 (see "Open checks", N5); preconditions 1 and 4 are retired.** Gate 11 covers the V1 entry; this gate is
 the V2 entry and is NOT satisfied by V1 results. Agents ran the unit and build
 gates below; the USER performs every install and live-transport step. Per
 AGENTS.md constraint 3, agents never self-certify a manual gate.
@@ -379,18 +383,18 @@ Preconditions (USER):
 
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (the host has 5.3.0): gentle-ai upgraded to the approved 5.0.0 at the agreed window
 - [ ] `ls ~/.config/opencode/plugins/opencode-review-transport.ts` reports No such file
-- [ ] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
+- [x] `ls ~/.local/share/opencode-v2/config/opencode/plugins/opencode-review-transport.ts` reports No such file
 - [ ] **RETIRED 25/12/26 by the owner, not passed** (past runs cannot be proved; preconditions 2 and 3 check the result): no unscoped `gentle-ai sync` was run into either plugin root
-- [ ] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
-- [ ] six `asi-review-*` agents merged from the V2 fragment into the V2 `opencode.json`
+- [x] V2 entry, `lib/relay-v2.ts` and shared `lib/reviewer-relay-core.ts` installed into the V2 plugin root (exact reviewed bytes)
+- [x] six `asi-review-*` agents merged from the V2 fragment into the V2 `opencode.json`
 
 Live checks (USER, one reviewer Task per lens):
 
-- [ ] a real V2 reviewer Task reaches the provider child: start, one prompt, one complete, one result; the completion nonce equals the provider prompt nonce
-- [ ] provider refusals (capability unavailable, wrong relay declaration, agent mismatch) surface a typed refusal, never reviewer prose
-- [ ] malformed frame, missing materialization envelope, missing END, premature EOF and nonzero exit all refuse closed
-- [ ] no reviewer prompt or result bytes appear in main logs, Magic Context, a main reviewer session, a Job or a `<subagent>` report at success, failure and interruption
-- [ ] V1 `review-*` lanes and ordinary subagents stay disjoint and unchanged after the V2 install
+- [x] a real V2 reviewer Task reaches the provider child: start, one prompt, one complete, one result; the completion nonce equals the provider prompt nonce — limit: no separate live record for the refuter and validator
+- [x] provider refusals (capability unavailable, wrong relay declaration, agent mismatch) surface a typed refusal, never reviewer prose
+- [x] malformed frame, missing materialization envelope, missing END, premature EOF and nonzero exit all refuse closed
+- [x] no reviewer prompt or result bytes appear in main logs, Magic Context, a main reviewer session, a Job or a `<subagent>` report at success, failure and interruption — limit: only tests cover failure and interruption
+- [x] V1 `review-*` lanes and ordinary subagents stay disjoint and unchanged after the V2 install
 
 Rollback: remove the installed V2 entry and its two library files from the V2
 plugin root and restart; V1 stays untouched. Do not restore the upstream
@@ -398,7 +402,7 @@ plugin root and restart; V1 stays untouched. Do not restore the upstream
 
 ## Gate 13 — dedicated reviewer server: isolation, refusal matrix and readiness (S17, MANUAL — user completes)
 
-Status: **installed and in use; sign-off open (see "Open checks").** Every artifact below is S17 source for the
+Status: **installed and in use. Accepted by the owner on 25/12/26 (evidence: "Open checks", group B; mostly tests, not live observations).** Every artifact below is S17 source for the
 USER to review, install and start; no agent installs, enables, starts or restarts
 any of it, and no agent certifies this gate. Agents ran the unit/build gates.
 
@@ -417,7 +421,7 @@ Artifacts (all S17):
 
 Behaviour the USER should observe before enabling anything:
 
-- [ ] `scripts/install-user-files-v2 --mode reviewer --list-plan` names only reviewer
+- [x] `scripts/install-user-files-v2 --mode reviewer --list-plan` names only reviewer
       artifacts and no secret path, and `--apply` refuses unless the owner-projected
       `config/opencode/opencode.json` exists in its canonical root and the projection
       anchor is a regular, owner-controlled, non-symlinked file whose byte STREAM equals
@@ -427,20 +431,20 @@ Behaviour the USER should observe before enabling anything:
       before anything is written, so `..`, a redundant slash or a symlinked component is
       refused even when it resolves to the same tree. `--list-plan` remains side-effect-free
       and does not require the anchor.
-- [ ] `scripts/rollback-v2 --mode reviewer` acts only on destinations in the reviewer
+- [x] `scripts/rollback-v2 --mode reviewer` acts only on destinations in the reviewer
       installer plan. It restores the EXACT backup recorded in each journal row only when
       that backup is the canonical, owner-controlled `<reviewer root>/backups/` file bound
       to that destination and its bytes still match the separate creation digest recorded
       beside it. A missing, aliased, foreign, group/other-writable or altered backup — or a
       backup row with no digest — leaves the managed file unchanged and reports the refusal.
       A hand-edited managed file is reported as drift instead of being deleted.
-- [ ] With the installer or its conf removed from the scripts location, the pinned
+- [x] With the installer or its conf removed from the scripts location, the pinned
       underivable-plan case behaves correctly: even with an otherwise-actionable journal row
       (matching file and digest), `scripts/rollback-v2 --mode reviewer --apply` exits
       NONZERO and changes nothing. Recover by restoring the reviewed plan inputs and
       previewing again; never clean up from the journal alone. Removing the reviewer
       projection alone does NOT make the plan underivable (`--list-plan` still derives it).
-- [ ] An EXISTING `<reviewer root>/backups/` store that is a symlink, a
+- [x] An EXISTING `<reviewer root>/backups/` store that is a symlink, a
       non-directory, or has any group/other permission bit makes
       `scripts/install-user-files-v2 --mode reviewer --apply` refuse with a
       corrective diagnostic and ZERO install or journal writes. `scripts/rollback-v2
@@ -449,33 +453,33 @@ Behaviour the USER should observe before enabling anything:
       launches and restores. An existing group/other-writable reviewer plugin
       directory, or a byte-identical destination with a group/other-writable mode,
       is likewise refused and never silently chmod'ed.
-- [ ] The 0755 directory override is reviewer-only: a main-mode install
+- [x] The 0755 directory override is reviewer-only: a main-mode install
       (`--apply` without `--mode reviewer`) still honours the caller's umask, so
       `umask 0077` yields a 0700 main plugin directory, while the reviewer branch
       creates its plugin tree 0755 by explicit mode.
-- [ ] The installer does not deliver the reviewer launcher or its two confs. If the owner
+- [x] The installer does not deliver the reviewer launcher or its two confs. If the owner
       installs them by hand, `chmod 0755` the scripts directory and launcher and `chmod 0644`
       both confs and the profile; the launcher's V07 gate refuses a group/other-writable
       launcher directory or conf.
-- [ ] the launcher refuses a non-loopback hostname, a symlinked reviewer root, a root that
+- [x] the launcher refuses a non-loopback hostname, a symlinked reviewer root, a root that
       overlaps a main root in EITHER direction, a reviewer subtree that resolves outside
       the root, a missing/foreign plugin in the reviewer `plugins/` directory, and a port
       already held by another listener
-- [ ] the launcher rebuilds the sandboxed server's environment (`env -i` + an explicit
+- [x] the launcher rebuilds the sandboxed server's environment (`env -i` + an explicit
       allowlist): no ambient main config, plugin variable, proxy setting or model reaches it
-- [ ] no secret value appears in any argv, in nono's own environment, or in the journal:
+- [x] no secret value appears in any argv, in nono's own environment, or in the journal:
       the pool key is read outside the sandbox and handed to the wrapper on a here-string,
       and the server password is read inside from its single-file grant
-- [ ] the isolation hook arms only inside the canonical reviewer roots and throws for EVERY
+- [x] the isolation hook arms only inside the canonical reviewer roots and throws for EVERY
       `tool.execute.before`, including built-ins and future tools
-- [ ] the launcher refuses (exit 6) a pool-key source inside any grant of the reviewer
+- [x] the launcher refuses (exit 6) a pool-key source inside any grant of the reviewer
       profile or of the main `opencode-v2-secure.json` profile
-- [ ] after a normal relay event is accepted, a change to the reviewer config bytes makes the
+- [x] after a normal relay event is accepted, a change to the reviewer config bytes makes the
       next event refuse, although the published readiness record is unchanged
-- [ ] `scripts/start-secure-opencode-v2-reviewer --dispatch` refuses (exit 8) with its fixed
+- [x] `scripts/start-secure-opencode-v2-reviewer --dispatch` refuses (exit 8) with its fixed
       readiness refusal while the same fixture starts normally without the flag. The binary's
       own `--version` pin is never accepted in place of readiness.
-- [ ] **Pin 2.5.1 (owner decision 10/12/26).** The installed binary prints `opencode v2.5.1`,
+- [x] **Pin 2.5.1 (owner decision 10/12/26).** The installed binary prints `opencode v2.5.1`,
       and the launcher and installer accept it as `2.5.1`. Before the pin is trusted, observe
       again on 2.5.1 what was observed on 2.3.2:
       - S0b/S0c: the confined reviewer server reaches nothing outside its roots and allowlist;
