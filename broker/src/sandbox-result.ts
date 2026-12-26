@@ -18,6 +18,7 @@ import {
   type FileChange,
   capAndRedact,
   GIT_OUTPUT_MAX_BYTES,
+  literalPathspec,
   parseNulDelimitedPaths,
 } from "./gitops.ts";
 import { redact } from "./logging.ts";
@@ -122,7 +123,7 @@ export function assertResultDiffPaths(paths: readonly string[], what: string): v
 /** Restore the listed present paths from the result ref (worktree only). */
 export function buildResultRestoreArgv(resultRef: string, paths: readonly string[]): string[] {
   assertResultDiffPaths(paths, "result restore path");
-  return ["git", "restore", `--source=${resultRef}`, "--worktree", "--", ...paths];
+  return ["git", "restore", `--source=${resultRef}`, "--worktree", "--", ...paths.map(literalPathspec)];
 }
 
 /** Resolve the result ref to the exact commit the install will read. */

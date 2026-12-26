@@ -29,7 +29,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { runnersForProject, type BrokerConfig } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { assertStageRegistered, chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, registeredStageCommit, stageMoved, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
+import { assertStageNotRejected, assertStageRegistered, chainAttach, collectStageTestEvidence, nextStageSnapshot, registerChainStage, registeredStageCommit, stageMoved, stageShow, type ChainRecord, type StageStatus } from "./staging-chain.ts";
 import { runDeterministicChecks, type GateCheck } from "./gate-checks.ts";
 import { CHECKPOINTS, routeGate } from "./gate-route.ts";
 import { assertRepositoryLocalConfigSafe, gitSubcommand } from "./gitguard.ts";
@@ -3136,6 +3136,7 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       throw new StateError(`cannot apply result from state ${record.state}`);
     }
     assertNotChainPending(record);
+    assertStageNotRejected(ctx, record);
     // S20: a sweep can export a chain session that its writer did not finish; only the registered stage is applied.
     if (record.chain) await assertStageRegistered(ctx, record, record.resultRef ?? resultRef(req.sessionID));
     if (record.projectID === undefined)
@@ -3282,6 +3283,12 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       throw new StateError(
         `git apply --check failed (${check.stderr.trim()}); result retained`,
       );
+    }
+    // A rejection can land during the checks above. Read the decision again directly before the write.
+    try {
+      assertStageNotRejected(ctx, record);
+    } catch (err) {
+      return failBeforeApply(err);
     }
     const applied = await ctx.git.spawn(["git", "apply", patchFile], {
       cwd: project.path,
@@ -5015,7 +5022,7 @@ async function worktreeHoldsResult(
   deletePaths: readonly string[],
 ): Promise<boolean> {
   if (deletePaths.some((path) => deletedPathIsPresent(projectRoot, path, "cannot install result"))) return false;
-  const comparison = await diffWorktreeWithResult(ctx, projectRoot, result, ["--quiet"], comparePaths);
+  const comparison = await diffWorktreeWithResult(ctx, projectRoot, result, ["--quiet"], comparePaths.map(literalPathspec));
   return comparison.status === 0;
 }
 
@@ -5158,7 +5165,7 @@ async function assertNewPathsFree(
     }
   }
   if (present.length > 0) {
-    const differing = await diffWorktreeWithResult(ctx, projectRoot, result, ["--name-only", "-z"], present);
+    const differing = await diffWorktreeWithResult(ctx, projectRoot, result, ["--name-only", "-z"], present.map(literalPathspec));
     const parsed = parseNulDelimitedPaths(differing.stdout);
     if (differing.status !== 0 || differing.stdoutTruncated || !parsed.complete) {
       throw new StateError("cannot install result: cannot compare host files at new result paths");
@@ -5196,6 +5203,25 @@ function absentDeleteAncestor(
   return undefined;
 }
 
+const installLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+/**
+ * Run the installs into one project one after the other. The server lock is per
+ * caller session, so without this two callers can both pass the baseline check
+ * and the second restore then replaces the content of the first.
+ */
+async function withInstallLock<T>(ctx: OpContext, projectRoot: string, fn: () => Promise<T>): Promise<T> {
+  const locks = installLocks.get(ctx.store) ?? new Map<string, Promise<unknown>>();
+  installLocks.set(ctx.store, locks);
+  const next = (locks.get(projectRoot) ?? Promise.resolve()).then(fn, fn);
+  locks.set(projectRoot, next);
+  try {
+    return await next;
+  } finally {
+    if (locks.get(projectRoot) === next) locks.delete(projectRoot);
+  }
+}
+
 /**
  * T2 install (approval-gated host mutation): write exactly the resolved B→C
  * result's own diff paths into the host working tree. The broker derives every
@@ -5207,16 +5233,25 @@ function absentDeleteAncestor(
  */
 export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
   return async (req) => {
+    authorizeHostDispatch(ctx, "sandboxResultInstall", req.sessionID, req.agent);
+    const payload = payloadOf(req) as { projectDir?: unknown; expectedResultCommit?: unknown };
+    assertExpectedResultCommit(payload.expectedResultCommit);
+    const { projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
+    return withInstallLock(ctx, projectRoot, () => sandboxResultInstallOp(ctx, req));
+  };
+}
+
+/** The install body; ALWAYS runs under the project's install lock. */
+async function sandboxResultInstallOp(ctx: OpContext, req: BrokerRequestEnvelope): Promise<unknown> {
     const payload = payloadOf(req) as {
       projectDir?: unknown;
       sandboxSessionID?: unknown;
       expectedResultCommit?: unknown;
     };
-    authorizeHostDispatch(ctx, "sandboxResultInstall", req.sessionID, req.agent);
     assertExpectedResultCommit(payload.expectedResultCommit);
     const expectedResultCommit = payload.expectedResultCommit;
     const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
-    const { baseline, result } = resolveResultRefs(
+    const { baseline, result: resultRefName } = resolveResultRefs(
       ctx,
       req.sessionID,
       projectID,
@@ -5235,7 +5270,7 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
     }
     const resolvedCommit = await runHostStep(
       ctx,
-      buildResultCommitArgv(result),
+      buildResultCommitArgv(resultRefName),
       projectRoot,
       60_000,
     );
@@ -5250,11 +5285,18 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
         `cannot install result: the result ref moved since the preview (result-commit-mismatch): expectedResultCommit ${expectedResultCommit}, resolved ${resultCommit}`,
       );
     }
+    // The approval is of this commit. The ref can move while the install runs (its
+    // writer can finish again), so every later read and write names the commit.
+    const result = resultCommit;
+    assertStageNotRejected(ctx, resultRecord);
     const changed = await changedPathsBetween(ctx, projectID, baseline, result);
     if (changed.length === 0) {
       throw new StateError("cannot install result: the B→C result is empty");
     }
-    const rejectedProtected = checkProtectedPaths(changed, planRootPatterns(ctx.config));
+    const rejectedProtected = checkProtectedPaths(changed, [
+      ...ctx.config.protectedPaths, // S7; S17 paths stay installable after the manual review
+      ...planRootPatterns(ctx.config),
+    ]);
     if (rejectedProtected.length > 0) {
       throw new StateError(
         `cannot install result: result touches protected paths: ${rejectedProtected.join(", ")}`,
@@ -5280,7 +5322,7 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
       );
     }
     const { restorePaths, deletePaths } = planSandboxResultInstall(rawChanges);
-    const alreadyInstalled = { installed: true, alreadyInstalled: true, resultRef: result, resultCommit };
+    const alreadyInstalled = { installed: true, alreadyInstalled: true, resultRef: resultRefName, resultCommit };
     if (resultRecord.installedCommit !== undefined) {
       if (!(await worktreeHoldsResult(ctx, projectRoot, result, changed, deletePaths))) {
         throw new StateError(
@@ -5314,13 +5356,13 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
     if (targetPaths.length > 0) {
       const baselineCheck = await runHostStep(
         ctx,
-        ["git", "diff", "--quiet", baseline, "--", ...targetPaths],
+        ["git", "diff", "--quiet", baseline, "--", ...targetPaths.map(literalPathspec)],
         projectRoot,
       );
       if (baselineCheck.status === 1) {
         const divergent = await runHostStep(
           ctx,
-          ["git", "diff", "--name-only", "-z", baseline, "--", ...targetPaths],
+          ["git", "diff", "--name-only", "-z", baseline, "--", ...targetPaths.map(literalPathspec)],
           projectRoot,
         );
         if (divergent.status !== 0) {
@@ -5345,6 +5387,8 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
     }
     const newPaths = rawChanges.filter((change) => change.kind === "added").map((change) => change.path);
     await assertNewPathsFree(ctx, projectRoot, result, newPaths, deletePaths);
+    // A rejection can land during the checks above. Read the decision again directly before the write.
+    assertStageNotRejected(ctx, resultRecord);
     const steps: HostStepResult[] = [];
     if (restorePaths.length > 0) {
       const restore = await runHostStep(
@@ -5370,14 +5414,13 @@ export function buildSandboxResultInstallOp(ctx: OpContext): OpHandler {
     return {
       installed: true,
       alreadyInstalled: false,
-      resultRef: result,
+      resultRef: resultRefName,
       resultCommit,
       paths: changed,
       restoredPaths: restorePaths,
       deletedPaths: deletePaths,
       steps,
     };
-  };
 }
 
 function assertResultDeleteTargetsContained(projectRoot: string, paths: readonly string[]): void { for (const path of paths) { const target = resolve(projectRoot, path); let parentRealPath: string; try { parentRealPath = realpathSync(dirname(target)); } catch { throw new StateError(`cannot install result: result-delete-parent-unavailable: cannot resolve parent for ${path}`); } if (!isWithin(projectRoot, parentRealPath)) throw new StateError(`cannot install result: result-delete-parent-escape: resolved parent for ${path} is outside the project`); try { if (!lstatSync(target).isFile()) throw new StateError(`cannot install result: result-delete-not-regular-file: ${path}`); } catch (error) { if (error instanceof StateError) throw error; if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new StateError(`cannot install result: result-delete-target-unavailable: cannot inspect ${path}`); } } }

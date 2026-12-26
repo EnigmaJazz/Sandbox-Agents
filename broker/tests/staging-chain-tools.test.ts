@@ -957,6 +957,37 @@ describe("S18-S21 only the writer's finish or keep registers a stage", () => {
     for (const file of ["partial.txt", "final.txt"]) expect(existsSync(join(e.repo, file))).toBe(true);
   }, 60_000);
 
+  test("a rejected stage is not applied by the ordinary apply", async () => {
+    const e = env();
+    const chain = newChain(e);
+    await runStage(e, chain, "w1", "b.txt");
+    const result = (await tip(e, chain)).result!;
+    await e.dispatch("stageReject", "rev", { chainID: chain, n: 1, result, note: "rework" });
+    await expect(apply(e, "w1")).rejects.toThrow(/stage 1 of chain .* is REJECTED/);
+    expect(rec(e, "w1").state).toBe("RESULT_READY");
+    expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
+  }, 60_000);
+
+  test("a stage that is rejected while the ordinary apply prepares is not applied", async () => {
+    const e = env();
+    const chain = newChain(e);
+    await runStage(e, chain, "w1", "b.txt");
+    const result = (await tip(e, chain)).result!;
+    const spawn = e.ctx.git.spawn;
+    let rejected = false;
+    e.ctx.git.spawn = async (argv, opts) => {
+      if (!rejected && argv[1] === "apply" && argv.includes("--check")) {
+        rejected = true;
+        await e.dispatch("stageReject", "rev", { chainID: chain, n: 1, result, note: "rework" });
+      }
+      return spawn(argv, opts);
+    };
+    await expect(apply(e, "w1")).rejects.toThrow(/stage 1 of chain .* is REJECTED/);
+    expect(rejected).toBe(true);
+    expect(rec(e, "w1").state).toBe("RESULT_READY");
+    expect(existsSync(join(e.repo, "b.txt"))).toBe(false);
+  }, 60_000);
+
   test("a result that differs from the registered stage is not applied, and a finish does not report it", async () => {
     const e = env();
     const chain = newChain(e);

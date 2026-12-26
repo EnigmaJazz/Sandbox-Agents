@@ -187,7 +187,7 @@ describe("sandboxResultInstall — fixed argv and install", () => {
     expect(calls).toContainEqual([
       "git",
       "restore",
-      `--source=${RESULT_7}`,
+      `--source=${COMMIT_7}`,
       "--worktree",
       "--",
       "a.ts",
@@ -213,7 +213,7 @@ describe("sandboxResultInstall — fixed argv and install", () => {
     expect(calls).toContainEqual([
       "git",
       "restore",
-      `--source=${RESULT_7}`,
+      `--source=${COMMIT_7}`,
       "--worktree",
       "--",
       "new.ts",
@@ -445,7 +445,7 @@ describe("sandboxResultInstall — commit binding (preview == installed)", () =>
     };
     expect(result.alreadyInstalled).toBe(true);
     expect(calls).toContainEqual(["git", "rev-parse", "--verify", `${RESULT_7}^{commit}`]);
-    expect(calls).toContainEqual(["git", "diff", "--quiet", RESULT_7, "--", "a.ts"]);
+    expect(calls).toContainEqual(["git", "diff", "--quiet", COMMIT_7, "--", "a.ts"]);
     expect(calls.some(isRestore)).toBe(false);
     expect(calls.some(isRm)).toBe(false);
   });
@@ -558,7 +558,7 @@ describe("sandboxResultInstall — deletions", () => {
     expect(calls).toContainEqual([
       "git",
       "restore",
-      `--source=${RESULT_7}`,
+      `--source=${COMMIT_7}`,
       "--worktree",
       "--",
       "a.ts",
@@ -793,7 +793,7 @@ describe("sandboxResultInstall — live git: worktree written, index untouched",
       expect(calls).toContainEqual([
         "git",
         "restore",
-        `--source=${RESULT_7}`,
+        `--source=${resultCommit}`,
         "--worktree",
         "--",
         "mod.ts",
@@ -828,10 +828,17 @@ describe("sandboxResultInstall — live git: result already in the worktree", ()
       calls: string[][];
       records: Record<string, SessionRecord>;
       tmpDir: string;
+      stateDir: string;
+      /** The same install tool from a second caller session. */
+      install2: (sandboxSessionID: string, expectedResultCommit: string) => Promise<InstallResult>;
       applyByHand: () => void;
       install: () => Promise<InstallResult>;
     }) => Promise<void>,
-    extra: { baseline?: (repo: string) => void; result?: (repo: string) => void } = {},
+    extra: {
+      baseline?: (repo: string) => void;
+      result?: (repo: string) => void;
+      beforeSpawn?: (repo: string, argv: string[]) => void;
+    } = {},
   ): Promise<void> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "install-already-")));
     const repo = join(root, "repo");
@@ -866,13 +873,27 @@ describe("sandboxResultInstall — live git: result already in the worktree", ()
 
       const calls: string[][] = [];
       const records: Record<string, SessionRecord> = record7();
-      const ctx = makeLiveCtx(repo, liveSpawn(repo, calls), records);
+      const spawn = liveSpawn(repo, calls);
+      const ctx = makeLiveCtx(
+        repo,
+        async (argv, opts) => {
+          extra.beforeSpawn?.(repo, argv);
+          return spawn(argv, opts);
+        },
+        records,
+      );
       ctx.config.stateDir = stateDir;
       await body({
         repo,
         calls,
         records,
         tmpDir: join(stateDir, "tmp"),
+        stateDir,
+        install2: async (sandboxSessionID, expectedResultCommit) =>
+          (await buildSandboxResultInstallOp(ctx)({
+            ...installRequest({ projectDir: repo, sandboxSessionID, expectedResultCommit }),
+            sessionID: "session-2",
+          })) as InstallResult,
         applyByHand: () => {
           writeFileSync(join(repo, "mod.ts"), "result\n");
           writeFileSync(join(repo, "new.ts"), "fresh\n");
@@ -1099,6 +1120,133 @@ describe("sandboxResultInstall — live git: result already in the worktree", ()
       expect(e.calls.some(isRm)).toBe(false);
       expect(existsSync(e.tmpDir) ? readdirSync(e.tmpDir) : []).toEqual([]);
     }, nestedAdd);
+  });
+
+  test("installs the approved commit when the result ref moves during the install", async () => {
+    let moved = false;
+    await withRepo(async (e) => {
+      const approved = liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim();
+      await e.install();
+      expect(moved).toBe(true);
+      const later = liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim();
+      expect(later).toMatch(/^[0-9a-f]{40}$/);
+      expect(later).not.toBe(approved);
+      expect(readFileSync(join(e.repo, "mod.ts"), "utf8")).toBe("result\n");
+      expect(e.records["worker-7"]?.installedCommit).toBe(approved);
+    }, {
+      beforeSpawn: (repo, argv) => {
+        if (moved || !isNameOnly(argv)) return;
+        moved = true;
+        const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, input: "later\n", encoding: "utf8" }).stdout.trim();
+        const env = { ...process.env, GIT_INDEX_FILE: join(repo, "..", "later-index") };
+        const run = (...args: string[]) => spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }).stdout.trim();
+        run("read-tree", RESULT_7);
+        run("update-index", "--cacheinfo", `100644,${blob},mod.ts`);
+        run("update-ref", RESULT_7, run("commit-tree", run("write-tree"), "-p", RESULT_7, "-m", "later"));
+      },
+    });
+  });
+
+  test("refuses a result that changes a sensitive (S7) path", async () => {
+    await withRepo(async (e) => {
+      const before = snapshot(e.repo);
+      await expect(e.install()).rejects.toThrow("touches protected paths: .env.example");
+      expect(snapshot(e.repo)).toEqual(before);
+    }, { result: (repo) => writeFileSync(join(repo, ".env.example"), "A=1\n") });
+  });
+
+  test.each(["REJECTED", "STALE"])("refuses the result of a %s chain stage", async (event) => {
+    await withRepo(async (e) => {
+      const id = "c0123456789ab";
+      const baseline = liveGit(e.repo, ["rev-parse", BASELINE_7]).stdout.trim();
+      e.records["worker-7"] = { ...e.records["worker-7"]!, chain: { id, n: 1, baseline } };
+      mkdirSync(join(e.stateDir, "chains"), { recursive: true });
+      const decide = (events: unknown[]) =>
+        writeFileSync(join(e.stateDir, "chains", `${id}.decisions.json`), JSON.stringify({ events }));
+      const result = liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim();
+      decide([{ n: 1, event, result, at: "2026-12-26T00:00:00.000Z", by: { sessionID: "owner", agent: "owner" } }]);
+      const before = snapshot(e.repo);
+      await expect(e.install()).rejects.toThrow(`stage 1 of chain ${id} is ${event}`);
+      expect(snapshot(e.repo)).toEqual(before);
+      decide([]);
+      expect(await e.install()).toMatchObject({ installed: true });
+    });
+  });
+
+  test("refuses a stage that is rejected while the install checks the host", async () => {
+    const id = "c0123456789ab";
+    let reject: (() => void) | undefined;
+    await withRepo(async (e) => {
+      const baseline = liveGit(e.repo, ["rev-parse", BASELINE_7]).stdout.trim();
+      const result = liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim();
+      e.records["worker-7"] = { ...e.records["worker-7"]!, chain: { id, n: 1, baseline } };
+      mkdirSync(join(e.stateDir, "chains"), { recursive: true });
+      const event = { n: 1, event: "REJECTED", result, at: "2026-12-26T00:00:00.000Z", by: { sessionID: "owner", agent: "owner" } };
+      reject = () => writeFileSync(join(e.stateDir, "chains", `${id}.decisions.json`), JSON.stringify({ events: [event] }));
+      const before = snapshot(e.repo);
+      await expect(e.install()).rejects.toThrow(`stage 1 of chain ${id} is REJECTED`);
+      expect(reject).toBeUndefined();
+      expect(snapshot(e.repo)).toEqual(before);
+      expect(e.records["worker-7"]?.installedCommit).toBeUndefined();
+    }, {
+      beforeSpawn: (_repo, argv) => {
+        if (!reject || !isWorkingTreeDiff(argv)) return;
+        reject();
+        reject = undefined;
+      },
+    });
+  });
+
+  test("a result file name with wildcard characters selects only itself", async () => {
+    const names = (repo: string, text: string) => writeFileSync(join(repo, "page[1].ts"), text);
+    await withRepo(async (e) => {
+      writeFileSync(join(e.repo, "page1.ts"), "owner edit\n");
+      writeFileSync(join(e.repo, "page[12].ts"), "added\n");
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: false });
+      expect(readFileSync(join(e.repo, "page[1].ts"), "utf8")).toBe("result\n");
+      expect(readFileSync(join(e.repo, "page1.ts"), "utf8")).toBe("owner edit\n");
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: true });
+    }, {
+      baseline: (repo) => {
+        names(repo, "baseline\n");
+        writeFileSync(join(repo, "page1.ts"), "baseline\n");
+      },
+      result: (repo) => {
+        names(repo, "result\n");
+        writeFileSync(join(repo, "page[12].ts"), "added\n");
+      },
+    });
+  });
+
+  test("an install that fails does not stop the install that waits behind it", async () => {
+    await withRepo(async (e) => {
+      e.records["session-2"] = readableRecord("session-2", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR });
+      const [failed, next] = await Promise.allSettled([e.install2("worker-7", "0".repeat(40)), e.install()]);
+      expect(String((failed as PromiseRejectedResult).reason)).toContain("result-commit-mismatch");
+      expect(next.status).toBe("fulfilled");
+      expect(readFileSync(join(e.repo, "mod.ts"), "utf8")).toBe("result\n");
+      expect(e.records["worker-7"]?.installedCommit).toBe(liveGit(e.repo, ["rev-parse", RESULT_7]).stdout.trim());
+    });
+  });
+
+  test("two callers that install different results of one baseline: the second is refused", async () => {
+    await withRepo(async (e) => {
+      const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: e.repo, input: "other\n", encoding: "utf8" }).stdout.trim();
+      const env = { ...process.env, GIT_INDEX_FILE: join(e.repo, "..", "other-index") };
+      const run = (...args: string[]) => spawnSync("git", args, { cwd: e.repo, env, encoding: "utf8" }).stdout.trim();
+      run("read-tree", BASELINE_7);
+      run("update-index", "--cacheinfo", `100644,${blob},mod.ts`);
+      const other = run("commit-tree", run("write-tree"), "-p", BASELINE_7, "-m", "other");
+      run("update-ref", RESULT_7.replace("worker-7", "worker-8"), other);
+      run("update-ref", BASELINE_7.replace("worker-7", "worker-8"), BASELINE_7);
+      e.records["worker-8"] = readableRecord("worker-8");
+      e.records["session-2"] = readableRecord("session-2", { state: "HOST_READ_ONLY", agent: ORCHESTRATOR });
+      const [first, second] = await Promise.allSettled([e.install(), e.install2("worker-8", other)]);
+      expect(first.status).toBe("fulfilled");
+      expect(second.status).toBe("rejected");
+      expect(String((second as PromiseRejectedResult).reason)).toContain("diverged from baseline at: mod.ts");
+      expect(readFileSync(join(e.repo, "mod.ts"), "utf8")).toBe("result\n");
+    });
   });
 
   test("names ten conflicts and counts the others", async () => {

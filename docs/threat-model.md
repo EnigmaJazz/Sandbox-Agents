@@ -357,6 +357,14 @@ not an automatic apply path.
 through the single approval. That approval is the manual review. The
 sandbox-apply boundary is unchanged and continues to refuse protected paths.
 
+**Install refusals (2026-12-26)**: installation refuses S7 paths
+(`protectedPaths`). After the approved commit is verified, every later read and
+write names that commit, never the result ref. Installs into one project run one
+after the other. Installation and `sandbox_apply` refuse the result of a chain
+stage that is `REJECTED` or `STALE`. They read the decision at the start and
+again directly before the first host write. A rejection that lands after that
+second read does not stop the write.
+
 **Environment boundary (verified 2026-09-24)**: the nono profile's bundled
 groups grant package-manager caches read-only: `~/.bun` through
 `group:bun_runtime` and `~/.npm` through `group:node_runtime`. In contrast,
