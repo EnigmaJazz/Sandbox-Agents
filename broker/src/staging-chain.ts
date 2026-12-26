@@ -607,6 +607,16 @@ export function stageMoved(record: SessionRecord, pinned: string): StateError {
   );
 }
 
+/** Refuse a chain stage that the owner rejected, or that a rejection made stale: no general write route may land it. */
+export function assertStageNotRejected(ctx: OpContext, record: SessionRecord): void {
+  if (!record.chain) return;
+  const { id, n } = record.chain;
+  const decided = decidedState(loadEvents(ctx, id), n, attemptOf(record.chain));
+  if (decided === "REJECTED" || decided === "STALE") {
+    throw new StateError(`stage ${n} of chain ${id} is ${decided}; its result cannot be applied or installed`);
+  }
+}
+
 /** Refuse unless `ref` is the commit pinned for this session's chain stage (a finish with no worker left to export). */
 export async function assertStageRegistered(ctx: OpContext, record: SessionRecord, ref: string): Promise<void> {
   const member = record.chain!;
