@@ -1333,6 +1333,68 @@ test("OpenChamber guard: no owner prompt, and no START after an answer, while Op
   expect(h.calls).toHaveLength(1);
 });
 
+test("OpenChamber guard: no acknowledgement while OpenChamber can answer for the session", async () => {
+  const h = harness({
+    reviewStatus: async () => ({
+      status: 0,
+      json: { next_transition: { collect: { arguments: [{ name: "expected-revision", value: "sha256:" + "a".repeat(64) }] } } },
+      stderr: "",
+    }),
+  });
+  recordLineageOwner(h.ctx, "repo", "review-lineage1", "orch", "gentle-orchestrator");
+  const settings = join(h.base, "settings.json");
+  h.ctx.config.openChamberSettingsPath = settings;
+  const acknowledge = (mode: string) => {
+    writeFileSync(settings, JSON.stringify({ permissionAutoAccept: { sessions: { orch: mode } }, permissionDefaultMode: "ask" }));
+    return buildReviewAcknowledgeApprovedOp(h.sddCtx)(
+      req("reviewAcknowledgeApproved", "orch", {
+        projectDir: h.repo,
+        lineage: "review-lineage1",
+        target: "target-1",
+        expectedRevision: "sha256:" + "a".repeat(64),
+        token: "auth-token",
+      }),
+    ) as Promise<SddRuntimeResult>;
+  };
+  for (const mode of ["auto", "safety"]) {
+    await expect(acknowledge(mode)).rejects.toThrow(/the acknowledgement is refused: OpenChamber can answer/);
+  }
+  expect(h.ackCalls).toHaveLength(0);
+  expect((await acknowledge("ask")).status).toBe(0);
+  expect(h.ackCalls).toHaveLength(1);
+});
+
+test("OpenChamber guard: no acknowledgement when OpenChamber starts to answer during the provider status read", async () => {
+  const setMode = (mode: string) =>
+    writeFileSync(settings, JSON.stringify({ permissionAutoAccept: { sessions: { orch: mode } }, permissionDefaultMode: "ask" }));
+  const h = harness({
+    reviewStatus: async () => {
+      setMode("auto");
+      return {
+        status: 0,
+        json: { next_transition: { collect: { arguments: [{ name: "expected-revision", value: "sha256:" + "a".repeat(64) }] } } },
+        stderr: "",
+      };
+    },
+  });
+  const settings = join(h.base, "settings.json");
+  recordLineageOwner(h.ctx, "repo", "review-lineage1", "orch", "gentle-orchestrator");
+  h.ctx.config.openChamberSettingsPath = settings;
+  setMode("ask");
+  await expect(
+    buildReviewAcknowledgeApprovedOp(h.sddCtx)(
+      req("reviewAcknowledgeApproved", "orch", {
+        projectDir: h.repo,
+        lineage: "review-lineage1",
+        target: "target-1",
+        expectedRevision: "sha256:" + "a".repeat(64),
+        token: "auth-token",
+      }),
+    ) as Promise<SddRuntimeResult>,
+  ).rejects.toThrow(/the acknowledgement is refused: OpenChamber can answer/);
+  expect(h.ackCalls).toHaveLength(0);
+});
+
 test("F2 residual: the 256-entry cap is a typed refusal, never an eviction", async () => {
   resetOwnerApprovalStore();
   const h = harness();

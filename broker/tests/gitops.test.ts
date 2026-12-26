@@ -113,7 +113,7 @@ describe("snapshot plan (§17) — never touches the user's index/branch", () =>
     expect(flat).toContain("apply");
     expect(flat).toContain("--check");
     expect(flat.join(" ")).not.toMatch(/\b(checkout|reset|merge|stash|branch)\b/);
-    expect(buildCheckArgv("/tmp/p.patch")).toEqual(["git", "apply", "--check", "/tmp/p.patch"]);
+    expect(buildCheckArgv("/tmp/p.patch")).toEqual(["git", "apply", "--check", "--whitespace=nowarn", "/tmp/p.patch"]);
     expect(() => buildCheckArgv("a\u0000b")).toThrow(ValidationError);
   });
 

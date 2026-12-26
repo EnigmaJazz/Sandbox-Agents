@@ -205,6 +205,45 @@ describe("broker apply raw-diff safety checks", () => {
     expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
   });
 
+  test.each([
+    ["is not valid UTF-8", { stdoutLossy: true }],
+    ["is truncated", { outputTruncated: true }],
+  ])("refuses a patch that %s before it writes the patch, and keeps the result", async (_name, flags) => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-lossy-"));
+    try {
+      const calls: string[][] = [];
+      const ctx = makeApplyContext("", calls, "+line\n", stateDir);
+      const original = ctx.git.spawn;
+      ctx.git.spawn = async (argv, opts) => {
+        const result = await original(argv, opts);
+        const isPatch = argv[1] === "diff" && !argv.includes("--raw") && !argv.includes("--name-only");
+        return isPatch ? { ...result, ...flags } : result;
+      };
+      await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(/the patch cannot be read without loss/);
+      expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+      expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("the patch and the write ignore the whitespace and diff driver settings of the repository", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-whitespace-"));
+    try {
+      const calls: string[][] = [];
+      await buildApplyResultOp(makeApplyContext("", calls, "+line  \n", stateDir))(applyRequest);
+      const applies = calls.filter((argv) => argv[1] === "apply");
+      expect(applies).toHaveLength(2);
+      for (const argv of applies) expect(argv).toContain("--whitespace=nowarn");
+      // A text conversion or an external diff driver would put other bytes in the patch.
+      const patch = calls.find((argv) => argv[1] === "diff" && !argv.includes("--raw") && !argv.includes("--name-only"));
+      expect(patch).toContain("--no-textconv");
+      expect(patch).toContain("--no-ext-diff");
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   test("rejects malformed raw metadata before patch validation", async () => {
     const calls: string[][] = [];
     const ctx = makeApplyContext("not a raw diff\n", calls);

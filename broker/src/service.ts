@@ -75,6 +75,8 @@ import {
   baselineRef,
   resultRef,
   RESULT_REF_PREFIX,
+  buildApplyPatchArgv,
+  buildPatchArgv,
   buildCheckArgv,
   bundlePathFor,
   patchPathFor,
@@ -3238,7 +3240,7 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
     // §19.6: dry-run check then apply; working-tree only (no index/branch).
     const patchFile = patchPathFor(ctx.config.stateDir, req.sessionID);
     const patch = await ctx.git.spawn(
-      ["git", "diff", baselineRefName, resultRefName, "--", "."],
+      buildPatchArgv(baselineRefName, resultRefName),
       {
         cwd: project.path,
         timeoutMs: 60_000,
@@ -3249,6 +3251,12 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
         error: "diff generation failed",
       });
       throw new StateError("diff generation failed; result retained");
+    }
+    // The patch is held as text: bytes that are not UTF-8, or a cut output, would land as different content.
+    if (patch.stdoutLossy === true || patch.outputTruncated === true) {
+      const error = "the patch cannot be read without loss (not valid UTF-8, or too large)";
+      ctx.store.transition(req.sessionID, "APPLY_PENDING", "RESULT_READY", { error });
+      throw new StateError(`${error}; result retained`);
     }
     mkdirSync(join(ctx.config.stateDir, "patches"), {
       recursive: true,
@@ -3290,7 +3298,7 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
     } catch (err) {
       return failBeforeApply(err);
     }
-    const applied = await ctx.git.spawn(["git", "apply", patchFile], {
+    const applied = await ctx.git.spawn(buildApplyPatchArgv(patchFile), {
       cwd: project.path,
       timeoutMs: 120_000,
     });
@@ -4813,6 +4821,7 @@ export function buildGitCommitOp(ctx: OpContext): OpHandler {
       return parent;
     })();
     const deleted = await assertWorktreeMatchesResult(ctx, projectID, projectRoot, baseline, result, changed);
+    await assertNoOtherStagedContent(ctx, projectRoot, result, changed);
     ctx.store.touch(resultSessionID, {
       pendingCommit: { resultCommit, parentCommit },
     });
@@ -5078,6 +5087,39 @@ async function assertWorktreeMatchesResult(
   throw new StateError(
     `${prefix}: the worktree differs from the result at: ${named.slice(0, 10).join(", ")}${more}. ` +
       "Restore the result content, or export the edits as a new result.",
+  );
+}
+
+/**
+ * `git add` and `git commit -- <paths>` replace the index entry of each result path. Refuse when an entry
+ * holds content that is neither in HEAD nor in the result: only the index holds that content.
+ */
+async function assertNoOtherStagedContent(
+  ctx: OpContext,
+  projectRoot: string,
+  result: string,
+  changed: readonly string[],
+): Promise<void> {
+  const stagedAgainst = async (commit: string): Promise<string[]> => {
+    const listed = await runHostStep(
+      ctx,
+      ["git", "diff", "--cached", "--name-only", "--no-renames", "-z", commit, "--", ...changed.map(literalPathspec)],
+      projectRoot,
+      60_000,
+    );
+    const parsed = parseNulDelimitedPaths(listed.stdout);
+    if (listed.status !== 0 || listed.stdoutTruncated || !parsed.complete) {
+      throw new StateError("cannot commit: cannot compare the index with the result");
+    }
+    return parsed.paths;
+  };
+  const notResult = new Set(await stagedAgainst(result));
+  const named = (await stagedAgainst("HEAD")).filter((path) => notResult.has(path)).sort();
+  if (named.length === 0) return;
+  const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
+  throw new StateError(
+    `cannot commit: the index holds different staged content at: ${named.slice(0, 10).join(", ")}${more}. ` +
+      "The owner must commit or unstage that content first.",
   );
 }
 

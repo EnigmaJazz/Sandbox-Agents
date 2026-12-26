@@ -145,10 +145,20 @@ export function buildApplyArgv(
   patchFile: string,
 ): string[][] {
   return [
-    ["git", "diff", baseline, result, "--", ".", ":(exclude).git"],
-    ["git", "apply", "--check", "--whitelist=", patchFile],
-    ["git", "apply", patchFile],
+    buildPatchArgv(baseline, result),
+    buildCheckArgv(patchFile),
+    buildApplyPatchArgv(patchFile),
   ];
+}
+
+/** The patch that the host write applies. A text conversion or an external diff driver would put other bytes in it. */
+export function buildPatchArgv(baseline: string, result: string): string[] {
+  return ["git", "diff", "--no-ext-diff", "--no-textconv", baseline, result, "--", "."];
+}
+
+/** The host write. It pins the whitespace action: `apply.whitespace=fix` of the repository would change approved bytes. */
+export function buildApplyPatchArgv(patchFile: string): string[] {
+  return ["git", "apply", "--whitespace=nowarn", patchFile];
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +389,7 @@ export function buildCheckArgv(patchFile: string): string[] {
   if (patchFile.includes("\u0000")) {
     throw new ValidationError("patchFile must not contain NUL");
   }
-  return ["git", "apply", "--check", patchFile];
+  return ["git", "apply", "--check", "--whitespace=nowarn", patchFile];
 }
 
 export function patchPathFor(stateDir: string, sessionID: string): string {

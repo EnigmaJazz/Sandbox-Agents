@@ -372,6 +372,51 @@ test("server socket close cancels queued entries for that socket's sessions", as
   expect(inner.ctx.queue.length).toBe(0);
 });
 
+test("a close of a different socket for the same session keeps the queued entry", async () => {
+  const { stateDir, projDir } = makeDirs("server-status");
+  const config = defaultConfig({
+    stateDir,
+    projects: [{ id: "repo", path: projDir }],
+  });
+  const server = new BrokerServer(config);
+  const inner = server as unknown as {
+    ctx: OpContext;
+    dispatchLine(socket: object, line: string): Promise<void>;
+    onSocketClose(socket: object): void;
+  };
+  inner.ctx.pool.allocations = Array.from({ length: 4 }, () => ({
+    cpu: 2,
+    memBytes: 2 * GiB,
+  }));
+  const socket = { write: () => undefined, close: () => undefined };
+
+  void inner.dispatchLine(
+    socket,
+    JSON.stringify({
+      version: 1,
+      id: "r1",
+      operation: "ensureWorker",
+      sessionID: "net1",
+      payload: { projectDir: projDir },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  expect(inner.ctx.queue.length).toBe(1);
+
+  // The owner reads the status of the same session on a second connection, which then closes.
+  const status = { write: () => undefined, close: () => undefined };
+  void inner.dispatchLine(
+    status,
+    JSON.stringify({ version: 1, id: "r2", operation: "workerStatus", sessionID: "net1", payload: {} }),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  inner.onSocketClose(status);
+  expect(inner.ctx.queue.length).toBe(1);
+
+  inner.onSocketClose(socket);
+  expect(inner.ctx.queue.length).toBe(0);
+});
+
 test("a reaped RESULT_READY session can re-ensure a fresh worker", async () => {
   const h = makeHarness();
   h.ctx.pool.allocations = []; // free pool for the first ensure

@@ -2044,8 +2044,15 @@ export function buildReviewAcknowledgeApprovedOp(ctx: SddOpContext) {
   return async (req: BrokerRequestEnvelope): Promise<unknown> => {
     const raw = payloadOf(req);
     authorizeHostDispatch(ctx, "reviewAcknowledgeApproved", req.sessionID, req.agent);
+    const refuseIfAnswered = () => {
+      const answered = openChamberAnswersFor(ctx.config.openChamberSettingsPath, req.sessionID);
+      if (answered !== undefined) throw new ValidationError(`the acknowledgement is refused: ${answered}`);
+    };
+    refuseIfAnswered();
     const payload = routeToReviewClone(ctx, req.sessionID, raw);
     const dispatch = (await gateCapture(ctx, req, payload, "reviewAcknowledgeApproved")).dispatch;
+    // The mode can change while the gate reads the provider status.
+    refuseIfAnswered();
     return ctx.sddRuntime.reviewAcknowledgeApproved({
       projectDir: requireProjectDir(payload),
       ...reviewOptional(payload, ["lineage", "target", "expectedRevision", "token"]),

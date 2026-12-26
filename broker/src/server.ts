@@ -401,6 +401,8 @@ export class BrokerServer {
   private readonly deadSockets = new WeakSet<SocketLike>();
   /** Sessions each socket has dispatched requests for (disconnect cleanup). */
   private readonly sessionsBySocket = new WeakMap<SocketLike, Set<string>>();
+  /** The requests of each socket: a close cancels only a queue entry that the same socket made. */
+  private readonly requestsBySocket = new WeakMap<SocketLike, WeakSet<BrokerRequestEnvelope>>();
   private listener: { stop(): void } | null = null;
   private reaper: ReaperHandle | null = null;
 
@@ -687,6 +689,9 @@ export class BrokerServer {
       const sessions = this.sessionsBySocket.get(socket) ?? new Set<string>();
       sessions.add(envelope.sessionID);
       this.sessionsBySocket.set(socket, sessions);
+      const requests = this.requestsBySocket.get(socket) ?? new WeakSet<BrokerRequestEnvelope>();
+      requests.add(envelope);
+      this.requestsBySocket.set(socket, requests);
       try {
         const sendProgress = (position: number) => {
           if (finalWritten) return;
@@ -778,10 +783,12 @@ export class BrokerServer {
   private onSocketClose(socket: SocketLike): void {
     const sessions = this.sessionsBySocket.get(socket);
     if (!sessions) return;
+    const requests = this.requestsBySocket.get(socket);
     for (const sessionID of sessions) {
       // D5: mark the side metadata first, then cancel: a drain that is already
       // in flight can never create a worker for a disconnected requester.
-      const cancelled = cancelQueuedEntry(
+      const queued = this.ctx.queue?.find(sessionID);
+      const cancelled = queued && requests?.has(queued.request) && cancelQueuedEntry(
         this.ctx,
         sessionID,
         "client disconnected while queued for a worker slot",
@@ -807,6 +814,7 @@ export class BrokerServer {
       );
     }
     this.sessionsBySocket.delete(socket);
+    this.requestsBySocket.delete(socket);
   }
 
   private parseRequest(line: string):
