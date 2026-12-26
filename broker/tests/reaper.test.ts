@@ -767,6 +767,21 @@ describe("idle reaper sweep", () => {
     expect(h.records.get("clean")!.reapedAt).toBeDefined();
   });
 
+  test.each(["sweepIdle", "sweepUnfinished"])("%s keeps a worker that was used while the sweep released a different worker", async (which) => {
+    const h = makeHarness([
+      record({ sessionID: "first", state: "SANDBOX_ACTIVE", updatedAt: iso(70_000) }),
+      record({ sessionID: "second", state: "SANDBOX_ACTIVE", updatedAt: iso(70_000) }),
+    ]);
+    const prepare = async (_ctx: OpContext, id: string) => {
+      if (id === "first") h.ctx.store.touch("second", { lastOperation: "writeFile" }, "writeFile");
+      return `refs/opencode-sandbox/result/${id}`;
+    };
+    const sweep = which === "sweepIdle" ? sweepIdle : sweepUnfinished;
+    await sweep(h.ctx, 60_000, (e) => h.logs.push(e), undefined, prepare);
+    expect(h.removed).toEqual(["worker-first"]);
+    expect(h.records.get("second")!.state).toBe("SANDBOX_ACTIVE");
+  });
+
   test("socket-close idle SANDBOX_ACTIVE is exported, then released without closing the session", async () => {
     const h = makeHarness([
       record({ sessionID: "disconnected", state: "SANDBOX_ACTIVE", updatedAt: iso(70_000) }),

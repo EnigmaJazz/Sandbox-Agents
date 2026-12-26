@@ -636,6 +636,7 @@ export async function sweepIdle(
         // Export-before-release (T7): an idle worker that still holds edits is
         // exported to RESULT_READY first; only a clean worker is released
         // outright. No reaper path discards unexported edits.
+        if (!stillIdle(ctx, record.sessionID, idleMs)) continue;
         const entry = await finishOrReleaseActive(ctx, record, "idle clean worker released", prepare);
         safeLog(onLog, entry, onDrop);
         // A failed release (action "error") keeps the worker for the next
@@ -713,6 +714,12 @@ function releasableRecord(ctx: OpContext, record: SessionRecord): SessionRecord 
   if (fresh.workerName !== record.workerName) return null;
   if (fresh.workerState === "DESTROYED" || fresh.workerState === "FAILED") return null;
   return fresh;
+}
+
+/** Read the record again: a sweep lists the records once, and a session can work while the sweep releases a different one. */
+function stillIdle(ctx: OpContext, sessionID: string, idleMs: number): boolean {
+  const updatedAt = ctx.store.get(sessionID)?.updatedAt;
+  return updatedAt !== undefined && Date.now() - Date.parse(updatedAt) > idleMs;
 }
 
 /**
@@ -1251,6 +1258,7 @@ export async function sweepUnfinished(
       if (!(age > idleMs)) continue;
       // The list is older than the awaits of this loop. From here to the claim there is no await, and a claimed session refuses an attach.
       if (ctx.store.get(record.sessionID)?.chain) continue;
+      if (!stillIdle(ctx, record.sessionID, idleMs)) continue;
       const entry = await finishOrReleaseActive(ctx, record, "idle clean worker released", prepare);
       safeLog(onLog, entry, onDrop);
       // A failed release (action "error") must NOT count as finished: the

@@ -1419,3 +1419,42 @@ describe("Q201 S21: owner approval after a staged native review", () => {
     expect(existsSync(evidence)).toBe(true);
   });
 });
+
+describe("stage apply writes the approved bytes", () => {
+  const isPatch = (argv: readonly string[]) =>
+    argv[1] === "diff" && argv.at(-1) === "." && !argv.some((a) => ["--raw", "--name-only", "--numstat", "--stat", "--binary"].includes(a));
+
+  test.each([
+    ["is not valid UTF-8", { stdoutLossy: true }],
+    ["is truncated", { outputTruncated: true }],
+  ])("refuses a patch that %s before a host write", async (_name, flags) => {
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    const spawn = e.ctx.git.spawn;
+    const calls: string[][] = [];
+    e.ctx.git.spawn = async (argv, opts) => {
+      calls.push([...argv]);
+      const result = await spawn(argv, opts);
+      return isPatch(argv) ? { ...result, ...flags } : result;
+    };
+    await refusedLeavesHost(e, () => e.decide("stageApply", 1), /diff generation failed for stage 1/);
+    expect(calls.filter(isPatch)).toHaveLength(1);
+    expect(calls.some((argv) => argv[1] === "apply")).toBe(false);
+  });
+
+  test("the patch ignores text conversion and external diff drivers", async () => {
+    const e = fixture();
+    await e.decide("stageApprove", 1);
+    const spawn = e.ctx.git.spawn;
+    const calls: string[][] = [];
+    e.ctx.git.spawn = async (argv, opts) => {
+      calls.push([...argv]);
+      return spawn(argv, opts);
+    };
+    await e.decide("stageApply", 1);
+    const [patch] = calls.filter(isPatch);
+    expect(patch).toContain("--no-textconv");
+    expect(patch).toContain("--no-ext-diff");
+    expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
+  });
+});

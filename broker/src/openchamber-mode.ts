@@ -13,7 +13,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 const UNREADABLE = "the OpenChamber permission mode of this session cannot be read";
-const CHANGE_MODE = 'the owner must set this session to the "ask" permission mode in OpenChamber, then start the review again';
+const CHANGE_MODE = 'the owner must set this session to the "ask" permission mode in OpenChamber, then try again';
 
 /** The reason to refuse, or undefined if only the owner can answer. No settings file: OpenChamber is not in use. */
 export function openChamberAnswersFor(settingsPath: string, sessionID: string): string | undefined {

@@ -36,7 +36,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } 
 import { basename, join, resolve, sep } from "node:path";
 import { runnersForProject } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
+import { buildApplyPatchArgv, buildPatchArgv, buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { checkStageCorrection, LINEAGE_RE } from "./codex-review-approval.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
@@ -1171,15 +1171,15 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
       .filter((c) => c.kind === "symlink" || c.kind === "submodule")
       .map((c) => `${c.kind}:${c.path}`);
     if (unsafe.length > 0) throw new StateError(`stage ${n} contains unsafe symlink/submodule changes: ${unsafe.join(", ")}`);
-    const patch = await ctx.git.spawn(["git", "diff", stage.baseline, result, "--", "."], { cwd: projectDir, timeoutMs: 60_000 });
-    if (patch.status !== 0 || patch.outputTruncated === true) throw new StateError(`diff generation failed for stage ${n}`);
+    const patch = await ctx.git.spawn(buildPatchArgv(stage.baseline, result), { cwd: projectDir, timeoutMs: 60_000 });
+    if (patch.status !== 0 || patch.outputTruncated === true || patch.stdoutLossy === true) throw new StateError(`diff generation failed for stage ${n}`);
     mkdirSync(join(ctx.config.stateDir, "patches"), { recursive: true, mode: 0o700 });
     writeFileAtomic(patchFile, patch.stdout);
     const applyPreviewFiles = ensureCompleteApplyPreview(ctx.config.stateDir, key, patch.stdout);
     const check = await ctx.git.spawn(buildCheckArgv(patchFile), { cwd: projectDir, timeoutMs: 60_000 });
     if (check.status !== 0) throw new StateError(`git apply --check failed for stage ${n}: ${check.stderr.trim().slice(0, 500)}`);
     landing = true;
-    const applied = await ctx.git.spawn(["git", "apply", patchFile], { cwd: projectDir, timeoutMs: 120_000 });
+    const applied = await ctx.git.spawn(buildApplyPatchArgv(patchFile), { cwd: projectDir, timeoutMs: 120_000 });
     if (applied.status !== 0) {
       landing = false; // git apply is all-or-nothing: a non-zero exit left the host unchanged
       throw new StateError(`git apply failed for stage ${n}: ${applied.stderr.trim().slice(0, 500)}; host unchanged`);

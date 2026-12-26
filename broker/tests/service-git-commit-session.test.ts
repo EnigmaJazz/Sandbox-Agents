@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -402,7 +402,7 @@ describe("gitCommit cross-session applied result", () => {
       calls.push(argv);
       let stdout = "";
       let status = 0;
-      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames") && !argv.includes("--cached")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[3]?.includes("result/") && argv[3]?.endsWith("^{commit}")) stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = `${commitSucceeded ? committedCommit : parentCommit}\n`;
       else if (gitSubcommand(argv) === "commit") {
@@ -439,7 +439,7 @@ describe("gitCommit cross-session applied result", () => {
     const spawn: OpContext["git"]["spawn"] = async (argv) => {
       calls.push(argv);
       let stdout = "";
-      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames") && !argv.includes("--cached")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[3]?.includes("result/") && argv[3]?.endsWith("^{commit}")) stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (gitSubcommand(argv) === "commit") commitRan = true;
@@ -591,7 +591,7 @@ describe("gitCommit releases the committed result's worker", () => {
     const h = workerHarness({ pendingCommit: { resultCommit: installedCommit, parentCommit: baseCommit } });
     const spawn: OpContext["git"]["spawn"] = async (argv) => {
       let stdout = "";
-      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames") && !argv.includes("--cached")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[2] === "--verify") stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = "abcdef0123456789abcdef0123456789abcdef01\n";
@@ -817,7 +817,7 @@ describe("gitCommit owns the target session's release (T11/C1)", () => {
     });
     h.ctx.git.spawn = async (argv) => {
       let stdout = "";
-      if (argv.includes("--name-only") && argv.includes("--no-renames")) stdout = "a.ts\0";
+      if (argv.includes("--name-only") && argv.includes("--no-renames") && !argv.includes("--cached")) stdout = "a.ts\0";
       else if (argv[1] === "rev-parse" && argv[2] === "--verify") stdout = `${installedCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD^") stdout = `${baseCommit}\n`;
       else if (argv[1] === "rev-parse" && argv[2] === "HEAD") stdout = `${committedCommit}\n`;
@@ -1041,6 +1041,36 @@ describe("gitCommit refuses a worktree that differs from the result", () => {
       expect(e.git("status", "--porcelain")).toBe(status);
       expect(e.records["worker-7"]?.pendingCommit).toBeUndefined();
       expect(e.calls.some((argv) => argv.includes("add") || gitSubcommand(argv) === "commit")).toBe(false);
+    });
+  });
+
+  test.each([
+    ["an owner draft in the index of a changed file", "mod.ts"],
+    ["an owner draft in the index of a new file", "new.ts"],
+    ["an owner draft in the index of a deleted file", "gone.ts"],
+  ])("refuses %s, names it and keeps the draft", async (_name, path) => {
+    await withInstalledResult(async (e) => {
+      const full = join(e.repo, path);
+      const installed = existsSync(full) ? readFileSync(full) : undefined;
+      writeFileSync(full, "owner draft\n");
+      e.git("add", "--", path);
+      if (installed === undefined) rmSync(full);
+      else writeFileSync(full, installed);
+      const head = e.git("rev-parse", "HEAD");
+      const refused = e.commit();
+      await expect(refused).rejects.toThrow(StateError);
+      await expect(refused).rejects.toThrow(`cannot commit: the index holds different staged content at: ${path}.`);
+      expect(e.git("show", `:${path}`)).toBe("owner draft");
+      expect(e.git("rev-parse", "HEAD")).toBe(head);
+      expect(e.records["worker-7"]?.pendingCommit).toBeUndefined();
+    });
+  });
+
+  test("commits when the index already holds the result", async () => {
+    await withInstalledResult(async (e) => {
+      e.git("add", "-A");
+      expect((await e.commit()).committed).toBe(true);
+      expect(e.git("status", "--porcelain")).toBe("");
     });
   });
 
