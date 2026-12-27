@@ -55,8 +55,6 @@ export interface SpawnOptions {
   maxOutputBytes?: number;
   /** When present, the child receives these bytes on stdin (stdio[0] = "pipe"). */
   stdin?: Buffer;
-  /** Set by `MsbAdapter` alone: the command runs in a VM, so it may hold the guest stop command. */
-  inGuest?: true;
 }
 
 export interface SpawnExecOptions extends SpawnOptions {
@@ -130,6 +128,9 @@ function isLossyUtf8(bytes: Buffer): boolean {
  */
 export const GUEST_QUIESCE_SCRIPT = '[ "$(pwd -P)" = /work ] || exit 3; kill -KILL -1 2>/dev/null; exit 0';
 
+/** The options objects of `msb exec` calls. Only `MsbAdapter.run` adds one, so no host caller can claim to be a guest. */
+const guestCalls = new WeakSet<SpawnOptions>();
+
 function spawnCore(
   argv: readonly string[],
   opts: SpawnOptions,
@@ -139,7 +140,7 @@ function spawnCore(
   if (!binary || binary.includes("\u0000")) {
     return Promise.reject(new ValidationError("invalid executable path"));
   }
-  if (argv.includes(GUEST_QUIESCE_SCRIPT) && opts.inGuest !== true) {
+  if (argv.includes(GUEST_QUIESCE_SCRIPT) && !guestCalls.has(opts)) {
     return Promise.reject(new ValidationError("the guest stop command must never run on the host"));
   }
   // Resolve the guard from the SAME environment the child receives: a bare
@@ -335,13 +336,14 @@ export class MsbAdapter {
   constructor(private readonly config: BrokerConfig) {}
 
   private async run(args: string[], opts: SpawnOptions = {}): Promise<SpawnResult> {
-    const result = await spawnImpl([this.config.msbBinary, ...args], {
+    const spawnOpts: SpawnOptions = {
       timeoutMs: opts.timeoutMs ?? this.config.resource.execTimeoutMsDefault,
       cwd: opts.cwd,
       env: opts.env,
-      inGuest: true,
       maxOutputBytes: opts.maxOutputBytes ?? this.config.resource.outputMaxBytes,
-    });
+    };
+    if (args[0] === "exec") guestCalls.add(spawnOpts);
+    const result = await spawnImpl([this.config.msbBinary, ...args], spawnOpts);
     if (result.timedOut) {
       throw new MsbError(`msb ${args[0] ?? "?"} timed out`, args[0]);
     }

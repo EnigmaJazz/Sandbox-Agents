@@ -3984,6 +3984,13 @@ export const UNEXPORTED_FINGERPRINT_SCRIPT = [
 ].join("\n");
 
 /**
+ * Digest of the outer index, which the fingerprint above leaves out. A removal proof compares it too: a staged change
+ * can exist in the index alone. No git runs, so it is safe after the guest stop.
+ */
+export const UNEXPORTED_INDEX_SCRIPT =
+  "set -eu; cd /work; if [ -e .git/index ]; then sha256sum < .git/index; else echo 'none  -'; fi";
+
+/**
  * Count live (non-zombie) processes of this user other than this probe, its
  * ancestors and its direct children. Uses shell builtins only while scanning.
  */
@@ -4119,6 +4126,16 @@ async function countWorkerProcesses(ctx: OpContext, workerName: string): Promise
 }
 
 /** The whole-/work fingerprint; runs only bash and coreutils/findutils, never git. */
+/** The state that a removal proof compares: the /work fingerprint and the outer index. */
+async function removalFingerprint(ctx: OpContext, workerName: string): Promise<string> {
+  const fingerprint = await unexportedFingerprint(ctx, workerName);
+  const index = await unexportedProbe(ctx, workerName, unexportedShell(UNEXPORTED_INDEX_SCRIPT), "/work");
+  if (!/^(?:[0-9a-f]{64}|none) {2}-\n$/.test(index)) {
+    throw new StateError("unexported-state probe failed: the index digest was malformed");
+  }
+  return JSON.stringify([fingerprint, index]);
+}
+
 async function unexportedFingerprint(ctx: OpContext, workerName: string): Promise<UnexportedFingerprint> {
   return parseUnexportedFingerprint(
     await unexportedProbe(ctx, workerName, unexportedShell(UNEXPORTED_FINGERPRINT_SCRIPT), "/work", UNEXPORTED_FINGERPRINT_TIMEOUT_MS),
@@ -6206,6 +6223,8 @@ function releaseFailures(ctx: OpContext): RepeatLog {
 export async function releaseWorker(
   ctx: OpContext,
   record: SessionRecord,
+  /** The caller read the exact sandbox list and the VM is not in it: only the cleanup remains. */
+  opts: { provenAbsent?: boolean } = {},
 ): Promise<WorkerReleaseOutcome> {
   // A named FAILED worker is still OWNED (its cleanup was never confirmed).
   // Only DESTROYED — or no name at all — proves there is no VM to remove.
@@ -6220,14 +6239,13 @@ export async function releaseWorker(
   const workerName = record.workerName as string;
   // Gate 6 finding: msb remove fails while a guest is still running, so stop
   // first, then remove; retry once in case removal races the stop.
-  await ctx.adapter.stop(workerName).catch(() => undefined);
   let lastError: string | undefined;
-  let removed = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let removed = opts.provenAbsent === true;
+  if (!removed) await ctx.adapter.stop(workerName).catch(() => undefined);
+  for (let attempt = 0; !removed && attempt < 2; attempt++) {
     try {
       await ctx.adapter.remove(workerName);
       removed = true;
-      break;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
       if (attempt === 0) await new Promise((r) => setTimeout(r, 1500));
@@ -6282,7 +6300,8 @@ export async function workerWorktreeStatus(
   try {
     const status = await ctx.adapter.exec(
       workerName,
-      ["git", "status", "--porcelain", "--", ".", ":(exclude).broker-tmp", ":(exclude)*.bundle"],
+      // No index refresh: the removal proof compares the index before and after this command.
+      ["git", "--no-optional-locks", "status", "--porcelain", "--", ".", ":(exclude).broker-tmp", ":(exclude)*.bundle"],
       {
         cwd: "/work",
         timeoutMs: 30_000,
@@ -6541,11 +6560,11 @@ export async function removeWorkerVerified(
     // fingerprint proves that nothing changed since the proof, and the count proves that nothing started again.
     const workerName = proof.workerName as string;
     try {
-      const before = JSON.stringify(await unexportedFingerprint(ctx, workerName));
+      const before = await removalFingerprint(ctx, workerName);
       proof = await verifyWorkerExport(ctx, record);
       if (proof.ok) {
         await quiesceUnexportedWorker(ctx, workerName);
-        if (JSON.stringify(await unexportedFingerprint(ctx, workerName)) !== before) {
+        if ((await removalFingerprint(ctx, workerName)) !== before) {
           proof = { ...proof, ok: false, reason: "changed-at-stop" };
         } else if ((await countWorkerProcesses(ctx, workerName)) !== 0) {
           proof = { ...proof, ok: false, reason: "guest-running" };
@@ -6556,7 +6575,7 @@ export async function removeWorkerVerified(
     }
   } else if (proof.reason === "status-unreadable" && (await provenAbsent(ctx, record.workerName as string))) {
     // The broker stopped between the VM removal and the record write: no VM is left, so only the cleanup remains.
-    const outcome = await releaseWorker(ctx, { ...record, workerState: "FAILED" });
+    const outcome = await releaseWorker(ctx, record, { provenAbsent: true });
     return { ...outcome, proof, exported };
   }
   if (!proof.ok) {
