@@ -6,6 +6,12 @@
 # share, BEFORE the journal is read, and refuses while a start/install/serving generation holds it. `--list-plan` and the
 # default dry-run stay lock-free and read-only; this script never stops or waits for anything.
 #
+# One run reverses ONE install: the latest install of the selected mode that is not reversed yet. The installer opens the
+# rows of each run with `begin <mode> <id> <number of rows>`. Each entry that this script reverses gets a `reversed` row
+# with that id, so a later run never acts on it again; the next run reverses the install before it. Rows without a `begin`
+# row (an older installer) cannot be split into installs: one such row can be reversed, more than one is refused.
+# Exit status of --apply: 0 when every entry of that install is reversed, 4 when at least one was left in place.
+#
 # ONE code path for both roots: the journal's first column selects the root, so `--mode reviewer` reverses exactly the
 # reviewer-managed bytes and `--mode main` the main ones. For EVERY journal entry:
 #   * the destination is first intersected with the INSTALLER'S OWN side-effect-free per-mode plan
@@ -27,6 +33,7 @@
 #     backup path but no backup digest has no restore provenance, so it never restores either.
 #   * legacy 3-column main rows (written before the root/backup columns existed) are removal-only: the destination must
 #     still be in the plan and match the journaled digest, and no backup is ever guessed for them.
+# A main --apply takes the same operation lock as the main installer, before the journal is read.
 # Only destinations named by a journal entry for the selected root are ever touched. There is no repo-copy fallback -
 # a file with no journal entry is simply not ours. V2/reviewer data, auth, DBs, private secrets, backups and the V1 tree
 # are never touched, and this script never invokes systemctl.
@@ -38,13 +45,14 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MODE="main"
 APPLY=0
 LIST_PLAN=0
+DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode=*) MODE="${1#*=}"; shift ;;
     --mode) MODE="${2:-}"; shift 2 ;;
     --apply) APPLY=1; shift ;;
     --list-plan) LIST_PLAN=1; shift ;;
-    --dry-run) shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply]" >&2; exit 2 ;;
   esac
 done
@@ -52,6 +60,11 @@ case "$MODE" in
   main|reviewer) ;;
   *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply]" >&2; exit 2 ;;
 esac
+
+if [[ "$APPLY" == "1" && "$DRY_RUN" == "1" ]]; then
+  echo "[rollback-v2] error: --apply and --dry-run contradict each other; nothing was changed" >&2
+  exit 2
+fi
 
 if [[ "$MODE" == "main" ]]; then
   # shellcheck source=scripts/secure-launcher-v2.conf
@@ -119,6 +132,31 @@ acquire_reviewer_operation_lock() {
   exec {ROLLBACK_LOCK_FD}>>"$lock" || { log "REFUSE: could not open the reviewer operation lock $lock"; return 1; }
   if ! flock -n "$ROLLBACK_LOCK_FD"; then
     log "REFUSE: another reviewer operation (an install or a running reviewer generation) holds $lock; refusing to reverse measured inputs (this script never stops anything)"
+    return 1
+  fi
+}
+
+# A main --apply takes the lock the main installer takes, with the same checks as acquire_main_operation_lock there: no
+# ancestor mode walk, because a main install never refused a group-writable home.
+acquire_main_operation_lock() {
+  local lock dir mode
+  lock="$(source "$SCRIPT_DIR/secure-launcher-v2-reviewer.conf" >/dev/null 2>&1 && printf '%s' "$V2R_APPLY_LOCK")" || lock=""
+  [[ "$lock" == "$HOME"/* ]] || { log "REFUSE: the shared operation lock path could not be derived from the reviewer conf (or is not under $HOME): '$lock'"; return 1; }
+  command -v flock >/dev/null 2>&1 || { log "REFUSE: flock is unavailable; the operation lock cannot be established (fail closed)"; return 1; }
+  symlink_component "$lock" && { log "REFUSE: the operation lock is reached through a symlinked path component ($SYMLINK_COMPONENT)"; return 1; }
+  dir="$(dirname -- "$lock")"
+  ( umask "$(printf '%04o' "$(( 8#$(umask) | 8#022 ))")"; mkdir -p -m 0700 -- "$dir" ) || { log "REFUSE: could not create the operation lock directory $dir"; return 1; }
+  [[ "$(stat -c '%u' -- "$dir")" == "$EUID" ]] || { log "REFUSE: the operation lock directory must be owned by you: $dir"; return 1; }
+  if [[ -e "$lock" ]]; then
+    [[ -f "$lock" && "$(stat -c '%u' -- "$lock")" == "$EUID" ]] || { log "REFUSE: the operation lock is not a regular file you own: $lock"; return 1; }
+    mode="$(stat -c '%a' -- "$lock")"
+    (( (8#${mode} & 8#077) == 0 )) || { log "REFUSE: the operation lock is not owner-private (mode 0${mode}): $lock; correct its mode deliberately - this script never changes it"; return 1; }
+  else
+    ( set -C; umask 077; : >"$lock" ) || { log "REFUSE: could not create the operation lock $lock with an explicit private mode"; return 1; }
+  fi
+  exec {ROLLBACK_LOCK_FD}>>"$lock" || { log "REFUSE: could not open the operation lock $lock"; return 1; }
+  if ! flock -n "$ROLLBACK_LOCK_FD"; then
+    log "REFUSE: an install, another rollback or a running reviewer generation holds $lock; nothing was reversed (this script never stops anything)"
     return 1
   fi
 }
@@ -200,11 +238,11 @@ in_plan() { # canonical destination
   return 1
 }
 
-# ── Journal parsing: one pass, last row wins, 3-column legacy rows are main-only removal records ──────────────────────
-# S2a-1 fix r3-6b: an APPLY in reviewer mode takes the shared operation lock BEFORE the journal (or anything else) is
+# ── Journal parsing: one pass, rows grouped by install; 3-column legacy rows are main-only removal records ────────────
+# S2a-1 fix r3-6b: an APPLY takes the shared operation lock BEFORE the journal (or anything else) is
 # read. Planning (`--list-plan`) and the default dry-run stay lock-free and read-only.
-if [[ "$MODE" == "reviewer" && "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
-  acquire_reviewer_operation_lock || exit 3
+if [[ "$APPLY" == "1" && "$LIST_PLAN" != "1" ]]; then
+  "acquire_${MODE}_operation_lock" || exit 3
 fi
 declare -A ENTRY_SCHEMA=()
 declare -A ENTRY_DIGEST=()
@@ -212,6 +250,10 @@ declare -A ENTRY_BACKUP=()
 declare -A ENTRY_BACKUP_DIGEST=()
 declare -A SEEN=()
 DESTINATIONS=()
+# One element per install row of this mode. ROW_GROUP is the id of its `begin` row, or `-` for the older journal format.
+ROW_GROUP=() ROW_DEST=() ROW_DIGEST=() ROW_BACKUP=() ROW_BACKUP_DIGEST=() ROW_SCHEMA=() ROW_LIVE=()
+# Rows that no `begin` row counts get the group `-<n>`, where n is the number of `begin` rows above them.
+GROUP="-0" BEGINS=0 COUNTED=0
 # Integrated review C: a journal that exists must be a readable regular file. A FIFO, device, directory or symlink would
 # block or mislead the read, and an unreadable journal must not look like "nothing to reverse".
 if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
@@ -225,7 +267,8 @@ if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
   fi
 fi
 if [[ -f "$JOURNAL" ]]; then
-  while IFS= read -r _line; do
+  while IFS= read -r _line || [[ "$_line" == reversed$'\t'* ]]; do
+    # A last row without its newline is torn and ignored, except a `reversed` row, which counts only on an exact match.
     [[ -n "$_line" ]] || continue
     IFS=$'\t' read -r -a _fields <<<"$_line"
     _dest=""
@@ -233,6 +276,21 @@ if [[ -f "$JOURNAL" ]]; then
     _backup="-"
     _backup_digest=""
     _schema=""
+    if [[ "${_fields[0]}" == "begin" && "${#_fields[@]}" == 4 && "${_fields[3]}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+      if [[ "${_fields[1]}" == "$MODE" ]]; then GROUP="${_fields[2]}" COUNTED="${_fields[3]}" BEGINS=$((BEGINS + 1)); fi
+      continue
+    fi
+    if [[ "${_fields[0]}" == "reversed" && "${#_fields[@]}" == 6 ]]; then
+      [[ "${_fields[1]}" == "$MODE" ]] || continue
+      # It retires the matching row of its own install only, so a second `reversed` row for one entry changes nothing.
+      for (( _i = ${#ROW_DEST[@]} - 1; _i >= 0; _i-- )); do
+        if [[ "${ROW_LIVE[_i]}" == 1 && "${ROW_GROUP[_i]}" == "${_fields[2]}" && "${ROW_DEST[_i]}" == "${_fields[3]}" && "${ROW_DIGEST[_i]}" == "${_fields[4]}" && "${ROW_BACKUP[_i]}" == "${_fields[5]}" ]]; then
+          ROW_LIVE[_i]=0
+          break
+        fi
+      done
+      continue
+    fi
     case "${#_fields[@]}" in
       3)
         # HEAD (e4374013) wrote `install <dest> <sha256>`: no root and no backup column. Those rows predate the
@@ -267,15 +325,38 @@ if [[ -f "$JOURNAL" ]]; then
         ;;
     esac
     [[ -n "$_dest" && -n "$_digest" ]] || continue
-    ENTRY_SCHEMA["$_dest"]="$_schema"
-    ENTRY_DIGEST["$_dest"]="$_digest"
-    ENTRY_BACKUP["$_dest"]="$_backup"
-    ENTRY_BACKUP_DIGEST["$_dest"]="$_backup_digest"
-    if [[ -z "${SEEN[$_dest]:-}" ]]; then
-      SEEN["$_dest"]=1
-      DESTINATIONS+=("$_dest")
-    fi
+    # Rows below the counted ones are from an older installer, not from the install of the `begin` row above them.
+    if [[ "$COUNTED" -gt 0 ]]; then COUNTED=$((COUNTED - 1)); else GROUP="-$BEGINS"; fi
+    ROW_GROUP+=("$GROUP") ROW_DEST+=("$_dest") ROW_DIGEST+=("$_digest") ROW_BACKUP+=("$_backup")
+    ROW_BACKUP_DIGEST+=("$_backup_digest") ROW_SCHEMA+=("$_schema") ROW_LIVE+=(1)
   done <"$JOURNAL"
+fi
+
+# Select the latest install that still has an unreversed row.
+SELECTED=""
+for (( _i = ${#ROW_DEST[@]} - 1; _i >= 0; _i-- )); do
+  if [[ "${ROW_LIVE[_i]}" == 1 ]]; then SELECTED="${ROW_GROUP[_i]}"; break; fi
+done
+MIXED=""
+_count=0
+for _i in "${!ROW_DEST[@]}"; do
+  [[ -n "$SELECTED" && "${ROW_GROUP[_i]}" == "$SELECTED" ]] || continue
+  _dest="${ROW_DEST[_i]}"
+  _count=$((_count + 1))
+  [[ -z "${SEEN[$_dest]:-}" ]] || MIXED=1
+  SEEN["$_dest"]=1
+  [[ "${ROW_LIVE[_i]}" == 1 ]] || continue
+  ENTRY_SCHEMA["$_dest"]="${ROW_SCHEMA[_i]}"
+  ENTRY_DIGEST["$_dest"]="${ROW_DIGEST[_i]}"
+  ENTRY_BACKUP["$_dest"]="${ROW_BACKUP[_i]}"
+  ENTRY_BACKUP_DIGEST["$_dest"]="${ROW_BACKUP_DIGEST[_i]}"
+  DESTINATIONS+=("$_dest")
+done
+# Nothing proves that two rows without a `begin` row are from one install, so only a single one can be reversed.
+if [[ "$SELECTED" == -* && "$_count" -gt 1 ]]; then MIXED=1; fi
+if [[ -n "$MIXED" ]]; then
+  log "REFUSE: the remaining $MODE journal rows are from more than one install and do not record which row belongs to which install; a rollback could remove or mix current files. Nothing was changed. To go back, check out the wanted commit and run install-user-files-v2 --mode $MODE --apply from it" >&2
+  exit 1
 fi
 
 if [[ "$LIST_PLAN" == "1" ]]; then
@@ -288,6 +369,8 @@ if [[ "${#DESTINATIONS[@]}" -eq 0 ]]; then
   if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was removed."; fi
   exit 0
 fi
+
+log "install to reverse: $([[ "$SELECTED" == -* ]] && echo "one entry of an older journal format" || echo "$SELECTED") (${#DESTINATIONS[@]} files)"
 
 # Intersect with the installer's plan BEFORE any hashing or acting. A failure here is fail-closed: without the exact
 # per-mode plan there is no safe destination set, so nothing is touched.
@@ -409,91 +492,145 @@ require_safe_manifest_destination() { # dest label
   return 0
 }
 
+# Record that this entry is reversed, after its file change is on disk. Without the row, a later run could act on the same
+# entry again, so a failure stops the run.
+retire_entry() { # dest
+  [[ "$APPLY" == "1" ]] || return 0
+  local dir="${1%/*}"
+  if ! { [[ ! -e "$1" ]] || sync -- "$1"; } || ! { [[ ! -d "$dir" ]] || sync -- "$dir"; } \
+    || ! printf 'reversed\t%s\t%s\t%s\t%s\t%s\n' "$MODE" "$SELECTED" "$1" "${ENTRY_DIGEST[$1]}" "${ENTRY_BACKUP[$1]}" >&"$JOURNAL_FD" \
+    || ! sync -- "$JOURNAL"; then
+    log "error: $1 was reversed, but the journal could not record it: $JOURNAL; stopped" >&2
+    exit 4
+  fi
+}
+
+remove_managed_file() { # dest
+  rm -f -- "$1" && return 0
+  log "error: could not remove $1"
+  return 1
+}
+
+restore_managed_file() { # dest backup backup-digest
+  local now
+  if cp -p -- "$2" "$1" && now="$(sha256sum -- "$1")" && [[ "${now%% *}" == "$3" ]]; then return 0; fi
+  log "error: could not restore $1 completely; copy its backup by hand: $2"
+  return 1
+}
+
+# Returns 0 when the entry is reversed (or a dry-run would reverse it), 1 when the file is left in place. The caller tests
+# the status, so errexit is off in here: every command that changes a file is checked explicitly.
 reverse_entry() { # dest
   local dest="$1" canon entry_schema entry_digest entry_backup entry_backup_digest live
   [[ -n "$dest" ]] || return 0
   if [[ "$dest" != /* ]]; then
     log "REFUSE $dest: a journal destination must be absolute; leaving it alone"
-    return 0
+    return 1
   fi
   if symlink_component "$dest"; then
     log "REFUSE $dest: reached through a symlinked path component ($SYMLINK_COMPONENT); leaving it alone"
-    return 0
+    return 1
   fi
   canon="$(realpath -m -- "$dest")"
   if [[ "$canon" != "$dest" ]]; then
     log "REFUSE $dest: the destination is not canonical ($canon); leaving it alone"
-    return 0
+    return 1
   fi
   if ! in_plan "$canon"; then
     log "REFUSE $dest: not a destination of the exact $MODE install plan; leaving it alone"
-    return 0
+    return 1
   fi
   entry_schema="${ENTRY_SCHEMA[$dest]:-}"
   if [[ -z "$entry_schema" ]]; then
     log "skip $dest (no journal entry for $MODE; never a repo-copy guess)"
-    return 0
+    return 1
   fi
   entry_digest="${ENTRY_DIGEST[$dest]}"
   entry_backup="${ENTRY_BACKUP[$dest]}"
   entry_backup_digest="${ENTRY_BACKUP_DIGEST[$dest]:-}"
   if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+    if [[ "$entry_backup" != "-" && -n "$entry_backup" ]]; then
+      log "DRIFT $dest: the file is gone, but this install replaced an older one; not restored. To finish, copy its backup by hand: $entry_backup"
+      return 1
+    fi
     log "skip $dest (already gone)"
+    retire_entry "$dest"
     return 0
   fi
   if [[ -L "$dest" || ! -f "$dest" ]]; then
     log "DRIFT $dest: not a regular managed file; leaving it alone"
-    return 0
+    return 1
   fi
   # Integrated review C: a restore writes through the destination inode, so an unmanaged hard-link alias would change too.
   if [[ "$(stat -c %h -- "$dest" 2>/dev/null || echo 0)" != "1" ]]; then
     log "REFUSE $dest: the managed file has another hard link (or its link count is unknown); leaving it alone"
-    return 0
+    return 1
   fi
   if ! live="$(sha256sum -- "$dest")"; then
     log "REFUSE $dest: the live file could not be hashed; leaving it alone"
-    return 0
+    return 1
   fi
   live="${live%% *}"
   if [[ -z "$live" ]]; then
     log "REFUSE $dest: hashing produced no digest; leaving it alone"
+    return 1
+  fi
+  if [[ "$live" != "$entry_digest" && "$live" == "$entry_backup_digest" ]]; then
+    log "skip $dest (it already has the bytes of its recorded backup)"
+    retire_entry "$dest"
     return 0
   fi
   if [[ "$live" != "$entry_digest" ]]; then
     log "DRIFT $dest: live bytes differ from the install journal digest; edited file left in place"
-    return 0
+    return 1
   fi
   if [[ "$MODE" == "reviewer" ]] && reviewer_manifest_destination "$canon"; then
-    require_safe_manifest_destination "$dest" || return 0
+    require_safe_manifest_destination "$dest" || return 1
   fi
   if [[ "$entry_schema" == "legacy" ]]; then
     # Legacy rows carry no backup column: removal only. A backup is NEVER guessed for them.
     log "legacy 3-column main row for $dest: removal only (no backup was ever recorded)"
     if [[ "$APPLY" == "1" ]]; then
-      rm -f -- "$dest"
+      remove_managed_file "$dest" || return 1
       log "removed $dest (legacy row recorded no backup)"
     else
       log "would remove $dest (legacy row recorded no backup)"
     fi
+    retire_entry "$dest"
     return 0
   fi
   if [[ "$entry_backup" == "-" || -z "$entry_backup" ]]; then
-    if [[ "$APPLY" == "1" ]]; then rm -f -- "$dest"; log "removed $dest (no backup was recorded at install)"; else log "would remove $dest (no backup was recorded at install)"; fi
+    if [[ "$APPLY" == "1" ]]; then remove_managed_file "$dest" || return 1; log "removed $dest (no backup was recorded at install)"; else log "would remove $dest (no backup was recorded at install)"; fi
+    retire_entry "$dest"
     return 0
   fi
-  valid_recorded_backup "$dest" "$entry_backup" "$entry_backup_digest" || return 0
+  valid_recorded_backup "$dest" "$entry_backup" "$entry_backup_digest" || return 1
   if [[ "$APPLY" == "1" ]]; then
-    cp -p -- "$entry_backup" "$dest"
+    restore_managed_file "$dest" "$entry_backup" "$entry_backup_digest" || return 1
     log "restored $dest from its recorded backup $entry_backup"
   else
     log "would restore $dest from its recorded backup $entry_backup"
   fi
+  retire_entry "$dest"
 }
 
 # ── Act in journal order. Exact raw destinations are already deduplicated at parse time, and an aliased destination is
 #    refused by reverse_entry (canonical mismatch), so a refused alias can never suppress a later valid canonical row.
+if [[ "$APPLY" == "1" ]]; then
+  # Opened before the first change. A torn last row must not swallow the first row written here.
+  exec {JOURNAL_FD}>>"$JOURNAL" || { log "error: the install journal cannot be written: $JOURNAL; nothing was changed" >&2; exit 1; }
+  if [[ "$(tail -c 1 -- "$JOURNAL" | od -An -tx1 | tr -d '[:space:]')" != "0a" ]]; then
+    printf '\n' >&"$JOURNAL_FD" || { log "error: the install journal cannot be written: $JOURNAL; nothing was changed" >&2; exit 1; }
+  fi
+fi
+LEFT=0
 for dest in "${DESTINATIONS[@]}"; do
-  reverse_entry "$dest"
+  if ! reverse_entry "$dest"; then LEFT=$((LEFT + 1)); fi
 done
 
+if [[ "$APPLY" == "1" && "$LEFT" -gt 0 ]]; then
+  log "INCOMPLETE: $LEFT of ${#DESTINATIONS[@]} files were left in place (see the lines above). The next run tries them again before it goes to an older install" >&2
+  exit 4
+fi
+if [[ "$LEFT" -gt 0 ]]; then log "$LEFT of ${#DESTINATIONS[@]} files would be left in place (see the lines above)"; fi
 if [[ "$APPLY" == "1" ]]; then log "done"; else log "dry-run - nothing was changed. Re-run with --apply to act."; fi

@@ -711,6 +711,15 @@ export const REGISTER_PROJECT_BANNED_HOME_DIRS: readonly string[] = [
  */
 export const REGISTER_PROJECT_SHELL_UNSAFE_RE = /[$`\\"!]/;
 
+/** The real directory of a banned root that the owner moved and replaced with a link; else the root itself. */
+export function realOrSame(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
+}
+
 /** Refuse the filesystem root, `$HOME` itself, and every banned root. */
 function assertRegistrationRootAllowed(value: string, home: string): void {
   if (value === "/" || (home.length > 0 && value === home)) {
@@ -721,7 +730,7 @@ function assertRegistrationRootAllowed(value: string, home: string): void {
     for (const dir of REGISTER_PROJECT_BANNED_HOME_DIRS) banned.push(join(home, dir));
   }
   for (const root of banned) {
-    if (isWithin(root, value)) {
+    if (isWithin(root, value) || isWithin(realOrSame(root), value)) {
       throw new ValidationError(`refusing to register a path under ${root}`);
     }
   }

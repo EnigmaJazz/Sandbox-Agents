@@ -53,6 +53,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { assertRegisterableProjectPath, realOrSame, REGISTER_PROJECT_SHELL_UNSAFE_RE } from "../broker/src/validation.ts";
 
 const HOME = process.env.HOME ?? "";
 const PROFILE_PATH = join(
@@ -171,7 +172,7 @@ function bannedReason(path: string, home: string): string | null {
     "/tmp",
   ];
   for (const root of banned) {
-    if (isUnder(path, root)) {
+    if (isUnder(path, root) || isUnder(path, realOrSame(root))) {
       return `refusing to register a path under ${root}: ${path}`;
     }
   }
@@ -248,6 +249,9 @@ export function resolveWorktreeTarget(
     return { error: (error as Error).message };
   }
   const canonicalTarget = join(canonicalRoot, plan.project);
+  if (REGISTER_PROJECT_SHELL_UNSAFE_RE.test(canonicalRoot)) {
+    return { error: `the worktree root must not contain shell-active characters: ${canonicalRoot}` };
+  }
   const banned = bannedReason(canonicalRoot, home) ?? bannedReason(canonicalTarget, home);
   if (banned !== null) return { error: banned };
 
@@ -1094,6 +1098,17 @@ if (import.meta.main) {
       console.error(`error: ${invalid}`);
       failed = true;
       continue;
+    }
+    if (!WORKTREE_ROOT) {
+      // The same rule as the broker route: the bans apply to the real directory, never only to a link to it, and
+      // the launcher conf (sourced shell text) never gets a shell-active character. The real path is registered.
+      try {
+        path = assertRegisterableProjectPath(path, HOME);
+      } catch (e) {
+        console.error(`error: ${(e as Error).message}: ${target}`);
+        failed = true;
+        continue;
+      }
     }
     // Reuse the id of an already-registered broker entry (matched by path) so the
     // summary shows the real id instead of a project-N collision fallback.

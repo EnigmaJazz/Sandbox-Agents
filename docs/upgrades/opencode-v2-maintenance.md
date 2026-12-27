@@ -112,14 +112,14 @@ the main V2 config or nono profile, validate every permission/agent setting, or 
 
 ## Rollback
 
-Preview and then remove only unchanged installer-managed files:
+Preview and then reverse the latest install:
 
 ```fish
 bash scripts/rollback-v2 --dry-run
 bash scripts/rollback-v2 --apply
 ```
 
-`rollback-v2` removes a destination only when it is a regular non-symlink file identical to its current repository source; edited, missing, or non-matching files are skipped. It leaves backups in place and does not remove V2 data, config, or the password file (`scripts/rollback-v2:3-5,21-37`). It does not revert a manually merged V2 `opencode.json`, a manually installed service unit, or a runtime upgrade; handle those separately. For service fallback, stop `secure-opencode-v2.service` and start the retained `secure-opencode.service` (`docs/upgrades/opencode-v2-install-checklist.md:94-95`). V1 is separate and the V2 installer/rollback never touches its tree (`scripts/install-user-files-v2:8-10`; `scripts/rollback-v2:3-5`).
+`rollback-v2` reverses only the latest install that is not reversed yet. It restores the recorded backup of each file, or removes the file when that install created it. Edited files are left in place, and the exit status is then 4. The rules are in `docs/operations.md`. It leaves backups in place and does not remove V2 data, config, or the password file. It does not revert a manually merged V2 `opencode.json`, a manually installed service unit, or a runtime upgrade; handle those separately. For service fallback, stop `secure-opencode-v2.service` and start the retained `secure-opencode.service` (`docs/upgrades/opencode-v2-install-checklist.md:94-95`). V1 is separate and the V2 installer/rollback never touches its tree (`scripts/install-user-files-v2:8-10`; `scripts/rollback-v2:3-5`).
 
 ## Resolved-version record
 

@@ -72,6 +72,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MODE="main"
 APPLY=0
 LIST_PLAN=0
+DRY_RUN=0
 ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -79,7 +80,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="${2:-}"; shift 2 ;;
     --list-plan) LIST_PLAN=1; shift ;;
     --apply) APPLY=1; shift ;;
-    --dry-run) shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     *) ARGS+=("$1"); shift ;;
   esac
 done
@@ -87,6 +88,10 @@ case "$MODE" in
   main|reviewer) ;;
   *) echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2; exit 2 ;;
 esac
+if [[ "$APPLY" == "1" && "$DRY_RUN" == "1" ]]; then
+  echo "[install-v2] error: --apply and --dry-run contradict each other; nothing was changed" >&2
+  exit 2
+fi
 if [[ ${#ARGS[@]} -gt 0 ]]; then
   echo "usage: $0 [--mode main|reviewer] [--dry-run|--apply] [--list-plan]" >&2
   exit 2
@@ -855,8 +860,11 @@ open_journal() { # opens the validated journal ONCE for the whole commit; closes
 # IH-b1 (B4): the ONE checked journal append of a run, under the operation lock, after every destination is in place.
 # Every failure puts every recorded destination back and leaves the journal at its length measured here.
 txn_commit() {
-  local journal_size current now last sep="" count="${#TXN_DEST[@]}" expected_file="" readback_file="" dest shortened=1 scratch_dir="$STATE_DIR"
+  local journal_size current now last sep="" count="$(( ${#TXN_DEST[@]} + 1 ))" expected_file="" readback_file="" dest shortened=1 scratch_dir="$STATE_DIR"
   [[ -n "$TXN_ROWS" ]] || return 0
+  # One `begin` row opens the rows of this run, in the same checked append. It gives
+  # the run id and the number of install rows, so that rollback-v2 can reverse exactly one run.
+  TXN_ROWS="$(printf 'begin\t%s\t%s-%s\t%s' "$MODE" "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "${#TXN_DEST[@]}")"$'\n'"$TXN_ROWS"
   commit_fail() { # message
     # fix-4: the scratch names live in the PINNED directory, so the removing child keeps STATE_FD and drops JOURNAL_FD.
     [[ -z "$expected_file" ]] || journal_closed rm -f -- "$expected_file"
@@ -1082,7 +1090,8 @@ install_manifest() {
   bin_real="$(realpath -- "$V2R_BIN")" || { log "error: the pinned V2 binary cannot be resolved: $V2R_BIN" >&2; return 1; }
   [[ -f "$bin_real" && ! -L "$bin_real" ]] || { log "error: the pinned V2 binary does not resolve to a regular file: $V2R_BIN" >&2; return 1; }
   [[ -x "$bin_real" ]] || { log "error: the pinned V2 binary is not executable: $bin_real" >&2; return 1; }
-  require_owner_controlled_file "$bin_real" 1 "V2 binary"
+  # In a subshell: the check exits, and a bare exit here would skip the caller's txn_abort after files were replaced.
+  ( require_owner_controlled_file "$bin_real" 1 "V2 binary" ) || return 1
   require_owner_controlled_chain "$(dirname -- "$bin_real")" "V2 binary resolution path" || return 1
   bin_version="$("$bin_real" --version 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
   bin_version="${bin_version#opencodev}" # 2.5.1 prints `opencode v2.5.1`; the launcher drops the same prefix

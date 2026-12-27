@@ -739,9 +739,179 @@ describe("install-user-files-v2 and rollback-v2", () => {
     expect(dry.code).toBe(0);
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(true); // dry run removes nothing
     const applied = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
-    expect(applied.code).toBe(0);
+    expect(applied.code).toBe(4); // the edited file was left in place, so the rollback is not complete
+    expect(applied.err).toContain("INCOMPLETE: 1 of ");
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(false);
     expect(readFileSync(join(plugins, "sandbox-tools.ts"), "utf8")).toBe("// user edit\n");
+  });
+
+  const journalOf = (home: string) => join(home, "state/install-journal-v2.tsv");
+  /** A first install, then an "upgrade" that replaces only the routing guard (the old guard is `old`). */
+  const upgraded = (name: string, old = "// older guard\n") => {
+    const home = join(scratch, name);
+    mkdirSync(home);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    const guard = join(V2_PLUGINS(home), "00-routing-guard.ts");
+    writeFileSync(guard, old);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    return { home, guard, library: join(V2_PLUGINS(home), "lib/guard-core.ts") };
+  };
+
+  test("rollback reverses only the latest install and keeps files that install did not change", () => {
+    const { home, guard, library } = upgraded("rollback-latest");
+    const first = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(first.code).toBe(0);
+    expect(readFileSync(guard, "utf8")).toBe("// older guard\n");
+    expect(existsSync(library)).toBe(true);
+    // The next run goes to the install before it.
+    const second = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(second.code).toBe(4); // the older guard is not what the first install wrote
+    expect(readFileSync(guard, "utf8")).toBe("// older guard\n");
+    expect(existsSync(library)).toBe(false);
+  });
+
+  test("a reversed entry is never reversed again, also when the owner puts the same bytes back", () => {
+    const home = join(scratch, "rollback-twice");
+    mkdirSync(home);
+    run(["bash", INSTALL, "--apply"], { env: env(home) });
+    const guard = join(V2_PLUGINS(home), "00-routing-guard.ts");
+    const bytes = readFileSync(guard, "utf8");
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(existsSync(guard)).toBe(false);
+    writeFileSync(guard, bytes);
+    const again = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(again.code).toBe(0);
+    expect(again.out).toContain("nothing to reverse for main");
+    expect(readFileSync(guard, "utf8")).toBe(bytes);
+    // A new install of the same bytes is a new entry and can be reversed.
+    rmSync(guard);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(existsSync(guard)).toBe(false);
+  });
+
+  test("a journal that mixes installs without a record of each install is refused", () => {
+    const { home, guard, library } = upgraded("rollback-mixed");
+    const installed = readFileSync(guard, "utf8");
+    const rows = readFileSync(journalOf(home), "utf8").split("\n");
+    const refused = () => {
+      const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("more than one install");
+      expect(readFileSync(guard, "utf8")).toBe(installed);
+      expect(existsSync(library)).toBe(true);
+    };
+    // The older journal format: no `begin` rows at all.
+    writeFileSync(journalOf(home), rows.filter((row) => !row.startsWith("begin\t")).join("\n"));
+    refused();
+    // An older installer added its row below the counted rows of the first install: only that row is reversed.
+    writeFileSync(journalOf(home), rows.filter((row, i) => !row.startsWith("begin\t") || i === 0).join("\n"));
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(readFileSync(guard, "utf8")).toBe("// older guard\n");
+    expect(existsSync(library)).toBe(true);
+  });
+
+  test("rows of an older installer are never joined to another install, also when no file repeats", () => {
+    const home = join(scratch, "rollback-disjoint");
+    mkdirSync(home);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    const [begin, ...installed] = readFileSync(journalOf(home), "utf8").trimEnd().split("\n");
+    const files = installed.map((row) => row.split("\t")[2]!);
+    // Two older installs without backups that created different files: all rows, no `begin` row.
+    writeFileSync(journalOf(home), installed.join("\n") + "\n");
+    const mixed = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(mixed.code).toBe(1);
+    for (const file of files) expect(existsSync(file)).toBe(true);
+    // An older installer added one row below the counted rows: only that one is the latest install.
+    const last = installed.length - 1;
+    writeFileSync(journalOf(home), [begin!.replace(/\d+$/, String(last)), ...installed].join("\n") + "\n");
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(files.map((file) => existsSync(file))).toEqual(files.map((_, i) => i !== last));
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(files.some((file) => existsSync(file))).toBe(false);
+  });
+
+  test("a torn `reversed` row never retires the same file of an older install", () => {
+    const home = join(scratch, "rollback-torn");
+    mkdirSync(home);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0);
+    const guard = join(V2_PLUGINS(home), "00-routing-guard.ts");
+    rmSync(guard);
+    expect(run(["bash", INSTALL, "--apply"], { env: env(home) }).code).toBe(0); // a second install of the same bytes
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    const whole = readFileSync(journalOf(home), "utf8");
+    const row = whole.trimEnd().split("\n").at(-1)!;
+    expect(row).toStartWith("reversed\tmain\t");
+    // Cut before the newline, and cut inside the row. In each case the next runs keep the first install open.
+    for (const cut of [1, 6]) {
+      writeFileSync(journalOf(home), whole.slice(0, -cut));
+      const plan = () => run(["bash", ROLLBACK, "--list-plan"], { env: env(home) }).out.trim().split("\n");
+      if (cut === 6) {
+        expect(plan()).toEqual([guard]);
+        expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+      }
+      expect(plan().length).toBeGreaterThan(1);
+      expect(plan()).toContain(guard);
+    }
+  });
+
+  test("a deleted file that has a recorded backup is not reported as reversed", () => {
+    const { home, guard } = upgraded("rollback-deleted");
+    rmSync(guard);
+    const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(r.code).toBe(4);
+    expect(r.out).toContain("copy its backup by hand");
+    expect(readFileSync(journalOf(home), "utf8")).not.toContain("reversed\t");
+    writeFileSync(guard, "// older guard\n");
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+  });
+
+  test("a missing backup leaves the file in place and rollback reports an incomplete result", () => {
+    const { home, guard } = upgraded("rollback-no-backup");
+    const installed = readFileSync(guard, "utf8");
+    const backup = readdirSync(V2_PLUGINS(home)).find((f) => f.startsWith("00-routing-guard.ts.bak"))!;
+    rmSync(join(V2_PLUGINS(home), backup));
+    const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(r.code).toBe(4);
+    expect(r.out).not.toContain("] done");
+    expect(readFileSync(guard, "utf8")).toBe(installed);
+  });
+
+  test("a failed restore is reported and stays open in the journal", () => {
+    const { home, guard } = upgraded("rollback-cp-fails");
+    const shims = join(home, "shims");
+    mkdirSync(shims);
+    writeFileSync(join(shims, "cp"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(shims, "cp"), 0o755);
+    const failed = run(["bash", ROLLBACK, "--apply"], { env: { ...env(home), PATH: `${shims}:${process.env.PATH}` } });
+    expect(failed.code).toBe(4);
+    expect(readFileSync(journalOf(home), "utf8")).not.toContain("reversed\t");
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(readFileSync(guard, "utf8")).toBe("// older guard\n");
+  });
+
+  test("a main rollback --apply refuses while another operation holds the shared lock", () => {
+    const { home, guard } = upgraded("rollback-main-lock");
+    const installed = readFileSync(guard, "utf8");
+    const lock = join(home, ".local/state/opencode-sandbox/q178-reviewer-apply.lock");
+    expect(existsSync(lock)).toBe(true);
+    const held = run(["flock", "-n", lock, "bash", ROLLBACK, "--apply"], { env: env(home) });
+    expect(held.code).toBe(3);
+    expect(readFileSync(guard, "utf8")).toBe(installed);
+    expect(run(["flock", "-n", lock, "bash", ROLLBACK], { env: env(home) }).code).toBe(0); // the dry-run needs no lock
+  });
+
+  test("--apply together with --dry-run is refused by both scripts", () => {
+    const home = join(scratch, "apply-and-dry-run");
+    mkdirSync(home);
+    for (const script of [INSTALL, ROLLBACK]) {
+      for (const flags of [["--apply", "--dry-run"], ["--dry-run", "--apply"]]) {
+        const r = run(["bash", script, ...flags], { env: env(home) });
+        expect(r.code).toBe(2);
+        expect(r.err).toContain("contradict");
+      }
+    }
+    expect(readdirSync(home)).toEqual([]);
   });
 
   test("S4a the relay-owner lease is provisioned once in main mode and is idempotent", () => {

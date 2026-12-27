@@ -31,6 +31,14 @@ bash scripts/rollback-v2 --dry-run
 bash scripts/rollback-v2 --apply
 ```
 
+One run reverses the latest install of the selected mode that is not reversed yet; the
+next run reverses the install before it. Exit status 4 means that at least one file was
+left in place. Journal rows from an installer of before 27/12/2026 do not record which
+install they belong to. When there is more than one such row, `rollback-v2` refuses the
+whole run and changes nothing. To go back then, check out the wanted commit and run
+`install-user-files-v2 --apply` from it. An `--apply` takes the same operation lock as the
+installer, so it refuses while the reviewer service runs.
+
 `rollback-v2` acts only on destinations named by the install journal for the
 selected mode, intersected with that mode's exact installer plan
 (`install-user-files-v2 --mode <mode> --list-plan`), and only while the live
