@@ -374,6 +374,27 @@ describe("S1.7 end-to-end: --max-reviews reaches the broker as an integer", () =
     }
   });
 
+  test("--branch shows the full commit ID to the owner and sends it as expectedTip", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "sandboxctl-consent-tip-"));
+    const git = (...args: string[]) =>
+      spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@local", ...args], { encoding: "utf8" });
+    const spy = spyBroker();
+    try {
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "base");
+      expect(git("branch", "feat").status).toBe(0);
+      const tip = git("rev-parse", "refs/heads/feat").stdout.trim();
+      expect(tip).toMatch(/^[0-9a-f]{40}$/);
+      const run = await runCliAt(["consent-record", repo, "q108", "owner note", "--branch", "feat"], spy.path);
+      assertCompleted(run, "consent-record --branch");
+      expect(run.stdout).toContain(`branch feat at commit ${tip}`);
+      expect(spy.captured[0]!.payload.expectedTip).toBe(tip);
+    } finally {
+      spy.close();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("absent flag: the COMPLETE request is byte-identical to the legacy vector", async () => {
     const spy = spyBroker();
     try {

@@ -15,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { defaultConfig, type TestRunnerConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { assertWorkerEnv, spawnArgv } from "../src/msb.ts";
 import { startReaper, sweepIdle, sweepUnfinished, type ReaperLogEntry } from "../src/reaper.ts";
 import { buildDestroyWorkerOp, buildEnsureWorkerOp, buildKeepResultOp, buildPrepareResultOp, buildTestRunOp, isFinishing, pruneTestRunLogs, withFinishGuard, type OpContext } from "../src/service.ts";
@@ -106,6 +107,8 @@ function harness(opts: Opts = {}) {
       // The real adapter validates every env key against the worker allowlist; so does this one.
       assertWorkerEnv(o.env, internals.ctx.config.resource.envAllowedKeys);
       await opts.beforeExec?.(argv, dirOf(name));
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
       const map = mapPath(name);
       const env = o.env && Object.fromEntries(Object.entries(o.env).map(([k, v]) => [k, map(v)]));
       // The host Git guard does not run inside a microVM, so a shell starts the command here.
@@ -153,8 +156,8 @@ function harness(opts: Opts = {}) {
   return { ctx, repo, stateDir, chain, execs, stageOne, stage, logFile, readLog, logs, treeOfStage, gate, put, req, dirOf, doc: () => readFileSync(join(repo, "odd/tasks/gate-feature.md"), "utf8") };
 }
 
-/** The runner execs among a harness's sandbox calls: configured runners are absolute paths, the broker's own plumbing (git, mkdir, rm) is not. */
-const runnerExecs = (execs: Exec[]) => execs.filter((e) => e.argv[0]!.startsWith("/"));
+/** The runner execs among a harness's sandbox calls: configured runners are absolute paths, the broker's own plumbing (git, mkdir, rm) is not, and the release's guest process commands are excluded. */
+const runnerExecs = (execs: Exec[]) => execs.filter((e) => e.argv[0]!.startsWith("/") && !guestProcessReply(e.argv));
 
 describe("a passing runner", () => {
   test("is run in the sandbox and recorded as a bound log; gateVerdictAuto then records a PASS end to end", async () => {

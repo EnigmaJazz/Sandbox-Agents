@@ -1516,6 +1516,27 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
     expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(4);
   });
 
+  test("a branch that moved after the owner's confirmation refuses CONSENT_TIP_CHANGED and persists nothing", async () => {
+    const h = harness();
+    const tip = initRepo(h.repo);
+    expect(gitIn(h.repo, ["branch", "feat"]).status).toBe(0);
+    const recordWithTip = (expectedTip: string) =>
+      buildReviewConsentRecordOp(h.ctx)(
+        req("reviewConsentRecord", "owner", {
+          projectDir: h.repo,
+          labels: ["change-a"],
+          note: ownerNote,
+          candidate: branch("feat"),
+          expectedTip,
+          ownerProof: candidateProofFor(h, "reviewConsentRecord", ["change-a"], ownerNote, branch("feat")),
+        }),
+      ) as Promise<{ records: ConsentRecord[] }>;
+    await expect(recordWithTip(OTHER_SHA)).rejects.toThrow(/CONSENT_TIP_CHANGED/);
+    expect(reviewConsentList(h.ctx, "repo").records).toHaveLength(0);
+    // Positive control: the confirmed tip records.
+    expect((await recordWithTip(tip)).records[0]!.candidate).toEqual(commit(tip));
+  });
+
   test("a 40-hex BRANCH NAME is resolved to its tip at recording, never stored as a branch candidate of that string (AC1 fix cycle)", async () => {
     const h = harness();
     const tip = initRepo(h.repo);

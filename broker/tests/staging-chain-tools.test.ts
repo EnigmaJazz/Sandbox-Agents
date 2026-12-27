@@ -11,6 +11,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { spawnArgv } from "../src/msb.ts";
 import { BrokerServer } from "../src/server.ts";
 import { bindSessionAgent, buildApplyResultOp, buildEnsureWorkerOp, buildKeepResultOp, buildPrepareResultOp, buildToolAdmissionOp, type OpContext } from "../src/service.ts";
@@ -92,6 +93,8 @@ function env(maxWorkers = 16): Env {
       copyOut: async (name: string, src: string, dest: string) => void copyFileSync(map(name)(src), dest),
       exec: async (name: string, argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number }) => {
         await hooks.onExec?.(name, argv);
+        const reply = guestProcessReply(argv);
+        if (reply) return reply;
         const env = opts?.env && Object.fromEntries(Object.entries(opts.env).map(([k, v]) => [k, map(name)(v)]));
         return spawnArgv(argv.map(map(name)), { cwd: dirOf(name), env, timeoutMs: opts?.timeoutMs });
       },
@@ -499,14 +502,14 @@ describe("S4/S6 failures fail closed", () => {
     expect(allocated(e)).toEqual([]);
   }, 30_000);
 
-  test("a broker restart keeps the slots of workers that wait for a cleanup, and of no other record", async () => {
+  test("a broker restart keeps the slot of each worker that is not confirmed removed, and of no other record", async () => {
     const e = env();
     e.ctx.store.touch("failed", { state: "FAILED_CLOSED", workerName: "worker-failed", workerState: "FAILED" });
     e.ctx.store.touch("unbound", { state: "SANDBOX_ACTIVE", workerName: "worker-unbound", workerState: "ACTIVE", chainPending: { id: "c" } });
     e.ctx.store.touch("ordinary", { state: "APPLY_PENDING", workerName: "worker-ordinary", workerState: "ACTIVE" });
     e.ctx.store.touch("closed", { state: "FAILED_CLOSED", workerState: "DESTROYED" });
     const restarted = new BrokerServer(e.ctx.config) as unknown as { ctx: OpContext };
-    expect(restarted.ctx.pool.allocations.map((a) => a.sessionID).sort()).toEqual(["failed", "unbound"]);
+    expect(restarted.ctx.pool.allocations.map((a) => a.sessionID).sort()).toEqual(["failed", "ordinary", "unbound"]);
     expect(restarted.ctx.pool.allocations.every((a) => !a.reserved)).toBe(true);
   });
 

@@ -1668,6 +1668,10 @@ export function buildReviewConsentRecordOp(ctx: OpContext): OpHandler {
     );
     const { projectID, projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
     const { candidate, branchName } = await pinCandidateSelector(ctx, projectRoot, selector);
+    // The owner confirmed one exact commit: a branch that moved since then is a different candidate.
+    if (payload.expectedTip !== undefined && (candidate?.kind !== "commit" || candidate.sha !== payload.expectedTip)) {
+      throw new StateError("the branch tip is not the commit the owner confirmed (CONSENT_TIP_CHANGED); record again");
+    }
     return {
       projectID,
       records: reviewConsentRecord(ctx, projectID, {

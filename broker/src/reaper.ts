@@ -938,7 +938,7 @@ function forceReleasable(
   const state = ctx.store.get(sessionID)?.state;
   return (
     (state === "RESULT_READY" || state === "RETAINED") &&
-    proof.reason === "dirty" &&
+    (proof.reason === "dirty" || proof.reason === "unexported-refs") &&
     !!proof.exportedCommit &&
     proof.workerHead === proof.exportedCommit
   );

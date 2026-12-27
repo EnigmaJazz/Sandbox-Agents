@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { buildDiffOp, type OpContext } from "../src/service.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
@@ -80,6 +81,8 @@ function makeHarness() {
       argv: string[],
       opts?: { cwd?: string; env?: Record<string, string>; maxOutputBytes?: number },
     ) => {
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
       const workerEnv = Object.fromEntries(
         Object.entries(opts?.env ?? {}).map(([key, value]) => [key, mapWorkerPath(value)]),
       );

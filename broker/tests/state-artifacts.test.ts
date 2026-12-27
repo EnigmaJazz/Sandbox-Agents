@@ -34,6 +34,7 @@ import {
   shouldRemoveSessionArtifacts,
   tmpIndexPathFor,
 } from "../src/artifacts.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { bundlePathFor } from "../src/gitops.ts";
 import { runArtifactSweep, sweepIdle, sweepStateArtifacts } from "../src/reaper.ts";
 import {
@@ -158,6 +159,17 @@ describe("state-dir artifact sweep", () => {
     expect(existsSync(bundle)).toBe(true);
     expect(removalNeedsDurableRef(failed, true)).toBe(true);
     expect(shouldRemoveSessionArtifacts(failed, false, true)).toBe(false);
+  });
+
+  test("a bundles directory that is a link is never swept; a real one is (positive control)", async () => {
+    for (const linked of [true, false]) {
+      const stateDir = tempDir("artifacts-linked-");
+      const outside = tempDir("artifacts-outside-");
+      const { bundle } = writeArtifacts(linked ? outside : stateDir, "orphan");
+      if (linked) symlinkSync(join(outside, "bundles"), join(stateDir, "bundles"));
+      await sweepStateArtifacts(sweepCtx(stateDir, []), GRACE);
+      expect(existsSync(bundle)).toBe(linked);
+    }
   });
 
   test("FAILED_CLOSED without a bundle remains removable", () => {
@@ -361,6 +373,8 @@ function makePrepareHarness(
           timedOut: false,
         };
       }
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
       const args = argv.map(workerPath);
       const cwd =
         opts?.cwd === "/work" ? workerDir : opts?.cwd ? workerPath(opts.cwd) : workerDir;

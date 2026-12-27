@@ -22,6 +22,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   buildApplyResultOp,
@@ -110,6 +111,8 @@ function makeHarness(opts: {
       if (argv[0] === "git" && argv[1] === "rev-parse" && argv.includes("HEAD")) {
         return proofOk(`${PROOF}\n`);
       }
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
       if (base) return base(worker, argv, o as never);
       return { status: 0, stdout: "", stderr: "", timedOut: false };
     }) as OpContext["adapter"]["exec"];

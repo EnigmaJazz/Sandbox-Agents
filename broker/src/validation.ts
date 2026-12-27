@@ -1484,7 +1484,8 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   // Fix 2: `expectedDay` is the day the CLI showed in the owner banner. The
   // broker compares it with its own local day at write time and refuses a
   // mismatch (CONSENT_DAY_CHANGED). It is NOT bound into the owner proof.
-  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay", "paths"],
+  // `expectedTip` is the branch tip that banner showed (CONSENT_TIP_CHANGED), under the same rule.
+  reviewConsentRecord: ["projectDir", "labels", "note", "ownerProof", "candidate", "maxReviews", "expectedDay", "expectedTip", "paths"],
   reviewConsentList: ["projectDir", "ownerProof"],
   reviewConsentRevoke: ["projectDir", "labels", "note", "ownerProof", "candidate"],
   reviewLineageRelease: ["projectDir", "lineage", "reason", "ownerProof"],
