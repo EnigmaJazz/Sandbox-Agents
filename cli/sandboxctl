@@ -34,6 +34,7 @@
  * Gate 1: NOT installed — run as `bun cli/sandboxctl ...` or add it to PATH
  * manually after Gate 4 review.
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -313,12 +314,25 @@ export function parseConsentStatementArgs(
   };
 }
 
+/** The full commit ID of a local branch, for the owner's prompt. The broker resolves it again and refuses a different one. */
+function branchTip(projectDir: string, name: string): string {
+  const res = spawnSync("git", ["-C", projectDir, "rev-parse", "--verify", "--end-of-options", `refs/heads/${name}^{commit}`], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  const sha = (res.stdout ?? "").trim();
+  if (res.status !== 0 || !COMMIT_SELECTOR_RE.test(sha)) {
+    throw new Error(`branch "${name}" does not resolve to a commit in ${projectDir}`);
+  }
+  return sha;
+}
+
 /** A prompt-safe name for what the owner is about to authorize. */
-function describeConsentTarget(candidate: ConsentCandidate | undefined, action: "record" | "revoke"): string {
+function describeConsentTarget(candidate: ConsentCandidate | undefined, action: "record" | "revoke", tip?: string): string {
   if (candidate === undefined) return "these changes (the staging-chain consent)";
   if (candidate.kind === "commit") return `commit ${candidate.sha}`;
   return action === "record"
-    ? `branch ${candidate.name} (pinned to its current tip at recording)`
+    ? `branch ${candidate.name} at commit ${tip}`
     : `branch ${candidate.name} (resolved to its current tip)`;
 }
 
@@ -838,7 +852,8 @@ Typed --paths refusals:
           throw new Error(`consent-record requires ${CONSENT_STATEMENT_USAGE}`);
         }
         const { projectDir, labels, note, candidate, maxReviews, paths } = consentStatement;
-        const target = describeConsentTarget(candidate, "record");
+        const expectedTip = candidate?.kind === "branch" ? branchTip(projectDir, candidate.name) : undefined;
+        const target = describeConsentTarget(candidate, "record", expectedTip);
         // Remember the day shown in the banner; the answer is checked against
         // it after confirmation so a cross-midnight "y" cannot record a day the
         // owner did not see.
@@ -884,6 +899,8 @@ Typed --paths refusals:
           // plain banner shows no day, so the whole request keeps its pre-Q175
           // fields and order (no expectedDay, no maxReviews).
           ...(maxReviews === undefined ? {} : { expectedDay: shownDay }),
+          // The branch tip in the banner: the broker refuses a branch that moved after it.
+          ...(expectedTip === undefined ? {} : { expectedTip }),
           ownerProof: ownerProofFor("reviewConsentRecord", projectDir, labels, note, candidate, maxReviews, paths),
         });
         console.log(JSON.stringify(result, null, 2));

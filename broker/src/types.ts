@@ -886,6 +886,11 @@ export interface ReviewConsentRecordPayload {
    * mismatch with CONSENT_DAY_CHANGED. It is never part of the owner proof.
    */
   expectedDay?: string;
+  /**
+   * The branch tip shown in the owner's confirmation banner. The broker refuses a
+   * different tip with CONSENT_TIP_CHANGED. It is never part of the owner proof.
+   */
+  expectedTip?: string;
 }
 
 export interface ReviewConsentListPayload {

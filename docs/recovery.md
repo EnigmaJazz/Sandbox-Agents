@@ -184,7 +184,8 @@ The reaper never removes a worker whose work is not proven exported. It logs the
 cause and the owner action once, then again after 24 hours or a broker restart.
 
 - The log names `force-release`: the result is exported, but `/work` never becomes
-  clean (for example, a nested clone). Run `sandboxctl inspect-unexported <sessionID>`,
+  clean (for example, a nested clone), or the worker has a stash or another branch
+  that the export does not hold. Copy out what you need. Run `sandboxctl inspect-unexported <sessionID>`,
   then `sandboxctl force-release <sessionID>`. The result ref is kept. If either
   command refuses, use the manual steps below.
 - The log names this section: `force-release` refuses this worker, because its work

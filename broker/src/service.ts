@@ -135,7 +135,7 @@ import {
   countCopyLines,
   isSourceCodeTarget,
 } from "./copy-review.ts";
-import { MsbError } from "./msb.ts";
+import { GUEST_QUIESCE_SCRIPT, MsbError } from "./msb.ts";
 import { LEGAL_TRANSITIONS, StateError } from "./state.ts";
 import { ReviewRunStore, readRunArtifact, reviewRunStoreOptions } from "./review-run.ts";
 import { createReviewDiffStore, materializeReviewRange, readReviewDiff } from "./review-materialize.ts";
@@ -465,15 +465,54 @@ export const FAILED_CLEANUP_STATES: readonly SessionState[] = [
 ];
 
 /**
- * The pool starts empty on a broker start. A worker that waits for a cleanup, or that a broker stop left unbound to
- * its chain, can still run: count its slot before the first admission. The sweeps free it with the removal.
+ * Call this only after the broker owns its socket: a second launch must not change the records of the live broker.
+ * At that point no creation and no apply is in progress: a record in
+ * CREATING_SANDBOX or APPLY_PENDING was interrupted by the previous stop. Without this it blocks its session forever.
+ * - A rehydration (its record has a result) goes back to that result; a first creation fails closed, as a failed creation does. No
+ *   operation ever ran in that VM, so it is a failed cleanup: the sweeps remove it, or prove that it is gone.
+ * - An apply goes back to RESULT_READY. If its patch did land, the divergence check refuses a second apply.
+ */
+export function recoverInterruptedSessions(ctx: Pick<OpContext, "store" | "adapter" | "logger" | "pool" | "budget">): void {
+  // The unreadable records are reported by `restoreCleanupAllocations`.
+  for (const { sessionID, state, resultRef } of ctx.store.list(() => {})) {
+    if (state !== "CREATING_SANDBOX" && state !== "APPLY_PENDING") continue;
+    try {
+      if (state === "APPLY_PENDING") {
+        ctx.store.transition(sessionID, state, "RESULT_READY", {
+          error: "the broker stopped during an apply: check the project, because the patch can already be there",
+        });
+      } else {
+        ctx.store.transition(sessionID, state, resultRef ? "RESULT_READY" : "FAILED_CLOSED", {
+          error: "the broker stopped during the worker creation",
+          workerName: ctx.adapter.workerNameFor(sessionID),
+          workerState: "FAILED",
+        });
+        if (!ctx.pool.allocations.some((a) => a.sessionID === sessionID)) holdSlot(ctx, sessionID);
+      }
+      safeLogEntry(ctx, { sessionID, operation: "broker.start", action: "interrupted_session_recovered", result: "ok", detail: state });
+    } catch (err) {
+      safeLogEntry(ctx, {
+        sessionID,
+        operation: "broker.start",
+        action: "interrupted_session_recovery_failed",
+        result: "error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+const holdSlot = (ctx: Pick<OpContext, "pool" | "budget">, sessionID: string) =>
+  void ctx.pool.allocations.push({ cpu: ctx.budget.perWorkerCpu, memBytes: ctx.budget.perWorkerMemBytes, sessionID });
+
+/**
+ * The pool starts empty on a broker start, but the VMs survive it. Count the slot of each worker that is not
+ * confirmed removed before the first admission. The sweeps free it with the removal.
  */
 export function restoreCleanupAllocations(ctx: Pick<OpContext, "store" | "pool" | "budget" | "logger">): void {
-  const hold = (sessionID: string) =>
-    void ctx.pool.allocations.push({ cpu: ctx.budget.perWorkerCpu, memBytes: ctx.budget.perWorkerMemBytes, sessionID });
   const records = ctx.store.list((sessionID, err) => {
     // An unreadable record can hide a live worker: hold a slot for it until the owner repairs it and restarts.
-    hold(sessionID);
+    holdSlot(ctx, sessionID);
     safeLogEntry(ctx, {
       sessionID,
       operation: "broker.start",
@@ -483,8 +522,7 @@ export function restoreCleanupAllocations(ctx: Pick<OpContext, "store" | "pool" 
     });
   });
   for (const record of records) {
-    const unbound = record.state === "SANDBOX_ACTIVE" && !!record.chainPending && !!record.workerName && record.workerState !== "DESTROYED";
-    if (unbound || hasPendingFailedCleanup(record)) hold(record.sessionID);
+    if (record.workerName && record.workerState !== "DESTROYED") holdSlot(ctx, record.sessionID);
   }
 }
 
@@ -3946,12 +3984,6 @@ export const UNEXPORTED_FINGERPRINT_SCRIPT = [
 ].join("\n");
 
 /**
- * Stop every guest process of the worker user. The exec may itself be killed,
- * so its outcome is not trusted; `UNEXPORTED_REMAINING_SCRIPT` proves the result.
- */
-const UNEXPORTED_QUIESCE_SCRIPT = "kill -KILL -1 2>/dev/null; exit 0";
-
-/**
  * Count live (non-zombie) processes of this user other than this probe, its
  * ancestors and its direct children. Uses shell builtins only while scanning.
  */
@@ -4056,13 +4088,13 @@ function parseUnexportedFingerprint(text: string): UnexportedFingerprint {
 
 /**
  * Stop every guest process of the worker user, then prove none is left. Called
- * only by the release, after the owner's digest has matched once.
+ * only by a release: after the owner's digest has matched once, or after the export proof held once.
  */
 async function quiesceUnexportedWorker(ctx: OpContext, workerName: string): Promise<void> {
   // A killed process can linger briefly before it leaves /proc; retry a few times.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      await ctx.adapter.exec(workerName, unexportedShell(UNEXPORTED_QUIESCE_SCRIPT), {
+      await ctx.adapter.exec(workerName, unexportedShell(GUEST_QUIESCE_SCRIPT), {
         cwd: "/work",
         timeoutMs: UNEXPORTED_PROBE_TIMEOUT_MS,
         maxOutputBytes: UNEXPORTED_PROBE_MAX_BYTES,
@@ -6341,6 +6373,27 @@ export async function resolveExportedCommit(
   }
 }
 
+/**
+ * True only when the worker has no stash, and no ref holds a commit that the exported commit lacks. The export carries
+ * HEAD alone, so another branch or a stash is the only copy of its work. The older stash entries are in the reflog
+ * alone, so any stash counts. The commit ID comes from the host: the guest can move its own refs.
+ */
+async function workerRefsExported(ctx: OpContext, workerName: string, exportedCommit: string): Promise<boolean> {
+  const empty = async (...args: string[]) => {
+    const res = await ctx.adapter.exec(workerName, ["git", ...args], {
+      cwd: "/work",
+      timeoutMs: 30_000,
+      env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "/work" },
+    });
+    return res.status === 0 && !res.timedOut && res.stdout.trim() === "";
+  };
+  try {
+    return (await empty("for-each-ref", "refs/stash")) && (await empty("rev-list", "--max-count=1", "--all", "--not", exportedCommit, "--"));
+  } catch {
+    return false;
+  }
+}
+
 /** Why a removal proof did or did not hold. Typed so callers never guess. */
 export type RemovalProofReason =
   | "ok"
@@ -6351,6 +6404,9 @@ export type RemovalProofReason =
   | "no-worker-head"
   | "no-exported-commit"
   | "tip-mismatch"
+  | "unexported-refs"
+  | "guest-running"
+  | "changed-at-stop"
   | "failed-bootstrap";
 
 export interface WorkerExportProof {
@@ -6390,6 +6446,9 @@ export async function verifyWorkerExport(
   if (!workerHead) return { ok: false, reason: "no-worker-head", ...base };
   if (!exportedCommit) return { ok: false, reason: "no-exported-commit", ...base };
   if (workerHead !== exportedCommit) return { ok: false, reason: "tip-mismatch", ...base };
+  if (!(await workerRefsExported(ctx, workerName, exportedCommit))) {
+    return { ok: false, reason: "unexported-refs", ...base };
+  }
   return { ok: true, reason: "ok", ...base };
 }
 
@@ -6438,6 +6497,9 @@ export async function removeWorkerVerified(
       (record.state === "SANDBOX_ACTIVE" || record.state === "RESULT_READY") &&
       proof.reason !== "no-live-worker" &&
       proof.reason !== "identity-changed" &&
+      // An export cannot save another branch or a stash. It only gives an ACTIVE session the result state that
+      // the owner's force-release needs.
+      (proof.reason !== "unexported-refs" || record.state === "SANDBOX_ACTIVE") &&
       // An unreadable status is never exported blind: the worker may be gone,
       // and a blind export could publish a result nobody can prove.
       proof.reason !== "status-unreadable";
@@ -6472,6 +6534,30 @@ export async function removeWorkerVerified(
       }
       proof = await verifyWorkerExport(ctx, record);
     }
+  }
+  if (proof.ok) {
+    // A guest task can outlive its request and write after the proof. Fingerprint /work, prove the export again, and
+    // stop each guest process. After the stop no git runs, because git can start worker-controlled programs: the same
+    // fingerprint proves that nothing changed since the proof, and the count proves that nothing started again.
+    const workerName = proof.workerName as string;
+    try {
+      const before = JSON.stringify(await unexportedFingerprint(ctx, workerName));
+      proof = await verifyWorkerExport(ctx, record);
+      if (proof.ok) {
+        await quiesceUnexportedWorker(ctx, workerName);
+        if (JSON.stringify(await unexportedFingerprint(ctx, workerName)) !== before) {
+          proof = { ...proof, ok: false, reason: "changed-at-stop" };
+        } else if ((await countWorkerProcesses(ctx, workerName)) !== 0) {
+          proof = { ...proof, ok: false, reason: "guest-running" };
+        }
+      }
+    } catch {
+      proof = { ...proof, ok: false, reason: "guest-running" };
+    }
+  } else if (proof.reason === "status-unreadable" && (await provenAbsent(ctx, record.workerName as string))) {
+    // The broker stopped between the VM removal and the record write: no VM is left, so only the cleanup remains.
+    const outcome = await releaseWorker(ctx, { ...record, workerState: "FAILED" });
+    return { ...outcome, proof, exported };
   }
   if (!proof.ok) {
     return {

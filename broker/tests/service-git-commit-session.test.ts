@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { defaultConfig } from "../src/config.ts";
 import { buildGitClearCommitIntentOp, buildGitCommitOp, withLifecycleClaim, type OpContext } from "../src/service.ts";
 import { sweepIdle } from "../src/reaper.ts";
@@ -565,7 +566,7 @@ describe("gitCommit releases the committed result's worker", () => {
         exec: async (_name: string, argv: string[]) =>
           argv[0] === "git" && argv[1] === "rev-parse"
             ? { status: 0, stdout: `${installedCommit}\n`, stderr: "", timedOut: false }
-            : { status: 0, stdout: "", stderr: "", timedOut: false },
+            : guestProcessReply(argv) ?? { status: 0, stdout: "", stderr: "", timedOut: false },
       },
       pool: { allocations: [{ cpu: 2, memBytes: 2 * GiB, sessionID: "worker-7" }] },
     });
@@ -756,7 +757,7 @@ describe("gitCommit owns the target session's release (T11/C1)", () => {
         exec: async (_name: string, argv: string[]) =>
           argv[0] === "git" && argv[1] === "rev-parse"
             ? { status: 0, stdout: `${installedCommit}\n`, stderr: "", timedOut: false }
-            : { status: 0, stdout: "", stderr: "", timedOut: false },
+            : guestProcessReply(argv) ?? { status: 0, stdout: "", stderr: "", timedOut: false },
       },
       pool: { allocations: [{ cpu: 2, memBytes: 2 * GiB, sessionID: "worker-7" }] },
       logger: { log: (entry: Record<string, unknown>) => logs.push(entry) },

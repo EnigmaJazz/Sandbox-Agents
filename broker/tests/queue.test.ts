@@ -9,6 +9,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { defaultConfig } from "../src/config.ts";
 import { PolicyError } from "../src/policy.ts";
 import { PendingQueue } from "../src/queue.ts";
@@ -76,7 +77,7 @@ function makeHarness(
       },
       copyIn: async () => undefined,
       exec: async (_worker: string, argv: string[] = []) =>
-        argv[0] === "git" && argv[1] === "rev-parse" ? ok(`${PROOF}\n`) : ok(),
+        argv[0] === "git" && argv[1] === "rev-parse" ? ok(`${PROOF}\n`) : guestProcessReply(argv) ?? ok(),
       stop: async () => undefined,
       remove: async () => undefined,
     },

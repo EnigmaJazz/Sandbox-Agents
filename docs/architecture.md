@@ -97,6 +97,16 @@ State is persisted as atomic JSON per session (`sessions/<sessionID>.json`)
 and survives broker restarts. State is NEVER inferred from a worker name
 (§10). FAILED_CLOSED is terminal (S14).
 
+**Broker start.** After the broker owns its socket, no operation is in progress, so a record in `CREATING_SANDBOX` or
+`APPLY_PENDING` was interrupted. A first creation becomes `FAILED_CLOSED`; a rehydration and an apply go back to
+`RESULT_READY`. Each worker that is not confirmed removed counts in the pool before the first admission.
+
+**Removal proof.** A worker is removed only if its status is clean, its HEAD is the exported commit on the host, it has
+no stash, and no other ref holds a commit that the export lacks. The broker then stops each guest process. The same
+`/work` fingerprint before the proof and after the stop shows that no file changed (the outer index is not part of it). No git runs after the stop. The
+stop command runs only in the guest: it does nothing outside `/work`, and the host spawner refuses it. A VM that
+`msb list` proves absent needs only the cleanup of its record and slot.
+
 ## Trust boundaries
 
 - **Broker is trusted** (policy, allowlists, git boundary). It runs outside

@@ -70,6 +70,7 @@ host(["commit", "-q", "-m", "base"]);
 const { defaultConfig } = await import("./broker/src/config.ts");
 const { SessionStore } = await import("./broker/src/state.ts");
 const svc = await import("./broker/src/service.ts");
+const { guestProcessReply } = await import("./broker/tests/helpers/guest-processes.ts");
 
 const config = defaultConfig({
   stateDir,
@@ -84,6 +85,8 @@ const workerName = "worker-s1";
 // ---- Emulated VM adapter: a local directory is the guest /work ------------
 const inside = (p) => (p.startsWith("/work") ? path.join(work, p.slice("/work".length)) : p);
 const execIn = async (_name, argv, opts = {}) => {
+  const reply = guestProcessReply(argv);
+  if (reply) return reply;
   const cwd = opts.cwd && opts.cwd !== "/work" ? path.join(work, opts.cwd.replace(/^\/work\/?/, "")) : work;
   // The guest only knows /work; this emulated VM translates it to the host dir.
   const guestArgv = argv.map((a) => (a === "/work" || a.startsWith("/work/") ? inside(a) : a));

@@ -51,7 +51,7 @@ import { isRole, normalizeRoleKey } from "./role-policy.ts";
 import { PolicyError } from "./policy.ts";
 import { PendingQueue, QueuedTimedOutError } from "./queue.ts";
 import { reapOnDisconnect, startReaper, toReaperLogEntry, type ReaperHandle } from "./reaper.ts";
-import { cancelQueuedEntry, drainQueue, restoreCleanupAllocations, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
+import { cancelQueuedEntry, drainQueue, recoverInterruptedSessions, restoreCleanupAllocations, sandboxLifecycleKindForOperation, withLifecycleClaim } from "./service.ts";
 import { buildCodexReviewHandler, type CodexReviewDeps } from "./codex-review.ts";
 import { buildChainAttachOp, buildChainCreateOp, buildChainStatusOp, buildStageApplyOp, buildStageApproveOp, buildStageListOp, buildStageReconcileOp, buildStageRejectOp, buildStageReworkOp, buildStageShowOp } from "./staging-chain.ts";
 import { buildReviewConsentListOp, buildReviewConsentRecordOp, buildReviewConsentRevokeOp } from "./review-consent.ts";
@@ -541,6 +541,8 @@ export class BrokerServer {
       },
     });
     this.listener = listener;
+    // The socket is owned now, and no request ran yet: no await is permitted before this call.
+    recoverInterruptedSessions(this.ctx);
     chmodSync(socketPath, 0o600);
     this.logger.log({ operation: "broker.start", result: "ok" });
   }

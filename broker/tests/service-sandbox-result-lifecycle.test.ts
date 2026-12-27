@@ -26,6 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { bundlePathFor } from "../src/gitops.ts";
 import {
   buildDestroyWorkerOp,
@@ -163,6 +164,8 @@ function makeHarness(): Harness {
       if (argv[0] === "sync") {
         return { status: 0, stdout: "", stderr: "", timedOut: false };
       }
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
       const translated = argv.map((arg) =>
         arg === "/work" || arg.startsWith("/work/") ? guestPath(name, arg) : arg,
       );

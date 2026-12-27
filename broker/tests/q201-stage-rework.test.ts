@@ -11,6 +11,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defaultConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { spawnArgv, type SpawnFn } from "../src/msb.ts";
 import { reviewClonePathFor, reviewCloneRoot } from "../src/review-clone.ts";
 import { reviewConsentRecord } from "../src/review-consent.ts";
@@ -97,7 +98,7 @@ function env() {
       copyIn: async (name: string, src: string, dest: string) => void copyFileSync(src, map(name)(dest)),
       copyOut: async (name: string, src: string, dest: string) => void copyFileSync(map(name)(src), dest),
       exec: async (name: string, argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number }) =>
-        spawnArgv(argv.map(map(name)), { cwd: dirOf(name), env: opts?.env, timeoutMs: opts?.timeoutMs }),
+        guestProcessReply(argv) ?? spawnArgv(argv.map(map(name)), { cwd: dirOf(name), env: opts?.env, timeoutMs: opts?.timeoutMs }),
       stop: async () => undefined,
       remove: async () => undefined,
     },

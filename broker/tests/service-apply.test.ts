@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { divergenceIndexPathFor } from "../src/artifacts.ts";
 import { defaultConfig } from "../src/config.ts";
 import { GIT_OUTPUT_MAX_BYTES } from "../src/gitops.ts";
@@ -705,7 +706,7 @@ function makePrepareReleaseContext(): {
       // The removal proof is modelled: the worker HEAD and the host-side
       // exported commit are the same stable identity for a just-exported result.
       exec: async (_worker: string, argv: string[] = []) =>
-        argv[0] === "git" && argv[1] === "rev-parse" ? ok(`${PROOF}\n`) : ok(),
+        argv[0] === "git" && argv[1] === "rev-parse" ? ok(`${PROOF}\n`) : guestProcessReply(argv) ?? ok(),
       copyOut: async () => undefined,
       stop: async (name: string) => {
         stopped.push(name);
@@ -733,7 +734,7 @@ function makePrepareReleaseContext(): {
       runnerMode: "planned",
       // A result ref resolves to the exported commit the worker HEAD reports.
       spawn: async (argv: string[]) =>
-        argv.includes("rev-parse") ? ok(`${PROOF}\n`) : ok(),
+        argv.includes("rev-parse") ? ok(`${PROOF}\n`) : guestProcessReply(argv) ?? ok(),
     },
   } as unknown as OpContext;
 
@@ -846,7 +847,7 @@ describe("a re-finish of RESULT_READY without a worker reuses the durable result
         // Keep the removal proof truthful: HEAD still equals the exported tip.
         return argv[0] === "git" && argv[1] === "rev-parse"
           ? { status: 0, stdout: `${PROOF}\n`, stderr: "", timedOut: false }
-          : { status: 0, stdout: "", stderr: "", timedOut: false };
+          : guestProcessReply(argv) ?? { status: 0, stdout: "", stderr: "", timedOut: false };
       };
       const again = (await buildPrepareResultOp(h.ctx)(request(h.sessionID))) as {
         resultRef: string;

@@ -11,6 +11,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { defaultConfig } from "../src/config.ts";
 import { Logger, type LogEntry } from "../src/logging.ts";
 import { BrokerServer } from "../src/server.ts";
@@ -65,7 +66,7 @@ function setup() {
     stop: async () => undefined,
     remove: async () => undefined,
     exec: async (_name: string, argv: string[]) =>
-      argv[0] === "git" && argv[1] === "rev-parse" ? proofOk(`${PROOF}\n`) : proofOk(),
+      argv[0] === "git" && argv[1] === "rev-parse" ? proofOk(`${PROOF}\n`) : guestProcessReply(argv) ?? proofOk(),
   };
   (internals.ctx as unknown as { git: unknown }).git = {
     runnerMode: "real",

@@ -14,6 +14,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { spawnArgv } from "../src/msb.ts";
 import { buildEnsureWorkerOp, buildPrepareResultOp, type OpContext } from "../src/service.ts";
 import { chainAttach, chainCreate, chainStatus } from "../src/staging-chain.ts";
@@ -67,7 +68,7 @@ function harness(): Harness {
       },
       copyOut: async (name: string, src: string, dest: string) => copyFileSync(map(name)(src), dest),
       exec: async (name: string, argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number }) =>
-        spawnArgv(argv.map(map(name)), { cwd: dirOf(name), env: opts?.env, timeoutMs: opts?.timeoutMs }),
+        guestProcessReply(argv) ?? spawnArgv(argv.map(map(name)), { cwd: dirOf(name), env: opts?.env, timeoutMs: opts?.timeoutMs }),
       stop: async () => undefined,
       // `msb remove` destroys the VM, so a released worker's directory is gone
       // and a later re-ensure creates a fresh one. Modelling a no-op removal

@@ -18,11 +18,13 @@
  *      distinct request is refused.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { defaultConfig } from "../src/config.ts";
+import { GUEST_QUIESCE_SCRIPT } from "../src/msb.ts";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { BrokerServer } from "../src/server.ts";
 import { SessionStore } from "../src/state.ts";
 import {
@@ -30,14 +32,18 @@ import {
   buildPrepareResultOp,
   buildWorkerStatusOp,
   cancelQueuedEntry,
+  recoverInterruptedSessions,
   releaseWorker,
+  removeWorkerVerified,
+  restoreCleanupAllocations,
+  UNEXPORTED_FINGERPRINT_SCRIPT,
   withLifecycleClaim,
 } from "../src/service.ts";
 import { sweepIdle } from "../src/reaper.ts";
 import { QueuedTimedOutError, PendingQueue } from "../src/queue.ts";
 import { PolicyError } from "../src/policy.ts";
 import type { OpContext } from "../src/service.ts";
-import type { BrokerRequestEnvelope } from "../src/types.ts";
+import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
 const GiB = 1024 * 1024 * 1024;
 const roots: string[] = [];
@@ -118,6 +124,8 @@ function makeVm(tag: string, options: { maxWorkers?: number; queueTimeoutMs?: nu
         return { status: 0, stdout: " M a.txt\n", stderr: "", timedOut: false };
       }
     }
+    const reply = guestProcessReply(argv);
+    if (reply) return reply;
     const guestArgv = argv.map((a) => (a === "/work" || a.startsWith("/work/") ? inside(a) : a));
     const res = spawnSync(guestArgv[0]!, guestArgv.slice(1), {
       cwd,
@@ -760,4 +768,169 @@ describe("failed rehydration cleanup (T11/C3)", () => {
     expect(vm.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["s1"]);
     expect(vm.ctx.pool.allocations[0]!.reserved).toBeFalsy();
   }, 60_000);
+});
+
+describe("a verified removal loses no work that the export did not carry", () => {
+  /** A finished result in a new worker again: HEAD is exported and the status is clean. */
+  const exportedWorker = async (tag: string) => {
+    const vm = makeVm(tag);
+    await buildEnsureWorkerOp(vm.ctx)(req("ensureWorker", "s1", { projectDir: vm.hostRepo }));
+    await vm.ctx.adapter.exec("worker-s1", ["sh", "-c", "printf 'A\\n' > b.txt"], { cwd: "/work" });
+    await buildPrepareResultOp(vm.ctx)(req("prepareResult", "s1"));
+    await buildEnsureWorkerOp(vm.ctx)(req("ensureWorker", "s1", { projectDir: vm.hostRepo }));
+    vm.calls.removed.length = 0;
+    return vm;
+  };
+
+  test("POSITIVE CONTROL: a clean, exported worker is removed", async () => {
+    const vm = await exportedWorker("removal-control");
+    expect(await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).toMatchObject({ released: true, proof: { ok: true } });
+    expect(vm.calls.removed).toEqual(["worker-s1"]);
+  }, 60_000);
+
+  test("a stash entry keeps the worker, also when an export is permitted", async () => {
+    const vm = await exportedWorker("removal-stash");
+    const stash = "printf 'stashed\\n' > a.txt && git -c user.name=t -c user.email=t@local stash -q";
+    expect((await vm.ctx.adapter.exec("worker-s1", ["sh", "-c", stash], { cwd: "/work" })).status).toBe(0);
+    for (const exportFirst of [false, true]) {
+      expect(await removeWorkerVerified(vm.ctx, vm.store.get("s1")!, { exportFirst })).toMatchObject({
+        released: false,
+        proof: { ok: false, reason: "unexported-refs" },
+      });
+    }
+    expect(vm.calls.removed).toEqual([]);
+    expect(git(vm.work, ["stash", "list"]).stdout).toContain("stash@{0}");
+  }, 60_000);
+
+  test("a guest write that lands after the first proof keeps the worker", async () => {
+    const vm = await exportedWorker("removal-late-write");
+    const exec = vm.ctx.adapter.exec.bind(vm.ctx.adapter);
+    let stops = 0;
+    vm.ctx.adapter.exec = (async (name: string, argv: string[], opts: object) => {
+      if (stops > 0 && argv[0] === "git") throw new Error("no git may run after the stop");
+      if (argv.includes(UNEXPORTED_FINGERPRINT_SCRIPT)) {
+        const digest = (existsSync(join(vm.work, "late.txt")) ? "1" : "0").repeat(64);
+        return { status: 0, stdout: `meta ${digest}\ncontent ${digest}\nfiles 1\n`, stderr: "", timedOut: false };
+      }
+      if (argv.includes(GUEST_QUIESCE_SCRIPT)) {
+        stops += 1;
+        writeFileSync(join(vm.work, "late.txt"), "late\n");
+      }
+      return exec(name, argv, opts);
+    }) as typeof vm.ctx.adapter.exec;
+    expect(await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).toMatchObject({
+      released: false,
+      proof: { ok: false, reason: "changed-at-stop" },
+    });
+    expect(stops).toBe(1);
+    expect(vm.calls.removed).toEqual([]);
+    expect(readFileSync(join(vm.work, "late.txt"), "utf8")).toBe("late\n");
+  }, 60_000);
+});
+
+describe("the removal proof does not trust the guest's refs, and frees a VM that is gone", () => {
+  const rehydrated = async (tag: string) => {
+    const vm = makeVm(tag);
+    await buildEnsureWorkerOp(vm.ctx)(req("ensureWorker", "s1", { projectDir: vm.hostRepo }));
+    await vm.ctx.adapter.exec("worker-s1", ["sh", "-c", "printf 'A\\n' > b.txt"], { cwd: "/work" });
+    await buildPrepareResultOp(vm.ctx)(req("prepareResult", "s1"));
+    await buildEnsureWorkerOp(vm.ctx)(req("ensureWorker", "s1", { projectDir: vm.hostRepo }));
+    git(vm.work, ["config", "user.name", "t"]);
+    git(vm.work, ["config", "user.email", "t@local"]);
+    vm.calls.removed.length = 0;
+    return vm;
+  };
+  const kept = async (vm: Vm) => {
+    expect(await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).toMatchObject({ released: false, proof: { reason: "unexported-refs" } });
+    expect(vm.calls.removed).toEqual([]);
+  };
+
+  test("a commit that only the moved guest baseline ref holds keeps the worker", async () => {
+    const vm = await rehydrated("proof-baseline");
+    const commit = git(vm.work, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only copy"]).stdout.trim();
+    expect(git(vm.work, ["update-ref", vm.store.get("s1")!.baselineRef!, commit]).status).toBe(0);
+    await kept(vm);
+  }, 60_000);
+
+  test("an older stash entry keeps the worker, also when the latest one is exported", async () => {
+    const vm = await rehydrated("proof-stash");
+    writeFileSync(join(vm.work, "a.txt"), "stashed\n");
+    expect(git(vm.work, ["stash", "-q"]).status).toBe(0);
+    expect(git(vm.work, ["update-ref", "-m", "latest", "refs/stash", "HEAD"]).status).toBe(0);
+    await kept(vm);
+  }, 60_000);
+
+  test("an ACTIVE worker with a stash gets the result state that force-release needs", async () => {
+    const vm = await rehydrated("proof-state");
+    writeFileSync(join(vm.work, "a.txt"), "stashed\n");
+    expect(git(vm.work, ["stash", "-q"]).status).toBe(0);
+    expect(vm.store.get("s1")!.state).toBe("SANDBOX_ACTIVE");
+    expect((await removeWorkerVerified(vm.ctx, vm.store.get("s1")!, { exportFirst: true })).released).toBe(false);
+    expect(vm.store.get("s1")).toMatchObject({ state: "RESULT_READY", workerState: "ACTIVE" });
+  }, 60_000);
+
+  test("a VM that is proven absent frees its slot; one that is only unreadable keeps it", async () => {
+    const vm = await rehydrated("proof-absent");
+    const adapter = vm.ctx.adapter as unknown as { listNames: () => Promise<Set<string>>; exec: unknown; remove: unknown };
+    adapter.exec = async () => { throw new Error("no such sandbox"); };
+    adapter.remove = async () => { throw new Error("no such sandbox"); };
+    adapter.listNames = async () => new Set(["worker-s1"]);
+    expect((await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).released).toBe(false);
+    expect(vm.ctx.pool.allocations).toHaveLength(1);
+    adapter.listNames = async () => new Set();
+    expect((await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).released).toBe(true);
+    expect(vm.ctx.pool.allocations).toHaveLength(0);
+  }, 60_000);
+});
+
+describe("a broker start recovers the sessions that the previous stop interrupted", () => {
+  const interrupted = (tag: string, state: "CREATING_SANDBOX" | "APPLY_PENDING", patch: Partial<SessionRecord> = {}) => {
+    const vm = makeVm(tag);
+    vm.store.touch("s1", { projectID: "repo", state, ...patch });
+    restoreCleanupAllocations(vm.ctx);
+    recoverInterruptedSessions(vm.ctx);
+    return { record: vm.store.get("s1")!, held: vm.ctx.pool.allocations.length };
+  };
+
+  test("a first creation fails closed as a failed cleanup, and holds its slot", () => {
+    const { record, held } = interrupted("recover-create", "CREATING_SANDBOX");
+    expect(record).toMatchObject({ state: "FAILED_CLOSED", workerName: "worker-s1", workerState: "FAILED" });
+    expect(held).toBe(1);
+  });
+
+  test("a rehydration goes back to its durable result, and holds its slot", () => {
+    const { record, held } = interrupted("recover-rehydrate", "CREATING_SANDBOX", { resultRef: "refs/x" });
+    expect(record).toMatchObject({ state: "RESULT_READY", resultRef: "refs/x", workerState: "FAILED" });
+    expect(held).toBe(1);
+  });
+
+  test("a second launch that finds the socket in use changes no record of the live broker", async () => {
+    const vm = makeVm("recover-second");
+    const config = defaultConfig({ stateDir: vm.stateDir, socketPath: join(vm.stateDir, "b.sock"), projects: [{ id: "repo", path: vm.hostRepo }] });
+    const live = new BrokerServer(config);
+    await live.start();
+    try {
+      vm.store.touch("s1", { projectID: "repo", state: "CREATING_SANDBOX" });
+      await expect(new BrokerServer(config).start()).rejects.toThrow();
+      expect(vm.store.get("s1")!.state).toBe("CREATING_SANDBOX");
+    } finally {
+      live.shutdown();
+    }
+    // Positive control: the next broker that owns the socket recovers the record and holds its slot.
+    const next = new BrokerServer(config);
+    await next.start();
+    try {
+      expect(vm.store.get("s1")!.state).toBe("FAILED_CLOSED");
+      expect((next as unknown as { ctx: OpContext }).ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["s1"]);
+    } finally {
+      next.shutdown();
+    }
+  });
+
+  test("an apply goes back to its result with a warning", () => {
+    const { record, held } = interrupted("recover-apply", "APPLY_PENDING", { resultRef: "refs/x" });
+    expect(record).toMatchObject({ state: "RESULT_READY", resultRef: "refs/x" });
+    expect(record.error).toContain("check the project");
+    expect(held).toBe(0);
+  });
 });

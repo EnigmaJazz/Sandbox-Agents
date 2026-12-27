@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guestProcessReply } from "./helpers/guest-processes.ts";
 import { reapOnDisconnect, releaseUnderPressure, runReaperSweeps, startReaper, sweepIdle, sweepUnfinished, toReaperLogEntry } from "../src/reaper.ts";
 import { buildEnsureWorkerOp, buildSandboxResultInstallOp, withFinishGuard } from "../src/service.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -131,7 +132,7 @@ function makeHarness(initial: SessionRecord[], opts: { throwOnTouch?: string } =
     exec: async (worker: string, argv: string[] = []) => {
       // `git rev-parse --verify HEAD` is the worker identity the proof reads.
       if (argv[0] === "git" && argv[1] === "rev-parse") return workerHead(worker);
-      return cleanExec();
+      return guestProcessReply(argv) ?? cleanExec();
     },
   };
 
@@ -187,7 +188,8 @@ function makeHarness(initial: SessionRecord[], opts: { throwOnTouch?: string } =
   const execStatus = (statusFor: (worker: string) => ExecResult): OpContext["adapter"]["exec"] =>
     (async (worker: string, argv: string[] = []) => {
       if (argv[0] === "git" && argv[1] === "rev-parse") return workerHead(worker);
-      return statusFor(worker);
+      // Only the status probe reads the scripted status; every ref of the worker is exported.
+      return guestProcessReply(argv) ?? (argv[1] === "rev-list" || argv[1] === "for-each-ref" ? cleanStatus() : statusFor(worker));
     }) as OpContext["adapter"]["exec"];
 
   return { ctx, records, stopped, removed, logs, pressureLogs, heads, exported, execStatus, shaFor };
@@ -509,6 +511,9 @@ describe("idle reaper sweep", () => {
     let statusCalls = 0;
     h.ctx.adapter.exec = async (worker: string, argv: string[] = []) => {
       if (argv[0] === "git" && argv[1] === "rev-parse") return baseExec(worker, argv);
+      const reply = guestProcessReply(argv);
+      if (reply) return reply;
+      if (argv[1] === "rev-list" || argv[1] === "for-each-ref") return cleanStatus();
       statusCalls++;
       if (statusCalls === 1) {
         return new Promise<ExecResult>((resolve) => {
@@ -545,10 +550,10 @@ describe("idle reaper sweep", () => {
     const sweepResult = await sweep;
 
     expect(sweepResult.reaped).toBe(1);
-    // The owner's probes all settled without hanging (one without the sweep
-    // guard, two with it: churn guard + removal proof), and none came from the
-    // losing pressure pass.
-    expect(statusCalls === 1 || statusCalls === 2).toBe(true);
+    // The owner's probes all settled without hanging (churn guard, removal proof,
+    // and the proof again after the guest stop), and none came from the losing
+    // pressure pass.
+    expect(statusCalls).toBe(3);
     expect(h.stopped).toEqual(["worker-racy"]); // stop exactly once
     expect(h.removed).toEqual(["worker-racy"]); // remove exactly once
     expect(h.pressureLogs.find((e) => e.action === "pressure_skipped")).toMatchObject({
@@ -1702,7 +1707,7 @@ describe("AC4: a swept release stays installable end to end", () => {
           stop: async (worker: string) => { stops.push(worker); },
           remove: async (worker: string) => { removes.push(worker); },
           // The worker HEAD is exactly the exported commit; the tree is clean.
-          exec: async (_worker: string, argv: string[] = []) => ({
+          exec: async (_worker: string, argv: string[] = []) => guestProcessReply(argv) ?? ({
             status: 0, timedOut: false, stderr: "",
             stdout: argv[0] === "git" && argv[1] === "rev-parse" ? `${resultCommit}\n` : "",
           }),

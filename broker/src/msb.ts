@@ -55,6 +55,8 @@ export interface SpawnOptions {
   maxOutputBytes?: number;
   /** When present, the child receives these bytes on stdin (stdio[0] = "pipe"). */
   stdin?: Buffer;
+  /** Set by `MsbAdapter` alone: the command runs in a VM, so it may hold the guest stop command. */
+  inGuest?: true;
 }
 
 export interface SpawnExecOptions extends SpawnOptions {
@@ -120,6 +122,14 @@ function isLossyUtf8(bytes: Buffer): boolean {
   }
 }
 
+/**
+ * Stop every process of the worker user. `kill -1` addresses EVERY process of the calling user, so on the host it
+ * ends the owner's session. The script therefore stops nothing unless it runs in the guest's own /work, which an
+ * emulated guest directory never is, and `spawnCore` refuses it from any caller but the VM adapter. The exec may itself
+ * be killed, so its outcome is not trusted; `UNEXPORTED_REMAINING_SCRIPT` proves the result.
+ */
+export const GUEST_QUIESCE_SCRIPT = '[ "$(pwd -P)" = /work ] || exit 3; kill -KILL -1 2>/dev/null; exit 0';
+
 function spawnCore(
   argv: readonly string[],
   opts: SpawnOptions,
@@ -128,6 +138,9 @@ function spawnCore(
   const binary = argv[0];
   if (!binary || binary.includes("\u0000")) {
     return Promise.reject(new ValidationError("invalid executable path"));
+  }
+  if (argv.includes(GUEST_QUIESCE_SCRIPT) && opts.inGuest !== true) {
+    return Promise.reject(new ValidationError("the guest stop command must never run on the host"));
   }
   // Resolve the guard from the SAME environment the child receives: a bare
   // `opts.env.GIT_DIR` lookup would miss an INHERITED `process.env.GIT_DIR` (or
@@ -326,6 +339,7 @@ export class MsbAdapter {
       timeoutMs: opts.timeoutMs ?? this.config.resource.execTimeoutMsDefault,
       cwd: opts.cwd,
       env: opts.env,
+      inGuest: true,
       maxOutputBytes: opts.maxOutputBytes ?? this.config.resource.outputMaxBytes,
     });
     if (result.timedOut) {

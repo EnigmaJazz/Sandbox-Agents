@@ -31,7 +31,7 @@
  * the caller can log it, and one bad file can never abort a sweep or fail an
  * operation (the existing reaper discipline).
  */
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   applyPreviewAnsiPathFor,
@@ -235,9 +235,13 @@ export interface OrphanArtifactCandidate extends ArtifactPath {
   sessionKey: string | null;
 }
 
-/** readdir that never throws: a missing/unreadable dir is an empty listing. */
+/**
+ * readdir that never throws: a missing/unreadable dir is an empty listing. A linked
+ * directory is outside the broker's storage, so its files are never candidates.
+ */
 function listDirNames(dir: string): string[] {
   try {
+    if (!lstatSync(dir).isDirectory()) return [];
     return readdirSync(dir);
   } catch {
     return [];
