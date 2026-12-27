@@ -37,6 +37,8 @@ describe("the guest stop command never runs on the host", () => {
   test("the host spawner refuses the command; the VM adapter passes it to its runner, whatever the name of that is", async () => {
     // `echo` prints its arguments and starts nothing, so the real text is safe here.
     await expect(spawnArgv(["echo", GUEST_QUIESCE_SCRIPT], {})).rejects.toThrow(/must never run on the host/);
+    // A host caller cannot claim to be the VM adapter, whatever options it gives.
+    await expect(spawnArgv(["echo", GUEST_QUIESCE_SCRIPT], { inGuest: true } as object)).rejects.toThrow(/must never run on the host/);
     const adapter = new MsbAdapter(defaultConfig({ msbBinary: "echo" }));
     expect((await adapter.exec("w", ["x", GUEST_QUIESCE_SCRIPT], {})).stdout).toContain("kill -KILL -1");
   });

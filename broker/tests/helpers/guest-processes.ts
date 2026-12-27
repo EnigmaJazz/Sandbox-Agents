@@ -1,5 +1,5 @@
 import { GUEST_QUIESCE_SCRIPT } from "../../src/msb.ts";
-import { UNEXPORTED_FINGERPRINT_SCRIPT, UNEXPORTED_REMAINING_SCRIPT } from "../../src/service.ts";
+import { UNEXPORTED_FINGERPRINT_SCRIPT, UNEXPORTED_INDEX_SCRIPT, UNEXPORTED_REMAINING_SCRIPT } from "../../src/service.ts";
 
 /**
  * The answer of an emulated VM to the commands around a guest stop: stop every process, count the rest, and
@@ -12,5 +12,6 @@ export function guestProcessReply(argv: readonly string[]) {
   if (argv.some((arg) => arg === GUEST_QUIESCE_SCRIPT || arg.includes("kill -KILL -1"))) return reply("");
   if (argv.includes(UNEXPORTED_REMAINING_SCRIPT)) return reply("remaining 0\n");
   if (argv.includes(UNEXPORTED_FINGERPRINT_SCRIPT)) return reply(`meta ${"0".repeat(64)}\ncontent ${"0".repeat(64)}\nfiles 0\n`);
+  if (argv.includes(UNEXPORTED_INDEX_SCRIPT)) return reply(`${"0".repeat(64)}  -\n`);
   return undefined;
 }

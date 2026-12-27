@@ -18,7 +18,7 @@
  *      distinct request is refused.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -37,7 +37,9 @@ import {
   removeWorkerVerified,
   restoreCleanupAllocations,
   UNEXPORTED_FINGERPRINT_SCRIPT,
+  UNEXPORTED_INDEX_SCRIPT,
   withLifecycleClaim,
+  workerWorktreeStatus,
 } from "../src/service.ts";
 import { sweepIdle } from "../src/reaper.ts";
 import { QueuedTimedOutError, PendingQueue } from "../src/queue.ts";
@@ -826,6 +828,38 @@ describe("a verified removal loses no work that the export did not carry", () =>
     expect(vm.calls.removed).toEqual([]);
     expect(readFileSync(join(vm.work, "late.txt"), "utf8")).toBe("late\n");
   }, 60_000);
+
+  test("a staged removal that lands after the proof keeps the worker, although no file changed", async () => {
+    const vm = await exportedWorker("removal-late-index");
+    const exec = vm.ctx.adapter.exec.bind(vm.ctx.adapter);
+    vm.ctx.adapter.exec = (async (name: string, argv: string[], opts: object) => {
+      if (argv.includes(UNEXPORTED_INDEX_SCRIPT)) {
+        // The real script, in the emulated /work.
+        const run = Bun.spawnSync(["bash", "-c", UNEXPORTED_INDEX_SCRIPT.replace("cd /work", `cd '${vm.work}'`)], { stdout: "pipe" });
+        return { status: run.exitCode, stdout: run.stdout.toString(), stderr: "", timedOut: false };
+      }
+      if (argv.includes(GUEST_QUIESCE_SCRIPT)) expect(git(vm.work, ["rm", "-q", "--cached", "a.txt"]).status).toBe(0);
+      return exec(name, argv, opts);
+    }) as typeof vm.ctx.adapter.exec;
+    expect(await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).toMatchObject({
+      released: false,
+      proof: { ok: false, reason: "changed-at-stop" },
+    });
+    expect(vm.calls.removed).toEqual([]);
+    expect(existsSync(join(vm.work, "a.txt"))).toBe(true);
+  }, 60_000);
+
+  test("the proof itself leaves the index bytes unchanged, also when a file has a new timestamp", async () => {
+    const vm = await exportedWorker("removal-index-refresh");
+    const index = () => readFileSync(join(vm.work, ".git/index")).toString("hex");
+    utimesSync(join(vm.work, "a.txt"), new Date(), new Date(Date.now() - 60_000));
+    const before = index();
+    expect(await workerWorktreeStatus(vm.ctx, "worker-s1")).toBe(true);
+    expect(index()).toBe(before);
+    // POSITIVE CONTROL: an ordinary status refreshes the index here.
+    expect(git(vm.work, ["status", "--porcelain"]).status).toBe(0);
+    expect(index()).not.toBe(before);
+  }, 60_000);
 });
 
 describe("the removal proof does not trust the guest's refs, and frees a VM that is gone", () => {
@@ -877,7 +911,13 @@ describe("the removal proof does not trust the guest's refs, and frees a VM that
     adapter.listNames = async () => new Set(["worker-s1"]);
     expect((await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).released).toBe(false);
     expect(vm.ctx.pool.allocations).toHaveLength(1);
-    adapter.listNames = async () => new Set();
+    // One proof is sufficient: a later list that times out must not keep the slot.
+    let lists = 0;
+    adapter.listNames = async () => {
+      lists += 1;
+      if (lists > 1) throw new Error("msb list timed out");
+      return new Set();
+    };
     expect((await removeWorkerVerified(vm.ctx, vm.store.get("s1")!)).released).toBe(true);
     expect(vm.ctx.pool.allocations).toHaveLength(0);
   }, 60_000);

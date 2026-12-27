@@ -502,13 +502,21 @@ describe("S4/S6 failures fail closed", () => {
     expect(allocated(e)).toEqual([]);
   }, 30_000);
 
+  /** A broker that started on the same state directory; its slots are read after the start. */
+  const restartedBroker = async (e: ReturnType<typeof env>) => {
+    const server = new BrokerServer({ ...e.ctx.config, socketPath: join(e.ctx.config.stateDir, "restart.sock") });
+    await server.start();
+    server.shutdown();
+    return server as unknown as { ctx: OpContext };
+  };
+
   test("a broker restart keeps the slot of each worker that is not confirmed removed, and of no other record", async () => {
     const e = env();
     e.ctx.store.touch("failed", { state: "FAILED_CLOSED", workerName: "worker-failed", workerState: "FAILED" });
     e.ctx.store.touch("unbound", { state: "SANDBOX_ACTIVE", workerName: "worker-unbound", workerState: "ACTIVE", chainPending: { id: "c" } });
     e.ctx.store.touch("ordinary", { state: "APPLY_PENDING", workerName: "worker-ordinary", workerState: "ACTIVE" });
     e.ctx.store.touch("closed", { state: "FAILED_CLOSED", workerState: "DESTROYED" });
-    const restarted = new BrokerServer(e.ctx.config) as unknown as { ctx: OpContext };
+    const restarted = await restartedBroker(e);
     expect(restarted.ctx.pool.allocations.map((a) => a.sessionID).sort()).toEqual(["failed", "ordinary", "unbound"]);
     expect(restarted.ctx.pool.allocations.every((a) => !a.reserved)).toBe(true);
   });
@@ -519,7 +527,7 @@ describe("S4/S6 failures fail closed", () => {
       e.ctx.store.touch(id, { state: "FAILED_CLOSED", workerName: `worker-${id}`, workerState: "FAILED" });
     }
     writeFileSync(join(e.ctx.config.stateDir, "sessions", "m-corrupt.json"), "{");
-    const restarted = new BrokerServer(e.ctx.config) as unknown as { ctx: OpContext };
+    const restarted = await restartedBroker(e);
     expect(restarted.ctx.pool.allocations.map((a) => a.sessionID).sort()).toEqual(["a-failed", "m-corrupt", "z-failed"]);
   });
 
@@ -1086,7 +1094,7 @@ describe("S18-S21 only the writer's finish or keep registers a stage", () => {
       if (label === "idle sweep") put(e, "w1", "early.txt");
       let heads = 0;
       e.hooks.onExec = async (_name, argv) => {
-        if (argv[1] === "status" && heads > 0) rmSync(join(e.workerDir("w1"), "early.txt"), { force: true });
+        if (argv.includes("status") && heads > 0) rmSync(join(e.workerDir("w1"), "early.txt"), { force: true });
         if (argv[1] === "rev-parse" && argv.includes("HEAD") && ++heads === (label === "finish" ? 1 : 2)) put(e, "w1", "late.txt");
       };
       if (label === "finish") await prepare(e, "w1");

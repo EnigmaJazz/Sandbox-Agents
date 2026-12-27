@@ -16,7 +16,8 @@
  *   When a client socket closes, its parked queue entries are cancelled so
  *   dead sessions cannot leak queue slots or spawn workers later.
  */
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import type { BrokerConfig } from "./config.ts";
@@ -138,7 +139,7 @@ export class SocketInUseError extends Error {
 
   constructor(
     readonly socketPath: string,
-    readonly reason: "connected" | "probe-timeout" = "connected",
+    readonly reason: "connected" | "probe-timeout" | "state-locked" = "connected",
   ) {
     super(`socket is already served by a live broker (${reason}): ${socketPath}`);
     this.name = "SocketInUseError";
@@ -159,6 +160,21 @@ export async function raceProbeTimeout<T>(
     ]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * One broker for each state directory, from before the socket probe until shutdown. Without it, two launches that read
+ * the same stale socket can both bind and both recover the same records. The kernel drops an abstract socket when its
+ * process ends, so a crash leaves no stale lock.
+ */
+function lockStateDir(stateDir: string, socketPath: string): { stop(closeActive?: boolean): void } {
+  const key = createHash("sha256").update(realpathSync(stateDir)).digest("hex");
+  try {
+    return Bun.listen({ unix: `\0opencode-sandbox-broker-${key}`, socket: { open: (peer) => { peer.end(); }, data() {} } });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") throw new SocketInUseError(socketPath, "state-locked");
+    throw error;
   }
 }
 
@@ -404,6 +420,7 @@ export class BrokerServer {
   /** The requests of each socket: a close cancels only a queue entry that the same socket made. */
   private readonly requestsBySocket = new WeakMap<SocketLike, WeakSet<BrokerRequestEnvelope>>();
   private listener: { stop(): void } | null = null;
+  private stateLock: { stop(closeActive?: boolean): void } | null = null;
   private reaper: ReaperHandle | null = null;
 
   private readonly config: BrokerConfig;
@@ -505,11 +522,27 @@ export class BrokerServer {
         runnerMode: process.env.BROKER_GIT_MODE === "real" ? "real" : "planned",
       },
     };
-    restoreCleanupAllocations(this.ctx);
   }
 
   /** Bind the Unix socket and start serving. Resolves once listening. */
   async start(): Promise<void> {
+    mkdirSync(this.config.stateDir, { recursive: true, mode: 0o700 });
+    this.stateLock = lockStateDir(this.config.stateDir, this.config.socketPath);
+    try {
+      await this.bindAndRecover();
+    } catch (error) {
+      // Also after the bind: a rejected start keeps no listener, no socket path and no lock.
+      this.shutdown();
+      throw error;
+    }
+  }
+
+  private releaseStateLock(): void {
+    this.stateLock?.stop(true);
+    this.stateLock = null;
+  }
+
+  private async bindAndRecover(): Promise<void> {
     // Provision the owner credential BEFORE the socket exists: the consent
     // operations fail closed without it, and a symlinked/unsafe credential path
     // must abort startup rather than leave a listener that cannot authorize.
@@ -541,9 +574,10 @@ export class BrokerServer {
       },
     });
     this.listener = listener;
-    // The socket is owned now, and no request ran yet: no await is permitted before this call.
-    recoverInterruptedSessions(this.ctx);
     chmodSync(socketPath, 0o600);
+    // The state directory and the socket are owned now, and no request ran yet: no await is permitted before these.
+    restoreCleanupAllocations(this.ctx);
+    recoverInterruptedSessions(this.ctx);
     this.logger.log({ operation: "broker.start", result: "ok" });
   }
 
@@ -580,6 +614,8 @@ export class BrokerServer {
         /* best-effort cleanup */
       }
     }
+    // Last: the next broker must not bind before this one removed its socket path.
+    this.releaseStateLock();
   }
 
   private drainSocketWrites(socket: SocketLike): void {

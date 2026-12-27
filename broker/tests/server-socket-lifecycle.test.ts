@@ -99,6 +99,50 @@ describe("BrokerServer socket lifecycle", () => {
     }
   });
 
+  test("one broker for each state directory: a second start is refused before it reads the socket path", async () => {
+    const { root, socketPath, server: first } = setup();
+    const config = defaultConfig({ stateDir: join(root, "state"), socketPath });
+    await first.start();
+    // As if the second launch had seen the stale socket before the first one bound it.
+    rmSync(socketPath);
+    const second = new BrokerServer(config);
+    try {
+      await expect(second.start()).rejects.toMatchObject({ code: "SOCKET_IN_USE", reason: "state-locked" });
+      expect(existsSync(socketPath)).toBe(false);
+    } finally {
+      second.shutdown();
+      first.shutdown();
+    }
+    // The lock ends with its broker, and a refused start does not take it.
+    const third = new BrokerServer(config);
+    await third.start();
+    third.shutdown();
+  });
+
+  test("a start that fails releases the state directory", async () => {
+    const { root, socketPath, server } = setup();
+    writeFileSync(socketPath, "not a socket");
+    await expect(server.start()).rejects.toThrow("not a socket");
+    rmSync(socketPath);
+    const next = new BrokerServer(defaultConfig({ stateDir: join(root, "state"), socketPath }));
+    await next.start();
+    next.shutdown();
+  });
+
+  test("a start that fails after the bind leaves no listener, no socket path and no lock", async () => {
+    const { root, socketPath, server } = setup();
+    const sessions = join(root, "state", "sessions");
+    rmSync(sessions, { recursive: true });
+    writeFileSync(sessions, "not a directory");
+    await expect(server.start()).rejects.toThrow();
+    expect(existsSync(socketPath)).toBe(false);
+    rmSync(sessions);
+    const next = new BrokerServer(defaultConfig({ stateDir: join(root, "state"), socketPath }));
+    await next.start();
+    expect(await requestMetrics(socketPath)).toMatchObject({ id: "metrics", ok: true });
+    next.shutdown();
+  });
+
   test("shutdown removes the socket file", async () => {
     const { socketPath, server } = setup();
     await server.start();
