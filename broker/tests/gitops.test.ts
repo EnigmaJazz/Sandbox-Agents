@@ -187,6 +187,9 @@ describe("protected paths (S7/S17, §19.3)", () => {
     expect(globMatch("broker/src/**", "broker/src/server.ts")).toBe(true);
     expect(globMatch("broker/src/**", "broker/other.ts")).toBe(false);
     expect(globMatch("**/.env*", ".env.local")).toBe(true);
+    // A line break is a legal character in a file name.
+    expect(globMatch("**/*.key", "certs/a\nb.key")).toBe(true);
+    expect(globMatch("broker/src/**", "broker/src/a\nb.ts")).toBe(true);
   });
 });
 
@@ -459,10 +462,16 @@ describe("S16 divergence detection", () => {
 
   test("parses git ls-tree / ls-files output shapes", () => {
     const tree = parseLsTreeLines(["100644 blob aaa\tREADME.md", "100644 blob bbb\tsrc/a.ts"]);
-    expect(tree.get("README.md")).toBe("aaa");
+    expect(tree.get("README.md")).toBe("100644 aaa");
     const files = parseLsFilesLines(["100644 bbb 0\tsrc/a.ts"]);
-    expect(files.get("src/a.ts")).toBe("bbb");
+    expect(files.get("src/a.ts")).toBe("100644 bbb");
   });
+});
+
+test("S16: a changed executable permission with the same content is a divergence", () => {
+  const tree = parseLsTreeLines(["100644 blob aaa\trun.sh", "100644 blob bbb\tb.ts"]);
+  const files = parseLsFilesLines(["100755 aaa 0\trun.sh", "100644 bbb 0\tb.ts"]);
+  expect(computeDivergence(tree, files)).toEqual(["run.sh"]);
 });
 
 describe("S16 untracked exemption (Q163)", () => {

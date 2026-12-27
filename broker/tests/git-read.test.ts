@@ -202,8 +202,8 @@ describe("gitRead protection", () => {
     mkdirSync(outside);
     writeFileSync(join(outside, "a.txt"), "OUTSIDE\n");
     git("config", "core.worktree", outside);
-    expect((await read({ view: "diff" })).fileCount).toBe(0);
-    expect((await read({ view: "status" })).clean).toBe(true);
+    for (const view of ["status", "diff", "log", "show", "branches"]) await expect(read({ view })).rejects.toBeInstanceOf(GitGuardError);
+    expect(calls).toEqual([]);
   });
 
   test("an execution-bearing local config is refused before git starts, for every view", async () => {
@@ -221,6 +221,8 @@ describe("gitRead protection", () => {
     writeFileSync(program, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
     git("config", "log.showSignature", "true");
     git("config", "gpg.ssh.program", program);
+    await expect(read({ view: "log" })).rejects.toBeInstanceOf(GitGuardError);
+    git("config", "--unset", "gpg.ssh.program");
     git("config", "gpg.ssh.allowedSignersFile", "/dev/null");
     git("config", "color.ui", "always");
     mkdirSync(join(repo, "sub"));

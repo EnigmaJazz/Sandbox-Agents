@@ -41,7 +41,7 @@ export function buildNumstatArgv(from: string, to: string): string[] {
 
 /** Plain unified patch between two broker-resolved refs (working tree untouched). */
 export function buildResultPatchArgv(from: string, to: string): string[] {
-  return ["git", "diff", from, to, "--", "."];
+  return ["git", "diff", "--no-ext-diff", "--no-textconv", from, to, "--", "."];
 }
 
 /**
