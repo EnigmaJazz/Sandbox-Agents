@@ -1204,9 +1204,10 @@ export function reviewConsentRecord(ctx: OpContext, projectID: string, input: Co
  * Owner/Tier-2 revocation on a re-plan (P1e-F1): append REVOKED and void the record.
  *
  * Q162: with a candidate selector it targets that exact record; without one it
- * targets the legacy chain record — and refuses with a uniform typed ambiguity
- * error when the label matches MORE THAN ONE record, so an owner can never
- * revoke a candidate they did not name.
+ * targets the legacy chain record, which no selector can name. When there is no
+ * chain record and the label matches MORE THAN ONE candidate record it refuses
+ * with a typed ambiguity error, so an owner can never revoke a candidate they
+ * did not name.
  */
 export function reviewConsentRevoke(ctx: OpContext, projectID: string, input: ConsentRecordInput): ConsentRecord[] {
   const labels = assertConsentLabels(input.labels);
@@ -1220,7 +1221,7 @@ export function reviewConsentRevoke(ctx: OpContext, projectID: string, input: Co
   for (const label of labels) {
     const sameLabel = records.filter((record) => record.label === label);
     if (sameLabel.length === 0) throw new StateError(`no consent record for "${label}" (CONSENT_UNKNOWN_LABEL)`);
-    if (candidate === undefined && sameLabel.length > 1) {
+    if (candidate === undefined && sameLabel.length > 1 && !sameLabel.some((record) => record.candidate === undefined)) {
       throw new StateError(
         `consent label "${label}" matches ${sameLabel.length} records; name the candidate (--commit/--branch) to revoke exactly one (CONSENT_REVOKE_AMBIGUOUS)`,
       );

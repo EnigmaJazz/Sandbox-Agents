@@ -49,6 +49,7 @@
  * it cannot itself become a vector.
  */
 import { readFileSync, statSync, type Stats } from "node:fs";
+import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { verifiedLinkedGitDir } from "./validation.ts";
 
@@ -276,6 +277,58 @@ export function assertRepositoryLocalConfigSafe(
         key,
         file,
       );
+    }
+  }
+}
+
+/** Hooks that git runs while it reads a repository or writes an index or a ref. */
+const GIT_READ_PATH_HOOKS: readonly string[] = ["post-index-change", "reference-transaction"];
+
+/** The values of `core.fsmonitor` that name git's built-in monitor or none; every other value is a command. */
+const GIT_BOOLEAN_RE = /^(?:true|false|yes|no|on|off|\d+)?$/i;
+
+/**
+ * Guard for a host program that runs git ITSELF (`gentle-ai`). The broker cannot splice `-c` into those git calls, and
+ * `gentle-ai` does not pass an inherited `GIT_CONFIG_*` override on, so every repository-local command git would run
+ * there is REFUSED before the program starts: the keys of {@link assertRepositoryLocalConfigSafe}, a `core.fsmonitor`
+ * command, and an executable hook that git runs on its read path. Other hooks (for example the husky set) never run
+ * there and pass. A directory without `.git` has no repository-local config and passes.
+ */
+export function assertRepositorySafeForHostTool(
+  cwd: string,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (!env.GIT_DIR && statForGuard(join(cwd, ".git")) === null) return;
+  assertRepositoryLocalConfigSafe(cwd, env);
+  const gitDir = resolveGitDir(cwd, env)!;
+  const commonDir = resolveCommonDir(gitDir, cwd, env);
+  const hookDirs = [join(commonDir, "hooks")];
+  for (const file of localConfigFiles(commonDir, gitDir)) {
+    for (const { section, subsection, key, value } of parseLocalConfigValues(readConfigText(file) ?? "")) {
+      if (section !== "core" || subsection !== null) continue;
+      if (key === "fsmonitor" && !GIT_BOOLEAN_RE.test(value)) {
+        throw new GitGuardError(
+          `refusing to run a host tool in this repository: repository-local config defines a 'core.fsmonitor' command in ${file}`,
+          "core.fsmonitor",
+          file,
+        );
+      }
+      if (key === "hookspath" && value.length > 0) {
+        hookDirs.push(value.startsWith("~/") ? join(homedir(), value.slice(2)) : resolve(cwd, value));
+      }
+    }
+  }
+  for (const dir of hookDirs) {
+    for (const name of GIT_READ_PATH_HOOKS) {
+      const hook = join(dir, name);
+      const stats = statForGuard(hook);
+      if (stats !== null && stats.isFile() && (stats.mode & 0o111) !== 0) {
+        throw new GitGuardError(
+          `refusing to run a host tool in this repository: git would run the hook ${hook}`,
+          name,
+          hook,
+        );
+      }
     }
   }
 }

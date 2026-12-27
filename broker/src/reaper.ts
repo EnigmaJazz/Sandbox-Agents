@@ -1086,6 +1086,10 @@ function safeOccupancy(ctx: OpContext): PoolOccupancySnapshot | undefined {
  * sessions parked in the pool queue, sessions with an operation in flight and
  * sessions whose finish is running.
  *
+ * One pass gives back ONE slot, because each parked request starts its own pass.
+ * Finished sessions go first, then active sessions outside a staging chain, then
+ * chain sessions; the least recently used session goes first in each group.
+ *
  * The occupancy snapshot is logged before and after the pass, plus one line
  * per released or skipped session. Best-effort by construction: it returns
  * counts and never throws into an admission path.
@@ -1106,7 +1110,11 @@ export async function releaseUnderPressure(
     skipped++;
     logPressure(ctx, { action: "error", sessionID, detail: err instanceof Error ? err.message : String(err) });
   });
+  const rank = (record: SessionRecord): number =>
+    record.state === "RESULT_READY" ? 0 : record.chain === undefined && record.chainPending === undefined ? 1 : 2;
+  records.sort((a, b) => rank(a) - rank(b) || Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
   for (const record of records) {
+    if (released > 0) break;
     try {
       const sessionID = record.sessionID;
       const skip = (detail: string, dirty = false): void => {

@@ -10,6 +10,7 @@
  */
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { assertRepositorySafeForHostTool } from "./gitguard.ts";
 import type { SpawnFn, SpawnResult } from "./msb.ts";
 import type { OpContext } from "./service.ts";
 import { buildReviewStatusArgv } from "./sdd-runtime.ts";
@@ -233,6 +234,8 @@ async function readStatus(
   });
   let result: SpawnResult;
   try {
+    // This start does not go through SddRuntimeExecutor, so it needs the same check for repository-local commands.
+    assertRepositorySafeForHostTool(selected.statusRoot);
     result = await (deps?.statusSpawn ?? ctx.git.spawn)(argv, {
       cwd: selected.statusRoot,
       timeoutMs: STATUS_TIMEOUT_MS,

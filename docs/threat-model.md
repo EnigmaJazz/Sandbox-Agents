@@ -26,7 +26,7 @@ boundary between broker and OpenCode process; session IDs are opencode-issued.
 | S5 | Reads switch after activation | routing-guard `tool.execute.before`: SANDBOX_ACTIVE/RESULT_READY ⇒ project-path reads throw the redirect error; broker state is authoritative. If the broker does not report the state, the read is refused. |
 | S6 | External read roots only | `canonicalizeWithinRoots`: realpath + prefix-boundary check; symlink escape rejected (unit-tested). Approved roots are explicit config, never whole-home. |
 | S7 | Sensitive paths protected | OpenCode permission denies (`auth.json`, `.ssh/**`, `.gnupg/**`, `.aws/**`, `.kube/**`, gcloud, gh hosts.yml, `.env*`, keys) + broker `protectedPaths` (S17 set too) + nono denies non-overlapping stores. |
-| S8 | OAuth never enters workers | No auth file copy; exec env allowlist with credential-key rejection; worker secret conf is empty; broker never forwards credentials. |
+| S8 | OAuth never enters workers | No auth file copy; a snapshot refuses an `auth.json` that holds stored tokens (the current tree only, not older commits); exec env allowlist with credential-key rejection; worker secret conf is empty; broker never forwards credentials. |
 | S9 | Provider creds stay out of workers | Same env allowlist + credential-shape key rejection (unit-tested). |
 | S10 | No generic host shell | Broker exposes only structured read-only host ops (fixed argv, readOnly flags, unit-tested). Host mutation = manual user step. |
 | S11 | Workers cannot request host access | Payload exact-key allowlists reject image/mounts/privileged/devices/network/securityProfile (unit-tested §28). msb conf files generated from broker policy only. |

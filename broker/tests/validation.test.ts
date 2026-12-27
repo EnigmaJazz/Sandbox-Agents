@@ -70,7 +70,7 @@ import {
 } from "../src/validation.ts";
 import { OPERATIONS } from "../src/types.ts";
 import { defaultConfig } from "../src/config.ts";
-import { MsbAdapter, assertWorkerEnv, setSpawnImpl } from "../src/msb.ts";
+import { MsbAdapter, assertWorkerEnv, setSpawnImpl, spawnArgv } from "../src/msb.ts";
 import { checkAdmission, computeBudget } from "../src/policy.ts";
 import { toBrokerError } from "../src/server.ts";
 
@@ -367,7 +367,7 @@ describe("§28 attack table — misc", () => {
       }
       return { status: 0, stdout: "running", stderr: "", timedOut: false };
     });
-    return adapter.status("nope").then((state) => expect(state).toBe("FAILED"));
+    return adapter.status("nope").then((state) => expect(state).toBe("FAILED")).finally(() => setSpawnImpl(spawnArgv));
   });
 
   test("rejects credential-shaped env keys (S8/S9)", () => {

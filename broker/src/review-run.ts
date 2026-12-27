@@ -83,9 +83,12 @@ export interface ReviewRunCaps {
   maxBytes: number;
   /** Single-artifact byte cap; exactly-at-cap is accepted, one over refused. */
   maxFileBytes: number;
-  /** Maximum runs that may exist for one session. */
+  /** Maximum runs one session may write to within {@link REVIEW_RUN_QUOTA_WINDOW_MS}. */
   maxPerSession: number;
 }
+
+/** The per-session quota limits a runaway loop, not a long session: a run untouched for a day no longer counts. */
+export const REVIEW_RUN_QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export const DEFAULT_REVIEW_RUN_CAPS: ReviewRunCaps = Object.freeze({
   maxBytes: 8 * 1024 * 1024,
@@ -583,13 +586,15 @@ export class ReviewRunStore {
     publishValidatedArtifactAtomic(this.runDir(sessionID, runId), REVIEW_RUN_METADATA_NAME, `${JSON.stringify(record, null, 2)}\n`);
   }
 
-  /** Runs that already exist for a session (quota accounting). */
+  /** Runs of a session that were written to within the quota window (quota accounting). */
   countRunsForSession(sessionID: string): number {
     const dir = this.sessionDir(sessionID);
     if (!existsSync(dir)) return 0;
     let count = 0;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && REVIEW_RUN_ID_RE.test(entry.name)) count += 1;
+      if (!entry.isDirectory() || !REVIEW_RUN_ID_RE.test(entry.name)) continue;
+      const stats = statSync(join(dir, entry.name), { throwIfNoEntry: false });
+      if (stats !== undefined && Date.now() - stats.mtimeMs < REVIEW_RUN_QUOTA_WINDOW_MS) count += 1;
     }
     return count;
   }
@@ -599,7 +604,7 @@ export class ReviewRunStore {
     const existing = this.countRunsForSession(sessionID);
     if (existing >= this.caps.maxPerSession) {
       throw new ReviewRunQuotaError(
-        `session ${sessionID} already has ${existing} review runs, at the per-session quota of ${this.caps.maxPerSession}`,
+        `session ${sessionID} already has ${existing} review runs in the last 24 hours, at the per-session quota of ${this.caps.maxPerSession}`,
       );
     }
   }
@@ -610,7 +615,7 @@ export class ReviewRunStore {
     const existing = this.countRunsForSession(sessionID);
     if (existing >= this.caps.maxPerSession) {
       throw new ReviewRunQuotaError(
-        `session ${sessionID} already has ${existing} review runs, at the per-session quota of ${this.caps.maxPerSession}`,
+        `session ${sessionID} already has ${existing} review runs in the last 24 hours, at the per-session quota of ${this.caps.maxPerSession}`,
       );
     }
     const baseObjectId = normalizeObjectId(evidence.baseObjectId, "baseObjectId");

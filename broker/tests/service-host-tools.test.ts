@@ -946,6 +946,32 @@ describe("host git/GH handlers", () => {
     expect(calls).toContainEqual(["git", "push", "origin", "feature/x"]);
   });
 
+  test("gitPush previews the branch and commit without a push, then refuses when either moved", async () => {
+    const head = "a".repeat(40);
+    const { calls, spawn } = spawnStub([
+      [/symbolic-ref/, { status: 0, stdout: "feature/x\n", stderr: "" }],
+      [/rev-parse --abbrev-ref/, { status: 0, stdout: "origin/feature/x\n", stderr: "" }],
+      [/rev-list --count/, { status: 0, stdout: "3\n", stderr: "" }],
+      [/rev-parse --verify HEAD/, { status: 0, stdout: `${head}\n`, stderr: "" }],
+    ]);
+    const push = (extra: Record<string, unknown>) =>
+      buildGitPushOp(makeGitCtx(spawn))(request("gitPush", { projectDir: projectRoot, remote: "origin", ...extra }, ORCHESTRATOR));
+    expect(await push({ preview: true })).toEqual({
+      preview: true, pushed: false, branch: "feature/x", head, remote: "origin", upstream: "origin/feature/x", ahead: 3,
+    });
+    await expect(push({ expectedBranch: "feature/x", expectedHead: "b".repeat(40) })).rejects.toThrow(/ask again/);
+    await expect(push({ expectedBranch: "feature/y", expectedHead: head })).rejects.toThrow(/ask again/);
+    await expect(push({ expectedHead: "HEAD" })).rejects.toThrow(ValidationError);
+    expect(calls.some((c) => c[1] === "push")).toBe(false);
+    expect(await push({ expectedBranch: "feature/x", expectedHead: head, setUpstream: true })).toMatchObject({ pushed: true });
+    // The commit id is the source: a branch that moves during the push cannot send a commit that was not approved.
+    expect(calls.slice(-3)).toEqual([
+      ["git", "push", "origin", `${head}^{commit}:refs/heads/feature/x`],
+      ["git", "config", "--local", "branch.feature/x.remote", "origin"],
+      ["git", "config", "--local", "branch.feature/x.merge", "refs/heads/feature/x"],
+    ]);
+  });
+
   test("gitPush refuses main without allowProtectedBranch", async () => {
     const { calls, spawn } = spawnStub([
       [/symbolic-ref/, { status: 0, stdout: "main\n", stderr: "" }],

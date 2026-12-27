@@ -1278,6 +1278,31 @@ describe("sandboxResultInstall — live git: result already in the worktree", ()
     }, extra);
   });
 
+  test("installs a directory over a file that the result deletes, and leaves no partial change", async () => {
+    await withRepo(async (e) => {
+      expect(await e.install()).toMatchObject({ installed: true, alreadyInstalled: false });
+      expect(readFileSync(join(e.repo, "gone.ts", "inner.ts"), "utf8")).toBe("inner\n");
+      expect(readFileSync(join(e.repo, "mod.ts"), "utf8")).toBe("result\n");
+      expect(existsSync(join(e.repo, "other.ts"))).toBe(false);
+      expect(e.records["worker-7"]?.installedCommit).toBeDefined();
+      expect(await e.install()).toMatchObject({ alreadyInstalled: true });
+      // The same state without the marker (the broker stopped before it wrote the marker).
+      delete e.records["worker-7"]!.installedCommit;
+      expect(await e.install()).toMatchObject({ alreadyInstalled: true });
+      delete e.records["worker-7"]!.installedCommit;
+      writeFileSync(join(e.repo, "gone.ts", "inner.ts"), "owner edit\n");
+      await expect(e.install()).rejects.toThrow(/diverged from baseline/);
+      expect(readFileSync(join(e.repo, "gone.ts", "inner.ts"), "utf8")).toBe("owner edit\n");
+    }, {
+      baseline: (repo) => writeFileSync(join(repo, "other.ts"), "other\n"),
+      result: (repo) => {
+        mkdirSync(join(repo, "gone.ts"));
+        writeFileSync(join(repo, "gone.ts", "inner.ts"), "inner\n");
+        rmSync(join(repo, "other.ts"));
+      },
+    });
+  });
+
   test("an installed marker is stale when a directory is at a deleted path", async () => {
     await withRepo(async (e) => {
       await e.install();

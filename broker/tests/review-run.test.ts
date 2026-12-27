@@ -264,6 +264,18 @@ describe("caps and quotas", () => {
     expect(() => store.createRun("sess-other")).not.toThrow();
   });
 
+  test("a run untouched for a day no longer counts, so a long session can start more reviews", () => {
+    const store = makeStore({ caps: { maxPerSession: 2 } });
+    const old = store.createRun("sess-long");
+    store.createRun("sess-long");
+    expect(() => store.assertRunAdmission("sess-long")).toThrow(ReviewRunQuotaError);
+    const yesterday = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    utimesSync(old.runDir, yesterday, yesterday);
+    expect(() => store.assertRunAdmission("sess-long")).not.toThrow();
+    store.createRun("sess-long");
+    expect(() => store.createRun("sess-long")).toThrow(ReviewRunQuotaError);
+  });
+
   test("the default caps are 8 MiB per run, 4 MiB per file and 8 runs per session", () => {
     expect(DEFAULT_REVIEW_RUN_CAPS).toEqual({
       maxBytes: 8 * 1024 * 1024,

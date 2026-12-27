@@ -293,6 +293,33 @@ describe("broker apply raw-diff safety checks", () => {
     }
   });
 
+  test.each([
+    ["the patch still applies: the host is unchanged", 0, "", /host unchanged/, /PARTLY/],
+    ["the patch no longer applies: some files were written", 1, "", /PARTLY changed/, /host unchanged/],
+    ["the patch applies with a mode warning: a mode was written", 0, "warning: run.sh has type 100755, expected 100644", /PARTLY changed/, /host unchanged/],
+  ])("a failed git apply reports what it left behind; %s", async (_name, recheck, warning, says, neverSays) => {
+    const stateDir = mkdtempSync(join(tmpdir(), "apply-partial-"));
+    try {
+      const ctx = makeApplyContext("", [], "+line\n", stateDir);
+      const original = ctx.git.spawn;
+      let failed = false;
+      ctx.git.spawn = async (argv, opts) => {
+        if (!argv.includes("apply")) return original(argv, opts);
+        if (argv.includes("--check")) return { status: failed ? recheck : 0, stdout: "", stderr: failed ? warning : "", timedOut: false };
+        failed = true;
+        return { status: 1, stdout: "", stderr: "error: unable to write file", timedOut: false };
+      };
+      const error = (await buildApplyResultOp(ctx)(applyRequest).catch((err) => err)) as Error;
+      expect(error.message).toMatch(says);
+      expect(error.message).not.toMatch(neverSays);
+      const kept = ctx.store.get("apply-session")!;
+      expect(kept.state).toBe("RESULT_READY");
+      expect(kept.error).toMatch(says);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   test("applies a delta at or under the preview cap unchanged", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "apply-under-limit-"));
     try {
