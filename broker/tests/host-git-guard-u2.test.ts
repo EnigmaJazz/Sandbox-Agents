@@ -276,6 +276,9 @@ describe("gitguard — every refused-key branch (O5 / R3-001)", () => {
     ["credential", null, "helper"],
     ["merge", "m", "driver"],
     ["gpg", null, "program"],
+    ["gpg", "ssh", "program"],
+    ["gpg", "x509", "program"],
+    ["core", null, "worktree"],
     ["submodule", "s", "command"],
     ["sequence", null, "editor"],
   ];
@@ -287,7 +290,6 @@ describe("gitguard — every refused-key branch (O5 / R3-001)", () => {
     ["filter", null, "clean"],
     ["diff", null, "command"],
     ["includeif", null, "path"],
-    ["gpg", "x", "program"],
     ["sequence", "x", "editor"],
     ["merge", null, "driver"],
   ];

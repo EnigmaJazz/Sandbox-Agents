@@ -6,12 +6,12 @@
  * assert outcomes (bytes, modes, owners, leftovers), not just argv shapes.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { MsbAdapter, getSpawnImpl, setSpawnImpl } from "../src/msb.ts";
-import { buildCopyInOp, buildEnsureWorkerOp, buildListDirOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
+import { buildCopyInInfoOp, buildCopyInOp, buildEnsureWorkerOp, buildListDirOp, buildReadFileOp, buildWriteFileOp, type OpContext } from "../src/service.ts";
 import { SessionStore } from "../src/state.ts";
 import type { BrokerRequestEnvelope, SessionRecord } from "../src/types.ts";
 
@@ -348,6 +348,18 @@ describe("copyIn creates the parent and leaves the file worker-owned", () => {
     await expect(copy(worker, hostFile("data\n"), "a/b/new.txt").done).resolves.toEqual({ path: "a/b/new.txt" });
     expect(worker.get("a/b/new.txt")).toMatchObject({ mode: "644", owner: "worker" });
     expect(worker.get("a/b/new.txt")!.bytes.toString()).toBe("data\n");
+  });
+
+  test("a source that is a link is refused in the prompt and in the copy", async () => {
+    const worker = new FakeWorker();
+    const secret = hostFile("private\n");
+    const link = join(dirname(secret), "allowed.txt");
+    symlinkSync(secret, link);
+    await expect(copy(worker, link, "a.txt").done).rejects.toThrow(/copy source must not be a link/);
+    expect(worker.get("a.txt")).toBeUndefined();
+    const ctx = makeContext(worker);
+    ctx.config.externalCopyTargets = [link];
+    await expect(buildCopyInInfoOp(ctx)(request("copyInInfo", { hostSource: link, workerPath: "a.txt" }))).rejects.toThrow(/copy source must not be a link/);
   });
 
   test("bytes are copied exactly: no added newline, binary content kept", async () => {

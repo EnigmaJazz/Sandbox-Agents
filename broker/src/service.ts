@@ -1545,7 +1545,13 @@ function snapshotFromPayload(value: unknown): SnapshotSelection {
   throw new ValidationError("snapshot must contain a valid resultRef, full commit SHA, or worktree: true");
 }
 
-async function assertPinnedSnapshotCompatible(
+/**
+ * Add the whole work tree to a throwaway index. With the repository value `core.fileMode=false`, git ignores the
+ * executable permission of a file. `-c` keeps other inherited settings, for example an exclude file.
+ */
+const ADD_WORKTREE_ARGV: readonly string[] = ["git", "-c", "core.fileMode=true", "add", "-A", "--"];
+
+export async function assertPinnedSnapshotCompatible(
   ctx: OpContext,
   projectID: string,
   record: SessionRecord,
@@ -1572,7 +1578,7 @@ async function assertPinnedSnapshotCompatible(
   mkdirSync(join(ctx.config.stateDir, "tmp"), { recursive: true, mode: 0o700 });
   const worktreeEnv = { ...env, GIT_INDEX_FILE: index };
   try {
-    for (const argv of [["git", "read-tree", "HEAD"], ["git", "add", "-A", "--"]]) {
+    for (const argv of [["git", "read-tree", "HEAD"], [...ADD_WORKTREE_ARGV]]) {
       const result = await ctx.git.spawn(argv, { env: worktreeEnv, cwd: repoDir });
       if (result.status !== 0) throw new StateError(`cannot compare working-tree snapshot: ${trimErr(result.stderr)}`);
     }
@@ -1634,7 +1640,7 @@ const SANDBOX_COMMIT_IDENTITY: Record<string, string> = {
   GIT_COMMITTER_EMAIL: "sandbox@local",
 };
 
-async function runSnapshot(
+export async function runSnapshot(
   ctx: OpContext,
   repoDir: string,
   sessionID: string,
@@ -1665,7 +1671,7 @@ async function runSnapshot(
   let source: SnapshotIdentity["source"];
   let pinnedResultRef: string | undefined;
   if ("worktree" in selection) {
-    const add = await git(["git", "add", "-A", "--"]);
+    const add = await git([...ADD_WORKTREE_ARGV]);
     if (add.status !== 0) throw new StateError(`snapshot add failed: ${trimErr(add.stderr)}`);
     const tree = await git(["git", "write-tree"]);
     if (tree.status !== 0) throw new StateError(`snapshot write-tree failed: ${trimErr(tree.stderr)}`);
@@ -2052,10 +2058,12 @@ export function buildCopyInInfoOp(ctx: OpContext): OpHandler {
     assertSandboxPath(payload.workerPath, ctx.config.resource.pathMaxBytes);
     let st: Stats;
     try {
-      st = statSync(canonicalSource);
+      // The allowlist names a file, not the target of a link at that place.
+      st = lstatSync(canonicalSource);
     } catch {
       throw new ValidationError("copy source does not exist on the host");
     }
+    if (st.isSymbolicLink()) throw new ValidationError("copy source must not be a link");
     if (!st.isFile()) {
       throw new ValidationError("copy source must be a regular file");
     }
@@ -2081,7 +2089,8 @@ export function buildCopyInOp(ctx: OpContext): OpHandler {
     const record = recordOr404(ctx.store, req.sessionID);
     const worker = requireActiveWorker(record);
 
-    const source = statSync(canonicalSource, { throwIfNoEntry: false });
+    const source = lstatSync(canonicalSource, { throwIfNoEntry: false });
+    if (source?.isSymbolicLink()) throw new ValidationError("copy source must not be a link");
     if (!source?.isFile()) {
       throw new ValidationError("copy source must be an existing regular file");
     }
@@ -2550,6 +2559,8 @@ export function buildDiffOp(ctx: OpContext): OpHandler {
         "git",
         "diff",
         "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
         ref,
         ...diffPathspecs,
       ]);
@@ -2585,7 +2596,7 @@ export function buildDiffOp(ctx: OpContext): OpHandler {
           if (exists.status !== 0) continue;
           const cmp = await ctx.adapter.exec(
             worker,
-            ["git", "diff", "--no-index", "--", cand, added],
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-index", "--", cand, added],
             {
               cwd: "/work",
               timeoutMs: 60_000,
@@ -3431,7 +3442,7 @@ export async function hostDivergence(
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",
     };
-    const currentTree = await ctx.git.spawn(["git", "add", "-A", "--"], {
+    const currentTree = await ctx.git.spawn([...ADD_WORKTREE_ARGV], {
       env,
       cwd: project.path,
       timeoutMs: 60_000,
@@ -3461,6 +3472,14 @@ export async function hostDivergence(
       ["git", "ls-tree", "-r", "-z", baselineRefName],
       { env, timeoutMs: 60_000 },
     );
+    // An incomplete listing on either side could hide a changed owner file.
+    for (const [label, listing] of [["host files", lsFiles], ["baseline", baseline]] as const) {
+      if (listing.status !== 0 || listing.outputTruncated === true) {
+        throw new StateError(
+          `cannot compare host with baseline: ${label} listing ${listing.outputTruncated === true ? "output truncated" : `failed: ${listing.stderr.trim()}`}`,
+        );
+      }
+    }
     const baselineEntries = parseLsTreeLines(baseline.stdout.split("\u0000"));
     const diverged = computeDivergence(
       baselineEntries,
@@ -3587,7 +3606,7 @@ async function buildRetainedDiff(
   };
   const stat = await run(["git", "diff", "--stat", baseline, result]);
   assertCompleteOutput("stat", stat);
-  const diff = await run(["git", "diff", baseline, result]);
+  const diff = await run(["git", "diff", "--no-ext-diff", "--no-textconv", baseline, result]);
   assertCompleteOutput("diff", diff);
   const changedPathResult = await run(buildChangedPathsArgv(baseline, result));
   assertCompleteOutput("changed-paths", changedPathResult);
@@ -3633,6 +3652,9 @@ export async function rawChangesBetween(
   const raw = await ctx.git.spawn(
     [
       "git",
+      // Without this, Git quotes a name with letters that are not ASCII, and the name matches no other list.
+      "-c",
+      "core.quotePath=false",
       "diff",
       "--raw",
       "--no-renames",

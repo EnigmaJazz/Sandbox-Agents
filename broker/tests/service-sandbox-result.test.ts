@@ -220,7 +220,7 @@ describe("sandboxResult read — fixed argv and identity", () => {
       "--",
       ".",
     ]);
-    expect(calls).toContainEqual(["git", "diff", BASELINE_7, RESULT_7, "--", "."]);
+    expect(calls).toContainEqual(["git", "diff", "--no-ext-diff", "--no-textconv", BASELINE_7, RESULT_7, "--", "."]);
   });
 
   test("every spawned vector is an argv array with a fixed git binary (never a shell string)", async () => {
@@ -426,7 +426,16 @@ describe("sandboxResult read — two-ref comparison", () => {
       "--",
       ".",
     ]);
-    expect(calls).toContainEqual(["git", "diff", RESULT_7, RESULT_8, "--", "."]);
+    expect(calls).toContainEqual([
+      "git",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      RESULT_7,
+      RESULT_8,
+      "--",
+      ".",
+    ]);
   });
 
   test("refuses a comparison session bound to another project", async () => {
@@ -814,8 +823,8 @@ describe("q152 T2 — pinned export baseline (stub spawn)", () => {
       ["git", "show", "-s", "--format=%H%x00%cI%x00%s", RESULT_7],
       ["git", "diff", "--numstat", "--no-renames", "-z", BASELINE_7, RESULT_7, "--", "."],
       ["git", "diff", "--name-only", "--no-renames", "-z", BASELINE_7, RESULT_7, "--", "."],
-      ["git", "diff", BASELINE_7, RESULT_7, "--", "."],
-      ["git", "diff", BASELINE_7, RESULT_7, "--", "."],
+      ["git", "diff", "--no-ext-diff", "--no-textconv", BASELINE_7, RESULT_7, "--", "."],
+      ["git", "diff", "--no-ext-diff", "--no-textconv", BASELINE_7, RESULT_7, "--", "."],
     ]);
     // Still in-memory only: the record is never rewritten.
     expect(ctx.store.get("worker-7")!.resultBaseline).toBeUndefined();
@@ -916,6 +925,8 @@ describe("q152 T2 — pinned export baseline (stub spawn)", () => {
         expect(stub.calls).toContainEqual([
           "git",
           "diff",
+          "--no-ext-diff",
+          "--no-textconv",
           withField ? EXPORT_BASELINE : BASELINE_7,
           RESULT_7,
           "--",

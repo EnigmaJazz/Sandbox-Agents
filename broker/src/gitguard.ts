@@ -133,6 +133,8 @@ const GIT_EXECUTION_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "merge",
   "rebase",
   "reset",
+  // status reads changed files through the clean filter to compare them.
+  "status",
 ]);
 
 /** Git global options that consume the following argv token as their value. */
@@ -343,14 +345,17 @@ export function isExecutionBearingLocalKey(
         key === "gitproxy" ||
         key === "sshcommand" ||
         key === "editor" ||
-        key === "askpass"
+        key === "askpass" ||
+        // Not a command: it moves the work tree, so Git would write outside the checked project.
+        key === "worktree"
       );
     case "credential":
       return key === "helper";
     case "merge":
       return subsection !== null && key === "driver";
     case "gpg":
-      return subsection === null && key === "program";
+      // Also gpg.<format>.program, for example gpg.ssh.program, and gpg.ssh.defaultKeyCommand.
+      return key === "program" || key === "defaultkeycommand";
     case "submodule":
       return subsection !== null && key === "command";
     case "sequence":
@@ -392,7 +397,7 @@ export function parseLocalConfigKeys(text: string): GitConfigKey[] {
 }
 
 export interface GitConfigEntry extends GitConfigKey {
-  /** Raw value after `=`, trimmed with one layer of outer quotes removed. */
+  /** Value after `=`, trimmed and with quotes and escapes resolved as git does. */
   value: string;
 }
 
@@ -420,16 +425,17 @@ export function parseLocalConfigValues(text: string): GitConfigEntry[] {
     if (key === null) continue;
     const eq = indexOfUnquoted(trimmed, "=");
     const raw = eq < 0 ? "" : trimmed.slice(eq + 1).trim();
-    entries.push({ section, subsection, key, value: unquote(raw) });
+    entries.push({ section, subsection, key, value: decodeValue(raw) });
   }
   return entries;
 }
 
-function unquote(value: string): string {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return unescape(value.slice(1, -1));
-  }
-  return value;
+/** Git removes quotes anywhere in a value, so `ext":":x` is `ext::x`. */
+function decodeValue(raw: string): string {
+  return raw.replace(/\\(.)|"/gs, (_match, escaped: string | undefined) => {
+    if (escaped === undefined) return "";
+    return { n: "\n", t: "\t", b: "\b" }[escaped] ?? escaped;
+  });
 }
 
 /** Benign transports: an explicit allowlisted scheme, or scp-style `host:path`. */
@@ -512,7 +518,7 @@ function logicalLines(raw: string): string[] {
       continue;
     } else if (ch === "\\" && index + 1 < text.length) {
       index += 1;
-      line += text[index] === "\n" ? "\n" : `${ch}${text[index]}`;
+      if (text[index] !== "\n") line += `${ch}${text[index]}`;
     } else if (!quoted && (ch === "#" || ch === ";")) {
       comment = true;
     } else {

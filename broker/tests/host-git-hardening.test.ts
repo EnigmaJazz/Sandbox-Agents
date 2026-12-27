@@ -25,6 +25,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -35,6 +36,7 @@ import {
   GIT_NEUTRALIZE_FLAGS,
   GitGuardError,
   findExecutionBearingLocalKey,
+  findUnsafeRemoteKey,
   findGitSubcommand,
   gitSubcommand,
   hardenGitArgv,
@@ -227,6 +229,28 @@ describe("gitguard — dangerous repository-local keys", () => {
     expect(findExecutionBearingLocalKey('[user]\n name = a \\\n[filter "x"]clean=b\n')).toBe(null);
   });
 
+  test("a remote URL is read as git reads it: joined lines, inner quotes and escapes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "git-config-url-"));
+    try {
+      for (const value of ["ext:\\\n:sh -c x", "ext:\\\r\n:sh -c x", 'ext":":sh -c x', '"ext:":sh -c x', '"ext:"":sh -c x"']) {
+        const file = join(dir, "config");
+        const text = `[remote "origin"]\n\turl = ${value}\n`;
+        writeFileSync(file, text);
+        const git = Bun.spawnSync(["git", "config", "--file", file, "--get", "remote.origin.url"]);
+        expect(git.stdout.toString()).toBe("ext::sh -c x\n");
+        expect(findUnsafeRemoteKey(text)).not.toBe(null);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(findUnsafeRemoteKey('[remote "origin"]\n\turl = "https://example.com/a.git" # note\n')).toBe(null);
+    expect(findUnsafeRemoteKey('[remote "origin"]\n\turl = git@example.com:a/b.git\n')).toBe(null);
+  });
+
+  test("the SSH signing key command is execution-bearing", () => {
+    expect(findExecutionBearingLocalKey('[gpg "ssh"]\n\tdefaultKeyCommand = evil\n')).toBe('gpg "ssh".defaultkeycommand');
+  });
+
   test("parseLocalConfigKeys lowercases section and key names", () => {
     expect(parseLocalConfigKeys("[Core]\n\tSSHCommand = ls\n")).toEqual([
       { section: "core", subsection: null, key: "sshcommand" },
@@ -260,6 +284,26 @@ describe("gitguard — markers absent through the hardened spawn path", () => {
     await expect(
       spawnArgv(["git", "add", "--", "a.txt"], { cwd: hardened.dir }),
     ).rejects.toThrow(GitGuardError);
+    expect(existsSync(hardened.marker)).toBe(false);
+  });
+
+  test("clean filter runs in a raw `git status` and is refused through spawnArgv", async () => {
+    // Same size, new time: Git must read the content again, so it runs the clean filter.
+    const touch = (dir: string) => {
+      const text = readFileSync(join(dir, "a.txt"), "utf8");
+      runGit(dir, ["-c", "filter.probe.clean=cat", "add", "--", "a.txt"]);
+      writeFileSync(join(dir, "a.txt"), text.replace(/[a-z]/, "Z"));
+    };
+    const raw = filterRepo("t6-status-raw-");
+    touch(raw.dir);
+    rmSync(raw.marker, { force: true });
+    runGit(raw.dir, ["status", "--porcelain"]);
+    expect(existsSync(raw.marker)).toBe(true); // positive control
+
+    const hardened = filterRepo("t6-status-hard-");
+    touch(hardened.dir);
+    rmSync(hardened.marker, { force: true });
+    await expect(spawnArgv(["git", "status", "--porcelain"], { cwd: hardened.dir })).rejects.toThrow(GitGuardError);
     expect(existsSync(hardened.marker)).toBe(false);
   });
 

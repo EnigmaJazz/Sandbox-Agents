@@ -10,7 +10,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -20,7 +20,7 @@ import { PolicyError } from "../src/policy.ts";
 import { materializeReviewClone, reviewClonePathFor } from "../src/review-clone.ts";
 import { classifyOperation, decideStageReview } from "../src/role-policy.ts";
 import { BrokerServer } from "../src/server.ts";
-import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, hostDivergence, reviewStageAtClone, STAGE_ASSESS_FAILED, STAGE_REVIEW_DUE, type OpContext } from "../src/service.ts";
+import { assessmentTier, authorizeHostDispatch, buildToolAdmissionOp, hostDivergence, assertPinnedSnapshotCompatible, rawChangesBetween, runSnapshot, reviewStageAtClone, STAGE_ASSESS_FAILED, STAGE_REVIEW_DUE, type OpContext } from "../src/service.ts";
 import { chainCreate, stageShow } from "../src/staging-chain.ts";
 import { OPERATIONS, SANDBOX_GUARD_CLASS, type BrokerRequestEnvelope } from "../src/types.ts";
 import { ALLOWED_PAYLOAD_KEYS, HOST_MUTATION_IDENTITY_OPERATIONS, HOST_MUTATION_OPERATIONS, hostToolAccess } from "../src/validation.ts";
@@ -789,6 +789,8 @@ describe("P1c-A: the approval gate records a native-review assessment", () => {
     // Settle the abandoned race loser DETERMINISTICALLY through the test-owned kept promise.
     await kept!.catch(() => {});
     const leafAfterSettling = existsSync(leaf);
+    // The short limit is only for the first call: a loaded computer can need more than 25 ms for the retry.
+    (e.ctx as unknown as { stageReviewAssessTimeoutMs?: number }).stageReviewAssessTimeoutMs = undefined;
     // The retry wins the SAME create-only leaf: a leftover surfaces as the EEXIST leaf
     // refusal, mapped by the gate to the one shared error.
     const retry = await e.decide("stageApprove", 1).then((out) => out as unknown, (error) => error as unknown);
@@ -915,7 +917,7 @@ describe("Q163: S16 untracked exemption against a real repository", () => {
     // STRUCTURAL: the strict call issues no untracked listing at all. These three
     // spawns are the whole strict surface (`add -A`, `ls-files -s`, `ls-tree`),
     // so nothing could have produced an exemption decision.
-    expect(strictCalls.map((argv) => argv.slice(1, 3).join(" "))).toEqual([
+    expect(strictCalls.map((argv) => argv.slice(argv[1] === "-c" ? 3 : 1).slice(0, 2).join(" "))).toEqual([
       "add -A",
       "ls-files -s",
       "ls-tree -r",
@@ -1457,4 +1459,68 @@ describe("stage apply writes the approved bytes", () => {
     expect(patch).toContain("--no-ext-diff");
     expect(readFileSync(join(e.repo, "b.txt"), "utf8")).toBe("b\n");
   });
+});
+
+test("rawChangesBetween reads a name with a letter that is not ASCII", async () => {
+  const e = fixture();
+  git(e.repo, "checkout", "-q", "side");
+  writeFileSync(join(e.repo, "café.md"), "x\n");
+  git(e.repo, "add", "-A");
+  git(e.repo, "commit", "-q", "-m", "name");
+  const next = git(e.repo, "rev-parse", "HEAD");
+  git(e.repo, "checkout", "-q", "main");
+  expect(await rawChangesBetween(e.ctx, "repo", e.s2, next)).toMatchObject([{ path: "café.md", kind: "added" }]);
+});
+
+test("rawChangesBetween reads a name that git quotes", async () => {
+  const e = fixture();
+  const name = 'café "draft"\\\t\n\u0001.md';
+  git(e.repo, "checkout", "-q", "side");
+  writeFileSync(join(e.repo, name), "x\n");
+  git(e.repo, "add", "-A");
+  git(e.repo, "commit", "-q", "-m", "name");
+  const next = git(e.repo, "rev-parse", "HEAD");
+  git(e.repo, "checkout", "-q", "main");
+  expect(await rawChangesBetween(e.ctx, "repo", e.s2, next)).toMatchObject([{ path: name, kind: "added" }]);
+});
+
+test("the divergence check reads the executable permission also with core.fileMode=false", async () => {
+  const e = fixture();
+  writeFileSync(join(e.repo, "run.sh"), "x\n");
+  chmodSync(join(e.repo, "run.sh"), 0o755);
+  git(e.repo, "add", "-A");
+  git(e.repo, "commit", "-q", "-m", "executable");
+  git(e.repo, "config", "core.fileMode", "false");
+  expect(await hostDivergence(e.ctx, "w1", "repo", "HEAD")).toEqual([]);
+  chmodSync(join(e.repo, "run.sh"), 0o644);
+  expect(await hostDivergence(e.ctx, "w1", "repo", "HEAD")).toEqual(["run.sh"]);
+});
+
+test("the worktree snapshot and its reuse check read the executable permission and keep inherited settings", async () => {
+  const e = fixture();
+  const file = join(e.repo, "run.sh");
+  writeFileSync(file, "x\n");
+  chmodSync(file, 0o755);
+  writeFileSync(join(e.repo, "private.txt"), "x\n");
+  const excludes = join(e.repo, ".git", "inherited-excludes");
+  writeFileSync(excludes, "private.txt\n");
+  git(e.repo, "config", "core.fileMode", "false");
+  const inherited = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.excludesFile", GIT_CONFIG_VALUE_0: excludes };
+  const saved = Object.fromEntries(Object.keys(inherited).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, inherited);
+  try {
+    await runSnapshot(e.ctx, e.repo, "snap", join(e.repo, "..", "snap.bundle"), { worktree: true });
+    const ref = "refs/opencode-sandbox/baseline/snap";
+    expect(git(e.repo, "ls-tree", ref, "run.sh")).toStartWith("100755 ");
+    expect(git(e.repo, "ls-tree", ref, "private.txt")).toBe("");
+    const record = { sessionID: "snap", baselineRef: ref } as Parameters<typeof assertPinnedSnapshotCompatible>[2];
+    await assertPinnedSnapshotCompatible(e.ctx, "repo", record, { worktree: true });
+    chmodSync(file, 0o644);
+    await expect(assertPinnedSnapshotCompatible(e.ctx, "repo", record, { worktree: true })).rejects.toThrow(/snapshot/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

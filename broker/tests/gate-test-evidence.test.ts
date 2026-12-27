@@ -108,7 +108,8 @@ function harness(opts: Opts = {}) {
       await opts.beforeExec?.(argv, dirOf(name));
       const map = mapPath(name);
       const env = o.env && Object.fromEntries(Object.entries(o.env).map(([k, v]) => [k, map(v)]));
-      return spawnArgv(argv.map(map), { cwd: map(o.cwd ?? "/work"), env, timeoutMs: o.timeoutMs, maxOutputBytes: o.maxOutputBytes });
+      // The host Git guard does not run inside a microVM, so a shell starts the command here.
+      return spawnArgv(["sh", "-c", 'exec "$@"', "sh", ...argv.map(map)], { cwd: map(o.cwd ?? "/work"), env, timeoutMs: o.timeoutMs, maxOutputBytes: o.maxOutputBytes });
     },
     stop: async () => undefined,
     remove: async () => undefined,

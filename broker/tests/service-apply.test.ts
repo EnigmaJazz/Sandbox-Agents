@@ -32,6 +32,8 @@ interface ApplyFixtureOptions {
   deltaFailure?: "truncated";
   /** Make the `git add -A` snapshot fail (the strict divergence read's own throw). */
   addFailure?: boolean;
+  /** Make one divergence listing incomplete. */
+  listingFailure?: { listing: "ls-files" | "ls-tree"; result: { status?: number; outputTruncated?: true } };
   /** Records every spawn with its options, so env pinning can be asserted. */
   callOpts?: RecordedSpawn[];
 }
@@ -121,6 +123,10 @@ function makeApplyContext(
         // pinned exclude rules. An `-o` vector reaching here fails the test.
         if (argv.includes("ls-files") && argv.includes("-o")) {
           throw new Error(`strict apply spawns no untracked listing: ${argv.join(" ")}`);
+        }
+        const listing = options.listingFailure;
+        if (listing !== undefined && argv.includes(listing.listing)) {
+          return { ...ok(listing.listing === "ls-files" ? indexStdout : baselineStdout, opts), stderr: "listing failed", ...listing.result };
         }
         if (argv.includes("ls-files") && argv.includes("-s")) return ok(indexStdout, opts);
         if (argv.includes("ls-tree")) return ok(baselineStdout, opts);
@@ -557,6 +563,23 @@ describe("S16 strict scope in applyResult (Q163)", () => {
       expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("an incomplete divergence listing refuses the apply", async () => {
+    for (const listing of ["ls-files", "ls-tree"] as const) {
+      for (const result of [{ status: 128 }, { outputTruncated: true as const }]) {
+        const stateDir = mkdtempSync(join(tmpdir(), "apply-listing-incomplete-"));
+        try {
+          const calls: string[][] = [];
+          const ctx = makeApplyContext("", calls, "+added line\n", stateDir, undefined, { listingFailure: { listing, result } });
+          await expect(buildApplyResultOp(ctx)(applyRequest)).rejects.toThrow(/cannot compare host with baseline/);
+          expect(ctx.store.get("apply-session")?.state).toBe("RESULT_READY");
+          expect(calls.some((argv) => argv.includes("apply"))).toBe(false);
+        } finally {
+          rmSync(stateDir, { recursive: true, force: true });
+        }
+      }
     }
   });
 

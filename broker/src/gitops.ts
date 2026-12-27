@@ -176,6 +176,16 @@ export interface FileChange {
 
 const RAW_DIFF_RE = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ACDMRTUX])\d{0,3}\t(.+)$/;
 
+const C_ESCAPES: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+
+/** The real name of a path in line output: git puts a name with a quote, a backslash or a control character in C quotes. */
+function unquotePath(path: string): string {
+  if (!path.startsWith('"')) return path;
+  return path.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_match, code: string) =>
+    code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : (C_ESCAPES[code] ?? code),
+  );
+}
+
 /**
  * Classify `git diff --raw` lines into FileChange records. Pure, parseable
  * with no git binary. Lines that do not parse are ignored (callers may
@@ -189,7 +199,7 @@ export function classifyRawDiff(lines: readonly string[]): FileChange[] {
     const oldMode = m[1];
     const newMode = m[2];
     const status = m[3];
-    const path = m[4];
+    const path = unquotePath(m[4]!);
     const isSymlink = oldMode === "120000" || newMode === "120000";
     const isSubmodule = oldMode === "160000" || newMode === "160000";
     let kind: ChangeKind;
@@ -250,7 +260,8 @@ export function globToRegex(pattern: string): RegExp {
     i += 1;
   }
   out += "$";
-  return new RegExp(out);
+  // "s": a file name can contain a line break, and "." must match it.
+  return new RegExp(out, "s");
 }
 
 /**
@@ -277,7 +288,7 @@ export function checkProtectedPaths(
 // Divergence (S16, §19.1)
 // ---------------------------------------------------------------------------
 
-/** path -> git blob/tree OID. */
+/** path -> "<mode> <OID>", so a changed executable permission is a divergence too. */
 export type TreeEntries = ReadonlyMap<string, string>;
 
 export function parseLsTreeLines(lines: readonly string[]): TreeEntries {
@@ -290,7 +301,7 @@ export function parseLsTreeLines(lines: readonly string[]): TreeEntries {
     const path = line.slice(tab + 1);
     const parts = meta.split(" ");
     if (parts.length >= 3) {
-      map.set(path, parts[2] ?? "");
+      map.set(path, `${parts[0]} ${parts[2]}`);
     }
   }
   return map;
@@ -306,7 +317,7 @@ export function parseLsFilesLines(lines: readonly string[]): TreeEntries {
     const path = line.slice(tab + 1);
     const parts = meta.split(" ");
     if (parts.length >= 2) {
-      map.set(path, parts[1] ?? "");
+      map.set(path, `${parts[0]} ${parts[1]}`);
     }
   }
   return map;
