@@ -68,7 +68,7 @@ bash scripts/install-user-files-v2              # dry-run: lists every file it w
 bash scripts/install-user-files-v2 --apply      # writes the 19 plugin files, the nono profile, and STAGES the fragments
 ```
 It writes only under `~/.local/share/opencode-v2/` and `~/.config/nono/profiles/opencode-v2-secure.json`, backs up any differing file, and journals to `~/.local/state/opencode-sandbox/install-journal-v2.tsv`.
-Undo: `bash scripts/rollback-v2 --apply` (removes only files still identical to the repo copy).
+Undo: `bash scripts/rollback-v2 --apply` (reverses the latest install only; see `docs/operations.md`).
 
 ## 5. Build the V2 config root (derived from `global-config/`)
 ```bash
@@ -167,4 +167,4 @@ its folder is a protected path (S17). It never answers a request. If `~/.config/
 After the first TUI start: confirm `cli.json` has no V1-only plugins, run `herdr integration status`.
 
 ## Rollback at any point
-`systemctl --user stop secure-opencode-v2.service && systemctl --user start secure-opencode.service`, then `bash scripts/rollback-v2 --apply` if you want the files removed. V1 data is untouched; restore `~/.local/share/opencode.bak-*` only if V2 changed it.
+`systemctl --user stop secure-opencode-v2.service && systemctl --user start secure-opencode.service`, then `bash scripts/rollback-v2 --apply` if you want the latest install reversed (`docs/operations.md`). V1 data is untouched; restore `~/.local/share/opencode.bak-*` only if V2 changed it.

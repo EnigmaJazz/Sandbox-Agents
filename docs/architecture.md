@@ -36,7 +36,7 @@ sign-off remains user-owned; see `docs/manual-verification.md`.
 | `nono/profile/opencode-v2-secure.json` | V2 profile source; installed under `~/.config/nono/profiles/` | Constrains the working OpenCode V2 server | §15 |
 | `scripts/start-secure-opencode-v2` | V2 launcher, used by the service template | Starts V2 on 127.0.0.1:4097 under the V2 profile | §15, §23 |
 | `docs/secure-opencode-v2.service.template` | User-reviewed V2 unit template | Runs the V2 launcher as a user service | §24 |
-| `scripts/install-user-files-v2` / `scripts/rollback-v2` | V2 install and rollback pair | Installs reviewed V2 files or removes unchanged repo copies | §27 |
+| `scripts/install-user-files-v2` / `scripts/rollback-v2` | V2 install and rollback pair | Installs reviewed V2 files; reverses the latest install from its journal (restores backups, removes new files) | §27 |
 | `scripts/start-secure-opencode` and `nono/profile/opencode-secure.json` | V1 rollback sources | Retained for rollback; V1 serves port 4096 | §15, §23 |
 | `scripts/start-openchamber-v2` | V2 launcher, if OpenChamber 2 is attached | Attaches OpenChamber to the existing V2 server, not a second server | §23 |
 | `systemd-user/sandbox-broker.service` | Broker user-unit source | Keep the broker alive; restart on failure. Installed state is not asserted here. | §24 |

@@ -2974,8 +2974,13 @@ describe("I. installer and rollback for the reviewer root", () => {
     const journal = readFileSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"), "utf8");
     expect(journal).toContain("reviewer\t");
     expect(journal).not.toContain("server-password");
-    // The journal records the backup AND its creation digest (C3-1): six columns, the last two `-` with no backup.
-    for (const line of journal.trim().split("\n")) expect(line.split("\t")).toHaveLength(6);
+    // One `begin` row opens the run. Each install row records the backup AND its creation digest (C3-1): six columns, the
+    // last two `-` with no backup.
+    const [begin, ...installed] = journal.trim().split("\n");
+    expect(begin).toMatch(/^begin\treviewer\t\d{8}T\d{6}Z-\d+\t\d+$/);
+    expect(installed).toHaveLength(Number(begin!.split("\t")[3]));
+    expect(installed.length).toBeGreaterThan(0);
+    for (const line of installed) expect(line.split("\t")).toHaveLength(6);
   });
 
   test("main --apply keeps the root column and installs no reviewer artifact", () => {
@@ -3112,10 +3117,20 @@ describe("I. installer and rollback for the reviewer root", () => {
     expect(existsSync(join(plugins, "reviewer-server-isolation.ts"))).toBe(true);
     expect(dry.out).toMatch(/drift/i);
     const applied = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
-    expect(applied.code).toBe(0);
+    expect(applied.code).toBe(4); // incomplete: the edited file stays
     expect(existsSync(join(plugins, "reviewer-server-isolation.ts"))).toBe(true); // edited file kept
     expect(existsSync(join(plugins, "lib/reviewer-isolation-policy.ts"))).toBe(false); // unedited managed file removed
     expect(applied.out).not.toMatch(/systemctl/);
+  });
+
+  test("a group-writable V2 binary undoes a reviewer --apply that already replaced files", () => {
+    const home = reviewerHome("reviewer-binary-mode");
+    chmodSync(join(home, ".local/share/opencode-v2/prefix/node_modules/.bin/opencode2"), 0o775);
+    const r = run(["bash", INSTALL, "--mode", "reviewer", "--apply"], { env: env(home) });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toMatch(/V2 binary must not be group\/other writable/);
+    expect(existsSync(join(reviewerPlugins(home), "reviewer-server-isolation.ts"))).toBe(false);
+    expect(existsSync(join(home, ".local/state/opencode-sandbox/install-journal-v2.tsv"))).toBe(false);
   });
 
   test("rollback never removes an unmanaged file and never trusts a journal destination outside the root", () => {
@@ -3129,7 +3144,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     // A hostile/edited journal naming a file outside every declared tree, plus one never installed.
     writeFileSync(join(state, "install-journal-v2.tsv"), "install\treviewer\t" + victim + "\t" + sha256("unmanaged\n") + "\t-\n");
     const r = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(4);
     expect(r.out).toMatch(/REFUSE|not inside/i);
     expect(existsSync(victim)).toBe(true);
     // And a file with no journal entry at all is never removed, even if a repo copy exists.
@@ -3138,7 +3153,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     chmodSync(plugins, 0o700);
     writeFileSync(join(plugins, "reviewer-server-isolation.ts"), "export default {};\n");
     chmodSync(join(plugins, "reviewer-server-isolation.ts"), 0o644);
-    expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(0);
+    expect(run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) }).code).toBe(4); // the foreign row again
     expect(existsSync(join(plugins, "reviewer-server-isolation.ts"))).toBe(true);
   });
 
@@ -3152,7 +3167,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     chmodSync(join(plugins, "sandbox-tools.ts"), 0o644);
     expect(run(["bash", ROLLBACK], { env: env(home) }).code).toBe(0);
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(true);
-    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(0);
+    expect(run(["bash", ROLLBACK, "--apply"], { env: env(home) }).code).toBe(4); // incomplete: the edited file stays
     expect(existsSync(join(plugins, "00-routing-guard.ts"))).toBe(false);
     expect(readFileSync(join(plugins, "sandbox-tools.ts"), "utf8")).toBe("// user edit\n");
   });
@@ -3204,7 +3219,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     chmodSync(victim, 0o644);
     writeJournal(home, [`install\tmain\t${victim}\t${sha256("unmanaged in-tree bytes\n")}\t-`]);
     const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(4);
     expect(r.out).toMatch(/REFUSE/i);
     expect(r.out).toMatch(/plan/i);
     expect(existsSync(victim)).toBe(true);
@@ -3227,18 +3242,19 @@ describe("I. installer and rollback for the reviewer root", () => {
     const aliased = join(aliasDir, "00-routing-guard.ts");
     writeJournal(home, [`install\tmain\t${aliased}\t${sha256("guard bytes\n")}\t-`]);
     const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(4);
     expect(r.out).toMatch(/REFUSE/i);
     expect(r.out).toMatch(/symlink/i);
     expect(existsSync(real)).toBe(true); // the real file behind the alias is untouched
     // V08: an alias row must never mark the canonical destination processed. The SAME journal now carries the refused
     // alias FIRST and the valid canonical row SECOND; the canonical row must still act.
     writeJournal(home, [
+      "begin\tmain\t20261227T000000Z-1\t2",
       `install\tmain\t${aliased}\t${sha256("guard bytes\n")}\t-`,
       `install\tmain\t${real}\t${sha256("guard bytes\n")}\t-`,
     ]);
     const mixed = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
-    expect(mixed.code).toBe(0);
+    expect(mixed.code).toBe(4);
     expect(mixed.out).toMatch(/symlink/i); // the alias row is still refused...
     expect(existsSync(real)).toBe(false); // ...and the later canonical row is not suppressed
     // Positive control: the canonical destination IS in the plan; the SAME bytes and digest recorded there are removed.
@@ -3265,7 +3281,7 @@ describe("I. installer and rollback for the reviewer root", () => {
     chmodSync(reviewerProfile, 0o644);
     writeJournal(home, [`install\tmain\t${reviewerProfile}\t${sha256('{"meta":{"name":"reviewer"}}\n')}\t-`]);
     const r = run(["bash", ROLLBACK, "--apply"], { env: env(home) });
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(4);
     expect(r.out).toMatch(/REFUSE/i);
     expect(existsSync(reviewerProfile)).toBe(true);
     // Positive control: the main plan names the MAIN profile in that same shared directory, never the reviewer one.
@@ -4959,7 +4975,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(list.code).toBe(0);
     expect(list.out).toContain(".q178-reviewer-manifest-v1.anchor");
     const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: env(home) });
-    expect(rolled.code).toBe(0);
+    expect(rolled.code).toBe(4); // incomplete: the drifted anchor stays
     expect(rolled.out).not.toMatch(/cannot derive/);
     // The other journaled destinations are still recovered...
     expect(existsSync(join(pluginsOf(home), "reviewer-server-isolation.ts"))).toBe(false);
@@ -6214,7 +6230,8 @@ describe("O. S2a-1 fix round 2 controls", () => {
     const home = ihMainHome("jb4");
     const dests = mainPlanDests(home);
     ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home } }));
-    appendFileSync(journalOf(home), `install\tmain\t${join(home, "unrelated-main-dest")}\t${"a".repeat(64)}\t-\t-\n`);
+    // An unrelated older row, above the rows of this install.
+    writeFileSync(journalOf(home), `install\tmain\t${join(home, "unrelated-main-dest")}\t${"a".repeat(64)}\t-\t-\n${readFileSync(journalOf(home), "utf8")}`);
     const j1 = readFileSync(journalOf(home));
     const [edited1, edited2, untouched] = [dests[0]!, dests[dests.length - 1]!, dests[1]!];
     writeOld(edited1);
@@ -6229,7 +6246,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
     expect(readFileSync(edited2, "utf8")).toBe("old bytes\n");
     // Rollback sees exactly the first-install rows: the untouched destination is removed, the edited two are DRIFT.
     const rolled = run(["bash", ROLLBACK, "--mode", "main", "--apply"], { env: { HOME: home } });
-    expect(rolled.code).toBe(0);
+    expect(rolled.code).toBe(4); // incomplete: the edited two stay
     expect(existsSync(untouched)).toBe(false);
     for (const dest of [edited1, edited2]) expect(rolled.out).toContain(`DRIFT ${dest}: live bytes differ`);
   });
@@ -7019,7 +7036,10 @@ describe("O. S2a-1 fix round 2 controls", () => {
     for (const dest of dests) expect(existsSync(dest)).toBe(true);
     // ONE row per destination: the commit appended its rows once, and the pin neither refused nor duplicated them.
     expect(rowsFor(home, dests[0]!)).toBe(1);
-    expect(readFileSync(journalOf(home), "utf8").split("\n").filter((row) => row.length > 0)).toHaveLength(dests.length);
+    const rows = readFileSync(journalOf(home), "utf8").split("\n").filter((row) => row.length > 0);
+    expect(rows.filter((row) => row.startsWith("begin\tmain\t"))).toHaveLength(1);
+    expect(rows.filter((row) => row.startsWith("install\tmain\t"))).toHaveLength(dests.length);
+    expect(rows).toHaveLength(dests.length + 1);
     // Positive control: the same shim with LC_ALL=C (its delegation branch) installs a second, drifted run normally.
     writeOld(dests[0]!);
     ok(run(["bash", INSTALL, "--mode", "main", "--apply"], { env: { HOME: home, PATH: pathWith(shim), LC_ALL: "C" } }));
@@ -7138,7 +7158,7 @@ describe("O. S2a-1 fix round 2 controls", () => {
       ].join("\n"));
       const anchorBefore = readFileSync(anchorOf(home));
       const rolled = run(["bash", ROLLBACK, "--mode", "reviewer", "--apply"], { env: { ...env(home), PATH: pathWith(shim) } });
-      expect(rolled.code).toBe(0);
+      expect(rolled.code).toBe(4); // incomplete: the anchor stays
       expect(rolled.out).toMatch(/REFUSE .*anchor: the reviewer manifest destination (reported an invalid mode|could not read)/);
       // Only the unverifiable destination is skipped...
       expect(existsSync(anchorOf(home))).toBe(true);
