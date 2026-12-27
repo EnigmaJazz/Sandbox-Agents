@@ -274,3 +274,46 @@ test("S14: the V2 host_chain_attach sends childAgent for a direct child only, ne
     ...["stranger", "root", "noagent", "empty", "broken", "absent"].map((sessionID) => ({ ...base, sessionID })),
   ]);
 });
+
+test("host_git_push asks for the real branch and commit, then binds the push to them", async () => {
+  const source = `
+    import { mock } from "bun:test";
+    const schema = new Proxy({}, { get: () => () => schema });
+    mock.module("@opencode-ai/plugin", () => ({ tool: (definition) => definition }));
+    mock.module("zod", () => ({ z: new Proxy({}, { get: () => () => schema }) }));
+    const log = [];
+    mock.module("./opencode/plugins/lib/broker-client.ts", () => ({
+      createBrokerClient: async () => ({
+        request: async (_operation, _sessionID, payload) => {
+          log.push({ request: payload });
+          return { branch: "main", head: "a".repeat(40), upstream: "origin/main", ahead: 2 };
+        },
+        close: () => {},
+      }),
+      brokerSocketPath: () => "/tmp/unreachable-sweep.sock",
+    }));
+    const { default: plugin } = await import("./opencode/plugins/sandbox-tools.ts");
+    const run = (refuse) => plugin().tool.host_git_push.execute({ allowProtectedBranch: true }, {
+      sessionID: "s", directory: "/tmp/p", agent: "a",
+      ask: async (ask) => { log.push({ ask }); if (refuse) throw new Error("refused"); },
+    });
+    await run(false);
+    const approved = log.splice(0);
+    await run(true).catch(() => {});
+    console.log(JSON.stringify({ approved, refused: log }));
+  `;
+  const child = Bun.spawn(["bun", "-e", source], { cwd: `${import.meta.dir}/../..`, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`push probe failed: ${stderr}`);
+  const { approved, refused } = JSON.parse(stdout.trim().split("\n").pop()!);
+  const head = "a".repeat(40);
+  expect(approved).toHaveLength(3);
+  expect(approved[0].request).toMatchObject({ remote: "origin", allowProtectedBranch: true, preview: true });
+  const shown = JSON.stringify(approved[1].ask);
+  for (const text of ["Push main to origin (+2)", head, "origin/main", "direct push to protected branch main"]) expect(shown).toContain(text);
+  expect(approved[2].request).toMatchObject({ allowProtectedBranch: true, expectedBranch: "main", expectedHead: head });
+  expect(approved[2].request.preview).toBeUndefined();
+  expect(refused).toHaveLength(2); // a refused question sends no push
+});

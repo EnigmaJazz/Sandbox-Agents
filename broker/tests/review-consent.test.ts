@@ -1793,6 +1793,18 @@ describe("Q162: candidate-bound records, events and the reload gate", () => {
     expect(records.find((record) => record.candidate?.kind === "commit")!.revokedAt).toBeUndefined();
   });
 
+  test("revoke without a selector reaches the chain record beside a commit record, and leaves the commit record", () => {
+    const h = harness();
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, candidate: commit(SHA), now: DAY });
+    reviewConsentRecord(h.ctx, "repo", { labels: ["change-a"], note: ownerNote, now: DAY });
+    const revoked = reviewConsentRevoke(h.ctx, "repo", { labels: ["change-a"], note: "revoke", now: DAY });
+    expect(revoked).toHaveLength(1);
+    expect(revoked[0]!.candidate).toBeUndefined();
+    const records = reviewConsentList(h.ctx, "repo").records;
+    expect(records.find((record) => record.candidate === undefined)!.revokedAt).toBe(DAY.toISOString());
+    expect(records.find((record) => record.candidate !== undefined)!.revokedAt).toBeUndefined();
+  });
+
   test("a mixed legacy + candidate store loads; every other identity shape is corruption", () => {
     const h = harness();
     const recorded = { event: "RECORDED", at, note: "owner note", day };

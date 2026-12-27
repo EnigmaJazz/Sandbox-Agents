@@ -77,7 +77,9 @@ import {
   RESULT_REF_PREFIX,
   buildApplyPatchArgv,
   buildPatchArgv,
+  APPLY_PARTLY_WRITTEN,
   buildCheckArgv,
+  hostUnchangedAfterFailedApply,
   bundlePathFor,
   patchPathFor,
   applyPreviewPathFor,
@@ -1678,6 +1680,9 @@ const SANDBOX_COMMIT_IDENTITY: Record<string, string> = {
   GIT_COMMITTER_EMAIL: "sandbox@local",
 };
 
+/** OpenCode (`"type": "api"`) and Codex (`"access_token"`) sign-in file content, for `git grep -E`. */
+const SIGN_IN_FILE_RE = '"type"[[:space:]]*:[[:space:]]*"(api|oauth|wellknown)"|"(access|refresh|id)_token"[[:space:]]*:|"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"';
+
 export async function runSnapshot(
   ctx: OpContext,
   repoDir: string,
@@ -1730,6 +1735,17 @@ export async function runSnapshot(
     treeSha = tree.stdout.trim();
     source = "resultRef" in selection ? "resultRef" : "commit";
     if ("resultRef" in selection) pinnedResultRef = selection.resultRef;
+  }
+  // S8: a sign-in file never enters a worker. The name alone is not proof (a translation file can have it), so the
+  // content must also look like stored tokens. The search reads the tree itself, never the worktree.
+  const signIn = await git(["git", "grep", "-l", "-z", "-E", "-e", SIGN_IN_FILE_RE, treeSha, "--", ":(glob)**/auth.json", ":(glob)**/auth.json.*"]);
+  if (signIn.status !== 0 && signIn.status !== 1) throw new StateError(`snapshot sign-in file check failed: ${trimErr(signIn.stderr)}`);
+  const signInFiles = signIn.stdout.split("\0").filter(Boolean).map((entry) => entry.slice(entry.indexOf(":") + 1));
+  if (signInFiles.length > 0) {
+    throw new StateError(
+      `the project holds sign-in files that must not enter a sandbox: ${signInFiles.slice(0, 10).join(", ")}. ` +
+        "Add them to .gitignore and run `git rm --cached` on them, commit, then try again.",
+    );
   }
   const update = await git(["git", "update-ref", ref, commitSha]);
   if (update.status !== 0) throw new StateError(`snapshot update-ref failed: ${trimErr(update.stderr)}`);
@@ -3352,12 +3368,14 @@ async function applyResultOp(ctx: OpContext, req: BrokerRequestEnvelope): Promis
       timeoutMs: 120_000,
     });
     if (applied.status !== 0) {
-      ctx.store.transition(req.sessionID, "APPLY_PENDING", "RESULT_READY", {
-        error: `apply failed: ${applied.stderr.trim()}`,
-      });
-      throw new StateError(
-        `apply failed (${applied.stderr.trim()}); host unchanged`,
+      const unchanged = await hostUnchangedAfterFailedApply(() =>
+        ctx.git.spawn(buildCheckArgv(patchFile), { cwd: project.path, timeoutMs: 60_000 }),
       );
+      const hostState = unchanged ? "host unchanged" : APPLY_PARTLY_WRITTEN;
+      ctx.store.transition(req.sessionID, "APPLY_PENDING", "RESULT_READY", {
+        error: `apply failed: ${applied.stderr.trim()}; ${hostState}`,
+      });
+      throw new StateError(`apply failed (${applied.stderr.trim()}); ${hostState}`);
     }
     record = ctx.store.transition(req.sessionID, "APPLY_PENDING", "APPLIED", {
       error: undefined,
@@ -5101,7 +5119,11 @@ async function worktreeHoldsResult(
   comparePaths: readonly string[],
   deletePaths: readonly string[],
 ): Promise<boolean> {
-  if (deletePaths.some((path) => deletedPathIsPresent(projectRoot, path, "cannot install result"))) return false;
+  const deleted = new Set(deletePaths);
+  const present = new Set(comparePaths.filter((path) => !deleted.has(path)));
+  const kept = (path: string): boolean =>
+    deletedPathIsPresent(projectRoot, path, "cannot install result") && !replacedByResultDirectory(projectRoot, path, present);
+  if (deletePaths.some(kept)) return false;
   const comparison = await diffWorktreeWithResult(ctx, projectRoot, result, ["--quiet"], comparePaths.map(literalPathspec));
   return comparison.status === 0;
 }
@@ -5121,6 +5143,17 @@ function deletedPathIsPresent(projectRoot: string, path: string, prefix: string)
     if (code === "ENOENT" || code === "ENOTDIR") return false;
     throw new StateError(`${prefix}: cannot inspect ${path}`);
   }
+}
+
+/** True when a deleted file is now the directory that holds new result files (`present`), and nothing else. */
+function replacedByResultDirectory(projectRoot: string, path: string, present: ReadonlySet<string>): boolean {
+  const target = join(projectRoot, path);
+  return (
+    deletedPathIsPresent(projectRoot, path, "cannot inspect the result") &&
+    lstatSync(target).isDirectory() &&
+    readdirSync(target).length > 0 &&
+    !directoryHoldsOther(projectRoot, path, present)
+  );
 }
 
 /**
@@ -5146,12 +5179,7 @@ async function assertWorktreeMatchesResult(
   }
   const deleted = new Set(deletePaths);
   const present = new Set(changed.filter((path) => !deleted.has(path)));
-  // A deleted file may now be the directory that holds new result files, and nothing else.
-  const replaced = (path: string): boolean =>
-    lstatSync(join(projectRoot, path)).isDirectory() &&
-    readdirSync(join(projectRoot, path)).length > 0 &&
-    !directoryHoldsOther(projectRoot, path, present);
-  const kept = deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix) && !replaced(path));
+  const kept = deletePaths.filter((path) => deletedPathIsPresent(projectRoot, path, prefix) && !replacedByResultDirectory(projectRoot, path, present));
   const named = [...new Set([...parsed.paths, ...kept])].sort();
   if (named.length === 0) return deletePaths;
   const more = named.length > 10 ? ` and ${named.length - 10} more` : "";
@@ -5460,7 +5488,12 @@ async function sandboxResultInstallOp(ctx: OpContext, req: BrokerRequestEnvelope
       const ancestor = absentDeleteAncestor(projectRoot, path, restorePaths);
       if (ancestor !== undefined) absent.set(path, ancestor);
     }
-    assertResultDeleteTargetsContained(projectRoot, deletePaths.filter((path) => !absent.has(path)));
+    // A directory of result files at a deleted path is the applied state or a divergence; the baseline check below decides.
+    const present = new Set(restorePaths);
+    assertResultDeleteTargetsContained(
+      projectRoot,
+      deletePaths.filter((path) => !absent.has(path) && !replacedByResultDirectory(projectRoot, path, present)),
+    );
     if (absent.size > 0) {
       if (await recordIfHeld([...absent.values()])) return alreadyInstalled;
       assertResultDeleteTargetsContained(projectRoot, [...absent.keys()]);
@@ -5503,6 +5536,18 @@ async function sandboxResultInstallOp(ctx: OpContext, req: BrokerRequestEnvelope
     // A rejection can land during the checks above. Read the decision again directly before the write.
     assertStageNotRejected(ctx, resultRecord);
     const steps: HostStepResult[] = [];
+    // A deleted file that the result replaces with a directory must go first: `git restore` would replace it, and
+    // the later `rm` would then fail on the new directory with the install half done.
+    const replacedByDirectory = deletePaths.filter((path) => restorePaths.some((other) => other.startsWith(`${path}/`)));
+    const removePaths = async (paths: readonly string[]): Promise<void> => {
+      if (paths.length === 0) return;
+      const deleted = await runHostStep(ctx, buildResultDeleteArgv(paths), projectRoot);
+      steps.push(deleted);
+      if (deleted.status !== 0) {
+        throw new MsbError(`cannot install result: deleting removed paths failed (${trimErr(deleted.stderr)})`);
+      }
+    };
+    await removePaths(replacedByDirectory);
     if (restorePaths.length > 0) {
       const restore = await runHostStep(
         ctx,
@@ -5514,15 +5559,7 @@ async function sandboxResultInstallOp(ctx: OpContext, req: BrokerRequestEnvelope
         throw new MsbError(`cannot install result: git restore failed (${trimErr(restore.stderr)})`);
       }
     }
-    if (deletePaths.length > 0) {
-      const deleted = await runHostStep(ctx, buildResultDeleteArgv(deletePaths), projectRoot);
-      steps.push(deleted);
-      if (deleted.status !== 0) {
-        throw new MsbError(
-          `cannot install result: deleting removed paths failed (${trimErr(deleted.stderr)})`,
-        );
-      }
-    }
+    await removePaths(deletePaths.filter((path) => !replacedByDirectory.includes(path)));
     ctx.store.touch(resultSessionID, { installedCommit: expectedResultCommit });
     return {
       installed: true,
@@ -5564,6 +5601,9 @@ export function buildGitPushOp(ctx: OpContext): OpHandler {
       remote?: unknown;
       setUpstream?: unknown;
       allowProtectedBranch?: unknown;
+      preview?: unknown;
+      expectedBranch?: unknown;
+      expectedHead?: unknown;
     };
     authorizeHostDispatch(ctx, "gitPush", req.sessionID, req.agent);
     const { projectRoot } = resolveCanonicalProjectRoot(ctx, payload.projectDir);
@@ -5579,6 +5619,14 @@ export function buildGitPushOp(ctx: OpContext): OpHandler {
       typeof payload.allowProtectedBranch !== "boolean"
     ) {
       throw new ValidationError("allowProtectedBranch must be a boolean");
+    }
+    if (payload.preview !== undefined && typeof payload.preview !== "boolean") {
+      throw new ValidationError("preview must be a boolean");
+    }
+    const { expectedBranch, expectedHead } = payload;
+    if (expectedBranch !== undefined) assertGitBranch(expectedBranch);
+    if (expectedHead !== undefined && (typeof expectedHead !== "string" || !/^[0-9a-f]{40}$/.test(expectedHead))) {
+      throw new ValidationError("expectedHead must be a full lowercase 40-hex commit id");
     }
     const head = await runHostStep(
       ctx,
@@ -5614,8 +5662,28 @@ export function buildGitPushOp(ctx: OpContext): OpHandler {
       remote,
       setUpstream: payload.setUpstream === true,
       allowProtectedBranch: payload.allowProtectedBranch === true,
+      ...(expectedHead === undefined ? {} : { commit: expectedHead }),
     });
+    // The owner approves one branch at one commit: the preview names both, and the push refuses when either moved.
+    if (payload.preview === true || expectedHead !== undefined || expectedBranch !== undefined) {
+      const tip = await runHostStep(ctx, ["git", "rev-parse", "--verify", "HEAD^{commit}"], projectRoot, 60_000);
+      const commit = tip.stdout.trim();
+      if (tip.status !== 0 || !/^[0-9a-f]{40}$/.test(commit)) throw new StateError("cannot push: HEAD does not resolve to a commit");
+      if (payload.preview === true) return { preview: true, pushed: false, branch, head: commit, remote, upstream, ahead };
+      if ((expectedBranch !== undefined && expectedBranch !== branch) || (expectedHead !== undefined && expectedHead !== commit)) {
+        throw new StateError(
+          `cannot push: the approval was for ${expectedBranch ?? branch} at ${expectedHead ?? commit}, and the project is now on ${branch} at ${commit}; ask again`,
+        );
+      }
+    }
     const pushed = await runHostStep(ctx, argv, projectRoot);
+    if (pushed.status === 0 && expectedHead !== undefined && payload.setUpstream === true && branch !== null) {
+      // The same two values that `git push --set-upstream` writes; they need no remote-tracking ref (single-branch clone).
+      for (const [key, value] of [["remote", remote], ["merge", `refs/heads/${branch}`]] as const) {
+        const tracking = await runHostStep(ctx, ["git", "config", "--local", `branch.${branch}.${key}`, value], projectRoot, 60_000);
+        if (tracking.status !== 0) pushed.stderr += `\nthe push succeeded, but the upstream was not set: ${trimErr(tracking.stderr)}`;
+      }
+    }
     return {
       pushed: pushed.status === 0,
       branch,

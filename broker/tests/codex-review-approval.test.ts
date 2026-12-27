@@ -212,6 +212,23 @@ beforeEach(() => {
 });
 
 describe("Q195 U2 S7 approval", () => {
+  test("a repository-local command refuses before STATUS starts gentle-ai", async () => {
+    writeOwner("review-0123456789abcdef");
+    statusFn = async () => statusResult(approved());
+    const gitDir = join(projectRoot, ".git");
+    mkdirSync(gitDir);
+    try {
+      writeFileSync(join(gitDir, "config"), "[core]\n\tfsmonitor = /tmp/evil\n");
+      await refuse(run(), "codex_review_native_unavailable");
+      expect(statusCalls).toEqual([]);
+      writeFileSync(join(gitDir, "config"), "[core]\n\tfsmonitor = false\n");
+      await run();
+      expect(statusCalls).toHaveLength(1);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
   test("direct owned lineage passes with exact trees and STATUS at the project root", async () => {
     writeOwner(LINEAGE);
     statusFn = async () => statusResult(approved());

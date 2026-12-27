@@ -195,10 +195,12 @@ export interface GitPushAskArgs {
   ahead: number;
   upstream: string | null;
   setUpstream: boolean;
+  /** The commit the push sends. */
+  head?: string;
   warning?: string;
 }
 
-/** Approval metadata for `host_git_push` (remote/branch/ahead/upstream/warning). */
+/** Approval metadata for `host_git_push` (remote/branch/commit/ahead/upstream/warning). */
 export function buildGitPushAsk(args: GitPushAskArgs): HostToolAsk {
   assertNonEmpty(args.remote, "remote");
   assertNonEmpty(args.branch, "branch");
@@ -208,6 +210,7 @@ export function buildGitPushAsk(args: GitPushAskArgs): HostToolAsk {
   const details: Record<string, string | number | boolean> = {
     remote: args.remote,
     branch: args.branch,
+    ...(args.head === undefined ? {} : { commit: args.head }),
     ahead: args.ahead,
     upstream: args.upstream ?? "none",
     setUpstream: args.setUpstream ? "yes" : "no",

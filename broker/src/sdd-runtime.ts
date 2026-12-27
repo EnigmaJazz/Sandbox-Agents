@@ -19,6 +19,7 @@ import { addClosureGuidance, addOperatorGuidance } from "./review-guidance.ts";
 import type { SpawnFn } from "./msb.ts";
 import type { ReviewLens } from "./types.ts";
 import { capAndRedact } from "./gitops.ts";
+import { assertRepositorySafeForHostTool } from "./gitguard.ts";
 import {
   assertEvidenceText,
   assertExpectedUntrackedInventory,
@@ -662,8 +663,19 @@ export function buildSddAttemptGrantArgv(input: SddAttemptGrantArgvInput): strin
 export class SddRuntimeExecutor {
   private readonly outputMaxBytes: number;
 
-  constructor(private readonly options: SddRuntimeExecutorOptions) {
+  private readonly options: SddRuntimeExecutorOptions;
+
+  constructor(options: SddRuntimeExecutorOptions) {
     assertBinary(options.binary);
+    // The runtime runs git itself, out of reach of the `-c` neutralization at the spawn choke point. Every runtime
+    // call goes through this one check, so repository-local commands are refused before the runtime starts.
+    this.options = {
+      ...options,
+      spawn: async (argv, opts) => {
+        if (argv[0] === options.binary && opts?.cwd !== undefined) assertRepositorySafeForHostTool(opts.cwd);
+        return options.spawn(argv, opts);
+      },
+    };
     const outputMaxBytes = options.outputMaxBytes ?? DEFAULT_OUTPUT_MAX_BYTES;
     if (!Number.isInteger(outputMaxBytes) || outputMaxBytes <= 0) {
       throw new ValidationError("SDD runtime output cap must be a positive integer");

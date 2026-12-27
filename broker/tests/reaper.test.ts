@@ -1094,9 +1094,28 @@ describe("pressure release (T7)", () => {
     });
   });
 
+  test("one pass frees one slot: finished first, then the least recently used, chain sessions last", async () => {
+    const active = (sessionID: string, age: number, extra: Partial<SessionRecord> = {}) =>
+      record({ sessionID, state: "SANDBOX_ACTIVE", updatedAt: iso(age), resultRef: `refs/opencode-sandbox/result/${sessionID}`, ...extra });
+    const h = makeHarness([
+      active("chain", 9_000, { chain: { id: "c0123456789ab", n: 1, baseline: "a".repeat(40) } }),
+      active("busy", 1_000),
+      active("idle", 5_000),
+      record({ sessionID: "finished", updatedAt: iso(10) }),
+    ]);
+    const order: string[] = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      expect(await releaseUnderPressure(h.ctx, "waiting")).toMatchObject({ released: 1 });
+      expect(h.removed).toHaveLength(pass + 1);
+      order.push(h.removed[pass]!);
+    }
+    expect(order).toEqual(["worker-finished", "worker-idle", "worker-busy"]);
+    expect(h.ctx.pool.allocations.map((a) => a.sessionID)).toEqual(["chain"]);
+  });
+
   test("keeps a dirty SANDBOX_ACTIVE when export cannot be proven and releases a clean one", async () => {
     const h = makeHarness([
-      record({ sessionID: "dirty", state: "SANDBOX_ACTIVE" }),
+      record({ sessionID: "dirty", state: "SANDBOX_ACTIVE", updatedAt: iso(20_000) }),
       // The clean one already has a durable result (a resumed session), so its
       // clean tree is provably exported and can be given back without an export.
       record({
@@ -1132,8 +1151,8 @@ describe("pressure release (T7)", () => {
   test("pressure exports a dirty idle ACTIVE before release, keeps a failed export, and keeps an unreadable status", async () => {
     const h = makeHarness([
       record({ sessionID: "pressure-dirty", state: "SANDBOX_ACTIVE" }),
-      record({ sessionID: "pressure-export-fails", state: "SANDBOX_ACTIVE" }),
-      record({ sessionID: "pressure-unreadable", state: "SANDBOX_ACTIVE" }),
+      record({ sessionID: "pressure-export-fails", state: "SANDBOX_ACTIVE", updatedAt: iso(30_000) }),
+      record({ sessionID: "pressure-unreadable", state: "SANDBOX_ACTIVE", updatedAt: iso(20_000) }),
     ]);
     const dirtyWorkers = new Set([
       "worker-pressure-dirty",
@@ -1163,7 +1182,7 @@ describe("pressure release (T7)", () => {
     // resultRef moves to the new tip) and only then released.
     expect(released).toBe(1);
     expect(skipped).toBe(2);
-    expect(prepared).toEqual(["pressure-dirty", "pressure-export-fails"]);
+    expect(prepared).toEqual(["pressure-export-fails", "pressure-dirty"]);
     expect(h.removed).toEqual(["worker-pressure-dirty"]);
     const exportedRec = h.records.get("pressure-dirty")!;
     expect(exportedRec.state).toBe("RESULT_READY");

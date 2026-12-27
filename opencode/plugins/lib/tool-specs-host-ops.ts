@@ -221,19 +221,36 @@ export const hostOpsToolSpecs = {
     },
     execute: async (args, ctx) => {
       const remote = args.remote ?? "origin";
-      await ctx.ask(buildGitPushAsk({
-        remote,
-        branch: "(broker-resolved)",
-        ahead: 0,
-        upstream: null,
-        setUpstream: args.setUpstream === true,
-      }));
       const c = await client();
-      const result = await c.request("gitPush", ctx.sessionID, {
+      const payload = {
         projectDir: currentProjectDirectory(ctx.directory),
         remote,
         ...(args.setUpstream !== undefined ? { setUpstream: args.setUpstream } : {}),
         ...(args.allowProtectedBranch !== undefined ? { allowProtectedBranch: args.allowProtectedBranch } : {}),
+      };
+      // The broker resolves the branch and commit first, so the human approves the real push. It then refuses the push
+      // if the project moved after the approval.
+      const preview = (await c.request("gitPush", ctx.sessionID, { ...payload, preview: true }, ctx.agent)) as {
+        branch: string;
+        head: string;
+        upstream: string | null;
+        ahead: number;
+      };
+      await ctx.ask(buildGitPushAsk({
+        remote,
+        branch: preview.branch,
+        head: preview.head,
+        ahead: preview.ahead,
+        upstream: preview.upstream,
+        setUpstream: args.setUpstream === true,
+        ...(preview.branch === "main" || preview.branch === "master"
+          ? { warning: `direct push to protected branch ${preview.branch} (allowProtectedBranch)` }
+          : {}),
+      }));
+      const result = await c.request("gitPush", ctx.sessionID, {
+        ...payload,
+        expectedBranch: preview.branch,
+        expectedHead: preview.head,
       }, ctx.agent);
       return JSON.stringify(result, null, 2);
     },

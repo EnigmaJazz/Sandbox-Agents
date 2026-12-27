@@ -36,7 +36,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } 
 import { basename, join, resolve, sep } from "node:path";
 import { runnersForProject } from "./config.ts";
 import { RESULT_EXCLUDE_PATHS } from "./diff-spec.ts";
-import { buildApplyPatchArgv, buildPatchArgv, buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
+import { APPLY_PARTLY_WRITTEN, hostUnchangedAfterFailedApply, buildApplyPatchArgv, buildPatchArgv, buildChangedPathsArgv, buildCheckArgv, capAndRedactWithFlag, checkProtectedPaths, parseNulDelimitedPaths, patchPathFor, resultRef } from "./gitops.ts";
 import { checkStageCorrection, LINEAGE_RE } from "./codex-review-approval.ts";
 import { redact } from "./logging.ts";
 import { PolicyError } from "./policy.ts";
@@ -1181,8 +1181,9 @@ export async function stageApply(ctx: OpContext, by: Decider, p: Record<string, 
     landing = true;
     const applied = await ctx.git.spawn(buildApplyPatchArgv(patchFile), { cwd: projectDir, timeoutMs: 120_000 });
     if (applied.status !== 0) {
-      landing = false; // git apply is all-or-nothing: a non-zero exit left the host unchanged
-      throw new StateError(`git apply failed for stage ${n}: ${applied.stderr.trim().slice(0, 500)}; host unchanged`);
+      // Only a proven-untouched host is a clean refusal; a partial write stays unrecorded, like a crash while landing.
+      landing = !(await hostUnchangedAfterFailedApply(() => ctx.git.spawn(buildCheckArgv(patchFile), { cwd: projectDir, timeoutMs: 60_000 })));
+      throw new StateError(`git apply failed for stage ${n}: ${applied.stderr.trim().slice(0, 500)}; ${landing ? APPLY_PARTLY_WRITTEN : "host unchanged"}`);
     }
     recordEvent(ctx, id, { n, event: "APPLIED", result, by, ...attemptField(stage) });
     return { chainID: id, n, state: "APPLIED", applied: true, result, touchesProtected: stage.touchesProtected === true, applyPreview: buildApplyPreview(patch.stdout), applyPreviewFiles };

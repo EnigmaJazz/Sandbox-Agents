@@ -14,7 +14,7 @@ it. The code lives in `broker/src/review-run.ts`; the config knobs in
 | `reviewRunDeniedPrefixes` | `[]` (operator-settable; see below) |
 | `reviewRunMaxBytes` | 8 MiB — whole run (`BROKER_REVIEW_RUN_MAX_BYTES`) |
 | `reviewRunMaxFileBytes` | 4 MiB — one artifact (`BROKER_REVIEW_RUN_MAX_FILE_BYTES`) |
-| `reviewRunMaxPerSession` | 8 runs (`BROKER_REVIEW_RUN_MAX_PER_SESSION`) |
+| `reviewRunMaxPerSession` | 8 runs written to in the last 24 hours (`BROKER_REVIEW_RUN_MAX_PER_SESSION`) |
 | `reviewRunMaxRuns` | 64 runs, global across sessions (`BROKER_REVIEW_RUN_MAX_RUNS`) |
 | `reviewRunTtlMs` | 7 days — retention TTL (`BROKER_REVIEW_RUN_TTL_MS`) |
 | `reviewHelperPath` | `null` — unpinned (`BROKER_REVIEW_HELPER_PATH`) |

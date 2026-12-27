@@ -1524,3 +1524,39 @@ test("the worktree snapshot and its reuse check read the executable permission a
     }
   }
 });
+
+test("a snapshot refuses a tracked sign-in file by its content, and accepts an ignored one or a plain auth.json", async () => {
+  const e = fixture();
+  const snap = (id: string, selection: Parameters<typeof runSnapshot>[4]) =>
+    runSnapshot(e.ctx, e.repo, id, join(e.repo, "..", `${id}.bundle`), selection);
+  mkdirSync(join(e.repo, "locales"), { recursive: true });
+  writeFileSync(join(e.repo, "locales", "auth.json"), '{"access": "Access denied", "type": "Type"}\n');
+  await snap("plain", { worktree: true });
+  mkdirSync(join(e.repo, "data", "opencode"), { recursive: true });
+  writeFileSync(join(e.repo, "data", "opencode", "auth.json"), '{"p": {"type": "api", "key": "not-a-real-key"}}\n');
+  await expect(snap("live", { worktree: true })).rejects.toThrow(/sign-in files.*data\/opencode\/auth\.json/);
+  expect(existsSync(join(e.repo, "..", "live.bundle"))).toBe(false);
+  git(e.repo, "add", "-A");
+  git(e.repo, "commit", "-q", "-m", "tracked");
+  await expect(snap("commit", { commit: git(e.repo, "rev-parse", "HEAD") })).rejects.toThrow(/sign-in files/);
+  git(e.repo, "rm", "-q", "--cached", "data/opencode/auth.json");
+  writeFileSync(join(e.repo, ".gitignore"), "/data/\n");
+  await snap("ignored", { worktree: true });
+});
+
+test.each([
+  ["writes nothing", false, /host unchanged/, "APPLY_REFUSED"],
+  ["stops part-way", true, /PARTLY changed/, "APPLYING"],
+])("a stage apply that %s says so, and only an unchanged host is a recorded refusal", async (_name, partial, says, last) => {
+  const e = fixture();
+  await e.decide("stageApprove", 1);
+  const spawn = e.ctx.git.spawn;
+  e.ctx.git.spawn = async (argv, opts) => {
+    if (argv[1] !== "apply" || argv.includes("--check")) return spawn(argv, opts);
+    if (partial) writeFileSync(join(e.repo, "b.txt"), "b\n");
+    return { ...(await spawn(["git", "rev-parse", "HEAD"], opts)), status: 1, stderr: "error: unable to write file" };
+  };
+  await expect(e.decide("stageApply", 1)).rejects.toThrow(says);
+  const { events } = JSON.parse(readFileSync(join(e.stateDir, "chains", `${e.chain}.decisions.json`), "utf8"));
+  expect(events.at(-1).event).toBe(last);
+});

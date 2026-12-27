@@ -645,8 +645,9 @@ Commands:
   consent-revoke <projectDir> <label[,label]> <note...>
                  [--commit <sha40> | --branch <name>]
                          Owner only: revoke recorded consent (e.g. a re-plan).
-                         Without a selector it targets the staging-chain record
-                         and refuses an ambiguous label; --commit/--branch name
+                         Without a selector it targets only the staging-chain
+                         record; commit and branch records with the same label
+                         stay active. --commit/--branch name
                          the exact record (--branch re-resolves its tip).
                          consent-revoke does not accept --max-reviews.
   lineage-release <projectDir> <lineage> <reason...>

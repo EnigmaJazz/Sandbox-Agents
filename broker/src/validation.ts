@@ -1434,7 +1434,7 @@ export const ALLOWED_PAYLOAD_KEYS: Record<string, readonly string[]> = {
   gitHead: ["projectDir"],
   gitRead: ["projectDir", "view", "rev", "base", "head", "staged", "paths", "limit"],
   gitClearCommitIntent: ["projectDir", "sandboxSessionID"],
-  gitPush: ["projectDir", "remote", "setUpstream", "allowProtectedBranch"],
+  gitPush: ["projectDir", "remote", "setUpstream", "allowProtectedBranch", "preview", "expectedBranch", "expectedHead"],
   ghIssueCreate: ["projectDir", "repo", "title", "body"],
   sandboxResult: ["projectDir", "sandboxSessionID", "compareSandboxSessionID"],
   toolAdmission: ["projectDir", "tool"],

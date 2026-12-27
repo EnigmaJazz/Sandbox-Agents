@@ -548,10 +548,31 @@ export interface GitPushArgvInput {
   remote: string;
   setUpstream: boolean;
   allowProtectedBranch: boolean;
+  /** The approved commit. Git resolves a branch name only after it connects, so a name could send a later commit. */
+  commit?: string;
 }
 
 /**
- * Only `git push [--set-upstream] <remote> <branch>`. Refuses detached HEAD,
+ * What a failed `git apply` left on the host. Git writes the files one after the other, so a write error (a full
+ * disk, a read-only directory, a timeout) can leave some of them changed. If the whole patch still passes
+ * `git apply --check` with no warning, no file changed; in every other case the host is reported as possibly changed.
+ * The warning counts because git accepts a file whose executable bit is already changed and only warns about it.
+ */
+export async function hostUnchangedAfterFailedApply(recheck: () => Promise<{ status: number | null; stderr: string }>): Promise<boolean> {
+  try {
+    const { status, stderr } = await recheck();
+    return status === 0 && stderr.trim() === "";
+  } catch {
+    return false;
+  }
+}
+
+/** The owner's next step when {@link hostUnchangedAfterFailedApply} is false. */
+export const APPLY_PARTLY_WRITTEN = "the host project may be PARTLY changed; compare it with `git status` and `git diff` before you try again";
+
+/**
+ * Only `git push [--set-upstream] <remote> <branch>`, or `git push <remote> <commit>^{commit}:refs/heads/<branch>` for an
+ * approved commit (the caller then sets the upstream, which git cannot do for a commit source). Refuses detached HEAD,
  * a missing upstream without `setUpstream`, direct `main`/`master` without
  * `allowProtectedBranch`, and any flag/refspec-shaped remote or branch
  * (force, force-with-lease, delete, `+refspec`).
@@ -576,6 +597,11 @@ export function buildGitPushArgv(input: GitPushArgvInput): string[] {
   }
   if (!Number.isInteger(input.ahead) || input.ahead < 0) {
     throw new ValidationError("ahead count must be a non-negative integer");
+  }
+  if (input.commit !== undefined) {
+    if (!/^[0-9a-f]{40}$/.test(input.commit)) throw new ValidationError("the approved commit must be a full commit id");
+    // `^{commit}` cannot be a ref name, so a local ref that is spelled like the commit id is never the source.
+    return ["git", "push", input.remote, `${input.commit}^{commit}:refs/heads/${input.branch}`];
   }
   const argv = ["git", "push"];
   if (input.setUpstream) argv.push("--set-upstream");
